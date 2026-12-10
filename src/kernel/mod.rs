@@ -1,0 +1,674 @@
+mod defeq;
+mod diagnostics;
+mod eval;
+pub(crate) mod inductive;
+mod infer;
+mod literal;
+pub(crate) mod nested;
+mod projection;
+mod quotient;
+mod recursor;
+pub mod nbe;
+mod subst;
+mod universe;
+mod whnf;
+
+use crate::hash::{HashMap, HashSet};
+use std::sync::Arc;
+use crate::{
+    arena::{
+        expr::{ExprId, Node},
+        interner::Arena,
+        name::Name,
+    },
+    environment::{Constant, Environment},
+    error::{Error, Result},
+    reader::schema::Declaration,
+};
+
+/// Clearing a hash table costs time in proportion to its capacity, so a table
+/// that one large declaration has grown is dropped rather than cleared for
+/// every later declaration.
+const RESET_CAPACITY: usize = 1 << 14;
+
+/// Maximum nesting of kernel calls. Unfolding `x - 57344` with `x` free
+/// nests once per unit of the literal, so this must cover such numerals;
+/// `main` gives the checker thread a stack sized for it.
+pub const RECURSION_LIMIT: usize = 1 << 18;
+/// Nesting allowed inside a speculative attempt (comparing arguments before
+/// unfolding, a bounded reduction, evaluating literal operands), relative
+/// to where it starts: a failed attempt only costs time, so it gives up
+/// early rather than go as deep as the main computation may.
+const PROBE_DEPTH: usize = 1 << 15;
+
+fn reset<T: Default + Resettable>(table: &mut T) {
+    if table.capacity() > RESET_CAPACITY {
+        *table = T::default();
+    } else {
+        table.clear();
+    }
+}
+
+trait Resettable {
+    fn capacity(&self) -> usize;
+    fn clear(&mut self);
+}
+
+impl<K, V> Resettable for HashMap<K, V> {
+    fn capacity(&self) -> usize {
+        HashMap::capacity(self)
+    }
+    fn clear(&mut self) {
+        HashMap::clear(self);
+    }
+}
+
+impl<T> Resettable for HashSet<T> {
+    fn capacity(&self) -> usize {
+        HashSet::capacity(self)
+    }
+    fn clear(&mut self) {
+        HashSet::clear(self);
+    }
+}
+
+/// What checker threads share: everything read before the deferred checks.
+pub struct Seed {
+    arena: Arc<Arena>,
+    tables: crate::arena::SharedTables,
+    env: Arc<Environment>,
+    heights: Arc<HashMap<Name, u64>>,
+    theorem_values: Arc<HashMap<Name, ExprId>>,
+    structures: Arc<HashMap<Name, projection::Structure>>,
+    recursors: Arc<HashMap<Name, recursor::Recursor>>,
+    quotients: Arc<HashSet<Name>>,
+    proof_fields: Arc<HashMap<Name, Vec<bool>>>,
+    unsafe_constants: Arc<HashSet<Name>>,
+    partial_constants: Arc<HashSet<Name>>,
+    canonical_nat: bool,
+    fuel_limit: Option<usize>,
+}
+
+/// Results about closed terms kept across the declarations of a session.
+/// They hold for any declaration checked later: the environment only grows,
+/// and a worker checks its declarations in increasing order.
+#[derive(Default)]
+struct SessionCaches {
+    /// Weak head normal forms, by `delta + 2 * core` as in `normal_forms`.
+    normal_forms: [HashMap<ExprId, ExprId>; 4],
+    defeq: HashMap<(ExprId, ExprId, bool), bool>,
+    /// Types inferred without checking.
+    types: HashMap<ExprId, ExprId>,
+    /// Checked types, by the universe parameters they were checked under.
+    checked: HashMap<(ExprId, u32), ExprId>,
+}
+
+/// A deferred check of a declaration.
+pub struct Task {
+    name: Name,
+    params: Vec<Name>,
+    ty: ExprId,
+    value: Option<ExprId>,
+    theorem: bool,
+    order: u32,
+    pub line: usize,
+}
+
+#[derive(Default)]
+pub struct Kernel {
+    unsafe_constants: Arc<HashSet<Name>>,
+    partial_constants: Arc<HashSet<Name>>,
+    allow_unsafe: bool,
+    allow_partial: bool,
+    arena: Arena,
+    env: Arc<Environment>,
+    params: HashSet<Name>,
+    fuel: usize,
+    erase_decidable: bool,
+    erased_whnf_cache: HashMap<ExprId, ExprId>,
+    erased_cheap_cache: HashMap<ExprId, ExprId>,
+    canonical_nat: bool,
+    native_cache: HashMap<ExprId, ExprId>,
+    fuel_limit: Option<usize>,
+    locals: Vec<(ExprId, Option<ExprId>)>,
+    /// Whether every local in a term is `let`-bound to a value whose locals
+    /// are too (see `locals_let_bound`).
+    let_bound_cache: HashMap<ExprId, bool>,
+    failed_probes: HashSet<ExprId>,
+    heights: Arc<HashMap<Name, u64>>,
+    cheap_whnf_cache: HashMap<ExprId, ExprId>,
+    defeq_cache: HashMap<(ExprId, ExprId, u32, bool), bool>,
+    /// Pairs whose argument-wise comparison already failed (Lean's
+    /// `failed_before`): congruence is only a shortcut, so it is skipped.
+    congruence_failures: crate::hash::HashSet<(ExprId, ExprId, u32, bool)>,
+    /// Comparisons that ran out of fuel, with the fuel they had: with no
+    /// more fuel than that they would run out again, so they fail at once.
+    exhausted_defeq: HashMap<(ExprId, ExprId, u32, bool), usize>,
+    whnf_cache: HashMap<ExprId, ExprId>,
+    instantiate_cache: HashMap<(ExprId, ExprId), ExprId>,
+    lift_cache: HashMap<(ExprId, usize, usize), ExprId>,
+    level_cache: HashMap<(ExprId, Vec<crate::arena::level::Level>, Vec<Name>), ExprId>,
+    materialize_cache: HashMap<(ExprId, u64), ExprId>,
+    scoped_infer_cache: HashMap<(ExprId, u64), ExprId>,
+    /// `loose_mask` results.
+    loose_mask_cache: HashMap<ExprId, u64>,
+    infer_cache: HashMap<(ExprId, u32), ExprId>,
+    /// Binder contexts interned for cache keys; 0 is the empty context.
+    contexts: HashMap<Vec<ExprId>, u32>,
+    eval_kinds: HashMap<Name, eval::Kind>,
+    eval_steps: u64,
+    diag_repeats: diagnostics::Repeats,
+    diag_ticks: u32,
+    diag_limit_reported: bool,
+    /// The recursion limit inside the current speculative attempt, or 0.
+    probe_depth_limit: usize,
+    /// Where this session's nodes start.
+    session_start: usize,
+    /// Whether this kernel checks a sequence of deferred declarations in a
+    /// session: results about closed terms (no bound variables or locals)
+    /// are kept from one declaration to the next (`session_caches`), and
+    /// temporary nodes until the session grows too large.
+    session: bool,
+    session_caches: SessionCaches,
+    /// The current declaration's universe parameters, as an index into
+    /// `param_lists` (checked types depend on them).
+    params_id: u32,
+    param_lists: HashMap<Vec<Name>, u32>,
+    /// The first attempt at checking declarations (`nbe`).
+    nbe: nbe::Nbe,
+    /// Whether types are inferred without checking (`infer_type`), with
+    /// their own caches.
+    infer_only: bool,
+    infer_only_cache: HashMap<(ExprId, u32), ExprId>,
+    scoped_infer_only_cache: HashMap<(ExprId, u64), ExprId>,
+    /// Whether declarations from the input are registered and their checks
+    /// deferred to `tasks`.
+    defer: bool,
+    tasks: Vec<Task>,
+    /// The input line of the record being read, for deferred tasks.
+    line: usize,
+    next_order: u32,
+    /// While checking a deferred declaration, its order: later constants
+    /// are not visible.
+    order_limit: Option<u32>,
+    /// A lower recursion limit, for threads with smaller stacks.
+    recursion_limit: Option<usize>,
+    core_whnf_cache: HashMap<ExprId, ExprId>,
+    /// Proofs of theorems. The kernel does not unfold them, but the evaluator
+    /// may, as computations by well-founded recursion reduce through proofs.
+    theorem_values: Arc<HashMap<Name, ExprId>>,
+    level_param_terms: HashMap<ExprId, bool>,
+    fixed_levels: HashMap<(Name, usize), bool>,
+    /// The evaluator's own budget for a declaration. Evaluations are cached,
+    /// so they are not cut short by the small budgets of kernel probes.
+    eval_fuel: usize,
+    /// Evaluated `Decidable.decide` applications in the current declaration.
+    decisions: HashMap<ExprId, Option<ExprId>>,
+    /// For each constructor, which fields are proofs (their type is a `Prop`).
+    proof_fields: Arc<HashMap<Name, Vec<bool>>>,
+    /// Set while a closed native operation evaluates its operands.
+    evaluating_operands: bool,
+    eval_constructors: HashMap<Name, Option<(usize, usize, bool)>>,
+    eval_constructor_names: (usize, HashSet<Name>),
+    quotients: Arc<HashSet<Name>>,
+    structures: Arc<HashMap<Name, projection::Structure>>,
+    recursors: Arc<HashMap<Name, recursor::Recursor>>,
+}
+
+impl Kernel {
+    pub fn add(&mut self, decl: Declaration) -> Result<()> {
+        let (name, params, ty, value, unfold, theorem) = match decl {
+            Declaration::Axiom { name, params, ty } => (name, params, ty, None, false, false),
+            Declaration::Definition {
+                name,
+                params,
+                ty,
+                value,
+            } => (name, params, ty, Some(value), true, false),
+            Declaration::Opaque {
+                name,
+                params,
+                ty,
+                value,
+            } => (name, params, ty, Some(value), false, false),
+            Declaration::Theorem {
+                name,
+                params,
+                ty,
+                value,
+            } => (name, params, ty, Some(value), false, true),
+        };
+        let ty = self.arena.lower(ty);
+        let value = value.map(|expr| self.arena.lower(expr));
+        self.add_lowered(name, params, ty, value, unfold, theorem)
+    }
+
+    fn open_local(&mut self, ty: ExprId, value: Option<ExprId>) -> ExprId {
+        let id = self.locals.len();
+        self.locals.push((ty, value));
+        self.intern(Node::Local(id))
+    }
+
+    pub(crate) fn set_height(&mut self, name: Name, height: u64) {
+        Arc::make_mut(&mut self.heights).insert(name, height);
+    }
+
+    pub(crate) fn intern(&mut self, node: Node) -> ExprId {
+        self.arena.intern(node)
+    }
+
+    pub(crate) fn add_lowered(
+        &mut self,
+        name: Name,
+        params: Vec<Name>,
+        ty: ExprId,
+        value: Option<ExprId>,
+        unfold: bool,
+        theorem: bool,
+    ) -> Result<()> {
+        self.check_new_name(name, &params)?;
+        if skip_checks() {
+            self.params = params.iter().cloned().collect();
+            self.refuel();
+        } else {
+            self.check_constant(name, &params, ty, value, theorem)?;
+        }
+        self.register(name, params, ty, value, unfold, theorem);
+        Ok(())
+    }
+
+    /// Add a definition, theorem, axiom or opaque from the input: checked now,
+    /// or, when checks are deferred (`defer`), registered now and checked
+    /// later, possibly in parallel (`check_task`).
+    pub(crate) fn add_declaration(
+        &mut self,
+        name: Name,
+        params: Vec<Name>,
+        ty: ExprId,
+        value: Option<ExprId>,
+        unfold: bool,
+        theorem: bool,
+    ) -> Result<()> {
+        if !self.defer {
+            return self.add_lowered(name, params, ty, value, unfold, theorem);
+        }
+        self.check_new_name(name, &params)?;
+        let order = self.register(name, params.clone(), ty, value, unfold, theorem);
+        self.tasks.push(Task {
+            name,
+            params,
+            ty,
+            value,
+            theorem,
+            order,
+            line: self.line,
+        });
+        Ok(())
+    }
+
+    fn check_new_name(&self, name: Name, params: &[Name]) -> Result<()> {
+        if self.env.contains_key(&name) {
+            return Err(Error(format!("duplicate declaration {}", name.as_str())));
+        }
+        if params.iter().collect::<HashSet<_>>().len() != params.len() {
+            return Err(Error("duplicate universe parameter".into()));
+        }
+        Ok(())
+    }
+
+    fn register(
+        &mut self,
+        name: Name,
+        params: Vec<Name>,
+        ty: ExprId,
+        value: Option<ExprId>,
+        unfold: bool,
+        theorem: bool,
+    ) -> u32 {
+        let _environment = crate::diag::enter(crate::diag::Phase::Environment, ty.raw(), 0);
+        if theorem && let Some(value) = value {
+            Arc::make_mut(&mut self.theorem_values).insert(name, value);
+        }
+        let order = self.next_order;
+        self.next_order += 1;
+        Arc::make_mut(&mut self.env).insert(
+            name,
+            Constant {
+                params,
+                ty,
+                value: value.filter(|_| unfold),
+                order,
+            },
+        );
+        order
+    }
+
+    fn refuel(&mut self) {
+        self.fuel = *self.fuel_limit.get_or_insert_with(|| {
+            std::env::var("AITP_FUEL")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(1_000_000_000)
+        });
+    }
+
+    /// Check a declaration's type and value.
+    fn check_constant(
+        &mut self,
+        name: Name,
+        params: &[Name],
+        ty: ExprId,
+        value: Option<ExprId>,
+        theorem: bool,
+    ) -> Result<()> {
+        self.params = params.iter().cloned().collect();
+        if self.session {
+            let mut sorted = params.to_vec();
+            sorted.sort_unstable_by_key(|name| name.as_str());
+            let next = u32::try_from(self.param_lists.len()).expect("parameter list limit");
+            self.params_id = *self.param_lists.entry(sorted).or_insert(next);
+        }
+        self.refuel();
+        self.clear_working_state();
+        self.eval_fuel = self.fuel;
+        if nbe::enabled() && self.nbe_check(ty, value, theorem) {
+            return Ok(());
+        }
+        let sort = self.sort_of(ty, &mut Vec::new(), 0)?;
+        if theorem && !self.level_eq(&sort, &crate::arena::level::Level::Zero)? {
+            return Err(Error("theorem type must be a proposition".into()));
+        }
+        if let Some(value) = value {
+            let _frame = crate::diag::enter(crate::diag::Phase::Check, value.raw(), ty.raw());
+            let mut ctx = Vec::new();
+            let inferred = self.infer(value, &mut ctx, 0)?;
+            if !self.defeq(inferred, ty, &mut ctx, 0, true)? {
+                return Err(Error(format!("type mismatch in {}", name.as_str())));
+            }
+        }
+        Ok(())
+    }
+
+    /// A constant visible to the declaration being checked: when declarations
+    /// are checked out of order, only those declared before it.
+    pub(super) fn visible_constant(&self, name: &Name) -> Option<&Constant> {
+        self.env
+            .get(name)
+            .filter(|constant| self.order_limit.is_none_or(|limit| constant.order < limit))
+    }
+
+    pub(crate) fn add_untrusted(
+        &mut self,
+        name: Name,
+        params: Vec<Name>,
+        ty: ExprId,
+        value: Option<ExprId>,
+        unsafe_definition: bool,
+    ) -> Result<()> {
+        self.allow_unsafe = unsafe_definition;
+        self.allow_partial = true;
+        let result = self.check_untrusted(&name, params, ty, value);
+        self.allow_unsafe = false;
+        self.allow_partial = false;
+        result?;
+        if unsafe_definition {
+            Arc::make_mut(&mut self.unsafe_constants).insert(name);
+        } else {
+            Arc::make_mut(&mut self.partial_constants).insert(name);
+        }
+        Ok(())
+    }
+
+    fn check_untrusted(
+        &mut self,
+        name: &Name,
+        params: Vec<Name>,
+        ty: ExprId,
+        value: Option<ExprId>,
+    ) -> Result<()> {
+        self.add_lowered(*name, params, ty, None, false, false)?;
+        if let Some(value) = value {
+            let result = (|| {
+                let mut ctx = Vec::new();
+                let inferred = self.infer(value, &mut ctx, 0)?;
+                if self.defeq(inferred, ty, &mut ctx, 0, true)? {
+                    Ok(())
+                } else {
+                    Err(Error(format!("type mismatch in {}", name.as_str())))
+                }
+            })();
+            if result.is_err() {
+                Arc::make_mut(&mut self.env).remove(name);
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint(&self) -> usize {
+        self.arena.checkpoint()
+    }
+
+    /// Defer the checks of declarations read from now on (`add_declaration`).
+    pub fn defer_checks(&mut self) {
+        self.defer = true;
+    }
+
+    pub fn set_line(&mut self, line: usize) {
+        self.line = line;
+    }
+
+    pub fn take_tasks(&mut self) -> Vec<Task> {
+        std::mem::take(&mut self.tasks)
+    }
+
+    /// Freeze everything read so far for checking deferred declarations on
+    /// other threads: the arena and the name and level tables become shared
+    /// bases (this kernel continues on layers over them).
+    pub fn seed(&mut self) -> Seed {
+        let mut arena = std::mem::take(&mut self.arena);
+        if arena.checkpoint() > 1 << 24 {
+            arena.drop_index();
+        }
+        let arena = Arc::new(arena);
+        self.arena = Arena::overlay(arena.clone());
+        Seed {
+            arena,
+            tables: crate::arena::SharedTables::freeze(),
+            env: self.env.clone(),
+            heights: self.heights.clone(),
+            theorem_values: self.theorem_values.clone(),
+            structures: self.structures.clone(),
+            recursors: self.recursors.clone(),
+            quotients: self.quotients.clone(),
+            proof_fields: self.proof_fields.clone(),
+            unsafe_constants: self.unsafe_constants.clone(),
+            partial_constants: self.partial_constants.clone(),
+            canonical_nat: self.canonical_nat,
+            fuel_limit: self.fuel_limit,
+        }
+    }
+
+    /// Drop everything a session kept: its nodes and the results about them.
+    fn end_session(&mut self) {
+        self.clear_working_state();
+        self.session_caches = SessionCaches::default();
+        reset(&mut self.instantiate_cache);
+        reset(&mut self.lift_cache);
+        reset(&mut self.level_cache);
+        reset(&mut self.loose_mask_cache);
+        self.arena.truncate(self.session_start);
+    }
+
+    /// A kernel for checking deferred declarations on this thread, in a
+    /// session (`session`).
+    pub fn from_seed(seed: &Seed, recursion_limit: Option<usize>) -> Self {
+        seed.tables.adopt();
+        let session_start = seed.arena.checkpoint();
+        Self {
+            session: session_nodes() > 0,
+            session_start,
+            arena: Arena::overlay(seed.arena.clone()),
+            env: seed.env.clone(),
+            heights: seed.heights.clone(),
+            theorem_values: seed.theorem_values.clone(),
+            structures: seed.structures.clone(),
+            recursors: seed.recursors.clone(),
+            quotients: seed.quotients.clone(),
+            proof_fields: seed.proof_fields.clone(),
+            unsafe_constants: seed.unsafe_constants.clone(),
+            partial_constants: seed.partial_constants.clone(),
+            canonical_nat: seed.canonical_nat,
+            fuel_limit: seed.fuel_limit,
+            recursion_limit,
+            ..Self::default()
+        }
+    }
+
+    /// Check a deferred declaration.
+    pub fn check_task(&mut self, task: &Task) -> Result<()> {
+        self.order_limit = Some(task.order);
+        if self.session {
+            let result =
+                self.check_constant(task.name, &task.params, task.ty, task.value, task.theorem);
+            if self.checkpoint() - self.session_start > session_nodes() {
+                self.end_session();
+            }
+            return result;
+        }
+        let checkpoint = self.checkpoint();
+        let result = self.check_constant(task.name, &task.params, task.ty, task.value, task.theorem);
+        self.discard_temporary(checkpoint);
+        result
+    }
+
+    pub(crate) fn discard_temporary(&mut self, checkpoint: usize) {
+        self.clear_working_state();
+        self.arena.truncate(checkpoint);
+    }
+
+    fn clear_working_state(&mut self) {
+        if self.locals.capacity() > RESET_CAPACITY {
+            self.locals = Vec::new();
+        } else {
+            self.locals.clear();
+        }
+        reset(&mut self.native_cache);
+        reset(&mut self.let_bound_cache);
+        reset(&mut self.failed_probes);
+        reset(&mut self.whnf_cache);
+        reset(&mut self.erased_whnf_cache);
+        reset(&mut self.erased_cheap_cache);
+        reset(&mut self.cheap_whnf_cache);
+        reset(&mut self.core_whnf_cache);
+        reset(&mut self.defeq_cache);
+        reset(&mut self.congruence_failures);
+        reset(&mut self.exhausted_defeq);
+        if !self.session {
+            // Purely syntactic results, kept for the session.
+            reset(&mut self.instantiate_cache);
+            reset(&mut self.lift_cache);
+            reset(&mut self.level_cache);
+        }
+        reset(&mut self.infer_cache);
+        reset(&mut self.contexts);
+        reset(&mut self.materialize_cache);
+        reset(&mut self.scoped_infer_cache);
+        reset(&mut self.infer_only_cache);
+        reset(&mut self.scoped_infer_only_cache);
+        self.infer_only = false;
+        if !self.session {
+            reset(&mut self.loose_mask_cache);
+        }
+        reset(&mut self.eval_kinds);
+        reset(&mut self.decisions);
+        reset(&mut self.level_param_terms);
+        self.evaluating_operands = false;
+        self.diag_reset();
+        reset(&mut self.eval_constructors);
+    }
+
+    /// A small key identifying a binder context, so that caches do not copy it.
+    /// The context a cached result about `id` depends on: none when `id`
+    /// has no loose bound variables (locals carry their own types).
+    fn term_context(&mut self, id: ExprId, ctx: &[ExprId]) -> u32 {
+        if self.arena.highest_bvar(id).is_none() {
+            0
+        } else {
+            self.context_id(ctx)
+        }
+    }
+
+    pub(super) fn context_id(&mut self, ctx: &[ExprId]) -> u32 {
+        if ctx.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.contexts.get(ctx) {
+            return id;
+        }
+        let id = u32::try_from(self.contexts.len() + 1).expect("context limit");
+        self.contexts.insert(ctx.to_vec(), id);
+        id
+    }
+
+    /// Run a speculative attempt with a recursion limit relative to `depth`.
+    pub(super) fn probe<T>(&mut self, depth: usize, attempt: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.probe_depth_limit;
+        let limit = depth + PROBE_DEPTH;
+        if saved == 0 || limit < saved {
+            self.probe_depth_limit = limit;
+        }
+        let result = attempt(self);
+        self.probe_depth_limit = saved;
+        result
+    }
+
+    fn tick(&mut self, depth: usize) -> Result<()> {
+        if crate::diag::poll() {
+            self.diag_tick(depth);
+        }
+        if self.probe_depth_limit != 0 && depth >= self.probe_depth_limit {
+            return Err(Error("kernel recursion limit exceeded".into()));
+        }
+        if depth >= self.recursion_limit.unwrap_or(RECURSION_LIMIT) {
+            if crate::diag::detailed() {
+                self.diag_limit_snapshot(depth);
+            }
+            return Err(Error("kernel recursion limit exceeded".into()));
+        }
+        if self.fuel == 0 {
+            return Err(Error("kernel resource limit exceeded".into()));
+        }
+        self.fuel -= 1;
+        Ok(())
+    }
+}
+
+/// Debugging aid: `AITP_SKIP_CHECKS=1` only loads declarations, to time the
+/// reader. Never use it for a verdict.
+/// Nodes a checking session may create before it starts over
+/// (`AITP_SESSION_NODES`; 0 disables sessions).
+fn session_nodes() -> usize {
+    static NODES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *NODES.get_or_init(|| {
+        std::env::var("AITP_SESSION_NODES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(4_000_000)
+    })
+}
+
+/// Whether a term has neither loose bound variables nor locals, so that
+/// facts about it do not depend on a context.
+impl Kernel {
+    #[inline]
+    pub(super) fn closed(&self, id: ExprId) -> bool {
+        self.arena.highest_bvar(id).is_none() && self.arena.highest_local(id).is_none()
+    }
+}
+
+fn skip_checks() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| std::env::var_os("AITP_SKIP_CHECKS").is_some())
+}

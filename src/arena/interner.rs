@@ -1,0 +1,303 @@
+use super::expr::{Expr, ExprId, Node};
+use crate::hash::FxBuild;
+use std::hash::BuildHasher;
+
+/// A growable array stored in fixed-size chunks: growing never copies, so a
+/// table of hundreds of millions of entries needs no transient second copy,
+/// and truncating gives whole chunks back.
+struct Chunked<T> {
+    chunks: Vec<Vec<T>>,
+    len: usize,
+}
+
+const CHUNK_BITS: u32 = 16;
+const CHUNK: usize = 1 << CHUNK_BITS;
+
+impl<T> Default for Chunked<T> {
+    fn default() -> Self {
+        Self { chunks: Vec::new(), len: 0 }
+    }
+}
+
+impl<T> Chunked<T> {
+    #[inline]
+    fn get(&self, index: usize) -> &T {
+        &self.chunks[index >> CHUNK_BITS][index & (CHUNK - 1)]
+    }
+
+    fn push(&mut self, value: T) {
+        if self.len & (CHUNK - 1) == 0 && self.len >> CHUNK_BITS == self.chunks.len() {
+            self.chunks.push(Vec::with_capacity(CHUNK));
+        }
+        self.chunks[self.len >> CHUNK_BITS].push(value);
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        let value = self.chunks.get_mut((self.len.checked_sub(1)?) >> CHUNK_BITS)?.pop();
+        self.len -= 1;
+        value
+    }
+
+    /// Give back the chunks past the end.
+    fn shrink(&mut self) {
+        self.chunks.truncate(self.len.div_ceil(CHUNK));
+    }
+}
+
+/// Hash-consed expression nodes with per-node metadata.
+#[derive(Default)]
+pub struct Arena {
+    /// A frozen arena shared with other threads, holding the IDs below
+    /// `base_len`; this one only holds newer nodes. Interning looks in the
+    /// base first, so equal terms still get equal IDs.
+    base: Option<std::sync::Arc<Arena>>,
+    base_len: usize,
+    /// Nodes with their metadata, together so that one cache line has both.
+    nodes: Chunked<Entry>,
+    fingerprints: FxBuild,
+    /// Open-addressing table (linear probing) of node IDs by hash, each with
+    /// 32 bits of its hash so that most mismatches need not load the node
+    /// (`slot`; 0 is empty). Nodes are only removed newest first, which
+    /// undoes their insertions exactly, so removal just clears the slot.
+    slots: Vec<u64>,
+}
+
+struct Entry {
+    node: Node,
+    /// One more than the highest loose bound variable, or 0 if closed.
+    bvar: u32,
+    /// One more than the highest local, or 0 if none.
+    local: u32,
+}
+
+#[inline]
+fn slot(id: ExprId, hash: u64) -> u64 {
+    (hash << 32) | u64::from(id.raw())
+}
+
+#[inline]
+fn slot_id(slot: u64) -> Option<ExprId> {
+    ExprId::from_raw(slot as u32)
+}
+
+impl Arena {
+    /// 32 well-mixed bits: linear probing uses the low ones.
+    fn hash(&self, node: &Node) -> u64 {
+        let hash = self.fingerprints.hash_one(node);
+        (hash ^ (hash >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
+    }
+
+    #[inline]
+    fn has_layer_child(&self, node: &Node) -> bool {
+        let layer = |id: &ExprId| id.index() >= self.base_len;
+        match node {
+            Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => layer(a) || layer(b),
+            Node::Let(a, b, c) => layer(a) || layer(b) || layer(c),
+            Node::Proj(_, _, a) => layer(a),
+            _ => false,
+        }
+    }
+
+    /// A new arena layered over `base`.
+    pub fn overlay(base: std::sync::Arc<Arena>) -> Self {
+        Self {
+            base_len: base.checkpoint(),
+            base: Some(base),
+            ..Self::default()
+        }
+    }
+
+    /// Drop the index that shares equal nodes, before freezing a large arena:
+    /// it costs more memory than the sharing it would still find, and nodes
+    /// equal to frozen ones are then built again on top, which is only less
+    /// sharing.
+    pub fn drop_index(&mut self) {
+        self.slots = Vec::new();
+    }
+
+    /// The slot holding `node`, or the empty slot where it belongs.
+    fn find(&self, node: &Node) -> (usize, Option<ExprId>) {
+        self.find_hashed(node, self.hash(node))
+    }
+
+    #[inline]
+    fn find_hashed(&self, node: &Node, hash: u64) -> (usize, Option<ExprId>) {
+        if self.slots.is_empty() {
+            return (0, None);
+        }
+        let mask = self.slots.len() - 1;
+        let mut index = hash as usize & mask;
+        loop {
+            let entry = self.slots[index];
+            match slot_id(entry) {
+                None => return (index, None),
+                Some(id) if entry >> 32 == hash && self.get(id) == node => {
+                    return (index, Some(id));
+                }
+                Some(_) => index = (index + 1) & mask,
+            }
+        }
+    }
+
+    /// Rebuild the table with `capacity` slots, inserting in ID order so that
+    /// removing newest first stays exact.
+    fn rebuild(&mut self, capacity: usize) {
+        // The slots keep each node's hash: collect them in ID order rather
+        // than hashing every node again.
+        let mut hashes = vec![0u32; self.nodes.len];
+        let mut known = self.slots.iter().filter(|&&entry| entry != 0).count() == self.nodes.len;
+        if known {
+            for &entry in self.slots.iter().filter(|&&entry| entry != 0) {
+                match slot_id(entry) {
+                    Some(id) if id.raw() as usize > self.base_len => {
+                        hashes[id.raw() as usize - 1 - self.base_len] = (entry >> 32) as u32;
+                    }
+                    _ => known = false,
+                }
+            }
+        }
+        self.slots = vec![0; capacity];
+        let mask = capacity - 1;
+        for index in 0..self.nodes.len {
+            let id = ExprId::from_index(self.base_len + index);
+            let hash = if known {
+                u64::from(hashes[index])
+            } else {
+                self.hash(&self.nodes.get(index).node)
+            };
+            let mut at = hash as usize & mask;
+            while self.slots[at] != 0 {
+                at = (at + 1) & mask;
+            }
+            self.slots[at] = slot(id, hash);
+        }
+    }
+
+    pub fn intern(&mut self, node: Node) -> ExprId {
+        let hash = self.hash(&node);
+        // A node with a child of this layer cannot be in the base.
+        if let Some(base) = &self.base
+            && !self.has_layer_child(&node)
+            && let (_, Some(id)) = base.find_hashed(&node, hash)
+        {
+            crate::diag::count(crate::diag::Counter::InternHit);
+            return id;
+        }
+        if (self.nodes.len + 1) * 4 > self.slots.len() * 3 {
+            self.rebuild((self.slots.len() * 2).max(1 << 12));
+        }
+        let (at, found) = self.find_hashed(&node, hash);
+        if let Some(id) = found {
+            crate::diag::count(crate::diag::Counter::InternHit);
+            return id;
+        }
+        crate::diag::count(crate::diag::Counter::InternMiss);
+        let id = ExprId::from_index(self.base_len + self.nodes.len);
+        // One more than the highest index, 0 for none; under a binder, the
+        // body's indices drop by one.
+        let under = |n: u32| n.saturating_sub(1);
+        let (bvar, local) = match &node {
+            Node::Bvar(index) => (
+                u32::try_from(*index + 1).expect("bound variable index limit"),
+                0,
+            ),
+            Node::Local(index) => (0, u32::try_from(*index + 1).expect("local index limit")),
+            Node::App(a, b) => {
+                let (a, b) = (self.meta(*a), self.meta(*b));
+                (a.0.max(b.0), a.1.max(b.1))
+            }
+            Node::Lam(a, b) | Node::Pi(a, b) => {
+                let (a, b) = (self.meta(*a), self.meta(*b));
+                (a.0.max(under(b.0)), a.1.max(b.1))
+            }
+            Node::Let(a, b, c) => {
+                let (a, b, c) = (self.meta(*a), self.meta(*b), self.meta(*c));
+                (a.0.max(b.0).max(under(c.0)), a.1.max(b.1).max(c.1))
+            }
+            Node::Proj(_, _, a) => self.meta(*a),
+            _ => (0, 0),
+        };
+        self.nodes.push(Entry { node, bvar, local });
+        self.slots[at] = slot(id, hash);
+        id
+    }
+
+    /// One more than the highest loose bound variable and local of a node.
+    #[inline]
+    fn meta(&self, id: ExprId) -> (u32, u32) {
+        let entry = self.entry(id);
+        (entry.bvar, entry.local)
+    }
+
+    #[inline]
+    fn entry(&self, id: ExprId) -> &Entry {
+        let index = id.index();
+        match &self.base {
+            Some(base) if index < self.base_len => base.entry(id),
+            _ => self.nodes.get(index - self.base_len),
+        }
+    }
+
+    pub(crate) fn checkpoint(&self) -> usize {
+        self.base_len + self.nodes.len
+    }
+
+    pub(crate) fn truncate(&mut self, size: usize) {
+        let size = size.checked_sub(self.base_len).expect("cannot truncate a shared base");
+        while self.nodes.len > size {
+            let newest = ExprId::from_index(self.base_len + self.nodes.len - 1);
+            let (at, found) = self.find(self.get(newest));
+            debug_assert_eq!(found, Some(newest));
+            self.slots[at] = 0;
+            self.nodes.pop();
+        }
+        self.nodes.shrink();
+        // A declaration that built many temporary nodes leaves the table
+        // sized for all of them; shrink it once it is mostly empty.
+        let wanted = ((size + 1) * 2).next_power_of_two().max(1 << 12);
+        if self.slots.len() > 4 * wanted {
+            self.rebuild(wanted);
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, id: ExprId) -> &Node {
+        &self.entry(id).node
+    }
+
+    /// The head of an application spine and its number of arguments.
+    pub(crate) fn application_shape(&self, mut id: ExprId) -> (ExprId, usize) {
+        let mut arity = 0;
+        while let Node::App(fun, _) = *self.get(id) {
+            id = fun;
+            arity += 1;
+        }
+        (id, arity)
+    }
+
+    #[inline]
+    pub(crate) fn highest_bvar(&self, id: ExprId) -> Option<usize> {
+        (self.entry(id).bvar as usize).checked_sub(1)
+    }
+
+    #[inline]
+    pub(crate) fn highest_local(&self, id: ExprId) -> Option<usize> {
+        (self.entry(id).local as usize).checked_sub(1)
+    }
+
+    pub fn lower(&mut self, expr: Expr) -> ExprId {
+        let node = match expr {
+            Expr::Bvar { index } => Node::Bvar(index),
+            Expr::Sort { level } => Node::Sort(level.into()),
+            Expr::Const { name, levels } => Node::Const(name, levels.into()),
+            Expr::App { fun, arg } => Node::App(self.lower(*fun), self.lower(*arg)),
+            Expr::Lam { domain, body } => Node::Lam(self.lower(*domain), self.lower(*body)),
+            Expr::Pi { domain, body } => Node::Pi(self.lower(*domain), self.lower(*body)),
+            Expr::Let { ty, value, body } => {
+                Node::Let(self.lower(*ty), self.lower(*value), self.lower(*body))
+            }
+        };
+        self.intern(node)
+    }
+}

@@ -1,0 +1,681 @@
+//! Mutual and nested inductive blocks.
+//!
+//! As in Lean, a nested occurrence such as `List (Tree α)` in a constructor
+//! field is treated as an auxiliary member of the block: a family whose
+//! constructors are the container's constructors specialised to the
+//! occurrence's parameters. Occurrences found in those constructors add
+//! further members, so containers may themselves be nested, mutual or
+//! indexed. The recursors of all members are rebuilt from the constructors
+//! and must match the exported ones exactly.
+use std::sync::Arc;
+
+use super::{
+    Kernel,
+    inductive::{SimpleInductive, SimpleRecursor},
+    projection::Structure,
+    recursor::Recursor,
+};
+use crate::{
+    arena::{
+        expr::{ExprId, Node},
+        level::{Level, Levels, Univ},
+        name::Name,
+    },
+    error::{Error, Result},
+};
+
+struct Family {
+    /// The family's type former applied to its parameters, a term over the
+    /// block parameters: `I params` for a type of the block, the container
+    /// applied to the occurrence's parameter arguments for a nested family.
+    template: ExprId,
+    /// Index domains, each over the parameters and the previous indices.
+    index_domains: Vec<ExprId>,
+    recursor: Name,
+    constructor_params: usize,
+    constructors: Vec<Constructor>,
+}
+
+struct Constructor {
+    name: Name,
+    /// The constructor applied to the family's parameters, over the block
+    /// parameters.
+    term: ExprId,
+    /// Field domains: field `i` lives over the parameters and fields `< i`.
+    fields: Vec<ExprId>,
+    /// Result indices, over the parameters and all fields.
+    indices: Vec<ExprId>,
+    recursive: Vec<RecursiveField>,
+}
+
+struct RecursiveField {
+    index: usize,
+    family: usize,
+    /// Binder domains of the field's type, over the parameters, the fields
+    /// before it and the earlier binders.
+    domains: Vec<ExprId>,
+    /// Indices of the occurrence, over the parameters, the fields before it
+    /// and all binders.
+    indices: Vec<ExprId>,
+}
+
+fn positive(level: &Level) -> bool {
+    match level {
+        Level::Succ(_) => true,
+        Level::Max(a, b) => positive(a) || positive(b),
+        Level::Imax(_, b) => positive(b),
+        _ => false,
+    }
+}
+
+impl Kernel {
+    pub(crate) fn check_inductive_block(
+        &mut self,
+        types: Vec<(SimpleInductive, usize)>,
+        mut recs: Vec<SimpleRecursor>,
+    ) -> Result<()> {
+        let _frame = crate::diag::enter(crate::diag::Phase::Inductive, 0, 0);
+        if types.is_empty() {
+            return Err(Error("empty inductive block".into()));
+        }
+        let nested = types[0].1;
+        let expected_families = types
+            .len()
+            .checked_add(nested)
+            .ok_or_else(|| Error("invalid nested inductive count".into()))?;
+        if expected_families != recs.len() {
+            return Err(Error(
+                "incorrect number of recursors in inductive block".into(),
+            ));
+        }
+        let p = types[0].0.num_params;
+        let universe_params = types[0].0.params.clone();
+        if p > 64
+            || types.iter().any(|(ty, _)| {
+                ty.num_params != p || ty.params != universe_params || ty.num_indices > 64
+            })
+        {
+            return Err(Error("invalid inductive block parameters".into()));
+        }
+        let universes = Levels::from(
+            universe_params
+                .iter()
+                .copied()
+                .map(Level::Param)
+                .collect::<Vec<_>>(),
+        );
+        let names = types.iter().map(|(ty, _)| ty.name).collect::<Vec<_>>();
+        for (decl, _) in &types {
+            self.add_lowered(decl.name, decl.params.clone(), decl.ty, None, false, false)?;
+        }
+        for (decl, _) in &types {
+            for (name, ty, _) in &decl.constructors {
+                self.add_lowered(*name, decl.params.clone(), *ty, None, false, false)?;
+            }
+        }
+
+        // The block's types: shared parameters, one universe.
+        let (first_domains, _) = self.telescope(types[0].0.ty, p)?;
+        let mut parameters = Vec::new();
+        for &domain in &first_domains {
+            parameters.push(self.erase_parameter_annotation(domain)?);
+        }
+        let params = self.variables(p, 0, p);
+        let mut level = None;
+        let mut families = Vec::new();
+        for (decl, _) in &types {
+            let n = decl.num_indices;
+            let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
+            self.check_parameters(&domains[..p], &parameters)?;
+            let Node::Sort(sort) = self.arena.get(sort).clone() else {
+                return Err(Error("invalid inductive result sort".into()));
+            };
+            let sort = (*sort).clone();
+            match &level {
+                None => level = Some(sort),
+                Some(level) => {
+                    if !self.level_eq(level, &sort)? {
+                        return Err(Error(
+                            "mutually inductive types must live in the same universe".into(),
+                        ));
+                    }
+                }
+            }
+            let head = self.intern(Node::Const(decl.name, universes));
+            families.push(Family {
+                template: self.apply(head, params.iter().copied()),
+                index_domains: domains[p..].to_vec(),
+                recursor: Name::from(format!("{}s3:rec", decl.name.as_str())),
+                constructor_params: p,
+                constructors: Vec::new(),
+            });
+        }
+        let level = level.expect("a non-empty block has a level");
+        let is_prop = self.level_eq(&level, &Level::Zero)?;
+        for (family, (decl, _)) in types.iter().enumerate() {
+            let template = families[family].template;
+            let n = decl.num_indices;
+            for &(name, ty, fields) in &decl.constructors {
+                let (domains, result) = self.telescope(ty, p + fields)?;
+                self.check_parameters(&domains[..p], &parameters)?;
+                let indices = self
+                    .instance_indices(result, template, fields, n)?
+                    .ok_or_else(|| Error("invalid inductive constructor result".into()))?;
+                for &index in &indices {
+                    if self.mentions_any(index, &names)? {
+                        return Err(Error(
+                            "unsupported: recursive constructor result index".into(),
+                        ));
+                    }
+                }
+                let mut ctx = parameters.clone();
+                let mut proof_fields = Vec::with_capacity(fields);
+                let mut erased = Vec::with_capacity(fields);
+                for &field in &domains[p..] {
+                    let field = self.erase_parameter_annotation(field)?;
+                    let field_sort = self.sort_of(field, &mut ctx, 0)?;
+                    if !is_prop
+                        && !self.level_eq(
+                            &Level::Max(Box::new(level.clone()), Box::new(field_sort.clone())),
+                            &level,
+                        )?
+                    {
+                        return Err(Error("invalid inductive constructor field universe".into()));
+                    }
+                    proof_fields.push(self.level_eq(&field_sort, &Level::Zero)?);
+                    ctx.push(field);
+                    erased.push(field);
+                }
+                Arc::make_mut(&mut self.proof_fields).insert(name, proof_fields);
+                let constant = self.intern(Node::Const(name, universes));
+                let term = self.apply(constant, params.iter().copied());
+                families[family].constructors.push(Constructor {
+                    name,
+                    term,
+                    fields: erased,
+                    indices,
+                    recursive: Vec::new(),
+                });
+            }
+        }
+
+        // Classify the fields of every family, adding nested families as
+        // their occurrences are found, in Lean's order.
+        let root = types[0].0.name;
+        let mut family = 0;
+        while family < families.len() {
+            for ctor in 0..families[family].constructors.len() {
+                for field in 0..families[family].constructors[ctor].fields.len() {
+                    let domain = families[family].constructors[ctor].fields[field];
+                    let Some(recursive) = self.classify_field(
+                        domain,
+                        field,
+                        &names,
+                        &mut families,
+                        expected_families,
+                        root,
+                    )?
+                    else {
+                        continue;
+                    };
+                    families[family].constructors[ctor]
+                        .recursive
+                        .push(recursive);
+                }
+            }
+            family += 1;
+        }
+        if expected_families != families.len() {
+            return Err(Error("invalid nested family count".into()));
+        }
+        let m = families.len();
+        let minors = families
+            .iter()
+            .map(|fam| fam.constructors.len())
+            .sum::<usize>();
+
+        let mut ordered = Vec::new();
+        for fam in &families {
+            let index = recs
+                .iter()
+                .position(|rec| rec.name == fam.recursor)
+                .ok_or_else(|| Error("missing generated recursor name".into()))?;
+            ordered.push(recs.remove(index));
+        }
+        let rec_params = ordered[0].params.clone();
+        if ordered.iter().any(|rec| rec.params != rec_params || rec.k) {
+            return Err(Error(
+                "invalid mutual/nested recursor universe parameters or K flag".into(),
+            ));
+        }
+        let motive_level = if rec_params == universe_params {
+            Level::Zero
+        } else if rec_params.get(1..) == Some(universe_params.as_slice())
+            && !universe_params.contains(&rec_params[0])
+        {
+            // A block of several types eliminates only into `Prop` when it
+            // may itself live in `Prop`.
+            if !positive(&level) {
+                return Err(Error(
+                    "large elimination from a mutual/nested block that may be in Prop".into(),
+                ));
+            }
+            Level::Param(rec_params[0])
+        } else {
+            return Err(Error("invalid recursor universe parameters".into()));
+        };
+        let sort = self.intern(Node::Sort(Univ::from(motive_level)));
+
+        // Parameters, motives and minor premises shared by all recursors.
+        let mut prefix = parameters.clone();
+        for (j, fam) in families.iter().enumerate() {
+            let n = fam.index_domains.len();
+            let major = self.instance(fam.template, p, p + n, p)?;
+            let body = self.intern(Node::Pi(major, sort));
+            let motive = self.bind(&fam.index_domains.clone(), body, false);
+            prefix.push(self.lift(motive, j, 0)?);
+        }
+        let mut global = 0;
+        for (j, fam) in families.iter().enumerate() {
+            for ctor in &fam.constructors {
+                let depth = p + m + global;
+                let added = depth - p;
+                let f = ctor.fields.len();
+                let r = ctor.recursive.len();
+                let local = depth + f + r;
+                let mut telescope = Vec::new();
+                for (i, &domain) in ctor.fields.iter().enumerate() {
+                    telescope.push(self.lift_from(domain, added, i, 0)?);
+                }
+                let term = self.lift(ctor.term, local - p, 0)?;
+                let fields = self.variables(local, depth, f);
+                let value = self.apply(term, fields);
+                let mut result_indices = Vec::new();
+                for &index in &ctor.indices {
+                    let index = self.lift_from(index, added, f, 0)?;
+                    result_indices.push(self.lift(index, r, 0)?);
+                }
+                let motive = self.intern(Node::Bvar(local - p - j - 1));
+                let result = self.apply(motive, result_indices.into_iter().chain([value]));
+                for (k, field) in ctor.recursive.iter().enumerate() {
+                    let local = depth + f + k;
+                    let (domains, indices, value) = self.field_view(field, added, f + k)?;
+                    let motive =
+                        self.intern(Node::Bvar(local + domains.len() - p - field.family - 1));
+                    let hypothesis = self.apply(motive, indices.into_iter().chain([value]));
+                    telescope.push(self.bind(&domains, hypothesis, false));
+                }
+                prefix.push(self.bind(&telescope, result, false));
+                global += 1;
+            }
+        }
+        let depth = prefix.len();
+        let added = depth - p;
+
+        let rec_levels = Levels::from(
+            rec_params
+                .iter()
+                .copied()
+                .map(Level::Param)
+                .collect::<Vec<_>>(),
+        );
+        let rec_terms = families
+            .iter()
+            .map(|fam| self.intern(Node::Const(fam.recursor, rec_levels)))
+            .collect::<Vec<_>>();
+        let mut first_minor = 0;
+        let mut checked = Vec::new();
+        for (k, (fam, rec)) in families.iter().zip(ordered).enumerate() {
+            let n = fam.index_domains.len();
+            let mut tail = Vec::new();
+            for (i, &domain) in fam.index_domains.iter().enumerate() {
+                tail.push(self.lift_from(domain, added, i, 0)?);
+            }
+            tail.push(self.instance(fam.template, p, depth + n, depth)?);
+            let motive = self.intern(Node::Bvar(depth + n - p - k));
+            let args = self.variables(depth + n + 1, depth, n + 1);
+            let result = self.apply(motive, args);
+            let body = self.bind(&tail, result, false);
+            let ty = self.bind(&prefix, body, false);
+            if ty != rec.ty || rec.rules.len() != fam.constructors.len() {
+                return Err(Error(
+                    "invalid generated mutual/nested recursor type or rules".into(),
+                ));
+            }
+            let mut rules = Vec::new();
+            for (c, (ctor, (name, rhs, arity))) in
+                fam.constructors.iter().zip(rec.rules).enumerate()
+            {
+                let f = ctor.fields.len();
+                if name != ctor.name || arity != f {
+                    return Err(Error(
+                        "invalid generated mutual/nested rule constructor or arity".into(),
+                    ));
+                }
+                let scope = depth + f;
+                let minor = self.intern(Node::Bvar(scope - (p + m + first_minor + c) - 1));
+                let args = self.variables(scope, depth, f);
+                let mut body = self.apply(minor, args);
+                let call_args = self.variables(scope, 0, depth);
+                for field in &ctor.recursive {
+                    let call = self.apply(rec_terms[field.family], call_args.iter().copied());
+                    let (domains, indices, value) = self.field_view(field, added, f)?;
+                    let call = self.lift(call, domains.len(), 0)?;
+                    let hypothesis = self.apply(call, indices.into_iter().chain([value]));
+                    let hypothesis = self.bind(&domains, hypothesis, true);
+                    body = self.intern(Node::App(body, hypothesis));
+                }
+                let mut fields = Vec::new();
+                for (i, &domain) in ctor.fields.iter().enumerate() {
+                    fields.push(self.lift_from(domain, added, i, 0)?);
+                }
+                let body = self.bind(&fields, body, true);
+                let expected = self.bind(&prefix, body, true);
+                if expected != rhs {
+                    return Err(Error(
+                        "invalid generated mutual/nested recursor reduction".into(),
+                    ));
+                }
+                rules.push((name, expected, f));
+            }
+            first_minor += fam.constructors.len();
+            self.add_lowered(fam.recursor, rec_params.clone(), ty, None, false, false)?;
+            // A nested occurrence in a structure (e.g. `Prod`): its
+            // auxiliary recursor eta-expands the major premise like the
+            // structure's own recursor.
+            let (container, _) = self.arena.application_shape(fam.template);
+            let structure = match self.arena.get(container) {
+                Node::Const(name, _)
+                    if !names.contains(name)
+                        && fam.index_domains.is_empty()
+                        && fam.constructors.len() == 1
+                        && self.structures.get(name).is_some_and(|s| s.eta) =>
+                {
+                    Some(*name)
+                }
+                _ => None,
+            };
+            checked.push((
+                fam.recursor,
+                Recursor {
+                    structure,
+                    structure_sort: None,
+                    major_sort_check: structure.is_some(),
+                    rules,
+                    params: rec_params.clone(),
+                    num_params: p,
+                    num_indices: n,
+                    num_motives: m,
+                    num_minors: minors,
+                    constructor_params: fam.constructor_params,
+                    k_indices: None,
+                },
+            ));
+        }
+        Arc::make_mut(&mut self.recursors).extend(checked);
+        for (fam, name) in families.iter().zip(&names) {
+            if let [ctor] = fam.constructors.as_slice()
+                && fam.index_domains.is_empty()
+            {
+                Arc::make_mut(&mut self.structures).insert(
+                    *name,
+                    Structure {
+                        ctor: ctor.name,
+                        num_params: p,
+                        fields: ctor.fields.len(),
+                        eta: ctor.recursive.is_empty(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The parameter domains of a type or constructor must be the block's.
+    fn check_parameters(&mut self, domains: &[ExprId], parameters: &[ExprId]) -> Result<()> {
+        let mut context = Vec::new();
+        for (&actual, &expected) in domains.iter().zip(parameters) {
+            let actual = self.erase_parameter_annotation(actual)?;
+            if !self.defeq(actual, expected, &mut context, 0, false)? {
+                return Err(Error("invalid inductive block parameter telescope".into()));
+            }
+            context.push(expected);
+        }
+        Ok(())
+    }
+
+    /// `template` (a term over the `p` parameters) placed `depth` binders
+    /// deep, applied to the `n` index variables starting at binder `at`.
+    fn instance(&mut self, template: ExprId, p: usize, depth: usize, at: usize) -> Result<ExprId> {
+        let n = depth - at;
+        let head = self.lift(template, depth - p, 0)?;
+        let indices = self.variables(depth, at, n);
+        Ok(self.apply(head, indices))
+    }
+
+    /// The indices of `ty` if it is `template` (seen `binders` binders below
+    /// the parameters) applied to `indices` more arguments.
+    fn instance_indices(
+        &mut self,
+        ty: ExprId,
+        template: ExprId,
+        binders: usize,
+        indices: usize,
+    ) -> Result<Option<Vec<ExprId>>> {
+        let (head, args) = self.spine(ty, 0)?;
+        if args.len() < indices {
+            return Ok(None);
+        }
+        // `spine` lists arguments last first.
+        let mut forward = args;
+        forward.reverse();
+        let split = forward.len() - indices;
+        let prefix = self.apply(head, forward[..split].iter().copied());
+        if prefix != self.lift(template, binders, 0)? {
+            return Ok(None);
+        }
+        Ok(Some(forward.split_off(split)))
+    }
+
+    /// Classify field `index` of a constructor: not recursive, an occurrence
+    /// of a family of the block, or a new nested occurrence.
+    fn classify_field(
+        &mut self,
+        domain: ExprId,
+        index: usize,
+        names: &[Name],
+        families: &mut Vec<Family>,
+        expected_families: usize,
+        root: Name,
+    ) -> Result<Option<RecursiveField>> {
+        let mut reduced = self.whnf(domain, 0)?;
+        let mut binders = Vec::new();
+        while let Node::Pi(binder, body) = *self.arena.get(reduced) {
+            binders.push(binder);
+            reduced = self.whnf(body, 0)?;
+        }
+        for &binder in &binders {
+            if self.mentions_any(binder, names)? {
+                return Err(Error(
+                    "negative recursive occurrence in constructor field".into(),
+                ));
+            }
+        }
+        if !self.mentions_any(reduced, names)? {
+            return Ok(None);
+        }
+        let scope = index + binders.len();
+        for family in 0..families.len() {
+            let template = families[family].template;
+            let n = families[family].index_domains.len();
+            if let Some(indices) = self.instance_indices(reduced, template, scope, n)? {
+                for &arg in &indices {
+                    if self.mentions_any(arg, names)? {
+                        return Err(Error("unsupported: nested recursive field argument".into()));
+                    }
+                }
+                return Ok(Some(RecursiveField {
+                    index,
+                    family,
+                    domains: binders,
+                    indices,
+                }));
+            }
+        }
+        let (head, args) = self.spine(reduced, 0)?;
+        let Node::Const(container, _) = self.arena.get(head).clone() else {
+            return Err(Error(
+                "unsupported: nested recursive field is not a container application".into(),
+            ));
+        };
+        if names.contains(&container) {
+            return Err(Error(
+                "non-uniform parameters in a recursive occurrence".into(),
+            ));
+        }
+        let (k, n) = {
+            let rec = self
+                .recursors
+                .get(&Name::from(format!("{}s3:rec", container.as_str())))
+                .ok_or_else(|| {
+                    Error(
+                        "invalid recursive occurrence outside a checked inductive container".into(),
+                    )
+                })?;
+            (rec.num_params, rec.num_indices)
+        };
+        if args.len() != k + n {
+            return Err(Error("invalid nested occurrence arity".into()));
+        }
+        let mut forward = args;
+        forward.reverse();
+        let indices = forward.split_off(k);
+        for &arg in &indices {
+            if self.mentions_any(arg, names)? {
+                return Err(Error(
+                    "unsupported: nested occurrence in a container index".into(),
+                ));
+            }
+        }
+        // The container's parameters may mention only the block parameters.
+        let instance = self.apply(head, forward.iter().copied());
+        if self.has_loose_below(instance, scope)? {
+            return Err(Error(
+                "unsupported: nested occurrence depends on constructor fields".into(),
+            ));
+        }
+        let template = self.lower_loose(instance, scope, 0)?;
+        if families.len() == expected_families {
+            return Err(Error("inductive block omits a nested family".into()));
+        }
+        let name = format!("rec_{}", families.len() + 1 - names.len());
+        let recursor = Name::from(format!("{}s{}:{name}", root.as_str(), name.len()));
+        families.push(self.specialize_container(template, recursor)?);
+        Ok(Some(RecursiveField {
+            index,
+            family: families.len() - 1,
+            domains: binders,
+            indices,
+        }))
+    }
+
+    /// The family of a nested occurrence: the container's constructors with
+    /// the container's parameters instantiated to the occurrence's arguments.
+    fn specialize_container(&mut self, template: ExprId, recursor: Name) -> Result<Family> {
+        let (head, mut args) = self.spine(template, 0)?;
+        let Node::Const(name, levels) = self.arena.get(head).clone() else {
+            return Err(Error(
+                "unsupported: nested recursive field is not a container application".into(),
+            ));
+        };
+        let container = self
+            .recursors
+            .get(&Name::from(format!("{}s3:rec", name.as_str())))
+            .ok_or_else(|| {
+                Error("invalid recursive occurrence outside a checked inductive container".into())
+            })?;
+        let n = container.num_indices;
+        let layout = container
+            .rules
+            .iter()
+            .map(|(name, _, fields)| (*name, *fields))
+            .collect::<Vec<_>>();
+        args.reverse();
+        let instantiate = |kernel: &mut Self, constant: Name| -> Result<ExprId> {
+            let decl = &kernel.env[&constant];
+            let (ty, params) = (decl.ty, decl.params.clone());
+            let mut ty = kernel.instantiate_levels(ty, &params, &levels, 0)?;
+            for &arg in &args {
+                let (_, body) = kernel.telescope(ty, 1)?;
+                ty = kernel.instantiate(body, arg, 0)?;
+            }
+            Ok(ty)
+        };
+        let ty = instantiate(self, name)?;
+        let (index_domains, _) = self.telescope(ty, n)?;
+        let mut constructors = Vec::new();
+        for (ctor, arity) in layout {
+            let ty = instantiate(self, ctor)?;
+            let (domains, result) = self.telescope(ty, arity)?;
+            let indices = self
+                .instance_indices(result, template, arity, n)?
+                .ok_or_else(|| Error("invalid nested container constructor result".into()))?;
+            let mut fields = Vec::new();
+            for domain in domains {
+                fields.push(self.erase_parameter_annotation(domain)?);
+            }
+            let constant = self.intern(Node::Const(ctor, levels));
+            let term = self.apply(constant, args.iter().copied());
+            constructors.push(Constructor {
+                name: ctor,
+                term,
+                fields,
+                indices,
+                recursive: Vec::new(),
+            });
+        }
+        Ok(Family {
+            template,
+            index_domains,
+            recursor,
+            constructor_params: args.len(),
+            constructors,
+        })
+    }
+
+    /// A recursive field seen from `local_fields` fields deep, with `added`
+    /// binders inserted after the parameters: its binder domains, the
+    /// occurrence's indices and the field applied to its binders.
+    fn field_view(
+        &mut self,
+        field: &RecursiveField,
+        added: usize,
+        local_fields: usize,
+    ) -> Result<(Vec<ExprId>, Vec<ExprId>, ExprId)> {
+        let extra = local_fields - field.index;
+        let mut domains = Vec::new();
+        for (i, &domain) in field.domains.iter().enumerate() {
+            let domain = self.lift_from(domain, added, field.index + i, 0)?;
+            domains.push(self.lift_from(domain, extra, i, 0)?);
+        }
+        let binders = domains.len();
+        let mut indices = Vec::new();
+        for &index in &field.indices {
+            let index = self.lift_from(index, added, field.index + binders, 0)?;
+            indices.push(self.lift_from(index, extra, binders, 0)?);
+        }
+        let value = self.intern(Node::Bvar(extra + binders - 1));
+        let args = self.variables(binders, 0, binders);
+        let value = self.apply(value, args);
+        Ok((domains, indices, value))
+    }
+
+    fn mentions_any(&mut self, term: ExprId, names: &[Name]) -> Result<bool> {
+        for name in names {
+            if self.mentions(term, name)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}

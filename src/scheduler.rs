@@ -1,0 +1,349 @@
+use crate::{
+    diag::{self, Phase},
+    error::{Error, Result},
+    kernel::{Kernel, Task},
+    reader::{export::Export, ndjson},
+};
+use serde_json::Value;
+use crate::reader::export::Scanned;
+use std::io::{BufRead, Cursor, Read};
+
+/// Declarations a worker checks before starting over with a fresh kernel.
+const RENEWAL: usize = 4096;
+
+/// Bytes read at a time for scanning on other threads.
+const BLOCK: usize = 4 << 20;
+
+/// Lines of a block, with each line's record when it scanned.
+struct Block {
+    bytes: Vec<u8>,
+    lines: Vec<(std::ops::Range<usize>, Option<Scanned>)>,
+}
+
+fn scan_block(bytes: Vec<u8>) -> Block {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = bytes[start..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(bytes.len(), |offset| start + offset);
+        let scanned = crate::reader::export::scan(&bytes[start..end]);
+        lines.push((start..end, scanned));
+        start = end + 1;
+    }
+    Block { bytes, lines }
+}
+
+pub fn check(input: impl BufRead) -> Result<usize> {
+    crate::sampler::start();
+    let result = check_inner(input);
+    crate::sampler::finish();
+    crate::kernel::nbe::print_prof();
+    result
+}
+
+fn check_inner(mut input: impl BufRead) -> Result<usize> {
+    let mut line = 0;
+    let mut first = Vec::new();
+    loop {
+        first.clear();
+        if input
+            .read_until(b'\n', &mut first)
+            .map_err(|err| Error(err.to_string()))?
+            == 0
+        {
+            return Ok(0);
+        }
+        line += 1;
+        if !first.iter().all(u8::is_ascii_whitespace) {
+            break;
+        }
+    }
+
+    let mut kernel = Kernel::default();
+    let threads = std::env::var("AITP_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .max(1);
+    if threads > 1 {
+        kernel.defer_checks();
+    }
+    let mut count = 0;
+    if let Ok(header) = serde_json::from_slice::<Value>(&first)
+        && let Some(meta) = header.get("meta")
+    {
+        let mut export = Export::new(meta).map_err(|err| Error(format!("line {line}: {err}")))?;
+        // Report declarations slower than AITP_SLOW seconds, for profiling.
+        let slow = std::env::var("AITP_SLOW")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok());
+        let mut number = line;
+        // One line: `Ok(true)` when it added a declaration.
+        let handle = |kernel: &mut Kernel,
+                          export: &mut Export,
+                          number: usize,
+                          bytes: &[u8],
+                          scanned: Option<Scanned>|
+         -> Result<bool> {
+            let at_line = |err: String| Error(format!("line {number}: {err}"));
+            diag::read_bytes(bytes.len(), number as u64);
+            if bytes.iter().all(u8::is_ascii_whitespace) {
+                return Ok(false);
+            }
+            if let Some(scanned) = scanned
+                && export.apply(kernel, scanned).is_some()
+            {
+                return Ok(false);
+            }
+            let decode = diag::enter(Phase::Decode, 0, 0);
+            let record = serde_json::from_slice(bytes).map_err(|err| at_line(err.to_string()))?;
+            drop(decode);
+            let checkpoint = kernel.checkpoint();
+            let started = std::time::Instant::now();
+            kernel.set_line(number);
+            let added = match export.record(kernel, record) {
+                Ok(added) => added,
+                Err(err) => {
+                    // A deferred declaration before this line may fail too,
+                    // and its failure comes first.
+                    let tasks = kernel.take_tasks();
+                    if let Some(failure) = check_parallel(kernel, tasks, threads) {
+                        return Err(failure);
+                    }
+                    return Err(at_line(err.to_string()));
+                }
+            };
+            if added {
+                diag::declaration_end(export.take_declaration(), kernel.checkpoint());
+                if let Some(limit) = slow {
+                    let seconds = started.elapsed().as_secs_f64();
+                    if seconds >= limit {
+                        eprintln!("slow: line {number}: {seconds:.2}s");
+                    }
+                }
+                kernel.discard_temporary(checkpoint);
+            }
+            Ok(added)
+        };
+        if threads > 1 {
+            // Lines are scanned on other threads, blocks of them ahead of
+            // adding them here in order.
+            let scanners = (threads - 1).min(3);
+            let (jobs, job_queue) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
+            let job_queue = std::sync::Mutex::new(job_queue);
+            let result: Result<()> = std::thread::scope(|scope| {
+                let (done, results) = std::sync::mpsc::channel::<(usize, Block)>();
+                for _ in 0..scanners {
+                    let (job_queue, done) = (&job_queue, done.clone());
+                    scope.spawn(move || {
+                        loop {
+                            let job = job_queue.lock().map_err(|_| ()).and_then(|q| q.recv().map_err(|_| ()));
+                            let Ok((index, bytes)) = job else {
+                                break;
+                            };
+                            if done.send((index, scan_block(bytes))).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(done);
+                let mut read_block = || -> Result<Option<Vec<u8>>> {
+                    let mut bytes = Vec::with_capacity(BLOCK + 4096);
+                    (&mut input)
+                        .take(BLOCK as u64)
+                        .read_to_end(&mut bytes)
+                        .map_err(|err| Error(err.to_string()))?;
+                    if bytes.is_empty() {
+                        return Ok(None);
+                    }
+                    if bytes.last() != Some(&b'\n') {
+                        input.read_until(b'\n', &mut bytes).map_err(|err| Error(err.to_string()))?;
+                    }
+                    Ok(Some(bytes))
+                };
+                let (mut sent, mut applied, mut finished) = (0, 0, false);
+                let mut pending = std::collections::BTreeMap::new();
+                let result = (|| {
+                    loop {
+                        while !finished && sent < applied + scanners * 3 {
+                            match read_block()? {
+                                Some(bytes) => {
+                                    jobs.send((sent, bytes)).map_err(|_| Error("scanner stopped".into()))?;
+                                    sent += 1;
+                                }
+                                None => finished = true,
+                            }
+                        }
+                        if applied == sent {
+                            return Ok(());
+                        }
+                        let block = loop {
+                            if let Some(block) = pending.remove(&applied) {
+                                break block;
+                            }
+                            let (index, block) =
+                                results.recv().map_err(|_| Error("scanner stopped".into()))?;
+                            pending.insert(index, block);
+                        };
+                        applied += 1;
+                        let Block { bytes, lines } = block;
+                        for (range, scanned) in lines {
+                            number += 1;
+                            if handle(&mut kernel, &mut export, number, &bytes[range], scanned)? {
+                                count += 1;
+                            }
+                        }
+                    }
+                })();
+                drop(jobs);
+                result
+            });
+            result?;
+        } else {
+            for bytes in input.split(b'\n') {
+                number += 1;
+                let bytes = bytes.map_err(|err| Error(format!("line {number}: {err}")))?;
+                let scanned = crate::reader::export::scan(&bytes);
+                if handle(&mut kernel, &mut export, number, &bytes, scanned)? {
+                    count += 1;
+                }
+            }
+        }
+        // The tables from export indices are no longer needed.
+        drop(export);
+        let tasks = kernel.take_tasks();
+        if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
+            return Err(failure);
+        }
+    } else {
+        for entry in ndjson::read(Cursor::new(first).chain(input), line - 1) {
+            let (number, decl) = entry?;
+            kernel
+                .add(decl)
+                .map_err(|err| Error(format!("line {number}: {err}")))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Check deferred declarations on `threads` threads; the failure of the
+/// earliest failing one, as checking them in order would report.
+fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Option<Error> {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+    if tasks.is_empty() {
+        return None;
+    }
+    let seed = kernel.seed();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    // The earliest failure found: task index and message.
+    let failure: Mutex<Option<(usize, Error)>> = Mutex::new(None);
+    // Tasks that hit the lower recursion limit of worker threads.
+    let retry: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let first_failure = || failure.lock().unwrap().as_ref().map(|(index, _)| *index);
+    let fail = |index: usize, err: Error| {
+        let mut failure = failure.lock().unwrap();
+        if failure.as_ref().is_none_or(|(first, _)| index < *first) {
+            let line = tasks[index].line;
+            *failure = Some((index, Error(format!("line {line}: {}", err.0))));
+        }
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(tasks.len()))
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(scope, || {
+                        diag::worker_thread();
+                        let mut kernel = Some(Kernel::from_seed(&seed, Some(WORKER_RECURSION)));
+                        let mut since_renewal = 0;
+                        // Each worker takes runs of consecutive declarations,
+                        // which share the most work (`Kernel::session`).
+                        let chunk = (tasks.len() / (threads * 16)).clamp(1, 64);
+                        let mut claimed = 0..0;
+                        loop {
+                            if claimed.is_empty() {
+                                let start = next.fetch_add(chunk, Relaxed);
+                                claimed = start..(start + chunk).min(tasks.len());
+                            }
+                            let Some(index) = claimed.next() else {
+                                break;
+                            };
+                            // A fresh kernel now and then frees what the old
+                            // one accumulated (caches, interned levels).
+                            since_renewal += 1;
+                            if since_renewal > RENEWAL {
+                                since_renewal = 0;
+                                drop(kernel.take());
+                                kernel = Some(Kernel::from_seed(&seed, Some(WORKER_RECURSION)));
+                            }
+                            let kernel = kernel.as_mut().expect("worker kernel");
+                            if first_failure().is_none_or(|first| index < first) {
+                                match kernel.check_task(&tasks[index]) {
+                                    Ok(()) => {}
+                                    Err(err) if err.0 == "kernel recursion limit exceeded" => {
+                                        retry.lock().unwrap().push(index);
+                                    }
+                                    Err(err) => fail(index, err),
+                                }
+                            }
+                            done.fetch_add(1, Relaxed);
+                        }
+                    })
+                    .expect("cannot start a checker thread")
+            })
+            .collect();
+        let mut last = std::time::Instant::now();
+        while !workers.iter().all(|worker| worker.is_finished()) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if last.elapsed().as_secs() >= 1 {
+                last = std::time::Instant::now();
+                diag::parallel_progress(done.load(Relaxed), tasks.len(), first_failure().is_some());
+            }
+        }
+    });
+    // Retry with the full recursion limit, on a thread with a full stack.
+    let mut retry = retry.into_inner().unwrap();
+    retry.sort_unstable();
+    for index in retry {
+        if first_failure().is_some_and(|first| first < index) {
+            break;
+        }
+        let result = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(1024 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    diag::worker_thread();
+                    Kernel::from_seed(&seed, None).check_task(&tasks[index])
+                })
+                .expect("cannot start a checker thread")
+                .join()
+        });
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => fail(index, err),
+            Err(_) => fail(index, Error("checker thread panicked".into())),
+        }
+    }
+    diag::parallel_progress(tasks.len(), tasks.len(), first_failure().is_some());
+    if diag::level() >= diag::BASIC {
+        let (accepted, bailed) = crate::kernel::nbe::statistics();
+        eprintln!("[aitp] nbe accepted {accepted}, left to the kernel {bailed}");
+        eprintln!("[aitp] nbe gave up at lines {:?}", &crate::kernel::nbe::bail_lines()[..crate::kernel::nbe::bail_lines().len().min(12)]);
+    }
+    failure.into_inner().unwrap().map(|(_, err)| err)
+}
+
+/// Worker threads get smaller stacks than the main checker thread, with a
+/// recursion limit to match; the rare declaration that needs more is
+/// retried with the full limit.
+const WORKER_STACK: usize = 512 * 1024 * 1024;
+const WORKER_RECURSION: usize = 1 << 17;
+

@@ -1,0 +1,540 @@
+use super::Kernel;
+use crate::{
+    arena::{
+        expr::{ExprId, Node},
+        level::Level,
+    },
+    error::Result,
+};
+use num_traits::Zero;
+
+impl Kernel {
+    pub(super) fn defeq(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        ctx: &mut Vec<ExprId>,
+        depth: usize,
+        proofs: bool,
+    ) -> Result<bool> {
+        if a == b {
+            return Ok(true);
+        }
+        let context = if self.arena.highest_bvar(a).is_none() && self.arena.highest_bvar(b).is_none() {
+            0
+        } else {
+            self.context_id(ctx)
+        };
+        let key = (a, b, context, proofs);
+        let persistent = self.session && self.closed(a) && self.closed(b);
+        let cached = if persistent {
+            self.session_caches.defeq.get(&(a, b, proofs))
+        } else {
+            self.defeq_cache.get(&key)
+        };
+        if let Some(&result) = cached {
+            crate::diag::count(crate::diag::Counter::DefEqHit);
+            return Ok(result);
+        }
+        crate::diag::count(crate::diag::Counter::DefEqMiss);
+        if self.exhausted_defeq.get(&key).is_some_and(|&fuel| self.fuel <= fuel) {
+            return Err(crate::error::Error("kernel resource limit exceeded".into()));
+        }
+        let _frame = crate::diag::enter(crate::diag::Phase::DefEq, a.raw(), b.raw());
+        self.diag_repeat(crate::diag::Phase::DefEq, a, Some(b));
+        let fuel = self.fuel;
+        let result = match self.defeq_uncached(a, b, ctx, depth, proofs) {
+            Ok(result) => result,
+            Err(err) => {
+                if self.fuel == 0 && err.0.contains("kernel resource limit") {
+                    self.exhausted_defeq.insert(key, fuel);
+                }
+                return Err(err);
+            }
+        };
+        if persistent {
+            self.session_caches.defeq.insert((a, b, proofs), result);
+        } else {
+            self.defeq_cache.insert(key, result);
+        }
+        Ok(result)
+    }
+
+    fn defeq_uncached(
+        &mut self,
+        mut a: ExprId,
+        mut b: ExprId,
+        ctx: &mut Vec<ExprId>,
+        depth: usize,
+        proofs: bool,
+    ) -> Result<bool> {
+        let next = depth + 1;
+        self.tick(depth)?;
+        if proofs && self.known_proofs_equal(a, b, ctx, next)? {
+            return Ok(true);
+        }
+        let mut evaluated = false;
+        loop {
+            self.tick(depth)?;
+            a = self.core_whnf(a, next)?;
+            b = self.core_whnf(b, next)?;
+            if a == b {
+                return Ok(true);
+            }
+            if proofs
+                && let Some(equal) = self.proof_irrelevance(a, b, ctx, next)?
+            {
+                return Ok(equal);
+            }
+            // A closed computation compared with a Boolean constant, as in
+            // proofs by reflection (`cert = true` by `rfl`): evaluate it.
+            if !evaluated {
+                evaluated = true;
+                if self.is_bool_constant(b)
+                    && !self.is_bool_constant(a)
+                    && let Some(value) = self.evaluate_decision(a, next)?
+                {
+                    return Ok(value == b);
+                }
+                if self.is_bool_constant(a)
+                    && !self.is_bool_constant(b)
+                    && let Some(value) = self.evaluate_decision(b, next)?
+                {
+                    return Ok(value == a);
+                }
+            }
+
+            if matches!(self.arena.get(a), Node::Pi(..) | Node::Lam(..))
+                && matches!(self.arena.get(b), Node::Pi(..) | Node::Lam(..))
+            {
+                return self.compare_heads(a, b, ctx, next, proofs);
+            }
+            if let (Node::Proj(s, i, x), Node::Proj(t, j, y)) =
+                (self.arena.get(a).clone(), self.arena.get(b).clone())
+                && s == t
+                && i == j
+                && self.try_congruence((a, b), &[(x, y)], ctx, next, proofs, 2048)?
+            {
+                return Ok(true);
+            }
+            let (f, xs) = self.spine(a, next)?;
+            let (g, ys) = self.spine(b, next)?;
+            if f == g
+                && xs.len() == ys.len()
+                && !xs.is_empty()
+                && matches!(self.arena.get(f), Node::Local(index) if self.locals[*index].1.is_none())
+            {
+                return self.compare_heads(a, b, ctx, next, proofs);
+            }
+            // The same constant with universe levels written differently
+            // (`max u v` and `max v u`) is the same head.
+            let same_head = f == g || self.same_constant(f, g)?;
+            if xs.len() == ys.len() && !xs.is_empty() && (same_head || xs == ys) {
+                let mut pairs = xs
+                    .iter()
+                    .copied()
+                    .zip(ys.iter().copied())
+                    .rev()
+                    .collect::<Vec<_>>();
+                if !same_head && xs == ys {
+                    pairs.insert(0, (f, g));
+                }
+                pairs.retain(|(a, b)| a != b);
+                let limit = if same_head && pairs.len() == 1 {
+                    CONGRUENCE_FUEL_SINGLE
+                } else {
+                    CONGRUENCE_FUEL
+                };
+                if self.try_congruence((a, b), &pairs, ctx, next, proofs, limit)? {
+                    return Ok(true);
+                }
+            }
+
+            let canonical_succ = |head| matches!(self.arena.get(head), Node::Const(name, levels) if name.as_str() == super::literal::NAT_SUCC && levels.is_empty());
+            let (f_succ, g_succ) = (canonical_succ(f), canonical_succ(g));
+            if (f_succ || g_succ) && self.has_nat() {
+                let (left, tail_a) = self.successor_tail(a, next)?;
+                let (right, tail_b) = self.successor_tail(b, next)?;
+                if tail_a == tail_b && left + right > 0 {
+                    return Ok(left == right);
+                }
+            }
+            if matches!(self.arena.get(a), Node::Nat(_)) && g_succ && ys.len() == 1 {
+                let constructor = self.nat_constructor(a);
+                if let Node::App(_, predecessor) = *self.arena.get(constructor) {
+                    return self.defeq(predecessor, ys[0], ctx, next, proofs);
+                }
+                return Ok(false);
+            }
+            if matches!(self.arena.get(b), Node::Nat(_)) && f_succ && xs.len() == 1 {
+                let constructor = self.nat_constructor(b);
+                if let Node::App(_, predecessor) = *self.arena.get(constructor) {
+                    return self.defeq(xs[0], predecessor, ctx, next, proofs);
+                }
+                return Ok(false);
+            }
+            if let Some(value) = self.erased_decision(a, next)? {
+                a = value;
+                continue;
+            }
+            if let Some(value) = self.erased_decision(b, next)? {
+                b = value;
+                continue;
+            }
+            if let Some(value) = self.probe_eliminator(a, f, &xs, next)? {
+                a = value;
+                continue;
+            }
+            if let Some(value) = self.probe_eliminator(b, g, &ys, next)? {
+                b = value;
+                continue;
+            }
+            if let Some(value) = self.reduce_symbolic_nat(a, next)? {
+                a = value;
+                continue;
+            }
+            if let Some(value) = self.reduce_symbolic_nat(b, next)? {
+                b = value;
+                continue;
+            }
+            // Prefer revealing a definition on the other side to evaluating a literal operand.
+            if self.is_native_application(a)
+                && !self.is_native_application(b)
+                && let Some(unfolded) = self.unfold_head(b, next)?
+            {
+                b = unfolded;
+                continue;
+            }
+            if self.is_native_application(b)
+                && !self.is_native_application(a)
+                && let Some(unfolded) = self.unfold_head(a, next)?
+            {
+                a = unfolded;
+                continue;
+            }
+            if let Some(value) = self.reduce_native(a, next)? {
+                a = value;
+                continue;
+            }
+            if let Some(value) = self.reduce_native(b, next)? {
+                b = value;
+                continue;
+            }
+            // Like Lean's `try_unfold_proj_app`: when only one side can be
+            // delta-unfolded and the other is a projection application,
+            // reduce the projection first instead of unfolding the
+            // (possibly expensive) definition.
+            let a_delta = self.is_delta_head(f);
+            let b_delta = self.is_delta_head(g);
+            if b_delta
+                && !a_delta
+                && let Some(value) = self.unfold_projection_application(a, next)?
+            {
+                a = value;
+                continue;
+            }
+            if a_delta
+                && !b_delta
+                && let Some(value) = self.unfold_projection_application(b, next)?
+            {
+                b = value;
+                continue;
+            }
+            let first = self.unfold_head(a, next)?;
+            let second = self.unfold_head(b, next)?;
+            match (first, second) {
+                (Some(x), Some(y)) => {
+                    let height = |head| match self.arena.get(head) {
+                        Node::Const(name, _)
+                            if matches!(
+                                name.as_str(),
+                                "s3:ite"
+                                    | "s4:dite"
+                                    | "s9:Decidables7:casesOn"
+                                    | "s9:Decidables3:rec"
+                            ) =>
+                        {
+                            u64::MAX
+                        }
+                        Node::Const(name, _) => self.heights.get(name).copied().unwrap_or(0),
+                        _ => 0,
+                    };
+                    let l = height(f);
+                    let r = height(g);
+                    if l >= r {
+                        a = x;
+                    }
+                    if l <= r {
+                        b = y;
+                    }
+                    continue;
+                }
+                (Some(x), None) => {
+                    a = x;
+                    continue;
+                }
+                (None, Some(y)) => {
+                    b = y;
+                    continue;
+                }
+                (None, None) => (),
+            }
+            break;
+        }
+        if proofs && self.known_proofs_equal(a, b, ctx, next)? {
+            return Ok(true);
+        }
+        if let Some(equal) = self.closed_values_compare(a, b, next)? {
+            return Ok(equal);
+        }
+        let a = self.whnf(a, next)?;
+        let b = self.whnf(b, next)?;
+        self.compare_heads(a, b, ctx, next, proofs)
+    }
+
+    /// Whether two heads are the same constant at equal universe levels.
+    fn same_constant(&mut self, f: ExprId, g: ExprId) -> Result<bool> {
+        let (Node::Const(x, us), Node::Const(y, vs)) = (self.arena.get(f).clone(), self.arena.get(g).clone())
+        else {
+            return Ok(false);
+        };
+        if x != y || us.len() != vs.len() {
+            return Ok(false);
+        }
+        for (u, v) in us.iter().zip(vs.iter()) {
+            if !self.level_eq(u, v)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn try_congruence(
+        &mut self,
+        (a, b): (ExprId, ExprId),
+        pairs: &[(ExprId, ExprId)],
+        ctx: &mut Vec<ExprId>,
+        depth: usize,
+        proofs: bool,
+        limit: usize,
+    ) -> Result<bool> {
+        let context = if self.arena.highest_bvar(a).is_none() && self.arena.highest_bvar(b).is_none() {
+            0
+        } else {
+            self.context_id(ctx)
+        };
+        let key = (a, b, context, proofs);
+        if self.congruence_failures.contains(&key) {
+            return Ok(false);
+        }
+        let result = self.try_congruence_uncached(pairs, ctx, depth, proofs, limit)?;
+        if !result {
+            self.congruence_failures.insert(key);
+        }
+        Ok(result)
+    }
+
+    fn try_congruence_uncached(
+        &mut self,
+        pairs: &[(ExprId, ExprId)],
+        ctx: &mut Vec<ExprId>,
+        depth: usize,
+        proofs: bool,
+        limit: usize,
+    ) -> Result<bool> {
+        let budget = self.fuel;
+        self.fuel = budget.min(limit);
+        let comparison: Result<bool> = self.probe(depth, |kernel| {
+            for &(a, b) in pairs {
+                if !kernel.defeq(a, b, ctx, depth, proofs)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        });
+        self.fuel += budget - budget.min(limit);
+        match comparison {
+            Err(err)
+                if err.0.contains("kernel resource limit")
+                    || err.0.contains("kernel recursion limit") =>
+            {
+                Ok(false)
+            }
+            other => other,
+        }
+    }
+
+    fn known_proofs_equal(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        ctx: &mut Vec<ExprId>,
+        depth: usize,
+    ) -> Result<bool> {
+        let (a_context, b_context) = (self.term_context(a, ctx), self.term_context(b, ctx));
+        if let (Some(&a_ty), Some(&b_ty)) = (
+            self.known_type((a, a_context)).as_ref(),
+            self.known_type((b, b_context)).as_ref(),
+        ) && a_ty == b_ty
+        {
+            let sort = self.sort_of_type(a_ty, ctx, depth)?;
+            return self.level_eq(&sort, &Level::Zero);
+        }
+        Ok(false)
+    }
+
+    /// Lean's `is_def_eq_proof_irrel`: if `a` is a proof, compare its type
+    /// with `b`'s type instead of reducing both proofs.  This stops large
+    /// proof terms from being unfolded during conversion checking.
+    fn proof_irrelevance(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        ctx: &mut Vec<ExprId>,
+        depth: usize,
+    ) -> Result<Option<bool>> {
+        let a_context = self.term_context(a, ctx);
+        let a_ty = match self.known_type((a, a_context)) {
+            Some(ty) => ty,
+            None => match self.infer_type(a, ctx, depth) {
+                Ok(ty) => ty,
+                Err(_) => return Ok(None),
+            },
+        };
+        let sort = self.sort_of_type(a_ty, ctx, depth)?;
+        if !self.level_eq(&sort, &Level::Zero)? {
+            return Ok(None);
+        }
+        let b_context = self.term_context(b, ctx);
+        let b_ty = match self.known_type((b, b_context)) {
+            Some(ty) => ty,
+            None => match self.infer_type(b, ctx, depth) {
+                Ok(ty) => ty,
+                Err(_) => return Ok(None),
+            },
+        };
+        self.defeq(a_ty, b_ty, ctx, depth, true).map(Some)
+    }
+
+    fn compare_heads(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        ctx: &mut Vec<ExprId>,
+        next: usize,
+        proofs: bool,
+    ) -> Result<bool> {
+        if a == b {
+            return Ok(true);
+        }
+        match (self.arena.get(a).clone(), self.arena.get(b).clone()) {
+            (Node::String(_), Node::String(_)) | (Node::Nat(_), Node::Nat(_)) => return Ok(false),
+            // A literal against `Nat.succ x`: compare the predecessor with `x`.
+            (Node::Nat(n), Node::App(f, x)) | (Node::App(f, x), Node::Nat(n))
+                if self.has_nat()
+                    && matches!(self.arena.get(f), Node::Const(name, levels)
+                        if name.as_str() == super::literal::NAT_SUCC && levels.is_empty()) =>
+            {
+                if n.is_zero() {
+                    return Ok(false);
+                }
+                let pred = self.intern(Node::Nat(Box::new(&*n - 1u32)));
+                return self.defeq(pred, x, ctx, next, proofs);
+            }
+            (Node::String(value), _) => {
+                let expanded = self.string_constructor(&value)?;
+                return self.defeq(expanded, b, ctx, next, proofs);
+            }
+            (_, Node::String(value)) => {
+                let expanded = self.string_constructor(&value)?;
+                return self.defeq(a, expanded, ctx, next, proofs);
+            }
+            _ => (),
+        }
+        let equal = match (self.arena.get(a).clone(), self.arena.get(b).clone()) {
+            (Node::Sort(u), Node::Sort(v)) => self.level_eq(&u, &v)?,
+            (Node::Const(n, us), Node::Const(m, vs)) if n == m && us.len() == vs.len() => {
+                let mut equal = true;
+                for (u, v) in us.iter().zip(vs.iter()) {
+                    if !self.level_eq(u, v)? {
+                        equal = false;
+                        break;
+                    }
+                }
+                equal
+            }
+            (Node::Proj(s, i, x), Node::Proj(t, j, y)) if s == t && i == j => {
+                self.defeq(x, y, ctx, next, proofs)?
+            }
+            (Node::App(f, x), Node::App(g, y)) => {
+                self.defeq(f, g, ctx, next, proofs)? && self.defeq(x, y, ctx, next, proofs)?
+            }
+            (Node::Pi(d, x), Node::Pi(e, y)) | (Node::Lam(d, x), Node::Lam(e, y)) => {
+                if !self.defeq(d, e, ctx, next, proofs)? {
+                    return Ok(false);
+                }
+                let local = self.open_local(d, None);
+                let x = self.instantiate(x, local, next)?;
+                let y = self.instantiate(y, local, next)?;
+                self.defeq(x, y, ctx, next, proofs)?
+            }
+            (Node::Lam(d, body), _) => self.eta(d, body, b, ctx, next, proofs)?,
+            (_, Node::Lam(d, body)) => self.eta(d, body, a, ctx, next, proofs)?,
+            _ => false,
+        };
+        if equal || !proofs {
+            return Ok(equal);
+        }
+        // Sorts and Pi types are never proofs.
+        if matches!(self.arena.get(a), Node::Sort(_) | Node::Pi(..))
+            || matches!(self.arena.get(b), Node::Sort(_) | Node::Pi(..))
+        {
+            return Ok(false);
+        }
+        let a_ty = self.infer_type(a, ctx, next)?;
+        let eta = self.structure_eta(a, b, a_ty, ctx, next)?;
+        if eta {
+            return Ok(true);
+        }
+        let sort = self.sort_of_type(a_ty, ctx, next)?;
+        if !self.level_eq(&sort, &Level::Zero)? {
+            return Ok(false);
+        }
+        crate::diag::count(crate::diag::Counter::ProofIrrelevance);
+        let b_ty = self.infer_type(b, ctx, next)?;
+        // The propositions may themselves contain proofs (`Option.get o h`),
+        // so proof irrelevance stays on while comparing them.
+        self.defeq(a_ty, b_ty, ctx, next, true)
+    }
+
+    fn eta(
+        &mut self,
+        domain: ExprId,
+        body: ExprId,
+        other: ExprId,
+        ctx: &mut Vec<ExprId>,
+        depth: usize,
+        proofs: bool,
+    ) -> Result<bool> {
+        let ty = self.infer_type(other, ctx, depth + 1)?;
+        let ty = self.whnf(ty, depth + 1)?;
+        let Node::Pi(other_domain, _) = *self.arena.get(ty) else {
+            return Ok(false);
+        };
+        if !self.defeq(domain, other_domain, ctx, depth + 1, proofs)? {
+            return Ok(false);
+        }
+        let arg = self.open_local(domain, None);
+        let body = self.instantiate(body, arg, depth + 1)?;
+        let app = self.intern(Node::App(other, arg));
+        crate::diag::count(crate::diag::Counter::Eta);
+        self.defeq(body, app, ctx, depth + 1, proofs)
+    }
+}
+
+/// Fuel for comparing the arguments of two applications of the same head
+/// before unfolding it (Lean's `is_def_eq_args` in lazy delta reduction, which
+/// has no limit). Too little makes both sides unfold, which can cost far more.
+const CONGRUENCE_FUEL: usize = 1 << 18;
+/// The same when only one argument differs.
+const CONGRUENCE_FUEL_SINGLE: usize = 1 << 22;
