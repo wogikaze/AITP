@@ -6,9 +6,19 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(feature = "profile")]
+#[global_allocator]
+static ALLOC: aitp::profiler::CountingAllocator = aitp::profiler::CountingAllocator;
+
 fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
     match path {
-        Some(path) if path != "-" => Ok(aitp::scheduler::check(BufReader::new(File::open(path)?))?),
+        Some(path) if path != "-" => {
+            let file = File::open(path)?;
+            if let Ok(metadata) = file.metadata() {
+                aitp::scheduler::set_size_hint(metadata.len());
+            }
+            Ok(aitp::scheduler::check(BufReader::new(file))?)
+        }
         _ => Ok(aitp::scheduler::check(io::stdin().lock())?),
     }
 }

@@ -4,6 +4,7 @@ mod eval;
 pub(crate) mod inductive;
 mod infer;
 mod literal;
+pub(crate) mod natural;
 pub(crate) mod nested;
 mod projection;
 mod quotient;
@@ -72,11 +73,44 @@ impl<T> Resettable for HashSet<T> {
     }
 }
 
+pub(super) const FLAG_UNSAFE: u8 = 1 << 0;
+pub(super) const FLAG_PARTIAL: u8 = 1 << 1;
+pub(super) const FLAG_RECURSOR: u8 = 1 << 2;
+pub(super) const FLAG_QUOTIENT: u8 = 1 << 3;
+pub(super) const FLAG_NATIVE: u8 = 1 << 4;
+pub(super) const FLAG_HAS_VALUE: u8 = 1 << 5;
+
+/// Dense per-`Name` metadata shared read-only across all worker threads,
+/// turning multiple `HashMap<Name, ...>` lookups into a single array load.
+#[derive(Clone, Copy)]
+pub(super) struct FastConst {
+    pub height: u64,
+    pub ty: Option<ExprId>,
+    pub value: Option<ExprId>,
+    pub order: u32,
+    pub params_len: u16,
+    pub flags: u8,
+    pub native_op: Option<natural::NatOp>,
+}
+
+impl FastConst {
+    const EMPTY: Self = Self {
+        height: 0,
+        ty: None,
+        value: None,
+        order: u32::MAX,
+        params_len: 0,
+        flags: 0,
+        native_op: None,
+    };
+}
+
 /// What checker threads share: everything read before the deferred checks.
 pub struct Seed {
     arena: Arc<Arena>,
     tables: crate::arena::SharedTables,
     env: Arc<Environment>,
+    fast_consts: Arc<[FastConst]>,
     heights: Arc<HashMap<Name, u64>>,
     theorem_values: Arc<HashMap<Name, ExprId>>,
     structures: Arc<HashMap<Name, projection::Structure>>,
@@ -122,6 +156,7 @@ pub struct Kernel {
     allow_partial: bool,
     arena: Arena,
     env: Arc<Environment>,
+    fast_consts: Option<Arc<[FastConst]>>,
     params: HashSet<Name>,
     fuel: usize,
     erase_decidable: bool,
@@ -362,32 +397,48 @@ impl Kernel {
         value: Option<ExprId>,
         theorem: bool,
     ) -> Result<()> {
-        self.params = params.iter().cloned().collect();
+        #[cfg(feature = "profile")]
+        let decl_start = crate::profiler::is_enabled().then(std::time::Instant::now);
+        crate::profile_span!("check_decl");
+        self.params.clear();
+        self.params.extend(params.iter().copied());
+        self.refuel();
+        if nbe::enabled() && self.nbe_check(ty, value, theorem) {
+            #[cfg(feature = "profile")]
+            if let Some(start) = decl_start {
+                crate::profiler::record_decl_ns(start.elapsed().as_nanos() as u64);
+            }
+            return Ok(());
+        }
+        crate::profile_span!("fallback_kernel");
         if self.session {
             let mut sorted = params.to_vec();
             sorted.sort_unstable_by_key(|name| name.as_str());
             let next = u32::try_from(self.param_lists.len()).expect("parameter list limit");
             self.params_id = *self.param_lists.entry(sorted).or_insert(next);
         }
-        self.refuel();
         self.clear_working_state();
         self.eval_fuel = self.fuel;
-        if nbe::enabled() && self.nbe_check(ty, value, theorem) {
-            return Ok(());
-        }
-        let sort = self.sort_of(ty, &mut Vec::new(), 0)?;
-        if theorem && !self.level_eq(&sort, &crate::arena::level::Level::Zero)? {
-            return Err(Error("theorem type must be a proposition".into()));
-        }
-        if let Some(value) = value {
-            let _frame = crate::diag::enter(crate::diag::Phase::Check, value.raw(), ty.raw());
-            let mut ctx = Vec::new();
-            let inferred = self.infer(value, &mut ctx, 0)?;
-            if !self.defeq(inferred, ty, &mut ctx, 0, true)? {
-                return Err(Error(format!("type mismatch in {}", name.as_str())));
+        let result = (|| {
+            let sort = self.sort_of(ty, &mut Vec::new(), 0)?;
+            if theorem && !self.level_eq(&sort, &crate::arena::level::Level::Zero)? {
+                return Err(Error("theorem type must be a proposition".into()));
             }
+            if let Some(value) = value {
+                let _frame = crate::diag::enter(crate::diag::Phase::Check, value.raw(), ty.raw());
+                let mut ctx = Vec::new();
+                let inferred = self.infer(value, &mut ctx, 0)?;
+                if !self.defeq(inferred, ty, &mut ctx, 0, true)? {
+                    return Err(Error(format!("type mismatch in {}", name.as_str())));
+                }
+            }
+            Ok(())
+        })();
+        #[cfg(feature = "profile")]
+        if let Some(start) = decl_start {
+            crate::profiler::record_decl_ns(start.elapsed().as_nanos() as u64);
         }
-        Ok(())
+        result
     }
 
     /// A constant visible to the declaration being checked: when declarations
@@ -396,6 +447,19 @@ impl Kernel {
         self.env
             .get(name)
             .filter(|constant| self.order_limit.is_none_or(|limit| constant.order < limit))
+    }
+
+    /// O(1) array lookup of frozen constant metadata (available on all parallel
+    /// worker threads after `Kernel::seed`).
+    #[inline]
+    pub(super) fn fast_const(&self, name: Name) -> Option<&FastConst> {
+        let table = self.fast_consts.as_deref()?;
+        let entry = table.get(name.raw() as usize)?;
+        if entry.ty.is_some() && self.order_limit.is_none_or(|limit| entry.order < limit) {
+            Some(entry)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn add_untrusted(
@@ -463,6 +527,11 @@ impl Kernel {
         std::mem::take(&mut self.tasks)
     }
 
+    /// Prepare for loading about `nodes` expression nodes.
+    pub fn reserve_nodes(&mut self, nodes: usize) {
+        self.arena.reserve(nodes);
+    }
+
     /// Freeze everything read so far for checking deferred declarations on
     /// other threads: the arena and the name and level tables become shared
     /// bases (this kernel continues on layers over them).
@@ -473,10 +542,50 @@ impl Kernel {
         }
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
+        let max_name = self
+            .env
+            .keys()
+            .map(|name| name.raw() as usize)
+            .max()
+            .unwrap_or(0);
+        let mut fast = vec![FastConst::EMPTY; max_name + 1];
+        for (&name, constant) in self.env.iter() {
+            let mut flags = 0u8;
+            if self.unsafe_constants.contains(&name) {
+                flags |= FLAG_UNSAFE;
+            }
+            if self.partial_constants.contains(&name) {
+                flags |= FLAG_PARTIAL;
+            }
+            if self.recursors.contains_key(&name) {
+                flags |= FLAG_RECURSOR;
+            }
+            if self.quotients.contains(&name) {
+                flags |= FLAG_QUOTIENT;
+            }
+            let native_op = self.native_operation(&name);
+            if native_op.is_some() {
+                flags |= FLAG_NATIVE;
+            }
+            if constant.value.is_some() {
+                flags |= FLAG_HAS_VALUE;
+            }
+            fast[name.raw() as usize] = FastConst {
+                height: self.heights.get(&name).copied().unwrap_or(0),
+                ty: Some(constant.ty),
+                value: constant.value,
+                order: constant.order,
+                params_len: u16::try_from(constant.params.len()).unwrap_or(u16::MAX),
+                flags,
+                native_op,
+            };
+        }
+        let fast_consts: Arc<[FastConst]> = fast.into();
         Seed {
             arena,
             tables: crate::arena::SharedTables::freeze(),
             env: self.env.clone(),
+            fast_consts,
             heights: self.heights.clone(),
             theorem_values: self.theorem_values.clone(),
             structures: self.structures.clone(),
@@ -511,6 +620,7 @@ impl Kernel {
             session_start,
             arena: Arena::overlay(seed.arena.clone()),
             env: seed.env.clone(),
+            fast_consts: Some(seed.fast_consts.clone()),
             heights: seed.heights.clone(),
             theorem_values: seed.theorem_values.clone(),
             structures: seed.structures.clone(),

@@ -24,6 +24,7 @@ use crate::{
     },
     error::{Error, Result},
 };
+use super::natural::{NatOp, NatResult, arithmetic};
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use std::{cell::RefCell, rc::Rc};
@@ -94,7 +95,7 @@ enum Head {
     /// An inductive type former: never reduces, compared by its arguments.
     Inductive(Name),
     Recursor(Name),
-    Native(&'static str, Name),
+    Native(NatOp, Name),
     QuotLift,
     QuotInd,
 }
@@ -128,7 +129,7 @@ pub(super) enum HeadKind {
     Constructor,
     Inductive,
     Recursor,
-    Native(&'static str),
+    Native(NatOp),
     QuotLift,
     QuotInd,
 }
@@ -243,7 +244,7 @@ impl Kernel {
                 Err(err) => return Err(err),
             };
             if self.is_nat_value(&x) && self.is_nat_value(&y) {
-                let values: Result<(Option<BigUint>, Option<BigUint>)> =
+                let values: Result<(Option<Rc<BigUint>>, Option<Rc<BigUint>>)> =
                     (|| Ok((self.nat_value(x, depth + 1)?, self.nat_value(y, depth + 1)?)))();
                 match values {
                     Ok((Some(m), Some(n))) if m == n => {}
@@ -646,14 +647,17 @@ impl Kernel {
                 let right = self.force(&args[1], depth + 1)?;
                 let right = self.nat_value(right, depth + 1)?;
                 if let (Some(left), Some(right)) = (left, right) {
-                    let result = self.compute_native(op, left, right)?;
-                    let value = match self.arena.get(result) {
-                        Node::Nat(value) => Value::Nat(Rc::new((**value).clone())),
-                        Node::Const(name, _) => Value::Spine(Rc::new(Spine {
-                            head: Head::Constructor(*name),
+                    let value = match arithmetic::compute(op, &left, &right) {
+                        Ok(NatResult::Nat(value)) => Value::Nat(Rc::new(value)),
+                        Ok(NatResult::Bool(yes)) => Value::Spine(Rc::new(Spine {
+                            head: Head::Constructor(Name::new(if yes {
+                                BOOL_TRUE
+                            } else {
+                                BOOL_FALSE
+                            })),
                             args: Vec::new(),
                         })),
-                        _ => return stuck(),
+                        Err(arithmetic::TooLarge(op)) => return Err(literal::too_large(op)),
                     };
                     return Ok(Step::Done(value));
                 }
@@ -800,7 +804,7 @@ impl Kernel {
                 Err(err) => return Err(err),
             };
             if self.is_nat_value(&x) && self.is_nat_value(&y) {
-                let values: Result<(Option<BigUint>, Option<BigUint>)> =
+                let values: Result<(Option<Rc<BigUint>>, Option<Rc<BigUint>>)> =
                     (|| Ok((self.nat_value(x, depth + 1)?, self.nat_value(y, depth + 1)?)))();
                 match values {
                     Ok((Some(m), Some(n))) if m == n => continue,
@@ -1070,19 +1074,20 @@ impl Kernel {
     }
 
     /// Read a natural number from a literal or a chain of constructors.
-    fn nat_value(&mut self, value: Value, depth: usize) -> Result<Option<BigUint>> {
+    fn nat_value(&mut self, value: Value, depth: usize) -> Result<Option<Rc<BigUint>>> {
         let mut offset = 0u64;
         let mut value = value;
         loop {
             match value {
-                Value::Nat(n) => return Ok(Some(&*n + offset)),
+                Value::Nat(n) if offset == 0 => return Ok(Some(n)),
+                Value::Nat(n) => return Ok(Some(Rc::new(&*n + offset))),
                 Value::Spine(spine) => {
                     let Head::Constructor(ctor) = &spine.head else {
                         return Ok(None);
                     };
                     match (ctor.as_str(), spine.args.as_slice()) {
                         (literal::NAT_ZERO, []) if self.has_nat() => {
-                            return Ok(Some(BigUint::from(offset)));
+                            return Ok(Some(Rc::new(BigUint::from(offset))));
                         }
                         (literal::NAT_SUCC, [pred]) if self.has_nat() => {
                             self.tick(depth)?;

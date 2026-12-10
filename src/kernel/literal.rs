@@ -7,16 +7,15 @@ use crate::{
     },
     error::{Error, Result},
 };
+use super::natural::{MAX_BITS, NatOp, NatResult, arithmetic};
 use num_bigint::BigUint;
-use num_integer::Integer;
-use num_traits::{One, ToPrimitive, Zero};
+use num_traits::{One, Zero};
 
 pub(super) const NAT: &str = "s3:Nat";
 pub(super) const NAT_ZERO: &str = "s3:Nats4:zero";
 pub(super) const NAT_SUCC: &str = "s3:Nats4:succ";
 pub(super) const NAT_REC: &str = "s3:Nats3:rec";
 pub(super) const STRING: &str = "s6:String";
-const MAX_BITS: u64 = 128 * 1024 * 1024 * 8;
 
 impl Kernel {
     pub(crate) fn lower_nat_literal(&mut self, decimal: &str) -> Result<ExprId> {
@@ -122,7 +121,8 @@ impl Kernel {
             Node::App(head, _) => head,
             _ => fun,
         };
-        matches!(self.arena.get(head), Node::Const(name, _) if matches!(name.as_str(), "s3:Nats3:add" | "s3:Nats3:sub" | "s3:Nats3:mul" | "s3:Nats3:pow" | "s3:Nats3:gcd" | "s3:Nats3:mod" | "s3:Nats3:div" | "s3:Nats3:beq" | "s3:Nats3:ble" | "s3:Nats4:land" | "s3:Nats3:lor" | "s3:Nats3:xor" | "s3:Nats9:shiftLeft" | "s3:Nats10:shiftRight"))
+        matches!(self.arena.get(head), Node::Const(name, _)
+            if name.as_str().strip_prefix("s3:Nat").is_some_and(|field| NatOp::from_field(field).is_some()))
     }
 
     // Reduce on an open left operand before evaluating a potentially expensive value.
@@ -311,27 +311,8 @@ impl Kernel {
 
     /// The native operation implemented by a constant, provided the
     /// environment declares it with the canonical signature.
-    pub(super) fn native_operation(&self, name: &Name) -> Option<&'static str> {
-        if !name.as_str().starts_with("s3:Nat") {
-            return None;
-        }
-        let op = match &name.as_str()[6..] {
-            "s3:add" => "add",
-            "s3:sub" => "sub",
-            "s3:mul" => "mul",
-            "s3:pow" => "pow",
-            "s3:gcd" => "gcd",
-            "s3:mod" => "mod",
-            "s3:div" => "div",
-            "s3:beq" => "beq",
-            "s3:ble" => "ble",
-            "s4:land" => "land",
-            "s3:lor" => "lor",
-            "s3:xor" => "xor",
-            "s9:shiftLeft" => "shiftLeft",
-            "s10:shiftRight" => "shiftRight",
-            _ => return None,
-        };
+    pub(super) fn native_operation(&self, name: &Name) -> Option<NatOp> {
+        let op = NatOp::from_field(name.as_str().strip_prefix("s3:Nat")?)?;
         let decl = self.env.get(name)?;
         if !self.has_nat()
             || self.unsafe_constants.contains(name)
@@ -346,7 +327,7 @@ impl Kernel {
         let Node::Pi(b, tail) = *self.arena.get(tail) else {
             return None;
         };
-        let expected = if matches!(op, "beq" | "ble") {
+        let expected = if op.is_predicate() {
             "s4:Bool"
         } else {
             NAT
@@ -429,66 +410,39 @@ impl Kernel {
                 Err(err) => return Err(err),
             }
         };
-        let (Node::Nat(a), Node::Nat(b)) =
-            (self.arena.get(first).clone(), self.arena.get(last).clone())
-        else {
+        let (Node::Nat(a), Node::Nat(b)) = (self.arena.get(first), self.arena.get(last)) else {
             return Ok(None);
         };
-        self.compute_native(op, *a, *b).map(Some)
+        // Computed on the operands in place: they are not copied.
+        let result = arithmetic::compute(op, a, b);
+        self.native_result(result).map(Some)
     }
 
-    /// Evaluate a native operation on literal operands.
-    pub(super) fn compute_native(&mut self, op: &str, a: BigUint, b: BigUint) -> Result<ExprId> {
-        let value = match op {
-            "add" => a + b,
-            "sub" if a < b => BigUint::zero(),
-            "sub" => a - b,
-            "mul" => a * b,
-            "mod" if b.is_zero() => a,
-            "mod" => a % b,
-            "div" if b.is_zero() => BigUint::zero(),
-            "div" => a / b,
-            "gcd" => a.gcd(&b),
-            "land" => a & b,
-            "lor" => a | b,
-            "xor" => a ^ b,
-            "pow" if b.is_zero() => BigUint::one(),
-            "pow" if a <= BigUint::one() => a,
-            "pow" => {
-                let exponent = b
-                    .to_u32()
-                    .filter(|exp| u64::from(*exp) <= MAX_BITS / a.bits())
-                    .ok_or_else(|| Error("Nat.pow exceeds Lean's numeral size limit".into()))?;
-                a.pow(exponent)
-            }
-            "shiftLeft" if a.is_zero() => a,
-            "shiftLeft" => {
-                let shift = b
-                    .to_u64()
-                    .filter(|shift| *shift <= MAX_BITS - a.bits())
-                    .ok_or_else(|| {
-                        Error("Nat.shiftLeft exceeds Lean's numeral size limit".into())
-                    })?;
-                a << shift
-            }
-            "shiftRight" => b
-                .to_u64()
-                .filter(|shift| *shift < a.bits())
-                .map_or_else(BigUint::zero, |shift| a >> shift),
-            "beq" | "ble" => {
-                let yes = if op == "beq" { a == b } else { a <= b };
-                let name = if yes {
-                    "s4:Bools4:true"
-                } else {
-                    "s4:Bools5:false"
-                };
-                return Ok(self.intern(Node::Const(
+    /// The term for the result of a native operation.
+    pub(super) fn native_result(
+        &mut self,
+        result: std::result::Result<NatResult, arithmetic::TooLarge>,
+    ) -> Result<ExprId> {
+        match result {
+            Ok(NatResult::Nat(value)) => self.nat(value),
+            Ok(NatResult::Bool(yes)) => {
+                let name = if yes { "s4:Bools4:true" } else { "s4:Bools5:false" };
+                Ok(self.intern(Node::Const(
                     Name::new(name),
                     crate::arena::level::Levels::empty(),
-                )));
+                )))
             }
-            _ => unreachable!(),
-        };
-        self.nat(value)
+            Err(arithmetic::TooLarge(op)) => Err(too_large(op)),
+        }
     }
+}
+
+/// The error for a native operation whose result is beyond Lean's limit.
+pub(super) fn too_large(op: NatOp) -> Error {
+    let name = match op {
+        NatOp::Pow => "pow",
+        NatOp::Shl => "shiftLeft",
+        _ => "operation",
+    };
+    Error(format!("Nat.{name} exceeds Lean's numeral size limit"))
 }

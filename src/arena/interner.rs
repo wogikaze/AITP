@@ -61,6 +61,8 @@ pub struct Arena {
     /// (`slot`; 0 is empty). Nodes are only removed newest first, which
     /// undoes their insertions exactly, so removal just clears the slot.
     slots: Vec<u64>,
+    /// The table never shrinks below this (`reserve`).
+    reserved: usize,
 }
 
 struct Entry {
@@ -101,10 +103,21 @@ impl Arena {
 
     /// A new arena layered over `base`.
     pub fn overlay(base: std::sync::Arc<Arena>) -> Self {
+        debug_assert!(base.base.is_none());
         Self {
             base_len: base.checkpoint(),
             base: Some(base),
             ..Self::default()
+        }
+    }
+
+    /// Size the index for `nodes` nodes at once: growing it while loading a
+    /// large export rewrites the whole table each time it doubles.
+    pub fn reserve(&mut self, nodes: usize) {
+        let capacity = (nodes / 3 * 4 + 1).next_power_of_two();
+        self.reserved = self.reserved.max(capacity);
+        if capacity > self.slots.len() {
+            self.rebuild(capacity);
         }
     }
 
@@ -234,7 +247,7 @@ impl Arena {
     fn entry(&self, id: ExprId) -> &Entry {
         let index = id.index();
         match &self.base {
-            Some(base) if index < self.base_len => base.entry(id),
+            Some(base) if index < self.base_len => base.nodes.get(index),
             _ => self.nodes.get(index - self.base_len),
         }
     }
@@ -255,7 +268,7 @@ impl Arena {
         self.nodes.shrink();
         // A declaration that built many temporary nodes leaves the table
         // sized for all of them; shrink it once it is mostly empty.
-        let wanted = ((size + 1) * 2).next_power_of_two().max(1 << 12);
+        let wanted = ((size + 1) * 2).next_power_of_two().max(1 << 12).max(self.reserved);
         if self.slots.len() > 4 * wanted {
             self.rebuild(wanted);
         }
@@ -264,6 +277,14 @@ impl Arena {
     #[inline]
     pub fn get(&self, id: ExprId) -> &Node {
         &self.entry(id).node
+    }
+
+    /// Return the node and whether it is closed (no loose bound variables) in a
+    /// single arena lookup.
+    #[inline]
+    pub(crate) fn node_and_closed(&self, id: ExprId) -> (&Node, bool) {
+        let entry = self.entry(id);
+        (&entry.node, entry.bvar == 0)
     }
 
     /// The head of an application spine and its number of arguments.

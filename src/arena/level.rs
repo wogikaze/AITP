@@ -33,6 +33,14 @@ with_interner!(LEVEL_LISTS, [Level]);
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Univ(u32);
 
+impl Univ {
+    /// Borrow the underlying interned level without cloning.
+    #[inline]
+    pub fn as_level(self) -> &'static Level {
+        lookup(&UNIVERSES, self.0)
+    }
+}
+
 impl From<Level> for Univ {
     fn from(level: Level) -> Self {
         Self(update(&UNIVERSES, |table| {
@@ -62,6 +70,11 @@ pub struct Levels(u32);
 impl Levels {
     pub fn empty() -> Self {
         Self::from(Vec::new())
+    }
+
+    #[inline]
+    pub(crate) fn raw(self) -> u32 {
+        self.0
     }
 }
 

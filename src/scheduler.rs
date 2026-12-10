@@ -35,11 +35,22 @@ fn scan_block(bytes: Vec<u8>) -> Block {
     Block { bytes, lines }
 }
 
+static SIZE_HINT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The input's size in bytes, when known, to size tables before loading.
+pub fn set_size_hint(bytes: u64) {
+    SIZE_HINT.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Bytes of export per expression node, rounded down (mathlib: about 59).
+const BYTES_PER_NODE: u64 = 56;
+
 pub fn check(input: impl BufRead) -> Result<usize> {
     crate::sampler::start();
+    crate::profiler::start();
     let result = check_inner(input);
+    crate::profiler::finish();
     crate::sampler::finish();
-    crate::kernel::nbe::print_prof();
     result
 }
 
@@ -62,6 +73,10 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
     }
 
     let mut kernel = Kernel::default();
+    let size = SIZE_HINT.load(std::sync::atomic::Ordering::Relaxed);
+    if size >= 64 << 20 && std::env::var("AITP_PRESIZE").map_or(true, |value| value != "0") {
+        kernel.reserve_nodes(usize::try_from(size / BYTES_PER_NODE).unwrap_or(usize::MAX));
+    }
     let threads = std::env::var("AITP_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -74,6 +89,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
     if let Ok(header) = serde_json::from_slice::<Value>(&first)
         && let Some(meta) = header.get("meta")
     {
+        let load_span = crate::profiler::enter_span("load_export");
         let mut export = Export::new(meta).map_err(|err| Error(format!("line {line}: {err}")))?;
         // Report declarations slower than AITP_SLOW seconds, for profiling.
         let slow = std::env::var("AITP_SLOW")
@@ -214,6 +230,11 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
         }
         // The tables from export indices are no longer needed.
         drop(export);
+        drop(load_span);
+        // For measuring loading alone.
+        if std::env::var_os("AITP_LOAD_ONLY").is_some() {
+            return Ok(count);
+        }
         let tasks = kernel.take_tasks();
         if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
             return Err(failure);
@@ -233,6 +254,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
 /// Check deferred declarations on `threads` threads; the failure of the
 /// earliest failing one, as checking them in order would report.
 fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Option<Error> {
+    crate::profile_span!("parallel_check");
     use std::sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -256,7 +278,8 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
         }
     };
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.min(tasks.len()))
+        let worker_count = threads.min(tasks.len().div_ceil(128).max(1));
+        let workers: Vec<_> = (0..worker_count)
             .map(|_| {
                 std::thread::Builder::new()
                     .stack_size(WORKER_STACK)
@@ -296,6 +319,7 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
                             }
                             done.fetch_add(1, Relaxed);
                         }
+                        crate::profiler::flush_thread();
                     })
                     .expect("cannot start a checker thread")
             })

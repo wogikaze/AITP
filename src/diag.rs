@@ -281,8 +281,9 @@ static DECLARATIONS: AtomicU64 = AtomicU64::new(0);
 static DECL_STARTED: AtomicU64 = AtomicU64::new(0);
 static DECL_LINE: AtomicU64 = AtomicU64::new(0);
 static DECL_SERIAL: AtomicU64 = AtomicU64::new(0);
-/// The current declaration's (mangled) name and kind.
-static DECL: Mutex<(&'static str, &'static str)> = Mutex::new(("", ""));
+/// The current declaration's (mangled) name and kind (owned because the worker
+/// thread's interner frees interned name strings on exit).
+static DECL: Mutex<(String, &'static str)> = Mutex::new((String::new(), ""));
 static LAST_PROGRESS: AtomicU64 = AtomicU64::new(0);
 static ARENA_NODES: AtomicU64 = AtomicU64::new(0);
 static RECURSION: AtomicU64 = AtomicU64::new(0);
@@ -321,7 +322,9 @@ pub fn declaration_start(name: &'static str, kind: &'static str) -> Option<Decla
     }
     let started = now();
     if let Ok(mut decl) = DECL.lock() {
-        *decl = (name, kind);
+        decl.0.clear();
+        decl.0.push_str(name);
+        decl.1 = kind;
     }
     DECL_LINE.store(LINE.load(Relaxed), Relaxed);
     DECL_SERIAL.fetch_add(1, Relaxed);
@@ -355,10 +358,13 @@ pub fn declaration_end(start: Option<DeclarationStart>, arena_nodes: usize) {
     if !slow && level() < TRACE {
         return;
     }
-    let (name, kind) = DECL.lock().map(|decl| *decl).unwrap_or(("", ""));
+    let (name, kind) = DECL
+        .lock()
+        .map(|decl| (decl.0.clone(), decl.1))
+        .unwrap_or_default();
     let mut event = serde_json::json!({
         "event": if slow { "slow_declaration" } else { "declaration_end" },
-        "t": secs(ended), "name": demangle(name), "kind": kind,
+        "t": secs(ended), "name": demangle(&name), "kind": kind,
         "line": DECL_LINE.load(Relaxed), "seconds": seconds,
     });
     if detailed() {
@@ -368,7 +374,7 @@ pub fn declaration_end(start: Option<DeclarationStart>, arena_nodes: usize) {
     if slow {
         eprintln!(
             "[aitp] slow declaration: {kind} {} (line {}) took {seconds:.2}s",
-            demangle(name),
+            demangle(&name),
             DECL_LINE.load(Relaxed)
         );
     }
@@ -753,14 +759,17 @@ fn sample() {
 }
 
 fn current_declaration() -> (String, &'static str, u64, f64) {
-    let (name, kind) = DECL.try_lock().map(|decl| *decl).unwrap_or(("?", "?"));
+    let (name, kind) = DECL
+        .try_lock()
+        .map(|decl| (demangle(&decl.0), decl.1))
+        .unwrap_or_else(|_| ("?".to_owned(), "?"));
     let started = DECL_STARTED.load(Relaxed);
     let running = if started == 0 {
         0.0
     } else {
         (now() - started) as f64 / 1e9
     };
-    (demangle(name), kind, DECL_LINE.load(Relaxed), running)
+    (name, kind, DECL_LINE.load(Relaxed), running)
 }
 
 fn report_progress(previous: &Rates, memory: &Memory) {

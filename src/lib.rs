@@ -4,6 +4,7 @@ pub mod environment;
 pub mod error;
 pub mod hash;
 pub mod kernel;
+pub mod profiler;
 pub mod reader;
 pub mod sampler;
 pub mod scheduler;

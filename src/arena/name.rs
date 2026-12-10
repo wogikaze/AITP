@@ -18,6 +18,11 @@ impl Name {
     pub fn as_str(&self) -> &'static str {
         lookup(&NAMES, self.0)
     }
+
+    #[inline]
+    pub(crate) fn raw(self) -> u32 {
+        self.0
+    }
 }
 
 impl From<&str> for Name {
