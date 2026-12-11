@@ -94,13 +94,13 @@ impl Kernel {
                     && !self.is_bool_constant(a)
                     && let Some(value) = self.evaluate_decision(a, next)?
                 {
-                    return Ok(value == b);
+                    return Ok(self.arena.get(value) == self.arena.get(b));
                 }
                 if self.is_bool_constant(a)
                     && !self.is_bool_constant(b)
                     && let Some(value) = self.evaluate_decision(b, next)?
                 {
-                    return Ok(value == a);
+                    return Ok(self.arena.get(value) == self.arena.get(a));
                 }
             }
 

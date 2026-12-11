@@ -86,6 +86,37 @@ pub fn check(input: impl BufRead) -> Result<usize> {
 }
 
 fn check_inner(mut input: impl BufRead) -> Result<usize> {
+    {
+        let head = input.fill_buf().map_err(|err| Error::new(err.to_string()))?;
+        if head.starts_with(b"SUSZ\r\n\x1a\n") {
+            let mut bytes = Vec::new();
+            input
+                .read_to_end(&mut bytes)
+                .map_err(|err| Error::new(err.to_string()))?;
+            let mut kernel = Kernel::default();
+            if bytes.len() >= 4096
+                && std::env::var("AITP_PRESIZE").map_or(true, |value| value != "0")
+            {
+                kernel.reserve_nodes(bytes.len() / BYTES_PER_NODE as usize);
+            }
+            let skip = load_only();
+            let threads = std::env::var("AITP_THREADS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or_else(|| {
+                    if bytes.len() < (1 << 20) && !skip {
+                        1
+                    } else {
+                        std::thread::available_parallelism().map_or(1, |n| n.get().min(12))
+                    }
+                })
+                .max(1);
+            if threads > 1 && !skip {
+                kernel.defer_checks();
+            }
+            return crate::reader::susz::check_susz(&bytes, &mut kernel, threads, skip);
+        }
+    }
     let mut line = 0;
     let mut first = Vec::new();
     loop {
@@ -341,7 +372,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
 
 /// Check deferred declarations on `threads` threads; the failure of the
 /// earliest failing one, as checking them in order would report.
-fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Option<Error> {
+pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Option<Error> {
     crate::profile_span!("parallel_check");
     use std::sync::{
         Mutex,
