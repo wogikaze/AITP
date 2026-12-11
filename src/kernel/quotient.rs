@@ -32,18 +32,18 @@ impl Kernel {
 
     fn check_quotient_equality(&mut self) -> Result<()> {
         let Some(eq) = self.env.get(&Name::new(EQ)) else {
-            return Err(Error("quotient requires the canonical Eq inductive".into()));
+            return Err(Error::new("quotient requires the canonical Eq inductive".into()));
         };
         if eq.params.len() != 1 {
-            return Err(Error("invalid Eq universe parameters for quotient".into()));
+            return Err(Error::new("invalid Eq universe parameters for quotient".into()));
         }
         let u = Level::Param(eq.params[0]);
         let eq_ty = eq.ty;
         let Some(rec) = self.recursors.get(&Name::new(EQ_REC)) else {
-            return Err(Error("quotient requires a checked Eq inductive".into()));
+            return Err(Error::new("quotient requires a checked Eq inductive".into()));
         };
         let [(ctor, _, 0)] = rec.rules.as_slice() else {
-            return Err(Error("invalid Eq constructor for quotient".into()));
+            return Err(Error::new("invalid Eq constructor for quotient".into()));
         };
         let ctor_ty = self.env[ctor].ty;
         let sort = self.intern(Node::Sort(crate::arena::level::Univ::from(u.clone())));
@@ -58,7 +58,7 @@ impl Kernel {
         let refl = self.apply_vars(eq_term, &[1, 0, 0]);
         let ctor_expected = self.bind(&[sort, a0], refl, false);
         if eq_ty != eq_expected || ctor_ty != ctor_expected {
-            return Err(Error("invalid Eq signature for quotient".into()));
+            return Err(Error::new("invalid Eq signature for quotient".into()));
         }
         Ok(())
     }
@@ -75,10 +75,10 @@ impl Kernel {
             "ctor" => (MK, 1),
             "lift" => (LIFT, 2),
             "ind" => (IND, 1),
-            _ => return Err(Error("invalid quotient declaration kind".into())),
+            _ => return Err(Error::new("invalid quotient declaration kind".into())),
         };
         if name.as_str() != expected_name || params.len() != arity {
-            return Err(Error(
+            return Err(Error::new(
                 "invalid quotient declaration name or universe arity".into(),
             ));
         }
@@ -87,7 +87,7 @@ impl Kernel {
         } else if !self.quotients.contains(&Name::new(QUOT))
             || (kind != "ctor" && !self.quotients.contains(&Name::new(MK)))
         {
-            return Err(Error("quotient declarations are out of order".into()));
+            return Err(Error::new("quotient declarations are out of order".into()));
         }
         let u = Level::Param(params[0]);
         let sort = self.intern(Node::Sort(crate::arena::level::Univ::from(u.clone())));
@@ -147,7 +147,7 @@ impl Kernel {
             }
         };
         if ty != expected {
-            return Err(Error(format!("invalid quotient {kind} signature")));
+            return Err(Error::new(format!("invalid quotient {kind} signature")));
         }
         self.add_lowered(name, params, ty, None, false, false)?;
         Arc::make_mut(&mut self.quotients).insert(name);

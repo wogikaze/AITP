@@ -74,7 +74,7 @@ impl Kernel {
                 Ok(Some(value))
             }
             Ok(_) => Ok(None),
-            Err(err) if err.0 == "erased proof demanded during reduction" => Ok(None),
+            Err(err) if err.message == "erased proof demanded during reduction" => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -196,7 +196,7 @@ impl Kernel {
             }
             match self.arena.get(id).clone() {
                 Node::ErasedProof => {
-                    return Err(Error("erased proof demanded during reduction".into()));
+                    return Err(Error::new("erased proof demanded during reduction".into()));
                 }
                 Node::Local(index) => {
                     if delta && let Some(value) = self.locals[index].1 {
@@ -383,8 +383,8 @@ impl Kernel {
         self.fuel += budget - budget.min(1024);
         match result {
             Err(err)
-                if err.0.contains("kernel resource limit")
-                    || err.0.contains("kernel recursion limit") =>
+                if err.message.contains("kernel resource limit")
+                    || err.message.contains("kernel recursion limit") =>
             {
                 self.failed_probes.insert(term);
                 Ok(None)
@@ -410,8 +410,8 @@ impl Kernel {
             Ok(value) if value != term => Ok(Some(value)),
             Ok(_) => Ok(None),
             Err(err)
-                if err.0.contains("kernel resource limit")
-                    || err.0.contains("kernel recursion limit") =>
+                if err.message.contains("kernel resource limit")
+                    || err.message.contains("kernel recursion limit") =>
             {
                 self.failed_probes.insert(term);
                 Ok(None)

@@ -6,7 +6,7 @@ use crate::{
         level::Level,
         name::Name,
     },
-    error::{Error, Result},
+    error::{ErrKind, Error, Result},
 };
 use std::collections::HashSet;
 
@@ -78,7 +78,7 @@ impl Kernel {
         let mut domains = Vec::new();
         for _ in 0..count {
             let Node::Pi(domain, body) = *self.arena.get(ty) else {
-                return Err(Error("invalid inductive telescope".into()));
+                return Err(Error::new("invalid inductive telescope".into()));
             };
             domains.push(domain);
             ty = body;
@@ -109,7 +109,7 @@ impl Kernel {
             ty = reduced;
         }
         if domains.len() != count {
-            return Err(Error("invalid inductive telescope".into()));
+            return Err(Error::new("invalid inductive telescope".into()));
         }
         Ok((domains, ty))
     }
@@ -214,16 +214,16 @@ impl Kernel {
         let p = decl.num_params;
         let n = decl.num_indices;
         if p > 32 || n > 32 {
-            return Err(Error("unsupported: inductive telescope limit".into()));
+            return Err(Error::new("unsupported: inductive telescope limit".into()));
         }
         let rec_name = Name::from(format!("{}s3:rec", decl.name.as_str()));
         if decl.recursors.len() != 1 || decl.recursors[0].name != rec_name {
-            return Err(Error("invalid inductive recursor name or count".into()));
+            return Err(Error::new("invalid inductive recursor name or count".into()));
         }
         self.add_lowered(decl.name, decl.params.clone(), decl.ty, None, false, false)?;
         let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
         let Node::Sort(level) = self.arena.get(sort).clone() else {
-            return Err(Error("invalid inductive result sort".into()));
+            return Err(Error::new("invalid inductive result sort".into()));
         };
         let level = (*level).clone();
         let (parameters, indices) = domains.split_at(p);
@@ -246,7 +246,7 @@ impl Kernel {
             let mut context = Vec::new();
             for (&actual, &expected) in domains[..p].iter().zip(parameters) {
                 if !self.defeq(actual, expected, &mut context, 0, false)? {
-                    return Err(Error(
+                    return Err(Error::new(
                         "invalid inductive constructor parameter telescope".into(),
                     ));
                 }
@@ -254,10 +254,10 @@ impl Kernel {
             }
             let result_indices = self
                 .inductive_indices(result, target, p, fields, n)?
-                .ok_or_else(|| Error("invalid inductive constructor result".into()))?;
+                .ok_or_else(|| Error::new("invalid inductive constructor result".into()))?;
             for &idx in &result_indices {
                 if self.mentions(idx, &decl.name)? {
-                    return Err(Error(
+                    return Err(Error::new(
                         "unsupported: recursive constructor result index".into(),
                     ));
                 }
@@ -276,7 +276,7 @@ impl Kernel {
                 {
                     for &arg in binders.iter().chain(&args) {
                         if self.mentions(arg, &decl.name)? {
-                            return Err(Error(
+                            return Err(Error::new(
                                 "unsupported: nested recursive field argument".into(),
                             ));
                         }
@@ -291,16 +291,17 @@ impl Kernel {
                     if let Node::Const(name, _) = self.arena.get(head)
                         && self.recursors.contains_key(name)
                     {
-                        return Err(Error(
+                        return Err(Error::new(
                             "recursive occurrence under a recursor in a constructor field".into(),
                         ));
                     }
-                    return Err(Error("unsupported: nested recursive field".into()));
+                    return Err(Error::new("unsupported: nested recursive field".into()));
                 } else {
                     for &domain in &binders {
                         if self.mentions(domain, &decl.name)? {
-                            return Err(Error(
-                                "negative recursive occurrence in constructor field".into(),
+                            return Err(Error::kinded(
+                                ErrKind::NonPositive,
+                                "negative recursive occurrence in constructor field",
                             ));
                         }
                     }
@@ -312,7 +313,7 @@ impl Kernel {
                         &level,
                     )?
                 {
-                    return Err(Error("invalid inductive constructor field universe".into()));
+                    return Err(Error::new("invalid inductive constructor field universe".into()));
                 }
                 proof_fields.push(self.level_eq(&field_sort, &Level::Zero)?);
                 let field_in_result = self.intern(Node::Bvar(fields - i - 1));
@@ -346,17 +347,17 @@ impl Kernel {
             && !decl.params.contains(&rec.params[0])
         {
             if !positive(&level) && !singleton_elimination {
-                return Err(Error(
+                return Err(Error::new(
                     "large elimination from an inductive that may be in Prop".into(),
                 ));
             }
             Level::Param(rec.params[0])
         } else {
-            return Err(Error("invalid recursor universe parameters".into()));
+            return Err(Error::new("invalid recursor universe parameters".into()));
         };
         let expected_k = is_prop && m == 1 && constructors[0].fields.is_empty();
         if rec.k != expected_k {
-            return Err(Error("invalid recursor K rule".into()));
+            return Err(Error::new("invalid recursor K rule".into()));
         }
         let sort = self.intern(Node::Sort(crate::arena::level::Univ::from(motive_level)));
         let target_args = self.variables(p + n, 0, p + n);
@@ -412,7 +413,7 @@ impl Kernel {
         let result = self.bind(&tail, result, false);
         let ty = self.bind(&prefix, result, false);
         if ty != rec.ty || rec.rules.len() != m {
-            return Err(Error(
+            return Err(Error::new(
                 "invalid inductive recursor type or rule count".into(),
             ));
         }
@@ -424,7 +425,7 @@ impl Kernel {
         let mut reductions = Vec::new();
         for (i, (ctor, (name, rhs, fields))) in constructors.iter().zip(rec.rules).enumerate() {
             if name != ctor.name || fields != ctor.fields.len() {
-                return Err(Error("invalid recursor constructor or field count".into()));
+                return Err(Error::new("invalid recursor constructor or field count".into()));
             }
             let depth = prefix.len() + fields;
             let minor = self.intern(Node::Bvar(m + fields - i - 1));
@@ -446,7 +447,7 @@ impl Kernel {
             let body = self.bind(&rule_fields, body, true);
             let expected = self.bind(&prefix, body, true);
             if rhs != expected {
-                return Err(Error("invalid inductive recursor rule".into()));
+                return Err(Error::new("invalid inductive recursor rule".into()));
             }
             reductions.push((name, expected, fields));
         }

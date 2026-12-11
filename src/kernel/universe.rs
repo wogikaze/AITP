@@ -1,7 +1,7 @@
 use super::Kernel;
 use crate::{
     arena::{level::Level, name::Name},
-    error::{Error, Result},
+    error::{ErrKind, Error, Result},
 };
 use std::collections::{HashMap, HashSet};
 
@@ -41,10 +41,10 @@ impl Kernel {
     pub(super) fn validate_level(&mut self, level: &Level, depth: usize) -> Result<()> {
         self.tick(depth)?;
         match level {
-            Level::Param(name) if !self.params.contains(name) => Err(Error(format!(
-                "undeclared universe parameter {}",
-                name.as_str()
-            ))),
+            Level::Param(name) if !self.params.contains(name) => Err(Error::kinded(
+                ErrKind::UndeclaredUniverseParameter,
+                format!("undeclared universe parameter {}", name.as_str()),
+            )),
             Level::Succ(a) => self.validate_level(a, depth + 1),
             Level::Max(a, b) | Level::Imax(a, b) => {
                 self.validate_level(a, depth + 1)?;

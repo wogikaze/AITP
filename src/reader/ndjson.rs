@@ -16,9 +16,9 @@ pub fn read(
                 Ok(bytes) => Some(
                     simd::parse(&bytes)
                         .map(|decl| (number, decl))
-                        .map_err(|err| Error(format!("line {number}: {err}"))),
+                        .map_err(|err| Error::new(format!("line {number}: {err}"))),
                 ),
-                Err(err) => Some(Err(Error(format!("line {number}: {err}")))),
+                Err(err) => Some(Err(Error::new(format!("line {number}: {err}")))),
             }
         })
 }

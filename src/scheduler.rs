@@ -92,7 +92,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
         first.clear();
         if input
             .read_until(b'\n', &mut first)
-            .map_err(|err| Error(err.to_string()))?
+            .map_err(|err| Error::new(err.to_string()))?
             == 0
         {
             return Ok(0);
@@ -127,7 +127,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
         && let Some(meta) = header.get("meta")
     {
         let load_span = crate::profiler::enter_span("load_export");
-        let mut export = Export::new(meta).map_err(|err| Error(format!("line {line}: {err}")))?;
+        let mut export = Export::new(meta).map_err(|err| err.with_prefix(&format!("line {line}: ")))?;
         if size >= 4096 {
             export.reserve(size);
         }
@@ -143,7 +143,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                           bytes: &[u8],
                           scanned: Option<Scanned>|
          -> Result<bool> {
-            let at_line = |err: String| Error(format!("line {number}: {err}"));
+            let at_line = |err: String| Error::new(format!("line {number}: {err}"));
             diag::read_bytes(bytes.len(), number as u64);
             if bytes.iter().all(u8::is_ascii_whitespace) {
                 return Ok(false);
@@ -168,7 +168,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                     if let Some(failure) = check_parallel(kernel, tasks, threads) {
                         return Err(failure);
                     }
-                    return Err(at_line(err.to_string()));
+                    return Err(err.with_prefix(&format!("line {number}: ")));
                 }
             };
             if added {
@@ -212,12 +212,12 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                     (&mut input)
                         .take(BLOCK as u64)
                         .read_to_end(&mut bytes)
-                        .map_err(|err| Error(err.to_string()))?;
+                        .map_err(|err| Error::new(err.to_string()))?;
                     if bytes.is_empty() {
                         return Ok(None);
                     }
                     if bytes.last() != Some(&b'\n') {
-                        input.read_until(b'\n', &mut bytes).map_err(|err| Error(err.to_string()))?;
+                        input.read_until(b'\n', &mut bytes).map_err(|err| Error::new(err.to_string()))?;
                     }
                     Ok(Some(bytes))
                 };
@@ -228,7 +228,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                         while !finished && sent < applied + scanners * 3 {
                             match read_block()? {
                                 Some(bytes) => {
-                                    jobs.send((sent, bytes)).map_err(|_| Error("scanner stopped".into()))?;
+                                    jobs.send((sent, bytes)).map_err(|_| Error::new("scanner stopped".into()))?;
                                     sent += 1;
                                 }
                                 None => finished = true,
@@ -242,7 +242,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                                 break block;
                             }
                             let (index, block) =
-                                results.recv().map_err(|_| Error("scanner stopped".into()))?;
+                                results.recv().map_err(|_| Error::new("scanner stopped".into()))?;
                             pending.insert(index, block);
                         };
                         applied += 1;
@@ -264,7 +264,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
             loop {
                 let avail = input
                     .fill_buf()
-                    .map_err(|err| Error(format!("line {}: {err}", number + 1)))?;
+                    .map_err(|err| Error::new(format!("line {}: {err}", number + 1)))?;
                 if avail.is_empty() {
                     if !scratch.is_empty() {
                         number += 1;
@@ -332,7 +332,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
             let (number, decl) = entry?;
             kernel
                 .add(decl)
-                .map_err(|err| Error(format!("line {number}: {err}")))?;
+                .map_err(|err| err.with_prefix(&format!("line {number}: ")))?;
             count += 1;
         }
     }
@@ -362,7 +362,7 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
         let mut failure = failure.lock().unwrap();
         if failure.as_ref().is_none_or(|(first, _)| index < *first) {
             let line = tasks[index].line;
-            *failure = Some((index, Error(format!("line {line}: {}", err.0))));
+            *failure = Some((index, err.with_prefix(&format!("line {line}: "))));
         }
     };
     let force = force_workers();
@@ -439,7 +439,7 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
                             if first_failure().is_none_or(|first| index < first) {
                                 match kernel.check_task(&tasks[index]) {
                                     Ok(()) => {}
-                                    Err(err) if err.0 == "kernel recursion limit exceeded" => {
+                                    Err(err) if err.message == "kernel recursion limit exceeded" => {
                                         retry.lock().unwrap().push(index);
                                     }
                                     Err(err) => fail(index, err),
@@ -490,7 +490,7 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
         match result {
             Ok(Ok(())) => {}
             Ok(Err(err)) => fail(index, err),
-            Err(_) => fail(index, Error("checker thread panicked".into())),
+            Err(_) => fail(index, Error::new("checker thread panicked".into())),
         }
     }
     diag::parallel_progress(tasks.len(), tasks.len(), first_failure().is_some());

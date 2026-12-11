@@ -31,18 +31,18 @@ impl Kernel {
             .structures
             .get(name)
             .cloned()
-            .ok_or_else(|| Error("invalid projection structure".into()))?;
+            .ok_or_else(|| Error::new("invalid projection structure".into()))?;
         if index >= structure.fields {
-            return Err(Error("projection field index out of range".into()));
+            return Err(Error::new("projection field index out of range".into()));
         }
         let ty = self.infer(value, ctx, depth + 1)?;
         let ty = self.whnf(ty, depth + 1)?;
         let (head, args) = self.spine(ty, depth + 1)?;
         let Node::Const(type_name, levels) = self.arena.get(head).clone() else {
-            return Err(Error("projection source is not a structure".into()));
+            return Err(Error::new("projection source is not a structure".into()));
         };
         if &type_name != name || args.len() != structure.num_params {
-            return Err(Error("projection source type mismatch".into()));
+            return Err(Error::new("projection source type mismatch".into()));
         }
         let ctor = &self.env[&structure.ctor];
         let (ctor_ty, params) = (ctor.ty, ctor.params.clone());
@@ -55,12 +55,12 @@ impl Kernel {
         for previous in 0..index {
             field_type = self.whnf(field_type, depth + 1)?;
             let Node::Pi(domain, body) = *self.arena.get(field_type) else {
-                return Err(Error("invalid projection field telescope".into()));
+                return Err(Error::new("invalid projection field telescope".into()));
             };
             if is_prop && self.uses_binder(body, depth + 1)? {
                 let domain_sort = self.sort_of(domain, ctx, depth + 1)?;
                 if !self.level_eq(&domain_sort, &Level::Zero)? {
-                    return Err(Error(
+                    return Err(Error::new(
                         "dependent projection through a data field of Prop".into(),
                     ));
                 }
@@ -70,12 +70,12 @@ impl Kernel {
         }
         field_type = self.whnf(field_type, depth + 1)?;
         let Node::Pi(field, _) = *self.arena.get(field_type) else {
-            return Err(Error("invalid projection field telescope".into()));
+            return Err(Error::new("invalid projection field telescope".into()));
         };
         if is_prop {
             let field_sort = self.sort_of(field, ctx, depth + 1)?;
             if !self.level_eq(&field_sort, &Level::Zero)? {
-                return Err(Error("projection from Prop into data".into()));
+                return Err(Error::new("projection from Prop into data".into()));
             }
         }
         Ok(field)
@@ -88,7 +88,7 @@ impl Kernel {
         depth: usize,
     ) -> Result<ExprId> {
         let Node::Pi(_, body) = *self.arena.get(ty) else {
-            return Err(Error("invalid projection telescope".into()));
+            return Err(Error::new("invalid projection telescope".into()));
         };
         self.instantiate(body, arg, depth + 1)
     }

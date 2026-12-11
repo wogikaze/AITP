@@ -38,7 +38,7 @@ const QUOT_LIFT: &str = "s4:Quots4:lift";
 const QUOT_IND: &str = "s4:Quots3:ind";
 
 fn stuck<T>() -> Result<T> {
-    Err(Error(STUCK.into()))
+    Err(Error::new(STUCK.into()))
 }
 
 #[derive(Clone)]
@@ -178,7 +178,7 @@ impl Kernel {
                 _ => Ok(None),
             },
             Ok(_) => Ok(None),
-            Err(err) if err.0 == STUCK || err.0 == "kernel recursion limit exceeded" => Ok(None),
+            Err(err) if err.message == STUCK || err.message == "kernel recursion limit exceeded" => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -222,9 +222,9 @@ impl Kernel {
         self.eval_fuel += budget - limit;
         match result {
             Err(err)
-                if err.0 == STUCK
-                    || err.0 == "kernel recursion limit exceeded"
-                    || err.0 == "kernel resource limit exceeded" =>
+                if err.message == STUCK
+                    || err.message == "kernel recursion limit exceeded"
+                    || err.message == "kernel resource limit exceeded" =>
             {
                 Ok(None)
             }
@@ -247,7 +247,7 @@ impl Kernel {
                 (|| Ok((self.force(&x, depth + 1)?, self.force(&y, depth + 1)?)))();
             let (x, y) = match values {
                 Ok(values) => values,
-                Err(err) if err.0 == STUCK => {
+                Err(err) if err.message == STUCK => {
                     unknown = true;
                     continue;
                 }
@@ -260,7 +260,7 @@ impl Kernel {
                     Ok((Some(m), Some(n))) if m == n => {}
                     Ok((Some(_), Some(_))) if data => return Ok(Some(false)),
                     Ok(_) => unknown = true,
-                    Err(err) if err.0 == STUCK => unknown = true,
+                    Err(err) if err.message == STUCK => unknown = true,
                     Err(err) => return Err(err),
                 }
                 continue;
@@ -810,7 +810,7 @@ impl Kernel {
                 (|| Ok((self.force(&x, depth + 1)?, self.force(&y, depth + 1)?)))();
             let (x, y) = match values {
                 Ok(values) => values,
-                Err(err) if err.0 == STUCK => return Ok(false),
+                Err(err) if err.message == STUCK => return Ok(false),
                 Err(err) => return Err(err),
             };
             if self.is_nat_value(&x) && self.is_nat_value(&y) {
@@ -819,7 +819,7 @@ impl Kernel {
                 match values {
                     Ok((Some(m), Some(n))) if m == n => continue,
                     Ok(_) => return Ok(false),
-                    Err(err) if err.0 == STUCK => return Ok(false),
+                    Err(err) if err.message == STUCK => return Ok(false),
                     Err(err) => return Err(err),
                 }
             }
@@ -1076,7 +1076,7 @@ impl Kernel {
         if self.eval_steps.is_multiple_of(EVAL_STEPS_PER_FUEL) {
             crate::diag::count(crate::diag::Counter::EvalStep);
             if self.eval_fuel == 0 {
-                return Err(Error("kernel resource limit exceeded".into()));
+                return Err(Error::new("kernel resource limit exceeded".into()));
             }
             self.eval_fuel -= 1;
         }

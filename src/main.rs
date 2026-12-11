@@ -36,34 +36,46 @@ fn main() -> ExitCode {
             .filter(|path| *path != "-")
             .map(Path::new),
     );
+    // The failure as (message, stable kind code): the kind is read off the
+    // concrete checker error inside the worker, before it is stringified
+    // for the return across the thread boundary.
     let worker = std::thread::Builder::new()
         .stack_size(1024 * 1024 * 1024)
-        .spawn(move || run(path).map_err(|err| err.to_string()));
+        .spawn(move || {
+            run(path).map_err(|err| {
+                let kind = err
+                    .downcast_ref::<aitp::error::Error>()
+                    .and_then(|err| err.kind)
+                    .map(|kind| kind.as_str());
+                (err.to_string(), kind)
+            })
+        });
     let result = match worker {
         Ok(worker) => match worker.join() {
             Ok(result) => result,
             Err(_) => {
-                aitp::diag::finish(monitor, Some("checker thread panicked"));
+                aitp::diag::finish(monitor, Some(("checker thread panicked", None)));
                 return ExitCode::from(3);
             }
         },
         Err(err) => {
             eprintln!("{err}");
-            aitp::diag::finish(monitor, Some(&err.to_string()));
+            aitp::diag::finish(monitor, Some((&err.to_string(), None)));
             return ExitCode::from(3);
         }
     };
-    aitp::diag::finish(monitor, result.as_ref().err().map(String::as_str));
     match result {
         Ok(count) => {
+            aitp::diag::finish(monitor, None);
             println!("checked {count} declaration(s)");
             ExitCode::SUCCESS
         }
-        Err(err) => {
-            eprintln!("{err}");
-            if err.contains(": unsupported:")
-                || err.ends_with("kernel resource limit exceeded")
-                || err.ends_with("kernel recursion limit exceeded")
+        Err((message, kind)) => {
+            aitp::diag::finish(monitor, Some((&message, kind)));
+            eprintln!("{message}");
+            if message.contains(": unsupported:")
+                || message.ends_with("kernel resource limit exceeded")
+                || message.ends_with("kernel recursion limit exceeded")
             {
                 return ExitCode::from(2);
             }

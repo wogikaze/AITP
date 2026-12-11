@@ -80,7 +80,7 @@ pub(crate) struct Export {
 }
 
 fn invalid(message: impl Into<String>) -> Error {
-    Error(message.into())
+    Error::new(message.into())
 }
 
 fn index(value: &Value) -> Result<usize> {

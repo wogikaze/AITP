@@ -20,13 +20,13 @@ pub(super) const STRING: &str = "s6:String";
 impl Kernel {
     pub(crate) fn lower_nat_literal(&mut self, decimal: &str) -> Result<ExprId> {
         let value = BigUint::parse_bytes(decimal.as_bytes(), 10)
-            .ok_or_else(|| Error("invalid natural literal".into()))?;
+            .ok_or_else(|| Error::new("invalid natural literal".into()))?;
         self.nat(value)
     }
 
     fn nat(&mut self, value: BigUint) -> Result<ExprId> {
         if value.bits() > MAX_BITS {
-            return Err(Error("natural numeral exceeds Lean's size limit".into()));
+            return Err(Error::new("natural numeral exceeds Lean's size limit".into()));
         }
         Ok(self.intern(Node::Nat(Box::new(value))))
     }
@@ -62,7 +62,7 @@ impl Kernel {
         if (name == NAT && (!self.has_nat() || self.visible_constant(&Name::new(NAT)).is_none()))
             || (name == STRING && self.visible_constant(&Name::new(STRING)).is_none())
         {
-            return Err(Error(format!("missing canonical literal type {name}")));
+            return Err(Error::new(format!("missing canonical literal type {name}")));
         }
         Ok(self.intern(Node::Const(
             Name::new(name),
@@ -294,8 +294,8 @@ impl Kernel {
         self.fuel += budget - budget.min(3072);
         match result {
             Err(err)
-                if err.0.contains("kernel resource limit")
-                    || err.0.contains("kernel recursion limit") =>
+                if err.message.contains("kernel resource limit")
+                    || err.message.contains("kernel recursion limit") =>
             {
                 Ok(None)
             }
@@ -412,7 +412,7 @@ impl Kernel {
             }
             match operands {
                 Ok(operands) => operands,
-                Err(err) if outermost && err.0 == "kernel recursion limit exceeded" => {
+                Err(err) if outermost && err.message == "kernel recursion limit exceeded" => {
                     self.failed_probes.insert(term);
                     return Ok(None);
                 }
@@ -453,5 +453,5 @@ pub(super) fn too_large(op: NatOp) -> Error {
         NatOp::Shl => "shiftLeft",
         _ => "operation",
     };
-    Error(format!("Nat.{name} exceeds Lean's numeral size limit"))
+    Error::new(format!("Nat.{name} exceeds Lean's numeral size limit"))
 }

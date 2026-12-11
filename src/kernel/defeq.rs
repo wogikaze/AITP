@@ -38,7 +38,7 @@ impl Kernel {
         }
         crate::diag::count(crate::diag::Counter::DefEqMiss);
         if self.exhausted_defeq.get(&key).is_some_and(|&fuel| self.fuel <= fuel) {
-            return Err(crate::error::Error("kernel resource limit exceeded".into()));
+            return Err(crate::error::Error::new("kernel resource limit exceeded".into()));
         }
         let _frame = crate::diag::enter(crate::diag::Phase::DefEq, a.raw(), b.raw());
         self.diag_repeat(crate::diag::Phase::DefEq, a, Some(b));
@@ -46,7 +46,7 @@ impl Kernel {
         let result = match self.defeq_uncached(a, b, ctx, depth, proofs) {
             Ok(result) => result,
             Err(err) => {
-                if self.fuel == 0 && err.0.contains("kernel resource limit") {
+                if self.fuel == 0 && err.message.contains("kernel resource limit") {
                     self.exhausted_defeq.insert(key, fuel);
                 }
                 return Err(err);
@@ -373,8 +373,8 @@ impl Kernel {
         self.fuel += budget - budget.min(limit);
         match comparison {
             Err(err)
-                if err.0.contains("kernel resource limit")
-                    || err.0.contains("kernel recursion limit") =>
+                if err.message.contains("kernel resource limit")
+                    || err.message.contains("kernel recursion limit") =>
             {
                 Ok(false)
             }

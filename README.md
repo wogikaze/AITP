@@ -41,7 +41,7 @@ cargo run -- - < declarations.ndjson
 | `detailed` | 処理フェーズのスタック、性能カウンタ（簡約規則・キャッシュ・アリーナ）、サンプリングによるフェーズ別時間、1 秒以上終わらない宣言の停滞報告とカーネル側スナップショット（5 秒ごとに更新） |
 | `trace` | `detailed` に加えて、フェーズ別の正確な inclusive/exclusive 時間、宣言ごとの開始・終了イベント、`AITP_DIAG_TRACE_MS`（既定 10）ミリ秒以上かかった呼び出しの記録（宣言ごとに最大 1 万件） |
 
-`AITP_DIAG_SLOW`（秒、既定 1）以上かかった宣言は `slow_declaration` として、カウンタの差分とともに記録されます。実行中のプロセスに `SIGUSR1` を送ると、その時点の状態とスナップショットを出力します（`kill -USR1 <pid>`）。スナップショットには、処理中の式の種類・先頭の定数・大きさ・深さ、同じ式に対する処理の繰り返し回数、キャッシュの大きさが含まれます。NDJSON のイベント種別は `progress`、`declaration_start`、`declaration_end`、`slow_declaration`、`stall`、`snapshot`、`call`、`error`、`summary` です。
+`AITP_DIAG_SLOW`（秒、既定 1）以上かかった宣言は `slow_declaration` として、カウンタの差分とともに記録されます。実行中のプロセスに `SIGUSR1` を送ると、その時点の状態とスナップショットを出力します（`kill -USR1 <pid>`）。スナップショットには、処理中の式の種類・先頭の定数・大きさ・深さ、同じ式に対する処理の繰り返し回数、キャッシュの大きさが含まれます。NDJSON のイベント種別は `progress`、`declaration_start`、`declaration_end`、`slow_declaration`、`stall`、`snapshot`、`call`、`error`、`summary` です。`error` イベントには、拒否理由の意味カテゴリを表す安定したコード `error_kind`（`type_mismatch`、`universe_arity`、`duplicate_declaration`、`duplicate_universe_parameter`、`undeclared_universe_parameter`、`theorem_not_prop`、`non_positive` のいずれか。該当しない場合は `null`）が含まれます。分類できたエラーでは `kind` フィールドにも同じコードが入り、宣言の種類は `decl_kind` に残ります。
 
 ## Lean Kernel Arena
 

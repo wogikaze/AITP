@@ -275,7 +275,7 @@ impl Kernel {
             Node::Bvar(index) if value.is_none() && index >= binders => Node::Bvar(
                 index
                     .checked_add(1)
-                    .ok_or_else(|| Error("bound variable index overflow".into()))?,
+                    .ok_or_else(|| Error::new("bound variable index overflow".into()))?,
             ),
             Node::App(a, b) => Node::App(go(a, binders)?, go(b, binders)?),
             Node::Pi(a, b) => Node::Pi(go(a, binders)?, go(b, binders + 1)?),
@@ -404,7 +404,7 @@ impl Kernel {
                     i
                 } else {
                     i.checked_add(amount)
-                        .ok_or_else(|| Error("bound variable index overflow".into()))?
+                        .ok_or_else(|| Error::new("bound variable index overflow".into()))?
                 };
                 Ok(Node::Bvar(index))
             },
@@ -536,11 +536,14 @@ impl Kernel {
         depth: usize,
     ) -> Result<ExprId> {
         if params.len() != levels.len() {
-            return Err(crate::error::Error(format!(
-                "universe level count mismatch: expected {}, got {}",
-                params.len(),
-                levels.len()
-            )));
+            return Err(crate::error::Error::kinded(
+                crate::error::ErrKind::UniverseArity,
+                format!(
+                    "universe level count mismatch: expected {}, got {}",
+                    params.len(),
+                    levels.len()
+                ),
+            ));
         }
         if params.is_empty() {
             return Ok(id);

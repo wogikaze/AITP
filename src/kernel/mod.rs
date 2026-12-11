@@ -24,7 +24,7 @@ use crate::{
         name::Name,
     },
     environment::{Constant, Environment},
-    error::{Error, Result},
+    error::{ErrKind, Error, Result},
     reader::schema::Declaration,
 };
 
@@ -359,10 +359,16 @@ impl Kernel {
 
     fn check_new_name(&self, name: Name, params: &[Name]) -> Result<()> {
         if self.env.contains_key(&name) {
-            return Err(Error(format!("duplicate declaration {}", name.as_str())));
+            return Err(Error::kinded(
+                ErrKind::DuplicateDeclaration,
+                format!("duplicate declaration {}", name.as_str()),
+            ));
         }
         if params.iter().collect::<HashSet<_>>().len() != params.len() {
-            return Err(Error("duplicate universe parameter".into()));
+            return Err(Error::kinded(
+                ErrKind::DuplicateUniverseParameter,
+                "duplicate universe parameter",
+            ));
         }
         Ok(())
     }
@@ -439,14 +445,20 @@ impl Kernel {
         let result = (|| {
             let sort = self.sort_of(ty, &mut Vec::new(), 0)?;
             if theorem && !self.level_eq(&sort, &crate::arena::level::Level::Zero)? {
-                return Err(Error("theorem type must be a proposition".into()));
+                return Err(Error::kinded(
+                    ErrKind::TheoremNotProp,
+                    "theorem type must be a proposition",
+                ));
             }
             if let Some(value) = value {
                 let _frame = crate::diag::enter(crate::diag::Phase::Check, value.raw(), ty.raw());
                 let mut ctx = Vec::new();
                 let inferred = self.infer(value, &mut ctx, 0)?;
                 if !self.defeq(inferred, ty, &mut ctx, 0, true)? {
-                    return Err(Error(format!("type mismatch in {}", name.as_str())));
+                    return Err(Error::kinded(
+                        ErrKind::TypeMismatch,
+                        format!("type mismatch in {}", name.as_str()),
+                    ));
                 }
             }
             Ok(())
@@ -646,7 +658,10 @@ impl Kernel {
                 if self.defeq(inferred, ty, &mut ctx, 0, true)? {
                     Ok(())
                 } else {
-                    Err(Error(format!("type mismatch in {}", name.as_str())))
+                    Err(Error::kinded(
+                        ErrKind::TypeMismatch,
+                        format!("type mismatch in {}", name.as_str()),
+                    ))
                 }
             })();
             if result.is_err() {
@@ -855,16 +870,16 @@ impl Kernel {
             self.diag_tick(depth);
         }
         if self.probe_depth_limit != 0 && depth >= self.probe_depth_limit {
-            return Err(Error("kernel recursion limit exceeded".into()));
+            return Err(Error::new("kernel recursion limit exceeded".into()));
         }
         if depth >= self.recursion_limit.unwrap_or(RECURSION_LIMIT) {
             if crate::diag::detailed() {
                 self.diag_limit_snapshot(depth);
             }
-            return Err(Error("kernel recursion limit exceeded".into()));
+            return Err(Error::new("kernel recursion limit exceeded".into()));
         }
         if self.fuel == 0 {
-            return Err(Error("kernel resource limit exceeded".into()));
+            return Err(Error::new("kernel resource limit exceeded".into()));
         }
         self.fuel -= 1;
         Ok(())

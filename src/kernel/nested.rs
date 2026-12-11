@@ -21,7 +21,7 @@ use crate::{
         level::{Level, Levels, Univ},
         name::Name,
     },
-    error::{Error, Result},
+    error::{ErrKind, Error, Result},
 };
 
 struct Family {
@@ -76,15 +76,15 @@ impl Kernel {
     ) -> Result<()> {
         let _frame = crate::diag::enter(crate::diag::Phase::Inductive, 0, 0);
         if types.is_empty() {
-            return Err(Error("empty inductive block".into()));
+            return Err(Error::new("empty inductive block".into()));
         }
         let nested = types[0].1;
         let expected_families = types
             .len()
             .checked_add(nested)
-            .ok_or_else(|| Error("invalid nested inductive count".into()))?;
+            .ok_or_else(|| Error::new("invalid nested inductive count".into()))?;
         if expected_families != recs.len() {
-            return Err(Error(
+            return Err(Error::new(
                 "incorrect number of recursors in inductive block".into(),
             ));
         }
@@ -95,7 +95,7 @@ impl Kernel {
                 ty.num_params != p || ty.params != universe_params || ty.num_indices > 64
             })
         {
-            return Err(Error("invalid inductive block parameters".into()));
+            return Err(Error::new("invalid inductive block parameters".into()));
         }
         let universes = Levels::from(
             universe_params
@@ -128,14 +128,14 @@ impl Kernel {
             let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
             self.check_parameters(&domains[..p], &parameters)?;
             let Node::Sort(sort) = self.arena.get(sort).clone() else {
-                return Err(Error("invalid inductive result sort".into()));
+                return Err(Error::new("invalid inductive result sort".into()));
             };
             let sort = (*sort).clone();
             match &level {
                 None => level = Some(sort),
                 Some(level) => {
                     if !self.level_eq(level, &sort)? {
-                        return Err(Error(
+                        return Err(Error::new(
                             "mutually inductive types must live in the same universe".into(),
                         ));
                     }
@@ -160,10 +160,10 @@ impl Kernel {
                 self.check_parameters(&domains[..p], &parameters)?;
                 let indices = self
                     .instance_indices(result, template, fields, n)?
-                    .ok_or_else(|| Error("invalid inductive constructor result".into()))?;
+                    .ok_or_else(|| Error::new("invalid inductive constructor result".into()))?;
                 for &index in &indices {
                     if self.mentions_any(index, &names)? {
-                        return Err(Error(
+                        return Err(Error::new(
                             "unsupported: recursive constructor result index".into(),
                         ));
                     }
@@ -180,7 +180,7 @@ impl Kernel {
                             &level,
                         )?
                     {
-                        return Err(Error("invalid inductive constructor field universe".into()));
+                        return Err(Error::new("invalid inductive constructor field universe".into()));
                     }
                     proof_fields.push(self.level_eq(&field_sort, &Level::Zero)?);
                     ctx.push(field);
@@ -226,7 +226,7 @@ impl Kernel {
             family += 1;
         }
         if expected_families != families.len() {
-            return Err(Error("invalid nested family count".into()));
+            return Err(Error::new("invalid nested family count".into()));
         }
         let m = families.len();
         let minors = families
@@ -239,12 +239,12 @@ impl Kernel {
             let index = recs
                 .iter()
                 .position(|rec| rec.name == fam.recursor)
-                .ok_or_else(|| Error("missing generated recursor name".into()))?;
+                .ok_or_else(|| Error::new("missing generated recursor name".into()))?;
             ordered.push(recs.remove(index));
         }
         let rec_params = ordered[0].params.clone();
         if ordered.iter().any(|rec| rec.params != rec_params || rec.k) {
-            return Err(Error(
+            return Err(Error::new(
                 "invalid mutual/nested recursor universe parameters or K flag".into(),
             ));
         }
@@ -256,13 +256,13 @@ impl Kernel {
             // A block of several types eliminates only into `Prop` when it
             // may itself live in `Prop`.
             if !positive(&level) {
-                return Err(Error(
+                return Err(Error::new(
                     "large elimination from a mutual/nested block that may be in Prop".into(),
                 ));
             }
             Level::Param(rec_params[0])
         } else {
-            return Err(Error("invalid recursor universe parameters".into()));
+            return Err(Error::new("invalid recursor universe parameters".into()));
         };
         let sort = self.intern(Node::Sort(Univ::from(motive_level)));
 
@@ -338,7 +338,7 @@ impl Kernel {
             let body = self.bind(&tail, result, false);
             let ty = self.bind(&prefix, body, false);
             if ty != rec.ty || rec.rules.len() != fam.constructors.len() {
-                return Err(Error(
+                return Err(Error::new(
                     "invalid generated mutual/nested recursor type or rules".into(),
                 ));
             }
@@ -348,7 +348,7 @@ impl Kernel {
             {
                 let f = ctor.fields.len();
                 if name != ctor.name || arity != f {
-                    return Err(Error(
+                    return Err(Error::new(
                         "invalid generated mutual/nested rule constructor or arity".into(),
                     ));
                 }
@@ -372,7 +372,7 @@ impl Kernel {
                 let body = self.bind(&fields, body, true);
                 let expected = self.bind(&prefix, body, true);
                 if expected != rhs {
-                    return Err(Error(
+                    return Err(Error::new(
                         "invalid generated mutual/nested recursor reduction".into(),
                     ));
                 }
@@ -442,7 +442,7 @@ impl Kernel {
         for (&actual, &expected) in domains.iter().zip(parameters) {
             let actual = self.erase_parameter_annotation(actual)?;
             if !self.defeq(actual, expected, &mut context, 0, false)? {
-                return Err(Error("invalid inductive block parameter telescope".into()));
+                return Err(Error::new("invalid inductive block parameter telescope".into()));
             }
             context.push(expected);
         }
@@ -501,8 +501,9 @@ impl Kernel {
         }
         for &binder in &binders {
             if self.mentions_any(binder, names)? {
-                return Err(Error(
-                    "negative recursive occurrence in constructor field".into(),
+                return Err(Error::kinded(
+                    ErrKind::NonPositive,
+                    "negative recursive occurrence in constructor field",
                 ));
             }
         }
@@ -516,7 +517,7 @@ impl Kernel {
             if let Some(indices) = self.instance_indices(reduced, template, scope, n)? {
                 for &arg in &indices {
                     if self.mentions_any(arg, names)? {
-                        return Err(Error("unsupported: nested recursive field argument".into()));
+                        return Err(Error::new("unsupported: nested recursive field argument".into()));
                     }
                 }
                 return Ok(Some(RecursiveField {
@@ -529,12 +530,12 @@ impl Kernel {
         }
         let (head, args) = self.spine(reduced, 0)?;
         let Node::Const(container, _) = self.arena.get(head).clone() else {
-            return Err(Error(
+            return Err(Error::new(
                 "unsupported: nested recursive field is not a container application".into(),
             ));
         };
         if names.contains(&container) {
-            return Err(Error(
+            return Err(Error::new(
                 "non-uniform parameters in a recursive occurrence".into(),
             ));
         }
@@ -543,21 +544,21 @@ impl Kernel {
                 .recursors
                 .get(&Name::from(format!("{}s3:rec", container.as_str())))
                 .ok_or_else(|| {
-                    Error(
+                    Error::new(
                         "invalid recursive occurrence outside a checked inductive container".into(),
                     )
                 })?;
             (rec.num_params, rec.num_indices)
         };
         if args.len() != k + n {
-            return Err(Error("invalid nested occurrence arity".into()));
+            return Err(Error::new("invalid nested occurrence arity".into()));
         }
         let mut forward = args;
         forward.reverse();
         let indices = forward.split_off(k);
         for &arg in &indices {
             if self.mentions_any(arg, names)? {
-                return Err(Error(
+                return Err(Error::new(
                     "unsupported: nested occurrence in a container index".into(),
                 ));
             }
@@ -565,13 +566,13 @@ impl Kernel {
         // The container's parameters may mention only the block parameters.
         let instance = self.apply(head, forward.iter().copied());
         if self.has_loose_below(instance, scope)? {
-            return Err(Error(
+            return Err(Error::new(
                 "unsupported: nested occurrence depends on constructor fields".into(),
             ));
         }
         let template = self.lower_loose(instance, scope, 0)?;
         if families.len() == expected_families {
-            return Err(Error("inductive block omits a nested family".into()));
+            return Err(Error::new("inductive block omits a nested family".into()));
         }
         let name = format!("rec_{}", families.len() + 1 - names.len());
         let recursor = Name::from(format!("{}s{}:{name}", root.as_str(), name.len()));
@@ -589,7 +590,7 @@ impl Kernel {
     fn specialize_container(&mut self, template: ExprId, recursor: Name) -> Result<Family> {
         let (head, mut args) = self.spine(template, 0)?;
         let Node::Const(name, levels) = self.arena.get(head).clone() else {
-            return Err(Error(
+            return Err(Error::new(
                 "unsupported: nested recursive field is not a container application".into(),
             ));
         };
@@ -597,7 +598,7 @@ impl Kernel {
             .recursors
             .get(&Name::from(format!("{}s3:rec", name.as_str())))
             .ok_or_else(|| {
-                Error("invalid recursive occurrence outside a checked inductive container".into())
+                Error::new("invalid recursive occurrence outside a checked inductive container".into())
             })?;
         let n = container.num_indices;
         let layout = container
@@ -624,7 +625,7 @@ impl Kernel {
             let (domains, result) = self.telescope(ty, arity)?;
             let indices = self
                 .instance_indices(result, template, arity, n)?
-                .ok_or_else(|| Error("invalid nested container constructor result".into()))?;
+                .ok_or_else(|| Error::new("invalid nested container constructor result".into()))?;
             let mut fields = Vec::new();
             for domain in domains {
                 fields.push(self.erase_parameter_annotation(domain)?);

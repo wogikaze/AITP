@@ -906,8 +906,12 @@ fn report_stall(event: &str, previous: &Rates, memory: &Memory) {
     }));
 }
 
-/// Stop the monitor and write the summary.
-pub fn finish(monitor: Option<std::thread::JoinHandle<()>>, error: Option<&str>) {
+/// Stop the monitor and write the summary. `error` is the failure message
+/// together with its stable `ErrKind` code (`error.rs`), when classified.
+pub fn finish(
+    monitor: Option<std::thread::JoinHandle<()>>,
+    error: Option<(&str, Option<&'static str>)>,
+) {
     let Some(monitor) = monitor else {
         return;
     };
@@ -915,11 +919,15 @@ pub fn finish(monitor: Option<std::thread::JoinHandle<()>>, error: Option<&str>)
     let _ = monitor.join();
     let t = now();
     let memory = memory(detailed());
-    if let Some(error) = error {
+    if let Some((error, error_kind)) = error {
         let (name, kind, line, _) = current_declaration();
+        // `error_kind` is the machine-readable rejection category. For
+        // classified errors it also fills `kind` (the declaration kind stays
+        // available as `decl_kind`), so consumers can read either field.
         log(
             serde_json::json!({"event": "error", "t": secs(t), "message": error,
-            "name": name, "kind": kind, "line": line}),
+            "name": name, "kind": error_kind.unwrap_or(kind), "decl_kind": kind,
+            "error_kind": error_kind, "line": line}),
         );
     }
     let mut phases = serde_json::Map::new();

@@ -4,7 +4,7 @@ use crate::{
         expr::{ExprId, Node},
         level::Level,
     },
-    error::{Error, Result},
+    error::{ErrKind, Error, Result},
 };
 
 impl Kernel {
@@ -18,7 +18,7 @@ impl Kernel {
         let ty = self.whnf(ty, depth + 1)?;
         match self.arena.get(ty) {
             Node::Sort(level) => Ok((**level).clone()),
-            _ => Err(Error("expected a type".into())),
+            _ => Err(Error::new("expected a type".into())),
         }
     }
 
@@ -138,7 +138,7 @@ impl Kernel {
         let ty = self.whnf(ty, depth + 1)?;
         match self.arena.get(ty) {
             Node::Sort(level) => Ok((**level).clone()),
-            _ => Err(Error("expected a type".into())),
+            _ => Err(Error::new("expected a type".into())),
         }
     }
 
@@ -196,7 +196,7 @@ impl Kernel {
         let next = depth + 1;
         let node = match self.arena.get(id).clone() {
             Node::ErasedProof => {
-                return Err(Error("internal erased proof escaped reduction".into()));
+                return Err(Error::new("internal erased proof escaped reduction".into()));
             }
             Node::Nat(_) => return self.literal_type(super::literal::NAT),
             Node::String(_) => return self.literal_type(super::literal::STRING),
@@ -213,7 +213,7 @@ impl Kernel {
                     .iter()
                     .rev()
                     .nth(index)
-                    .ok_or_else(|| Error(format!("unbound variable {index}")))?;
+                    .ok_or_else(|| Error::new(format!("unbound variable {index}")))?;
                 return self.lift(*ty, index + 1, next);
             }
             Node::Sort(level) => {
@@ -226,7 +226,7 @@ impl Kernel {
                 if (!self.allow_unsafe && self.unsafe_constants.contains(&name))
                     || (!self.allow_partial && self.partial_constants.contains(&name))
                 {
-                    return Err(Error(format!(
+                    return Err(Error::new(format!(
                         "disallowed unsafe or partial reference {}",
                         name.as_str()
                     )));
@@ -239,12 +239,12 @@ impl Kernel {
                 crate::diag::count(crate::diag::Counter::EnvLookup);
                 let decl = self
                     .visible_constant(&name)
-                    .ok_or_else(|| Error(format!("unknown constant {}", name.as_str())))?;
+                    .ok_or_else(|| Error::new(format!("unknown constant {}", name.as_str())))?;
                 if levels.len() != decl.params.len() {
-                    return Err(Error(format!(
-                        "incorrect universe arity for {}",
-                        name.as_str()
-                    )));
+                    return Err(Error::kinded(
+                        ErrKind::UniverseArity,
+                        format!("incorrect universe arity for {}", name.as_str()),
+                    ));
                 }
                 let (ty, params) = (decl.ty, decl.params.clone());
                 return self.instantiate_levels(ty, &params, &levels, next);
@@ -271,7 +271,7 @@ impl Kernel {
                     ty = self.instantiate_many(ty, &pending, next)?;
                     ty = self.whnf(ty, next)?;
                     let Node::Pi(_, body) = *self.arena.get(ty) else {
-                        return Err(Error("expected a function".into()));
+                        return Err(Error::new("expected a function".into()));
                     };
                     ty = body;
                     first = index;
@@ -283,15 +283,18 @@ impl Kernel {
                 let ty = self.infer_scoped(fun, ctx, locals, next)?;
                 let ty = self.whnf(ty, next)?;
                 let Node::Pi(domain, body) = *self.arena.get(ty) else {
-                    return Err(Error("expected a function".into()));
+                    return Err(Error::new("expected a function".into()));
                 };
                 let arg_ty = self.infer_scoped(arg, ctx, locals, next)?;
                 if !self.defeq(domain, arg_ty, ctx, next, true)? {
-                    return Err(Error(format!(
-                        "argument type mismatch: expected {}, found {}",
-                        self.render_bounded(domain, 40),
-                        self.render_bounded(arg_ty, 40)
-                    )));
+                    return Err(Error::kinded(
+                        ErrKind::TypeMismatch,
+                        format!(
+                            "argument type mismatch: expected {}, found {}",
+                            self.render_bounded(domain, 40),
+                            self.render_bounded(arg_ty, 40)
+                        ),
+                    ));
                 }
                 if self.arena.highest_bvar(body).is_none() {
                     return Ok(body);
@@ -331,7 +334,10 @@ impl Kernel {
                     let actual = self.infer_scoped(value, ctx, locals, next)?;
                     let materialized = self.materialize_locals(ty, locals, next)?;
                     if !self.defeq(materialized, actual, ctx, next, true)? {
-                        return Err(Error("let value type mismatch".into()));
+                        return Err(Error::kinded(
+                            ErrKind::TypeMismatch,
+                            "let value type mismatch",
+                        ));
                     }
                 }
                 let ty = self.materialize_locals(ty, locals, next)?;
