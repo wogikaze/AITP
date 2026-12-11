@@ -685,7 +685,7 @@ impl Kernel {
     /// bases (this kernel continues on layers over them).
     pub fn seed(&mut self) -> Seed {
         let mut arena = std::mem::take(&mut self.arena);
-        if arena.checkpoint() > 1 << 24 {
+        if arena.checkpoint() > 1 << 22 {
             arena.drop_index();
         }
         let arena = Arc::new(arena);

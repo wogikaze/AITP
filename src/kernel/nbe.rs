@@ -47,8 +47,8 @@ type R<T> = Result<T, Bail>;
 /// Initial chunk size (64 KiB) and maximum chunk size (512 KiB).
 const INIT_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK: usize = 512 * 1024;
-/// Maximum retained chunk memory kept warm across session resets (4 MiB).
-const RETAIN_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum retained chunk memory kept warm across session resets (2 MiB).
+const RETAIN_BYTES: usize = 2 * 1024 * 1024;
 
 struct Chunk {
     ptr: NonNull<u8>,
@@ -972,9 +972,12 @@ pub(super) struct Nbe {
     sparse_envs: SparseEnvIntern,
     /// Direct-mapped cache for `v_thin_env`: `(env, mask) -> thinned_env`.
     thin_cache: Lossy<(EnvPtr, u64), Env, 12>,
-    /// Dense table of free de Bruijn variable bitmasks per `ExprId`
-    /// (`FREE_UNCOMPUTED` = uncomputed, bit 63 = overflow >= 63).
-    free_bvars: Vec<u64>,
+    /// Direct-mapped front cache for `v_free_bvars` (32 KiB, L1/L2 resident).
+    free_bvars_fast: Lossy<ExprId, u64, 11>,
+    /// Exact per-session DAG cache of free de Bruijn variable bitmasks
+    /// (bit 63 = overflow >= 63). Bounded and cleared on `reset()` instead of
+    /// allocating a full `arena_nodes * 8 B` dense array per worker thread.
+    free_bvars: HashMap<ExprId, u64>,
     /// Monotonically incremented per declaration so `open_types` checked entries
     /// expire in O(1) without clearing the table between declarations.
     decl_epoch: u32,
@@ -1041,11 +1044,12 @@ impl Nbe {
         let bump_limit = if want_dense {
             1536 * 1024
         } else {
-            24 * 1024 * 1024
+            8 * 1024 * 1024
         };
         if self.val_count > session_values()
             || self.bump.total_bytes + self.nats.bytes() > bump_limit
             || self.open_values.len() + self.sparse_envs.len() > 24_000
+            || self.free_bvars.len() > 32_768
             || self.subs.is_empty()
             || (self.dense_active && !want_dense)
         {
@@ -1092,6 +1096,18 @@ impl Nbe {
         self.local_intern.clear();
         self.sparse_envs.clear_or_shrink();
         self.thin_cache.clear();
+        self.free_bvars_fast.clear();
+        if self.free_bvars.capacity() > 16_384 {
+            self.free_bvars = HashMap::default();
+        } else {
+            self.free_bvars.clear();
+        }
+        if self.not_proof.capacity() > 16_384 {
+            self.not_proof = HashMap::default();
+        }
+        if self.proof_args.capacity() > 16_384 {
+            self.proof_args = HashMap::default();
+        }
         self.closed_values.clear();
         self.closed_types.clear();
         self.checked_types.clear();
@@ -1665,14 +1681,15 @@ impl Kernel {
     }
 
     /// Bitmask of free de Bruijn variables `0..63` in `term` (bit 63 set if
-    /// any free variable has index >= 63). Cached in a dense `Vec<u64>`.
+    /// any free variable has index >= 63). Cached in a small L2 front cache
+    /// backed by a per-session exact DAG `HashMap`.
     fn v_free_bvars(&mut self, term: ExprId) -> u64 {
         const OVERFLOW: u64 = 1u64 << 63;
-        const UNCOMPUTED: u64 = u64::MAX - 1;
-        let idx = term.raw() as usize;
-        if let Some(&mask) = self.nbe.free_bvars.get(idx)
-            && mask != UNCOMPUTED
-        {
+        if let Some(mask) = self.nbe.free_bvars_fast.get(&term) {
+            return mask;
+        }
+        if let Some(&mask) = self.nbe.free_bvars.get(&term) {
+            self.nbe.free_bvars_fast.insert(term, mask);
             return mask;
         }
         let (node, closed) = self.arena.node_and_closed(term);
@@ -1715,10 +1732,8 @@ impl Kernel {
             | Node::Local(_)
             | Node::ErasedProof => 0,
         };
-        if idx >= self.nbe.free_bvars.len() {
-            self.nbe.free_bvars.resize(idx + 1, UNCOMPUTED);
-        }
-        self.nbe.free_bvars[idx] = mask;
+        self.nbe.free_bvars.insert(term, mask);
+        self.nbe.free_bvars_fast.insert(term, mask);
         mask
     }
 
