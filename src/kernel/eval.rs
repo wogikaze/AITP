@@ -462,14 +462,12 @@ impl Kernel {
         if let Some(op) = self.native_operation(name) {
             return Kind::Head(HeadKind::Native(op));
         }
-        match self
-            .env
-            .get(name)
-            .and_then(|decl| decl.value)
-            .or_else(|| self.theorem_values.get(name).copied())
-        {
-            Some(value) => Kind::Unfold(value),
-            None => Kind::Stuck,
+        if let Some(value) = self.env.get(name).and_then(|decl| decl.value) {
+            return Kind::Unfold(value);
+        }
+        match self.resolve_theorem_value(name) {
+            Ok(Some(value)) => Kind::Unfold(value),
+            _ => Kind::Stuck,
         }
     }
 

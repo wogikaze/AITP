@@ -137,6 +137,7 @@ pub struct Seed {
     partial_constants: Arc<HashSet<Name>>,
     canonical_nat: bool,
     fuel_limit: Option<usize>,
+    susz_ctx: Option<Arc<crate::reader::susz::SuszProofContext>>,
 }
 
 /// Results about closed terms kept across the declarations of a session.
@@ -159,6 +160,7 @@ pub struct Task {
     params: Vec<Name>,
     ty: ExprId,
     value: Option<ExprId>,
+    susz_block: Option<susz::read::BlockRef>,
     theorem: bool,
     order: u32,
     pub line: usize,
@@ -291,6 +293,10 @@ pub struct Kernel {
     /// Proofs of theorems. The kernel does not unfold them, but the evaluator
     /// may, as computations by well-founded recursion reduce through proofs.
     theorem_values: Arc<HashMap<Name, ExprId>>,
+    /// Lazily decoded Susz proof blocks cached for the current session / decl.
+    local_theorem_values: HashMap<Name, ExprId>,
+    /// Shared Susz proof-block context for parallel lazy decoding on workers.
+    susz_ctx: Option<Arc<crate::reader::susz::SuszProofContext>>,
     level_param_terms: HashMap<ExprId, bool>,
     fixed_levels: HashMap<(Name, usize), bool>,
     /// The evaluator's own budget for a declaration. Evaluations are cached,
@@ -397,11 +403,60 @@ impl Kernel {
             params,
             ty,
             value,
+            susz_block: None,
             theorem,
             order,
             line: self.line,
         });
         Ok(())
+    }
+
+    /// Defer a Susz theorem whose proof lives in a PROOFS block (decoded
+    /// lazily on worker threads into their overlay arenas).
+    pub(crate) fn add_susz_thm_block(
+        &mut self,
+        name: Name,
+        params: Vec<Name>,
+        ty: ExprId,
+        block: susz::read::BlockRef,
+    ) -> Result<()> {
+        debug_assert!(self.defer);
+        self.check_new_name(name, &params)?;
+        let order = self.register(name, params.clone(), ty, None, false, true);
+        self.tasks.push(Task {
+            name,
+            params,
+            ty,
+            value: None,
+            susz_block: Some(block),
+            theorem: true,
+            order,
+            line: self.line,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn set_susz_context(&mut self, ctx: Arc<crate::reader::susz::SuszProofContext>) {
+        self.susz_ctx = Some(ctx);
+    }
+
+    /// Resolve a theorem's proof term, lazily decoding its Susz proof block
+    /// into the worker's overlay arena if needed.
+    pub(super) fn resolve_theorem_value(&mut self, name: &Name) -> Result<Option<ExprId>> {
+        if let Some(&v) = self.theorem_values.get(name) {
+            return Ok(Some(v));
+        }
+        if let Some(&v) = self.local_theorem_values.get(name) {
+            return Ok(Some(v));
+        }
+        if let Some(ctx) = self.susz_ctx.clone()
+            && let Some(block) = ctx.block_for(name)
+        {
+            let v = ctx.decode_block(block, self)?;
+            self.local_theorem_values.insert(*name, v);
+            return Ok(Some(v));
+        }
+        Ok(None)
     }
 
     fn check_new_name(&self, name: Name, params: &[Name]) -> Result<()> {
@@ -788,6 +843,7 @@ impl Kernel {
             partial_constants: self.partial_constants.clone(),
             canonical_nat: self.canonical_nat,
             fuel_limit: self.fuel_limit,
+            susz_ctx: self.susz_ctx.clone(),
         }
     }
 
@@ -795,6 +851,7 @@ impl Kernel {
     fn end_session(&mut self) {
         self.clear_working_state();
         self.session_caches = SessionCaches::default();
+        reset(&mut self.local_theorem_values);
         reset(&mut self.instantiate_cache);
         reset(&mut self.lift_cache);
         reset(&mut self.level_cache);
@@ -827,6 +884,7 @@ impl Kernel {
             partial_constants: seed.partial_constants.clone(),
             canonical_nat: seed.canonical_nat,
             fuel_limit: seed.fuel_limit,
+            susz_ctx: seed.susz_ctx.clone(),
             recursion_limit,
             ..Self::default()
         }
@@ -836,15 +894,41 @@ impl Kernel {
     pub fn check_task(&mut self, task: &Task) -> Result<()> {
         self.order_limit = Some(task.order);
         if self.session {
+            let value = match task.susz_block {
+                Some(block) => {
+                    let ctx = self
+                        .susz_ctx
+                        .clone()
+                        .expect("susz context required for proof block");
+                    Some(ctx.decode_block(block, self)?)
+                }
+                None => task.value,
+            };
             let result =
-                self.check_constant(task.name, &task.params, task.ty, task.value, task.theorem);
+                self.check_constant(task.name, &task.params, task.ty, value, task.theorem);
             if self.checkpoint() - self.session_start > session_nodes() {
                 self.end_session();
             }
             return result;
         }
         let checkpoint = self.checkpoint();
-        let result = self.check_constant(task.name, &task.params, task.ty, task.value, task.theorem);
+        let value = match task.susz_block {
+            Some(block) => {
+                let ctx = self
+                    .susz_ctx
+                    .clone()
+                    .expect("susz context required for proof block");
+                match ctx.decode_block(block, self) {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        self.discard_temporary(checkpoint);
+                        return Err(err);
+                    }
+                }
+            }
+            None => task.value,
+        };
+        let result = self.check_constant(task.name, &task.params, task.ty, value, task.theorem);
         self.discard_temporary(checkpoint);
         result
     }
@@ -854,6 +938,7 @@ impl Kernel {
         let floor = checkpoint.max(self.pinned_nodes);
         if self.arena.checkpoint() > floor {
             self.arena.truncate(floor);
+            reset(&mut self.local_theorem_values);
             self.nbe.invalidate();
         }
     }

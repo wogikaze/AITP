@@ -102,12 +102,8 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
             input
                 .read_to_end(&mut bytes)
                 .map_err(|err| Error::new(err.to_string()))?;
+            let bytes = std::sync::Arc::new(bytes);
             let mut kernel = Kernel::default();
-            if bytes.len() >= 4096
-                && std::env::var("AITP_PRESIZE").map_or(true, |value| value != "0")
-            {
-                kernel.reserve_nodes(bytes.len() / BYTES_PER_NODE as usize);
-            }
             let skip = load_only();
             let threads = std::env::var("AITP_THREADS")
                 .ok()
@@ -116,14 +112,11 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                     if bytes.len() < (1 << 20) && !skip {
                         1
                     } else {
-                        std::thread::available_parallelism().map_or(1, |n| n.get().min(12))
+                        std::thread::available_parallelism().map_or(1, |n| n.get().min(24))
                     }
                 })
                 .max(1);
-            if threads > 1 && !skip {
-                kernel.defer_checks();
-            }
-            return crate::reader::susz::check_susz(&bytes, &mut kernel, threads, skip);
+            return crate::reader::susz::check_susz(bytes, &mut kernel, threads, skip);
         }
     }
     let mut line = 0;

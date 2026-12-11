@@ -428,11 +428,6 @@ impl Kernel {
         self.env.get(name).and_then(|decl| decl.value)
     }
 
-    /// A theorem's proof term, if it has one.
-    fn theorem_value(&self, name: &crate::arena::name::Name) -> Option<ExprId> {
-        self.theorem_values.get(name).copied()
-    }
-
     /// Reduce a recursor's major premise, unfolding theorem values as Lean's
     /// full `whnf` does.  General delta-reduction deliberately keeps theorem
     /// proofs folded; only the major premise of a recursor needs their values
@@ -444,7 +439,7 @@ impl Kernel {
             let Node::Const(name, levels) = self.arena.get(head).clone() else {
                 break;
             };
-            let Some(value) = self.theorem_value(&name) else {
+            let Some(value) = self.resolve_theorem_value(&name)? else {
                 break;
             };
             let params = self.env[&name].params.clone();
