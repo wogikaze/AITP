@@ -3,4 +3,4 @@ pub mod ndjson;
 pub mod susz;
 pub mod schema;
 mod fast;
-mod simd;
+pub(crate) mod simd;

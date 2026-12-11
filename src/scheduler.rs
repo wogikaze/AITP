@@ -18,21 +18,30 @@ const BLOCK: usize = 4 << 20;
 struct Block {
     bytes: Vec<u8>,
     lines: Vec<(std::ops::Range<usize>, Option<Scanned>)>,
+    u64_pool: Vec<u64>,
 }
 
-fn scan_block(bytes: Vec<u8>) -> Block {
-    let mut lines = Vec::new();
+fn scan_block(mut block: Block) -> Block {
+    block.lines.clear();
+    block.u64_pool.clear();
+    let est_lines = block.bytes.len() / 52;
+    if block.lines.capacity() < est_lines {
+        block.lines.reserve(est_lines - block.lines.len());
+    }
+    let est_pool = block.bytes.len() / 64;
+    if block.u64_pool.capacity() < est_pool {
+        block.u64_pool.reserve(est_pool - block.u64_pool.len());
+    }
+    let bytes = &block.bytes;
     let mut start = 0;
     while start < bytes.len() {
-        let end = bytes[start..]
-            .iter()
-            .position(|&byte| byte == b'\n')
+        let end = crate::reader::simd::find_newline(&bytes[start..])
             .map_or(bytes.len(), |offset| start + offset);
-        let scanned = crate::reader::export::scan(&bytes[start..end]);
-        lines.push((start..end, scanned));
+        let scanned = crate::reader::export::scan_into(&bytes[start..end], &mut block.u64_pool);
+        block.lines.push((start..end, scanned));
         start = end + 1;
     }
-    Block { bytes, lines }
+    block
 }
 
 static SIZE_HINT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -181,7 +190,8 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                           export: &mut Export,
                           number: usize,
                           bytes: &[u8],
-                          scanned: Option<Scanned>|
+                          scanned: Option<Scanned>,
+                          u64_pool: &[u64]|
          -> Result<bool> {
             let at_line = |err: String| Error::new(format!("line {number}: {err}"));
             diag::read_bytes(bytes.len(), number as u64);
@@ -189,7 +199,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                 return Ok(false);
             }
             if let Some(scanned) = scanned
-                && export.apply(kernel, scanned).is_some()
+                && export.apply(kernel, scanned, bytes, u64_pool).is_some()
             {
                 return Ok(false);
             }
@@ -224,11 +234,12 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
             Ok(added)
         };
         let fast_scan = fast_scan_enabled();
-        if fast_scan && threads > 1 && (size == 0 || size >= 2 << 20) {
+        if fast_scan && threads > 1 && (size == 0 || size >= 6 << 20) {
             // Lines are scanned on other threads, blocks of them ahead of
             // adding them here in order.
-            let scanners = (threads - 1).min(12);
-            let (jobs, job_queue) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
+            let max_blocks = if size == 0 { 12 } else { ((size as usize) / BLOCK).max(1) };
+            let scanners = (threads - 1).min(12).min(max_blocks);
+            let (jobs, job_queue) = std::sync::mpsc::channel::<(usize, Block)>();
             let job_queue = std::sync::Mutex::new(job_queue);
             let result: Result<()> = std::thread::scope(|scope| {
                 let (done, results) = std::sync::mpsc::channel::<(usize, Block)>();
@@ -237,12 +248,12 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                     scope.spawn(move || {
                         loop {
                             let job = job_queue.lock().map_err(|_| ()).and_then(|q| q.recv().map_err(|_| ()));
-                            let Ok((index, bytes)) = job else {
+                            let Ok((index, block)) = job else {
                                 break;
                             };
                             let block = {
                                 crate::profile_span!("reader_scan");
-                                scan_block(bytes)
+                                scan_block(block)
                             };
                             if done.send((index, block)).is_err() {
                                 break;
@@ -252,29 +263,37 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                     });
                 }
                 drop(done);
-                let mut read_block = || -> Result<Option<Vec<u8>>> {
+                let mut free_blocks: Vec<Block> = Vec::new();
+                let mut read_block = |free_blocks: &mut Vec<Block>| -> Result<Option<Block>> {
                     crate::profile_span!("reader_io");
-                    let mut bytes = Vec::with_capacity(BLOCK + 4096);
+                    let mut block = free_blocks.pop().unwrap_or_else(|| Block {
+                        bytes: Vec::with_capacity(BLOCK + 4096),
+                        lines: Vec::new(),
+                        u64_pool: Vec::new(),
+                    });
+                    block.bytes.clear();
                     (&mut input)
                         .take(BLOCK as u64)
-                        .read_to_end(&mut bytes)
+                        .read_to_end(&mut block.bytes)
                         .map_err(|err| Error::new(err.to_string()))?;
-                    if bytes.is_empty() {
+                    if block.bytes.is_empty() {
                         return Ok(None);
                     }
-                    if bytes.last() != Some(&b'\n') {
-                        input.read_until(b'\n', &mut bytes).map_err(|err| Error::new(err.to_string()))?;
+                    if block.bytes.last() != Some(&b'\n') {
+                        input
+                            .read_until(b'\n', &mut block.bytes)
+                            .map_err(|err| Error::new(err.to_string()))?;
                     }
-                    Ok(Some(bytes))
+                    Ok(Some(block))
                 };
                 let (mut sent, mut applied, mut finished) = (0, 0, false);
                 let mut pending = std::collections::BTreeMap::new();
                 let result = (|| {
                     loop {
                         while !finished && sent < applied + scanners * 3 {
-                            match read_block()? {
-                                Some(bytes) => {
-                                    jobs.send((sent, bytes)).map_err(|_| Error::new("scanner stopped".into()))?;
+                            match read_block(&mut free_blocks)? {
+                                Some(block) => {
+                                    jobs.send((sent, block)).map_err(|_| Error::new("scanner stopped".into()))?;
                                     sent += 1;
                                 }
                                 None => finished = true,
@@ -292,16 +311,23 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                             pending.insert(index, block);
                         };
                         applied += 1;
-                        let Block { bytes, lines } = block;
                         {
                             crate::profile_span!("arena_apply");
-                            for (range, scanned) in lines {
+                            for (range, scanned) in &block.lines {
                                 number += 1;
-                                if handle(&mut kernel, &mut export, number, &bytes[range], scanned)? {
+                                if handle(
+                                    &mut kernel,
+                                    &mut export,
+                                    number,
+                                    &block.bytes[range.clone()],
+                                    *scanned,
+                                    &block.u64_pool,
+                                )? {
                                     count += 1;
                                 }
                             }
                         }
+                        free_blocks.push(block);
                     }
                 })();
                 drop(jobs);
@@ -319,7 +345,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                         number += 1;
                         if fast_scan && export.scan_and_apply(&mut kernel, &scratch).is_some() {
                             diag::read_bytes(scratch.len(), number as u64);
-                        } else if handle(&mut kernel, &mut export, number, &scratch, None)? {
+                        } else if handle(&mut kernel, &mut export, number, &scratch, None, &[])? {
                             count += 1;
                         }
                         scratch.clear();
@@ -328,7 +354,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                 }
                 if scratch.is_empty() {
                     let mut pos = 0;
-                    while let Some(rel) = avail[pos..].iter().position(|&b| b == b'\n') {
+                    while let Some(rel) = crate::reader::simd::find_newline(&avail[pos..]) {
                         let line_bytes = &avail[pos..pos + rel];
                         number += 1;
                         if line_bytes.is_empty()
@@ -336,7 +362,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                                 && export.scan_and_apply(&mut kernel, line_bytes).is_some())
                         {
                             diag::read_bytes(line_bytes.len() + 1, number as u64);
-                        } else if handle(&mut kernel, &mut export, number, line_bytes, None)? {
+                        } else if handle(&mut kernel, &mut export, number, line_bytes, None, &[])? {
                             count += 1;
                         }
                         pos += rel + 1;
@@ -346,7 +372,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                     }
                     let consumed = avail.len();
                     input.consume(consumed);
-                } else if let Some(rel) = avail.iter().position(|&b| b == b'\n') {
+                } else if let Some(rel) = crate::reader::simd::find_newline(avail) {
                     scratch.extend_from_slice(&avail[..rel]);
                     input.consume(rel + 1);
                     number += 1;
@@ -354,7 +380,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                         || (fast_scan && export.scan_and_apply(&mut kernel, &scratch).is_some())
                     {
                         diag::read_bytes(scratch.len() + 1, number as u64);
-                    } else if handle(&mut kernel, &mut export, number, &scratch, None)? {
+                    } else if handle(&mut kernel, &mut export, number, &scratch, None, &[])? {
                         count += 1;
                     }
                     scratch.clear();
