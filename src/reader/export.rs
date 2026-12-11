@@ -40,9 +40,13 @@ impl<T: Clone> Table<T> {
     }
 
     fn get(&self, index: usize) -> Option<&T> {
-        match self.dense.get(index) {
-            Some(slot) => slot.as_ref(),
-            None => self.sparse.get(&index),
+        if let Some(Some(value)) = self.dense.get(index) {
+            return Some(value);
+        }
+        if self.sparse.is_empty() {
+            None
+        } else {
+            self.sparse.get(&index)
         }
     }
 
@@ -1105,4 +1109,31 @@ pub(crate) fn scan(line: &[u8]) -> Option<Scanned> {
         return Some(Scanned::Level(id, item));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_sparse_entries_survive_dense_growth() {
+        let mut table = Table::with(0, "zero");
+        // Far beyond DENSE_SLACK so it lands in `sparse`.
+        let far = DENSE_SLACK + 500;
+        table.put(far, "far").unwrap();
+        assert_eq!(table.get(far), Some(&"far"));
+        // Grow `dense` in steps until it covers `far`.
+        let mut cur = 0;
+        while cur <= far + 10 {
+            cur += DENSE_SLACK / 2;
+            if cur == far {
+                cur += 1;
+            }
+            table.put(cur, "dense").unwrap();
+        }
+        assert!(table.dense.len() > far);
+        // The sparse entry must still be visible and reject duplicates.
+        assert_eq!(table.get(far), Some(&"far"));
+        assert!(table.put(far, "dup").is_err());
+    }
 }

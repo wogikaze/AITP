@@ -320,8 +320,10 @@ impl Kernel {
     /// environment declares it with the canonical signature.
     pub(super) fn native_operation(&self, name: &Name) -> Option<NatOp> {
         let op = NatOp::from_field(name.as_str().strip_prefix("s3:Nat")?)?;
-        let decl = self.env.get(name)?;
-        if !self.has_nat()
+        let decl = self.visible_constant(name)?;
+        if !decl.params.is_empty()
+            || !self.has_nat()
+            || self.visible_constant(&Name::new(NAT)).is_none()
             || self.unsafe_constants.contains(name)
             || self.partial_constants.contains(name)
         {

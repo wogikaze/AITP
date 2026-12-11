@@ -717,7 +717,10 @@ impl Kernel {
         reset(&mut self.lift_cache);
         reset(&mut self.level_cache);
         reset(&mut self.loose_mask_cache);
-        self.arena.truncate(self.session_start);
+        if self.arena.checkpoint() > self.session_start {
+            self.arena.truncate(self.session_start);
+            self.nbe.invalidate();
+        }
     }
 
     /// A kernel for checking deferred declarations on this thread, in a
@@ -765,7 +768,10 @@ impl Kernel {
 
     pub(crate) fn discard_temporary(&mut self, checkpoint: usize) {
         self.clear_working_state();
-        self.arena.truncate(checkpoint);
+        if self.arena.checkpoint() > checkpoint {
+            self.arena.truncate(checkpoint);
+            self.nbe.invalidate();
+        }
     }
 
     fn clear_working_state(&mut self) {
@@ -888,7 +894,14 @@ impl Kernel {
     }
 }
 
+#[cfg(feature = "unsafe-skip-checks")]
 fn skip_checks() -> bool {
     static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SKIP.get_or_init(|| std::env::var_os("AITP_SKIP_CHECKS").is_some())
+    *SKIP.get_or_init(|| std::env::var("AITP_SKIP_CHECKS").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(not(feature = "unsafe-skip-checks"))]
+#[inline(always)]
+const fn skip_checks() -> bool {
+    false
 }

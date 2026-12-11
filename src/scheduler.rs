@@ -37,6 +37,17 @@ fn scan_block(bytes: Vec<u8>) -> Block {
 
 static SIZE_HINT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(feature = "unsafe-skip-checks")]
+fn load_only() -> bool {
+    std::env::var("AITP_LOAD_ONLY").is_ok_and(|v| v == "1")
+}
+
+#[cfg(not(feature = "unsafe-skip-checks"))]
+#[inline(always)]
+const fn load_only() -> bool {
+    false
+}
+
 /// The input's size in bytes, when known, to size tables before loading.
 pub fn set_size_hint(bytes: u64) {
     SIZE_HINT.store(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -81,7 +92,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or_else(|| {
-            if size > 0 && size < (1 << 20) && std::env::var_os("AITP_LOAD_ONLY").is_none() {
+            if size > 0 && size < (1 << 20) && !load_only() {
                 1
             } else {
                 std::thread::available_parallelism().map_or(1, |n| n.get().min(12))
@@ -285,8 +296,8 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
         // The tables from export indices are no longer needed.
         drop(export);
         drop(load_span);
-        // For measuring loading alone.
-        if std::env::var_os("AITP_LOAD_ONLY").is_some() {
+        // For measuring loading alone (only enabled with `--features unsafe-skip-checks`).
+        if load_only() {
             return Ok(count);
         }
         let tasks = kernel.take_tasks();
@@ -333,12 +344,37 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
     };
     let worker_count = threads.min(tasks.len().div_ceil(128).max(1));
     let finished = (Mutex::new(0usize), std::sync::Condvar::new());
+    let panicked = std::sync::atomic::AtomicBool::new(false);
+    struct FinishGuard<'a> {
+        finished: &'a (Mutex<usize>, std::sync::Condvar),
+        panicked: &'a std::sync::atomic::AtomicBool,
+        total: usize,
+    }
+    impl Drop for FinishGuard<'_> {
+        fn drop(&mut self) {
+            let is_panic = std::thread::panicking();
+            if is_panic {
+                self.panicked.store(true, Relaxed);
+            }
+            let (lock, cvar) = self.finished;
+            let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *count += 1;
+            if *count == self.total || is_panic {
+                cvar.notify_one();
+            }
+        }
+    }
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..worker_count)
             .map(|_| {
                 std::thread::Builder::new()
                     .stack_size(WORKER_STACK)
                     .spawn_scoped(scope, || {
+                        let _guard = FinishGuard {
+                            finished: &finished,
+                            panicked: &panicked,
+                            total: worker_count,
+                        };
                         diag::worker_thread();
                         let mut kernel = Some(Kernel::from_seed(&seed, Some(WORKER_RECURSION)));
                         let mut since_renewal = 0;
@@ -347,6 +383,9 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
                         let chunk = (tasks.len() / (threads * 16)).clamp(1, 64);
                         let mut claimed = 0..0;
                         loop {
+                            if panicked.load(Relaxed) {
+                                break;
+                            }
                             if claimed.is_empty() {
                                 let start = next.fetch_add(chunk, Relaxed);
                                 claimed = start..(start + chunk).min(tasks.len());
@@ -375,22 +414,16 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
                             done.fetch_add(1, Relaxed);
                         }
                         crate::profiler::flush_thread();
-                        let (lock, cvar) = &finished;
-                        let mut count = lock.lock().unwrap();
-                        *count += 1;
-                        if *count == worker_count {
-                            cvar.notify_one();
-                        }
                     })
                     .expect("cannot start a checker thread")
             })
             .collect();
         let (lock, cvar) = &finished;
-        let mut count = lock.lock().unwrap();
-        while *count < worker_count {
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count < worker_count && !panicked.load(Relaxed) {
             let (guard, timeout) = cvar
                 .wait_timeout(count, std::time::Duration::from_secs(1))
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             count = guard;
             if timeout.timed_out() {
                 diag::parallel_progress(done.load(Relaxed), tasks.len(), first_failure().is_some());
@@ -398,7 +431,9 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
         }
         drop(count);
         for worker in workers {
-            worker.join().unwrap();
+            if let Err(payload) = worker.join() {
+                std::panic::resume_unwind(payload);
+            }
         }
     });
     // Retry with the full recursion limit, on a thread with a full stack.

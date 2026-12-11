@@ -1069,6 +1069,13 @@ impl Nbe {
         self.depth = 0;
     }
 
+    /// Force a full NbE cache/arena reset before the next declaration (called
+    /// whenever `Kernel` truncates `Arena` nodes so no stale `ExprId` can ever
+    /// survive across arena truncation).
+    pub(super) fn invalidate(&mut self) {
+        self.reset(false);
+    }
+
     fn reset(&mut self, want_dense: bool) {
         crate::profile_span!("nbe_reset");
         self.bump.reset();
@@ -2432,6 +2439,9 @@ impl Kernel {
 
     /// Field `index` of a structure value in constructor form.
     fn v_field(&mut self, name: Name, index: u32, structure: VPtr) -> R<Option<VPtr>> {
+        if self.visible_constant(&name).is_none() {
+            return Err(Bail(line!()));
+        }
         let Some(info) = self.structures.get(&name) else {
             return Err(Bail(line!()));
         };
@@ -2517,6 +2527,9 @@ impl Kernel {
     /// Recursor and quotient reduction on a constructor.
     fn v_iota(&mut self, name: Name, levels: Levels, neu: VPtr, argc: usize) -> R<Option<VPtr>> {
         pcount(PC::IotaCalls, 1);
+        if self.visible_constant(&name).is_none() {
+            return Ok(None);
+        }
         if let Some(rec) = self.recursors.get(&name) {
             let np = rec.num_params;
             let before = np + rec.num_motives + rec.num_minors;
@@ -3051,6 +3064,9 @@ impl Kernel {
 
     /// The type of projection `index` out of a structure value.
     fn v_proj_type(&mut self, name: Name, index: u32, structure: VPtr) -> R<VPtr> {
+        if self.visible_constant(&name).is_none() {
+            return Err(Bail(line!()));
+        }
         let Some(info) = self.structures.get(&name) else {
             return Err(Bail(line!()));
         };
@@ -4179,7 +4195,8 @@ impl Kernel {
         }
         let c = a.as_neu_const();
         let Some((name, params, fields)) = self.structures.iter().find_map(|(name, info)| {
-            (info.ctor == c.name && info.eta).then_some((*name, info.num_params, info.fields))
+            (info.ctor == c.name && info.eta && self.visible_constant(name).is_some())
+                .then_some((*name, info.num_params, info.fields))
         }) else {
             return Ok(false);
         };

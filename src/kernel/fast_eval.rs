@@ -709,7 +709,9 @@ impl Compiler {
         match self.ir[id.0 as usize] {
             Ir::Bvar(idx) => {
                 if idx >= cutoff {
-                    let shifted = (idx as i32 + delta) as u16;
+                    let Ok(shifted) = u16::try_from(idx as i32 + delta) else {
+                        return self.stuck_ir;
+                    };
                     self.push_ir(Ir::Bvar(shifted))
                 } else {
                     id
@@ -853,7 +855,10 @@ impl Compiler {
                 fallback_lam,
             } => {
                 let new_outer = if outer_var >= cutoff {
-                    (outer_var as i32 + delta) as u16
+                    let Ok(shifted) = u16::try_from(outer_var as i32 + delta) else {
+                        return self.stuck_ir;
+                    };
+                    shifted
                 } else {
                     outer_var
                 };
@@ -1044,13 +1049,18 @@ impl Compiler {
                         match plans[p] {
                             ParamPlan::Drop => c.erased_ir,
                             ParamPlan::Inline(arg_ir) => c.shift_ir(arg_ir, 0, (depth + k) as i32),
-                            ParamPlan::LetSlot(j) => c.push_ir(Ir::Bvar((depth + k - 1 - j) as u16)),
+                            ParamPlan::LetSlot(j) => match u16::try_from(depth + k - 1 - j) {
+                                Ok(idx) => c.push_ir(Ir::Bvar(idx)),
+                                Err(_) => c.stuck_ir,
+                            },
                         }
                     } else {
                         // Outer variable from `E`: lives above the `ar` eliminated binders
                         // and below the `k` newly-inserted lets and `depth` inner binders.
-                        let new_idx = (i - ar + k) as u16;
-                        c.push_ir(Ir::Bvar(new_idx))
+                        match u16::try_from(i - ar + k) {
+                            Ok(new_idx) => c.push_ir(Ir::Bvar(new_idx)),
+                            Err(_) => c.stuck_ir,
+                        }
                     }
                 }
                 Ir::App {
@@ -1206,7 +1216,10 @@ impl Compiler {
         for s in slots {
             match s {
                 Ok(arg) => out.push(self.shift_ir(arg, 0, k as i32)),
-                Err(j) => out.push(self.push_ir(Ir::Bvar((k - 1 - j) as u16))),
+                Err(j) => match u16::try_from(k - 1 - j) {
+                    Ok(idx) => out.push(self.push_ir(Ir::Bvar(idx))),
+                    Err(_) => out.push(self.stuck_ir),
+                },
             }
         }
         (let_vals, out)
@@ -1293,16 +1306,22 @@ impl Compiler {
                 })
             }
             Node::Proj(name, idx, target) => {
-                if let Some(info) = kernel.structures.get(&name)
+                if kernel.visible_constant(&name).is_some()
+                    && let Some(info) = kernel.structures.get(&name)
                     && (idx as usize) < info.fields
+                    && let (Ok(num_params), Ok(num_fields), Ok(field_idx)) = (
+                        u16::try_from(info.num_params),
+                        u16::try_from(info.fields),
+                        u16::try_from(idx),
+                    )
                 {
                     let ctor_def = self.intern_def(info.ctor);
                     let target_ir = self.compile_expr(kernel, nats, target);
                     self.push_ir(Ir::Proj {
                         ctor_def,
-                        num_params: info.num_params as u16,
-                        num_fields: info.fields as u16,
-                        field_idx: idx as u16,
+                        num_params,
+                        num_fields,
+                        field_idx,
                         target: target_ir,
                     })
                 } else {
@@ -2197,15 +2216,17 @@ impl Compiler {
             }
         }
         let f_idx = active?;
-        let var_idx = (nf - 1 - f_idx) as u16;
+        let var_idx = u16::try_from(nf - 1 - f_idx).ok()?;
+        let num_params = u16::try_from(ctor_params).ok()?;
+        let field_idx = u16::try_from(f_idx).ok()?;
         if !self.is_strict_bvar(opt_body, var_idx) {
             return None;
         }
         let proj = self.push_ir(Ir::Proj {
             ctor_def,
-            num_params: ctor_params as u16,
+            num_params,
             num_fields: field_arity,
-            field_idx: f_idx as u16,
+            field_idx,
             target: args[before],
         });
         let mut field_subs = vec![self.erased_ir; nf];
@@ -2219,7 +2240,10 @@ impl Compiler {
             DefKind::Unresolved(name) => name,
             _ => return,
         };
-        if kernel.unsafe_constants.contains(&name) || kernel.partial_constants.contains(&name) {
+        if kernel.visible_constant(&name).is_none()
+            || kernel.unsafe_constants.contains(&name)
+            || kernel.partial_constants.contains(&name)
+        {
             self.defs[def_id as usize] = DefKind::Stuck;
             return;
         }
@@ -2254,11 +2278,27 @@ impl Compiler {
         }
         // 3. Recursor.
         if let Some(rec) = kernel.recursors.get(&name).cloned() {
+            let Ok(before) = u16::try_from(
+                rec.num_params
+                    .saturating_add(rec.num_motives)
+                    .saturating_add(rec.num_minors),
+            ) else {
+                self.defs[def_id as usize] = DefKind::Stuck;
+                return;
+            };
+            let Some(major_at) = u16::try_from(rec.num_indices)
+                .ok()
+                .and_then(|idx| before.checked_add(idx))
+            else {
+                self.defs[def_id as usize] = DefKind::Stuck;
+                return;
+            };
+            let Ok(ctor_params) = u16::try_from(rec.constructor_params) else {
+                self.defs[def_id as usize] = DefKind::Stuck;
+                return;
+            };
             self.defs[def_id as usize] = DefKind::Resolving;
             self.resolving_depth += 1;
-            let before = (rec.num_params + rec.num_motives + rec.num_minors) as u16;
-            let major_at = before + rec.num_indices as u16;
-            let ctor_params = rec.constructor_params as u16;
             let is_nat_rec = name.as_str() == NAT_REC && kernel.has_nat();
             let mut rules = Vec::with_capacity(rec.rules.len());
             let mut used_mask = if major_at < 64 {
@@ -2267,6 +2307,11 @@ impl Compiler {
                 u64::MAX
             };
             for (ctor_name, rule_expr, field_arity) in rec.rules {
+                let Ok(field_arity_u16) = u16::try_from(field_arity) else {
+                    self.resolving_depth -= 1;
+                    self.defs[def_id as usize] = DefKind::Stuck;
+                    return;
+                };
                 let ctor_def = self.intern_def(ctor_name);
                 let raw_rule = self.compile_expr(kernel, nats, rule_expr);
                 let rule_ir = self.opt_ir(kernel, nats, raw_rule, 0);
@@ -2286,7 +2331,7 @@ impl Compiler {
                 } else {
                     used_mask = u64::MAX;
                 }
-                rules.push((ctor_def, field_arity as u16, rule_ir));
+                rules.push((ctor_def, field_arity_u16, rule_ir));
             }
             // Verify `Bool.rec` rule shapes structurally before enabling `IfBool`.
             let is_bool_rec = name.as_str() == BOOL_REC
@@ -2366,6 +2411,12 @@ impl Compiler {
         }
         // 4. Constructor (with proof-field bitmask).
         if let Some((num_params, num_fields, _)) = kernel.constructor_info(&name) {
+            let (Ok(num_params), Ok(num_fields)) =
+                (u16::try_from(num_params), u16::try_from(num_fields))
+            else {
+                self.defs[def_id as usize] = DefKind::Stuck;
+                return;
+            };
             let mut proof_mask = 0u64;
             if let Some(fields) = kernel.proof_fields.get(&name) {
                 for (i, &is_proof) in fields.iter().enumerate() {
@@ -2375,8 +2426,8 @@ impl Compiler {
                 }
             }
             self.defs[def_id as usize] = DefKind::Ctor {
-                num_params: num_params as u16,
-                num_fields: num_fields as u16,
+                num_params,
+                num_fields,
                 proof_mask,
             };
             return;
@@ -2537,9 +2588,18 @@ impl Heap {
 
     #[inline]
     fn push_args(&mut self, slice: &[H]) -> (u32, u16) {
+        let len = u16::try_from(slice.len()).expect("argument slice exceeds u16::MAX");
         let start = self.args.len() as u32;
         self.args.extend_from_slice(slice);
-        (start, slice.len() as u16)
+        (start, len)
+    }
+
+    #[inline]
+    fn try_push_args(&mut self, slice: &[H]) -> Option<(u32, u16)> {
+        let len = u16::try_from(slice.len()).ok()?;
+        let start = self.args.len() as u32;
+        self.args.extend_from_slice(slice);
+        Some((start, len))
     }
 
     #[inline(always)]
@@ -2748,7 +2808,7 @@ impl Heap {
 // ---------------------------------------------------------------------------
 // Pure small-data function memoization (`(def_id, small_args) -> small_val`)
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum SmallVal {
     None,
     Bool(bool),
@@ -2785,19 +2845,19 @@ struct CloMemoKey {
     args: [SmallVal; 4],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum CapturedKey {
     Small(SmallVal),
     Handle(H),
-    Clo0(IrId),
-    Clo1Handle(IrId, H),
-    Clo1Small(IrId, SmallVal),
+    Clo0(u16, IrId),
+    Clo1Handle(u16, IrId, H),
+    Clo1Small(u16, IrId, SmallVal),
 }
 
 impl CapturedKey {
     fn copy_handles(&mut self, heap: &mut Heap) {
         match self {
-            Self::Handle(h) | Self::Clo1Handle(_, h) => *h = heap.copy_handle(*h),
+            Self::Handle(h) | Self::Clo1Handle(_, _, h) => *h = heap.copy_handle(*h),
             _ => {}
         }
     }
@@ -2813,11 +2873,11 @@ impl CapturedKey {
                     None
                 }
             }
-            Self::Clo1Handle(ir, h) => {
+            Self::Clo1Handle(arity, ir, h) => {
                 if h.is_imm() {
-                    Some(Self::Clo1Handle(ir, h))
+                    Some(Self::Clo1Handle(arity, ir, h))
                 } else if let Obj::Fwd(nh) = old_nodes[h.0 as usize] {
-                    Some(Self::Clo1Handle(ir, nh))
+                    Some(Self::Clo1Handle(arity, ir, nh))
                 } else {
                     None
                 }
@@ -2827,20 +2887,20 @@ impl CapturedKey {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ClosedArgKey {
     Imm(H),
     Thunk0(IrId),
     Thunk1(IrId, CapturedKey),
-    Clo0(IrId),
-    Clo1(IrId, CapturedKey),
+    Clo0(u16, IrId),
+    Clo1(u16, IrId, CapturedKey),
     App0(u32),
 }
 
 impl ClosedArgKey {
     fn copy_handles(&mut self, heap: &mut Heap) {
         match self {
-            Self::Thunk1(_, ck) | Self::Clo1(_, ck) => ck.copy_handles(heap),
+            Self::Thunk1(_, ck) | Self::Clo1(_, _, ck) => ck.copy_handles(heap),
             _ => {}
         }
     }
@@ -2848,7 +2908,7 @@ impl ClosedArgKey {
     fn forward_live(self, old_nodes: &[Obj]) -> Option<Self> {
         match self {
             Self::Thunk1(ir, ck) => Some(Self::Thunk1(ir, ck.forward_live(old_nodes)?)),
-            Self::Clo1(ir, ck) => Some(Self::Clo1(ir, ck.forward_live(old_nodes)?)),
+            Self::Clo1(arity, ir, ck) => Some(Self::Clo1(arity, ir, ck.forward_live(old_nodes)?)),
             other => Some(other),
         }
     }
@@ -3112,11 +3172,11 @@ impl<'a> Machine<'a> {
             } = self.heap.nodes[h.0 as usize]
         {
             if env_len == 0 {
-                return CapturedKey::Clo0(body);
+                return CapturedKey::Clo0(arity, body);
             }
             let mask = self.compiler.free_bvars(body, arity);
             if mask == 0 {
-                return CapturedKey::Clo0(body);
+                return CapturedKey::Clo0(arity, body);
             }
             if (mask & OVERFLOW) == 0 && mask.count_ones() == 1 {
                 let k = mask.trailing_zeros() as usize;
@@ -3124,9 +3184,9 @@ impl<'a> Machine<'a> {
                     let slot = env_start as usize + env_len as usize - 1 - k;
                     let inner = self.heap.deref(self.heap.args[slot]);
                     if let Some(sv) = self.extract_small(inner) {
-                        return CapturedKey::Clo1Small(body, sv);
+                        return CapturedKey::Clo1Small(arity, body, sv);
                     }
-                    return CapturedKey::Clo1Handle(body, inner);
+                    return CapturedKey::Clo1Handle(arity, body, inner);
                 }
             }
         }
@@ -3171,17 +3231,21 @@ impl<'a> Machine<'a> {
                 env_len,
             } => {
                 if env_len == 0 {
-                    return Some(ClosedArgKey::Clo0(body));
+                    return Some(ClosedArgKey::Clo0(arity, body));
                 }
                 let mask = self.compiler.free_bvars(body, arity);
                 if mask == 0 {
-                    Some(ClosedArgKey::Clo0(body))
+                    Some(ClosedArgKey::Clo0(arity, body))
                 } else if (mask & OVERFLOW) == 0 && mask.count_ones() == 1 {
                     let k = mask.trailing_zeros() as usize;
                     if k < env_len as usize {
                         let slot = env_start as usize + env_len as usize - 1 - k;
                         let captured = self.heap.args[slot];
-                        Some(ClosedArgKey::Clo1(body, self.extract_captured_key(captured)))
+                        Some(ClosedArgKey::Clo1(
+                            arity,
+                            body,
+                            self.extract_captured_key(captured),
+                        ))
                     } else {
                         None
                     }
@@ -3598,7 +3662,11 @@ impl<'a> Machine<'a> {
                 return H::BOOL_FALSE;
             }
         }
-        let (args_start, args_len) = self.heap.push_args(&self.arg_stack[arg_base..]);
+        let Some((args_start, args_len)) = self.heap.try_push_args(&self.arg_stack[arg_base..])
+        else {
+            self.arg_stack.truncate(arg_base);
+            return H::STUCK;
+        };
         self.arg_stack.truncate(arg_base);
         self.erase_ctor_fields(def_id, args_start, count);
         self.heap.alloc(Obj::App {
@@ -3617,7 +3685,9 @@ impl<'a> Machine<'a> {
                 return H::BOOL_FALSE;
             }
         }
-        let (args_start, args_len) = self.heap.push_args(args);
+        let Some((args_start, args_len)) = self.heap.try_push_args(args) else {
+            return H::STUCK;
+        };
         self.erase_ctor_fields(def_id, args_start, args.len());
         self.heap.alloc(Obj::App {
             def_id,
@@ -4964,7 +5034,9 @@ impl<'a> Machine<'a> {
                         .extend_from_slice(&self.heap.args[es..es + el]);
                     self.tmp_args
                         .extend_from_slice(&self.arg_stack[arg_base..arg_base + arg_count]);
-                    let (new_start, new_len) = self.heap.push_args(&self.tmp_args);
+                    let Some((new_start, new_len)) = self.heap.try_push_args(&self.tmp_args) else {
+                        return Err(Stuck);
+                    };
                     self.arg_stack.truncate(arg_base);
                     let clo = self.heap.alloc(Obj::Clo {
                         arity: arity - arg_count as u16,
@@ -5416,68 +5488,6 @@ impl Machine<'_> {
 }
 
 impl Kernel {
-    /// The `Decidable.decide` value of a literal-argument instance such as
-    /// `instDecidableEqString "not" "and"`, without compiling the instance's
-    /// definition closure (string literals compile to `Ir::Stuck`, so the
-    /// generic evaluator always fails on these after paying the compile
-    /// cost, and the kernel evaluator then reduces them slowly). Each case
-    /// matches the instance's definition in Lean core, and anything else
-    /// returns `None`.
-    fn decide_literal_bool(&mut self, expr: ExprId) -> Option<bool> {
-        fn instance_bool(kernel: &mut Kernel, inst: ExprId, depth: usize) -> Option<bool> {
-            if depth > 32 {
-                return None;
-            }
-            let (head, mut args) = kernel.spine(inst, 0).ok()?;
-            args.reverse();
-            let name = match kernel.arena.get(head) {
-                Node::Const(name, _) => name.as_str(),
-                _ => return None,
-            };
-            let lit_str = |kernel: &Kernel, id: ExprId| match kernel.arena.get(id) {
-                Node::String(s) => Some(s.to_string()),
-                _ => None,
-            };
-            if name.ends_with("instDecidableEqString") || name == "s6:Strings6:decEq" {
-                let [a, b] = args.as_slice() else { return None };
-                return Some(lit_str(kernel, *a)? == lit_str(kernel, *b)?);
-            }
-            if name.ends_with("instDecidableNot") {
-                let [_, inner] = args.as_slice() else { return None };
-                return instance_bool(kernel, *inner, depth + 1).map(|b| !b);
-            }
-            if name.ends_with("instDecidableAnd") {
-                let [_, _, dp, dq] = args.as_slice() else { return None };
-                return Some(
-                    instance_bool(kernel, *dp, depth + 1)?
-                        && instance_bool(kernel, *dq, depth + 1)?,
-                );
-            }
-            if name.ends_with("instDecidableOr") {
-                let [_, _, dp, dq] = args.as_slice() else { return None };
-                return Some(
-                    instance_bool(kernel, *dp, depth + 1)?
-                        || instance_bool(kernel, *dq, depth + 1)?,
-                );
-            }
-            if name == "s9:Decidables6:isTrue" {
-                return Some(true);
-            }
-            if name == "s9:Decidables7:isFalse" {
-                return Some(false);
-            }
-            None
-        }
-        let (head, mut args) = self.spine(expr, 0).ok()?;
-        args.reverse();
-        if !matches!(self.arena.get(head), Node::Const(name, _) if name.as_str() == "s9:Decidables6:decide")
-            || args.len() != 2
-        {
-            return None;
-        }
-        instance_bool(self, args[1], 0)
-    }
-
     /// Evaluate a closed `ExprId` of Boolean type to `Some(true)` (`Bool.true`)
     /// or `Some(false)` (`Bool.false`), returning `None` if stuck/unsupported.
     pub(super) fn fast_eval_bool_expr(&mut self, expr: ExprId) -> Option<bool> {
@@ -5486,9 +5496,6 @@ impl Kernel {
             || self.arena.highest_local(expr).is_some()
         {
             return None;
-        }
-        if let Some(value) = self.decide_literal_bool(expr) {
-            return Some(value);
         }
         crate::profile_span!("fast_eval_bool");
         let mut machine = Machine::new(self);
@@ -5606,5 +5613,51 @@ mod tests {
         assert!(matches!(c.ir[r1.0 as usize], Ir::SmallNat(3)));
         // `outer_0` shifted by +1 for the 1 inserted Let -> Bvar(1).
         assert!(matches!(c.ir[r2.0 as usize], Ir::Bvar(1)));
+    }
+
+    #[test]
+    fn closure_memo_keys_distinguish_arity() {
+        let mut kernel = Kernel::default();
+        let mut m = Machine::new(&mut kernel);
+        let body = m.compiler.push_ir(Ir::Bvar(0));
+        // `fun x => x` (arity 1) vs `fun x y => y` (arity 2) share `body = Bvar(0)`.
+        let clo1 = m.heap.alloc(Obj::Clo {
+            arity: 1,
+            body,
+            env_start: 0,
+            env_len: 0,
+        });
+        let clo2 = m.heap.alloc(Obj::Clo {
+            arity: 2,
+            body,
+            env_start: 0,
+            env_len: 0,
+        });
+        assert_ne!(m.extract_closed_key(clo1), m.extract_closed_key(clo2));
+        assert_ne!(m.extract_captured_key(clo1), m.extract_captured_key(clo2));
+    }
+
+    #[test]
+    fn fast_eval_does_not_trust_string_decidable_by_name() {
+        use crate::arena::level::Levels;
+        let mut kernel = Kernel::default();
+        // Build `Decidable.decide _ (Fake.instDecidableEqString "a" "a")` without
+        // defining `Decidable.decide` or `instDecidableEqString`: must return None.
+        let decide = kernel.intern(Node::Const(
+            Name::new("s9:Decidables6:decide"),
+            Levels::empty(),
+        ));
+        let prop = kernel.intern(Node::Const(Name::new("s4:True"), Levels::empty()));
+        let fake_inst = kernel.intern(Node::Const(
+            Name::new("s4:Fakes21:instDecidableEqString"),
+            Levels::empty(),
+        ));
+        let s1 = kernel.intern(Node::String(Box::new("a".to_owned())));
+        let s2 = kernel.intern(Node::String(Box::new("a".to_owned())));
+        let app1 = kernel.intern(Node::App(fake_inst, s1));
+        let app2 = kernel.intern(Node::App(app1, s2));
+        let d1 = kernel.intern(Node::App(decide, prop));
+        let expr = kernel.intern(Node::App(d1, app2));
+        assert_eq!(kernel.fast_eval_bool_expr(expr), None);
     }
 }
