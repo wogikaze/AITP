@@ -2647,10 +2647,12 @@ impl Heap {
         env_save: &mut [H],
         cafs: &mut [Option<H>],
         closed_cafs: &mut [Option<H>],
+        closed_cafs_touched: &[u32],
         rec_memo: &mut HashMap<RecMemoKey, H>,
         clo_memo: &mut HashMap<CloMemoKey, SmallVal>,
         compare_roots: &mut [H],
     ) {
+        crate::profile_span!("fast_eval_gc");
         self.to_nodes.clear();
         self.to_args.clear();
 
@@ -2671,8 +2673,8 @@ impl Heap {
                 *h = self.copy_handle(*h);
             }
         }
-        for slot in closed_cafs.iter_mut() {
-            if let Some(h) = slot {
+        for &idx in closed_cafs_touched.iter() {
+            if let Some(h) = closed_cafs[idx as usize].as_mut() {
                 *h = self.copy_handle(*h);
             }
         }
@@ -2947,12 +2949,26 @@ struct RecMemoKey {
 }
 
 struct FnMemo {
-    slots: Vec<Option<(MemoKey, SmallVal)>>,
+    slots: Vec<(u32, MemoKey, SmallVal)>,
+    epoch: u32,
 }
 
 impl FnMemo {
     fn new() -> Self {
-        Self { slots: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            epoch: 1,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if self.epoch == u32::MAX {
+            self.epoch = 1;
+            self.slots.clear();
+        } else {
+            self.epoch += 1;
+        }
     }
 
     #[inline]
@@ -2965,20 +2981,26 @@ impl FnMemo {
 
     #[inline]
     fn get(&self, key: &MemoKey) -> Option<SmallVal> {
-        let slot = self.slots.get(Self::idx(key))?;
-        match slot {
-            Some((k, v)) if k == key => Some(*v),
-            _ => None,
+        let &(ep, ref k, v) = self.slots.get(Self::idx(key))?;
+        if ep == self.epoch && k == key {
+            Some(v)
+        } else {
+            None
         }
     }
 
     #[inline]
     fn insert(&mut self, key: MemoKey, val: SmallVal) {
         if self.slots.is_empty() {
-            self.slots = vec![None; MEMO_SIZE];
+            let dummy = MemoKey {
+                def_id: 0,
+                arity: 0,
+                args: [SmallVal::None; 4],
+            };
+            self.slots = vec![(0, dummy, SmallVal::None); MEMO_SIZE];
         }
         let idx = Self::idx(&key);
-        self.slots[idx] = Some((key, val));
+        self.slots[idx] = (self.epoch, key, val);
     }
 }
 
@@ -3054,6 +3076,137 @@ enum Frame {
 struct Stuck;
 type R<T> = Result<T, Stuck>;
 
+/// Persistent per-worker compiled IR and reusable evaluation buffers for
+/// `fast_eval`, eliminating repeated `Compiler::new()` recompilations and
+/// `Heap` allocations across calls.
+pub(super) struct FastEvalState {
+    compiler: Compiler,
+    heap: Heap,
+    nats: NatStore,
+    memo: FnMemo,
+    clo_memo: HashMap<CloMemoKey, SmallVal>,
+    clo_memo_bodies: Vec<IrId>,
+    rec_memo: HashMap<RecMemoKey, H>,
+    frames: Vec<Frame>,
+    arg_stack: Vec<H>,
+    cur_env: Vec<H>,
+    env_save: Vec<H>,
+    tmp_args: Vec<H>,
+    cafs: Vec<Option<H>>,
+    closed_cafs: Vec<Option<H>>,
+    closed_cafs_touched: Vec<u32>,
+    compare_roots: Vec<H>,
+    /// Snapshot metadata for soundness invalidation across `order_limit` / `env` changes.
+    env_len: usize,
+    order_limit: Option<u32>,
+    has_nat: bool,
+    has_bool: bool,
+}
+
+impl FastEvalState {
+    fn new() -> Self {
+        Self {
+            compiler: Compiler::new(),
+            heap: Heap::new(),
+            nats: NatStore::default(),
+            memo: FnMemo::new(),
+            clo_memo: HashMap::default(),
+            clo_memo_bodies: Vec::with_capacity(8),
+            rec_memo: HashMap::default(),
+            frames: Vec::with_capacity(256),
+            arg_stack: Vec::with_capacity(512),
+            cur_env: Vec::with_capacity(64),
+            env_save: Vec::with_capacity(256),
+            tmp_args: Vec::with_capacity(64),
+            cafs: Vec::new(),
+            closed_cafs: Vec::new(),
+            closed_cafs_touched: Vec::new(),
+            compare_roots: Vec::new(),
+            env_len: 0,
+            order_limit: None,
+            has_nat: false,
+            has_bool: false,
+        }
+    }
+
+    fn prepare_for(&mut self, kernel: &Kernel) {
+        let env_len = kernel.env.len();
+        let order_limit = kernel.order_limit;
+        let has_nat = kernel.has_nat();
+        let has_bool = kernel.is_canonical_bool();
+        let order_regressed = match (self.order_limit, order_limit) {
+            (Some(prev), Some(cur)) => cur < prev,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (None, None) => false,
+        };
+        let need_full_reset = self.env_len != env_len
+            || self.has_nat != has_nat
+            || self.has_bool != has_bool
+            || order_regressed
+            || self.compiler.ir.len() > 65_536
+            || self.compiler.defs.len() > 8_192
+            || self.nats.bytes() > (8 << 20);
+        if need_full_reset {
+            self.compiler = Compiler::new();
+            self.nats.clear();
+            self.cafs.clear();
+            self.closed_cafs.clear();
+            self.closed_cafs_touched.clear();
+        } else {
+            // Always clear transient ExprId -> IrId cache so overlay arena
+            // truncations can never alias a stale ExprId.
+            self.compiler.expr_cache.clear();
+            if self.order_limit != order_limit {
+                // `order_limit` grew monotonically: constants that were
+                // previously invisible (`DefKind::Stuck`) may now be visible.
+                for (i, kind) in self.compiler.defs.iter_mut().enumerate() {
+                    if matches!(kind, DefKind::Stuck) {
+                        *kind = DefKind::Unresolved(self.compiler.def_names[i]);
+                    }
+                }
+            }
+        }
+        self.env_len = env_len;
+        self.order_limit = order_limit;
+        self.has_nat = has_nat;
+        self.has_bool = has_bool;
+
+        // Clear per-evaluation heap & stacks while retaining warm capacities
+        // (capped to avoid RSS bloat after an unusually large single evaluation).
+        if self.heap.nodes.capacity() > 65_536 {
+            self.heap = Heap::new();
+        } else {
+            self.heap.nodes.clear();
+            self.heap.args.clear();
+            self.heap.to_nodes.clear();
+            self.heap.to_args.clear();
+        }
+        self.frames.clear();
+        self.arg_stack.clear();
+        self.cur_env.clear();
+        self.env_save.clear();
+        self.tmp_args.clear();
+        self.compare_roots.clear();
+        self.cafs.fill(None);
+        for idx in self.closed_cafs_touched.drain(..) {
+            self.closed_cafs[idx as usize] = None;
+        }
+        self.memo.clear();
+        if self.clo_memo.capacity() > 16_384 {
+            self.clo_memo = HashMap::default();
+        } else {
+            self.clo_memo.clear();
+        }
+        self.clo_memo_bodies.clear();
+        if self.rec_memo.capacity() > 16_384 {
+            self.rec_memo = HashMap::default();
+        } else {
+            self.rec_memo.clear();
+        }
+    }
+}
+
 struct Machine<'a> {
     kernel: &'a mut Kernel,
     compiler: Compiler,
@@ -3073,32 +3226,75 @@ struct Machine<'a> {
     /// Shared thunks for closed compound IR subexpressions (`ir_capture == 0`)
     /// evaluated inside lambdas (full laziness / closed-subexpression sharing).
     closed_cafs: Vec<Option<H>>,
+    closed_cafs_touched: Vec<u32>,
     /// GC-rooted worklist for `disprove_equal`.
     compare_roots: Vec<H>,
     steps: u64,
+    saved_env_len: usize,
+    saved_order_limit: Option<u32>,
+    saved_has_nat: bool,
+    saved_has_bool: bool,
 }
 
 impl<'a> Machine<'a> {
+    #[cfg(test)]
     fn new(kernel: &'a mut Kernel) -> Self {
+        let mut st = FastEvalState::new();
+        st.prepare_for(kernel);
+        Self::from_state(kernel, st)
+    }
+
+    fn from_state(kernel: &'a mut Kernel, st: FastEvalState) -> Self {
         Self {
             kernel,
-            compiler: Compiler::new(),
-            heap: Heap::new(),
-            nats: NatStore::default(),
-            memo: FnMemo::new(),
-            clo_memo: HashMap::default(),
-            clo_memo_bodies: Vec::with_capacity(8),
-            rec_memo: HashMap::default(),
-            frames: Vec::with_capacity(256),
-            arg_stack: Vec::with_capacity(512),
-            cur_env: Vec::with_capacity(64),
-            env_save: Vec::with_capacity(256),
-            tmp_args: Vec::with_capacity(64),
-            cafs: Vec::new(),
-            closed_cafs: Vec::new(),
-            compare_roots: Vec::new(),
+            compiler: st.compiler,
+            heap: st.heap,
+            nats: st.nats,
+            memo: st.memo,
+            clo_memo: st.clo_memo,
+            clo_memo_bodies: st.clo_memo_bodies,
+            rec_memo: st.rec_memo,
+            frames: st.frames,
+            arg_stack: st.arg_stack,
+            cur_env: st.cur_env,
+            env_save: st.env_save,
+            tmp_args: st.tmp_args,
+            cafs: st.cafs,
+            closed_cafs: st.closed_cafs,
+            closed_cafs_touched: st.closed_cafs_touched,
+            compare_roots: st.compare_roots,
             steps: 0,
+            saved_env_len: st.env_len,
+            saved_order_limit: st.order_limit,
+            saved_has_nat: st.has_nat,
+            saved_has_bool: st.has_bool,
         }
+    }
+
+    fn into_state(self) -> (&'a mut Kernel, FastEvalState) {
+        let st = FastEvalState {
+            compiler: self.compiler,
+            heap: self.heap,
+            nats: self.nats,
+            memo: self.memo,
+            clo_memo: self.clo_memo,
+            clo_memo_bodies: self.clo_memo_bodies,
+            rec_memo: self.rec_memo,
+            frames: self.frames,
+            arg_stack: self.arg_stack,
+            cur_env: self.cur_env,
+            env_save: self.env_save,
+            tmp_args: self.tmp_args,
+            cafs: self.cafs,
+            closed_cafs: self.closed_cafs,
+            closed_cafs_touched: self.closed_cafs_touched,
+            compare_roots: self.compare_roots,
+            env_len: self.saved_env_len,
+            order_limit: self.saved_order_limit,
+            has_nat: self.saved_has_nat,
+            has_bool: self.saved_has_bool,
+        };
+        (self.kernel, st)
     }
 
     #[inline]
@@ -3134,6 +3330,7 @@ impl<'a> Machine<'a> {
             env_len: 0,
         });
         self.closed_cafs[idx] = Some(th);
+        self.closed_cafs_touched.push(ir.0);
         th
     }
 
@@ -3168,6 +3365,7 @@ impl<'a> Machine<'a> {
                 &mut self.env_save,
                 &mut self.cafs,
                 &mut self.closed_cafs,
+                &self.closed_cafs_touched,
                 &mut self.rec_memo,
                 &mut self.clo_memo,
                 &mut self.compare_roots,
@@ -4249,6 +4447,7 @@ impl<'a> Machine<'a> {
                                 env_len: 0,
                             });
                             self.closed_cafs[idx] = Some(th);
+                            self.closed_cafs_touched.push(ir.0);
                             self.frames.push(Frame::UpdateThunk(th));
                         }
                     }
@@ -5766,6 +5965,19 @@ impl Machine<'_> {
 }
 
 impl Kernel {
+    fn with_fast_eval<T>(&mut self, f: impl FnOnce(&mut Machine<'_>) -> T) -> T {
+        let mut boxed = self
+            .fast_eval
+            .take()
+            .unwrap_or_else(|| Box::new(FastEvalState::new()));
+        boxed.prepare_for(self);
+        let mut machine = Machine::from_state(self, *boxed);
+        let out = f(&mut machine);
+        let (kernel, st) = machine.into_state();
+        kernel.fast_eval = Some(Box::new(st));
+        out
+    }
+
     /// Evaluate a closed `ExprId` of Boolean type to `Some(true)` (`Bool.true`)
     /// or `Some(false)` (`Bool.false`), returning `None` if stuck/unsupported.
     pub(super) fn fast_eval_bool_expr(&mut self, expr: ExprId) -> Option<bool> {
@@ -5777,19 +5989,20 @@ impl Kernel {
             return None;
         }
         crate::profile_span!("fast_eval_bool");
-        let mut machine = Machine::new(self);
-        let raw = machine
-            .compiler
-            .compile_expr(machine.kernel, &mut machine.nats, expr);
-        let ir = machine
-            .compiler
-            .opt_ir(machine.kernel, &mut machine.nats, raw, 0);
-        let root = machine.heap.alloc(Obj::Thunk {
-            ir,
-            env_start: 0,
-            env_len: 0,
-        });
-        machine.eval_bool(root)
+        self.with_fast_eval(|machine| {
+            let raw = machine
+                .compiler
+                .compile_expr(machine.kernel, &mut machine.nats, expr);
+            let ir = machine
+                .compiler
+                .opt_ir(machine.kernel, &mut machine.nats, raw, 0);
+            let root = machine.heap.alloc(Obj::Thunk {
+                ir,
+                env_start: 0,
+                env_len: 0,
+            });
+            machine.eval_bool(root)
+        })
     }
 
     /// Evaluate a closed constant application `(head, args)` of Boolean type to
@@ -5800,17 +6013,18 @@ impl Kernel {
             return None;
         }
         crate::profile_span!("fast_eval_bool");
-        let mut machine = Machine::new(self);
-        let head_def = machine.compiler.intern_def(head);
-        machine
-            .compiler
-            .resolve_def(machine.kernel, &mut machine.nats, head_def);
-        let mut arg_handles = Vec::with_capacity(args.len());
-        for arg in args {
-            arg_handles.push(machine.build_arg(arg)?);
-        }
-        let root = machine.make_app(head_def, &arg_handles);
-        machine.eval_bool(root)
+        self.with_fast_eval(|machine| {
+            let head_def = machine.compiler.intern_def(head);
+            machine
+                .compiler
+                .resolve_def(machine.kernel, &mut machine.nats, head_def);
+            let mut arg_handles = Vec::with_capacity(args.len());
+            for arg in args {
+                arg_handles.push(machine.build_arg(arg)?);
+            }
+            let root = machine.make_app(head_def, &arg_handles);
+            machine.eval_bool(root)
+        })
     }
 
     /// Return `true` only when two closed expressions provably reduce to
@@ -5826,30 +6040,31 @@ impl Kernel {
             return false;
         }
         crate::profile_span!("fast_eval_disprove");
-        let mut machine = Machine::new(self);
-        let raw_a = machine
-            .compiler
-            .compile_expr(machine.kernel, &mut machine.nats, a);
-        let ir_a = machine
-            .compiler
-            .opt_ir(machine.kernel, &mut machine.nats, raw_a, 0);
-        let raw_b = machine
-            .compiler
-            .compile_expr(machine.kernel, &mut machine.nats, b);
-        let ir_b = machine
-            .compiler
-            .opt_ir(machine.kernel, &mut machine.nats, raw_b, 0);
-        let ha = machine.heap.alloc(Obj::Thunk {
-            ir: ir_a,
-            env_start: 0,
-            env_len: 0,
-        });
-        let hb = machine.heap.alloc(Obj::Thunk {
-            ir: ir_b,
-            env_start: 0,
-            env_len: 0,
-        });
-        machine.disprove_equal(ha, hb)
+        self.with_fast_eval(|machine| {
+            let raw_a = machine
+                .compiler
+                .compile_expr(machine.kernel, &mut machine.nats, a);
+            let ir_a = machine
+                .compiler
+                .opt_ir(machine.kernel, &mut machine.nats, raw_a, 0);
+            let raw_b = machine
+                .compiler
+                .compile_expr(machine.kernel, &mut machine.nats, b);
+            let ir_b = machine
+                .compiler
+                .opt_ir(machine.kernel, &mut machine.nats, raw_b, 0);
+            let ha = machine.heap.alloc(Obj::Thunk {
+                ir: ir_a,
+                env_start: 0,
+                env_len: 0,
+            });
+            let hb = machine.heap.alloc(Obj::Thunk {
+                ir: ir_b,
+                env_start: 0,
+                env_len: 0,
+            });
+            machine.disprove_equal(ha, hb)
+        })
     }
 }
 

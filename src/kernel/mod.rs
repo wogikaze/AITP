@@ -226,6 +226,8 @@ pub struct Kernel {
     param_lists: HashMap<Vec<Name>, u32>,
     /// The first attempt at checking declarations (`nbe`).
     nbe: nbe::Nbe,
+    /// Persistent per-worker compiled IR & reusable buffers for `fast_eval`.
+    fast_eval: Option<Box<fast_eval::FastEvalState>>,
     /// Whether types are inferred without checking (`infer_type`), with
     /// their own caches.
     infer_only: bool,
@@ -261,6 +263,8 @@ pub struct Kernel {
     eval_constructors: HashMap<Name, Option<(usize, usize, bool)>>,
     eval_constructor_names: (usize, HashSet<Name>),
     quotients: Arc<HashSet<Name>>,
+    /// Minimum arena watermark that must not be truncated (e.g. `k_indices`).
+    pinned_nodes: usize,
     structures: Arc<HashMap<Name, projection::Structure>>,
     recursors: Arc<HashMap<Name, recursor::Recursor>>,
 }
@@ -695,6 +699,13 @@ impl Kernel {
         self.arena.reserve(nodes);
     }
 
+    /// Skip hash-consing on the base loading arena (used for large exports
+    /// that are already hash-consed by `lean4export` and drop the base index
+    /// before parallel checking).
+    pub fn disable_arena_index(&mut self) {
+        self.arena.disable_index();
+    }
+
     /// Freeze everything read so far for checking deferred declarations on
     /// other threads: the arena and the name and level tables become shared
     /// bases (this kernel continues on layers over them).
@@ -783,8 +794,9 @@ impl Kernel {
 
     pub(crate) fn discard_temporary(&mut self, checkpoint: usize) {
         self.clear_working_state();
-        if self.arena.checkpoint() > checkpoint {
-            self.arena.truncate(checkpoint);
+        let floor = checkpoint.max(self.pinned_nodes);
+        if self.arena.checkpoint() > floor {
+            self.arena.truncate(floor);
             self.nbe.invalidate();
         }
     }

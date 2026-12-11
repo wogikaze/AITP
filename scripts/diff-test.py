@@ -296,6 +296,7 @@ def main():
         "threads=4-forced": {"AITP_THREADS": "4", "AITP_FORCE_WORKERS": "1"},
         "threads=12-forced": {"AITP_THREADS": "12", "AITP_FORCE_WORKERS": "1"},
         "session=off": {"AITP_SESSION_NODES": "0"},
+        "unindexed=on": {"AITP_UNINDEXED_ARENA": "1"},
         "reader=serde": {"AITP_FAST_SCAN": "0"},
         "reader=serde+t4": {
             "AITP_FAST_SCAN": "0",

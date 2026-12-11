@@ -337,7 +337,7 @@ impl Kernel {
             let result = self.apply(motive, args);
             let body = self.bind(&tail, result, false);
             let ty = self.bind(&prefix, body, false);
-            if ty != rec.ty || rec.rules.len() != fam.constructors.len() {
+            if !self.arena.expr_eq(ty, rec.ty) || rec.rules.len() != fam.constructors.len() {
                 return Err(Error::new(
                     "invalid generated mutual/nested recursor type or rules".into(),
                 ));
@@ -371,15 +371,15 @@ impl Kernel {
                 }
                 let body = self.bind(&fields, body, true);
                 let expected = self.bind(&prefix, body, true);
-                if expected != rhs {
+                if !self.arena.expr_eq(expected, rhs) {
                     return Err(Error::new(
                         "invalid generated mutual/nested recursor reduction".into(),
                     ));
                 }
-                rules.push((name, expected, f));
+                rules.push((name, rhs, f));
             }
             first_minor += fam.constructors.len();
-            self.add_lowered(fam.recursor, rec_params.clone(), ty, None, false, false)?;
+            self.add_lowered(fam.recursor, rec_params.clone(), rec.ty, None, false, false)?;
             // A nested occurrence in a structure (e.g. `Prod`): its
             // auxiliary recursor eta-expands the major premise like the
             // structure's own recursor.
@@ -476,7 +476,8 @@ impl Kernel {
         forward.reverse();
         let split = forward.len() - indices;
         let prefix = self.apply(head, forward[..split].iter().copied());
-        if prefix != self.lift(template, binders, 0)? {
+        let lifted = self.lift(template, binders, 0)?;
+        if !self.arena.expr_eq(prefix, lifted) {
             return Ok(None);
         }
         Ok(Some(forward.split_off(split)))

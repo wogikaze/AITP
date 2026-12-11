@@ -1044,16 +1044,15 @@ impl Nbe {
         let bump_limit = if want_dense {
             1536 * 1024
         } else {
-            8 * 1024 * 1024
+            16 * 1024 * 1024
         };
         if self.val_count > session_values()
             || self.bump.total_bytes + self.nats.bytes() > bump_limit
-            || self.open_values.len() + self.sparse_envs.len() > 24_000
-            || self.free_bvars.len() > 32_768
+            || self.open_values.len() + self.sparse_envs.len() > 48_000
             || self.subs.is_empty()
             || (self.dense_active && !want_dense)
         {
-            self.reset(want_dense);
+            self.reset(want_dense, false);
         }
         self.checked_types.clear();
         self.decl_epoch = self.decl_epoch.wrapping_add(1);
@@ -1073,10 +1072,10 @@ impl Nbe {
     /// whenever `Kernel` truncates `Arena` nodes so no stale `ExprId` can ever
     /// survive across arena truncation).
     pub(super) fn invalidate(&mut self) {
-        self.reset(false);
+        self.reset(false, true);
     }
 
-    fn reset(&mut self, want_dense: bool) {
+    fn reset(&mut self, want_dense: bool, full_invalidate: bool) {
         crate::profile_span!("nbe_reset");
         self.bump.reset();
         self.val_count = 0;
@@ -1086,44 +1085,69 @@ impl Nbe {
         self.const_atoms.clear();
         self.sort_atoms.clear();
         self.nats.clear();
-        self.subs.clear();
-        self.subs.push(Sub {
-            params: Vec::new(),
-            levels: Vec::new(),
-        });
-        self.sub_ids.clear();
-        self.univ_cache.clear();
-        self.levels_cache.clear();
-        self.succ_cache.clear();
-        self.imax_cache.clear();
-        self.univ_eq_cache.clear();
-        self.levels_eq_cache.clear();
-        self.zero_univ_cache.clear();
+        // Universe algebra caches hold only permanent `Univ`/`Levels` handles
+        // and never depend on bump pointers, `Arena`, or `order_limit`.
+        if self.succ_cache.len() > 65_536 {
+            self.succ_cache.clear();
+        }
+        if self.imax_cache.len() > 65_536 {
+            self.imax_cache.clear();
+        }
+        if self.univ_eq_cache.len() > 65_536 {
+            self.univ_eq_cache.clear();
+        }
+        if self.levels_eq_cache.len() > 65_536 {
+            self.levels_eq_cache.clear();
+        }
+        if self.zero_univ_cache.len() > 65_536 {
+            self.zero_univ_cache.clear();
+        }
+        // Universe substitutions depend only on `(Name, Levels)` in the frozen
+        // base environment; preserve across routine bump resets.
+        if full_invalidate || self.subs.is_empty() || self.subs.len() > 16_384 {
+            self.subs.clear();
+            self.subs.push(Sub {
+                params: Vec::new(),
+                levels: Vec::new(),
+            });
+            self.sub_ids.clear();
+            self.univ_cache.clear();
+            self.levels_cache.clear();
+        } else {
+            if self.univ_cache.len() > 65_536 {
+                self.univ_cache.clear();
+            }
+            if self.levels_cache.len() > 65_536 {
+                self.levels_cache.clear();
+            }
+        }
         self.local_types.clear();
         self.local_intern.clear();
         self.sparse_envs.clear_or_shrink();
         self.thin_cache.clear();
-        self.free_bvars_fast.clear();
-        if self.free_bvars.capacity() > 16_384 {
-            self.free_bvars = HashMap::default();
-        } else {
-            self.free_bvars.clear();
+        if full_invalidate || self.free_bvars.len() > 65_536 {
+            self.free_bvars_fast.clear();
+            if self.free_bvars.capacity() > 65_536 {
+                self.free_bvars = HashMap::default();
+            } else {
+                self.free_bvars.clear();
+            }
         }
-        if self.not_proof.capacity() > 16_384 {
+        if self.not_proof.capacity() > 32_768 {
             self.not_proof = HashMap::default();
         }
-        if self.proof_args.capacity() > 16_384 {
+        if self.proof_args.capacity() > 32_768 {
             self.proof_args = HashMap::default();
         }
         self.closed_values.clear();
         self.closed_types.clear();
         self.checked_types.clear();
-        if self.open_values.capacity() > 16_384 {
+        if self.open_values.capacity() > 65_536 {
             self.open_values = HashMap::default();
         } else {
             self.open_values.clear();
         }
-        if self.open_types.capacity() > 16_384 {
+        if self.open_types.capacity() > 65_536 {
             self.open_types = HashMap::default();
         } else {
             self.open_types.clear();
@@ -4011,7 +4035,7 @@ impl Kernel {
         if let Some(mask) = self.nbe.proof_args.get(&(name, count)) {
             return mask.clone();
         }
-        let mut domains = Vec::with_capacity((count as usize).min(64));
+        let mut domains = SmallBuf::<ExprId, 64>::new();
         let mask = if count <= 64 {
             let mut bits = 0u64;
             if let Some(ty) = self
@@ -4024,7 +4048,7 @@ impl Kernel {
                     let Node::Pi(domain, body) = *self.arena.get(ty) else {
                         break;
                     };
-                    if self.is_prop_in_telescope(domain, &domains) {
+                    if self.is_prop_in_telescope(domain, domains.as_slice()) {
                         bits |= 1u64 << i;
                     }
                     domains.push(domain);
@@ -4040,7 +4064,7 @@ impl Kernel {
                     let Node::Pi(domain, body) = *self.arena.get(ty) else {
                         break;
                     };
-                    *slot = self.is_prop_in_telescope(domain, &domains);
+                    *slot = self.is_prop_in_telescope(domain, domains.as_slice());
                     domains.push(domain);
                     ty = body;
                 }
@@ -4137,7 +4161,10 @@ impl Kernel {
             (ValTag::NatSmall, ValTag::NatBig) | (ValTag::NatBig, ValTag::NatSmall) => {
                 Ok(Some(false))
             }
-            (ValTag::Str, ValTag::Str) => Ok(Some(a.as_str().term == b.as_str().term)),
+            (ValTag::Str, ValTag::Str) => {
+                let (at, bt) = (a.as_str().term, b.as_str().term);
+                Ok(Some(at == bt || self.arena.get(at) == self.arena.get(bt)))
+            }
             (
                 ValTag::NeuLocal | ValTag::NeuConst | ValTag::NeuProj,
                 ValTag::NeuLocal | ValTag::NeuConst | ValTag::NeuProj,

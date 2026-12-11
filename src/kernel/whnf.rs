@@ -245,6 +245,8 @@ impl Kernel {
                     {
                         crate::diag::count(crate::diag::Counter::Proj);
                         id = field;
+                    } else if reduced == value {
+                        return Ok(id);
                     } else {
                         return Ok(self.intern(Node::Proj(name, index, reduced)));
                     }
@@ -291,7 +293,7 @@ impl Kernel {
                     } else {
                         self.cheap_whnf(head, depth + 1)?
                     };
-                    if fun == head && !matches!(self.arena.get(fun), Node::Lam(..)) {
+                    if self.arena.expr_eq(fun, head) && !matches!(self.arena.get(fun), Node::Lam(..)) {
                         return Ok(id);
                     }
                     let (_, mut args) = self.spine(id, depth + 1)?;
@@ -407,7 +409,7 @@ impl Kernel {
         let result = self.probe(depth, |kernel| kernel.whnf(term, depth));
         self.fuel += budget - budget.min(limit);
         match result {
-            Ok(value) if value != term => Ok(Some(value)),
+            Ok(value) if !self.arena.expr_eq(value, term) => Ok(Some(value)),
             Ok(_) => Ok(None),
             Err(err)
                 if err.message.contains("kernel resource limit")
@@ -486,7 +488,7 @@ impl Kernel {
         };
         let applied = self.apply(field, args.into_iter().rev());
         let reduced = self.core_whnf(applied, depth + 1)?;
-        Ok((reduced != term).then_some(reduced))
+        Ok((!self.arena.expr_eq(reduced, term)).then_some(reduced))
     }
 
     pub(super) fn unfold_head(&mut self, term: ExprId, depth: usize) -> Result<Option<ExprId>> {

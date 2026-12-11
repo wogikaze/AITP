@@ -136,9 +136,6 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
 
     let mut kernel = Kernel::default();
     let size = SIZE_HINT.load(std::sync::atomic::Ordering::Relaxed);
-    if size >= 4096 && std::env::var("AITP_PRESIZE").map_or(true, |value| value != "0") {
-        kernel.reserve_nodes(usize::try_from(size / BYTES_PER_NODE).unwrap_or(usize::MAX));
-    }
     let threads = std::env::var("AITP_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -146,11 +143,22 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
             if size > 0 && size < (1 << 20) && !load_only() {
                 1
             } else {
-                std::thread::available_parallelism().map_or(1, |n| n.get().min(12))
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(24))
             }
         })
         .max(1);
-    if threads > 1 {
+    let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
+    let use_unindexed = match unindexed_override.as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => threads > 1 && size >= (16 << 20),
+    };
+    if use_unindexed {
+        kernel.disable_arena_index();
+    } else if size >= 4096 && std::env::var("AITP_PRESIZE").map_or(true, |value| value != "0") {
+        kernel.reserve_nodes(usize::try_from(size / BYTES_PER_NODE).unwrap_or(usize::MAX));
+    }
+    if threads > 1 || use_unindexed {
         kernel.defer_checks();
     }
     let mut count = 0;
@@ -158,7 +166,8 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
         && let Some(meta) = header.get("meta")
     {
         let load_span = crate::profiler::enter_span("load_export");
-        let mut export = Export::new(meta).map_err(|err| err.with_prefix(&format!("line {line}: ")))?;
+        let mut export =
+            Export::new(meta).map_err(|err| err.with_prefix(&format!("line {line}: ")))?;
         if size >= 4096 {
             export.reserve(size);
         }
@@ -218,7 +227,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
         if fast_scan && threads > 1 && (size == 0 || size >= 2 << 20) {
             // Lines are scanned on other threads, blocks of them ahead of
             // adding them here in order.
-            let scanners = (threads - 1).min(6);
+            let scanners = (threads - 1).min(12);
             let (jobs, job_queue) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
             let job_queue = std::sync::Mutex::new(job_queue);
             let result: Result<()> = std::thread::scope(|scope| {
@@ -231,14 +240,20 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                             let Ok((index, bytes)) = job else {
                                 break;
                             };
-                            if done.send((index, scan_block(bytes))).is_err() {
+                            let block = {
+                                crate::profile_span!("reader_scan");
+                                scan_block(bytes)
+                            };
+                            if done.send((index, block)).is_err() {
                                 break;
                             }
                         }
+                        crate::profiler::flush_thread();
                     });
                 }
                 drop(done);
                 let mut read_block = || -> Result<Option<Vec<u8>>> {
+                    crate::profile_span!("reader_io");
                     let mut bytes = Vec::with_capacity(BLOCK + 4096);
                     (&mut input)
                         .take(BLOCK as u64)
@@ -278,10 +293,13 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                         };
                         applied += 1;
                         let Block { bytes, lines } = block;
-                        for (range, scanned) in lines {
-                            number += 1;
-                            if handle(&mut kernel, &mut export, number, &bytes[range], scanned)? {
-                                count += 1;
+                        {
+                            crate::profile_span!("arena_apply");
+                            for (range, scanned) in lines {
+                                number += 1;
+                                if handle(&mut kernel, &mut export, number, &bytes[range], scanned)? {
+                                    count += 1;
+                                }
                             }
                         }
                     }
@@ -381,7 +399,10 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
     if tasks.is_empty() {
         return None;
     }
-    let seed = kernel.seed();
+    let seed = {
+        crate::profile_span!("scheduler_seed");
+        kernel.seed()
+    };
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     // The earliest failure found: task index and message.
@@ -438,20 +459,19 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                         let mut kernel = Some(Kernel::from_seed(&seed, Some(WORKER_RECURSION)));
                         let mut since_renewal = 0;
                         // Each worker takes runs of consecutive declarations,
-                        // which share the most work (`Kernel::session`).
-                        let chunk = if let Some(n) = chunk_override() {
-                            n
-                        } else if force {
-                            1
-                        } else {
-                            (tasks.len() / (threads * 16)).clamp(1, 64)
-                        };
+                        // which share the most work (`Kernel::session`),
+                        // shrinking dynamically near the tail to avoid stragglers.
+                        let fixed_chunk = chunk_override().or_else(|| force.then_some(1));
                         let mut claimed = 0..0;
                         loop {
                             if panicked.load(Relaxed) {
                                 break;
                             }
                             if claimed.is_empty() {
+                                let chunk = fixed_chunk.unwrap_or_else(|| {
+                                    let rem = tasks.len().saturating_sub(next.load(Relaxed));
+                                    (rem / (worker_count * 16)).clamp(1, 32)
+                                });
                                 let start = next.fetch_add(chunk, Relaxed);
                                 claimed = start..(start + chunk).min(tasks.len());
                             }

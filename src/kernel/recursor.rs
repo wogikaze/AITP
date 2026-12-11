@@ -181,7 +181,7 @@ impl Kernel {
                 // indices must be definitionally equal to the expected ones.
                 let expected = self.whnf(body, depth + 1)?;
                 let actual = self.whnf(*actual, depth + 1)?;
-                if expected != actual
+                if !self.arena.expr_eq(expected, actual)
                     && (self.arena.highest_bvar(expected).is_some()
                         || self.arena.highest_bvar(actual).is_some()
                         || !self.defeq(expected, actual, &mut Vec::new(), depth + 1, true)?)

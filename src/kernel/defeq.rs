@@ -94,13 +94,13 @@ impl Kernel {
                     && !self.is_bool_constant(a)
                     && let Some(value) = self.evaluate_decision(a, next)?
                 {
-                    return Ok(self.arena.get(value) == self.arena.get(b));
+                    return Ok(value == b || self.arena.get(value) == self.arena.get(b));
                 }
                 if self.is_bool_constant(a)
                     && !self.is_bool_constant(b)
                     && let Some(value) = self.evaluate_decision(b, next)?
                 {
-                    return Ok(self.arena.get(value) == self.arena.get(a));
+                    return Ok(value == a || self.arena.get(value) == self.arena.get(a));
                 }
             }
 
@@ -446,7 +446,8 @@ impl Kernel {
             return Ok(true);
         }
         match (self.arena.get(a).clone(), self.arena.get(b).clone()) {
-            (Node::String(_), Node::String(_)) | (Node::Nat(_), Node::Nat(_)) => return Ok(false),
+            (Node::String(x), Node::String(y)) => return Ok(x == y),
+            (Node::Nat(x), Node::Nat(y)) => return Ok(x == y),
             // A literal against `Nat.succ x`: compare the predecessor with `x`.
             (Node::Nat(n), Node::App(f, x)) | (Node::App(f, x), Node::Nat(n))
                 if self.has_nat()
@@ -470,6 +471,8 @@ impl Kernel {
             _ => (),
         }
         let equal = match (self.arena.get(a).clone(), self.arena.get(b).clone()) {
+            (Node::Local(x), Node::Local(y)) => x == y,
+            (Node::Bvar(x), Node::Bvar(y)) => x == y,
             (Node::Sort(u), Node::Sort(v)) => self.level_eq(&u, &v)?,
             (Node::Const(n, us), Node::Const(m, vs)) if n == m && us.len() == vs.len() => {
                 let mut equal = true;

@@ -175,11 +175,16 @@ impl Kernel {
         indices: usize,
     ) -> Result<Option<Vec<ExprId>>> {
         let (head, mut args) = self.spine(ty, 0)?;
-        if head != target || args.len() != params + indices {
+        if !self.arena.expr_eq(head, target) || args.len() != params + indices {
             return Ok(None);
         }
         args.reverse();
-        if args[..params] != self.variables(params + fields, 0, params) {
+        let expected_vars = self.variables(params + fields, 0, params);
+        if !args[..params]
+            .iter()
+            .zip(expected_vars.iter())
+            .all(|(&a, &b)| self.arena.expr_eq(a, b))
+        {
             return Ok(None);
         }
         Ok(Some(args.split_off(params)))
@@ -316,8 +321,10 @@ impl Kernel {
                     return Err(Error::new("invalid inductive constructor field universe".into()));
                 }
                 proof_fields.push(self.level_eq(&field_sort, &Level::Zero)?);
-                let field_in_result = self.intern(Node::Bvar(fields - i - 1));
-                singleton_elimination &= result_indices.contains(&field_in_result)
+                let field_var = Node::Bvar(fields - i - 1);
+                singleton_elimination &= result_indices
+                    .iter()
+                    .any(|&idx| *self.arena.get(idx) == field_var)
                     || self.level_eq(&field_sort, &Level::Zero)?;
                 ctx.push(field);
             }
@@ -412,7 +419,7 @@ impl Kernel {
         let result = self.apply(fun, args);
         let result = self.bind(&tail, result, false);
         let ty = self.bind(&prefix, result, false);
-        if ty != rec.ty || rec.rules.len() != m {
+        if !self.arena.expr_eq(ty, rec.ty) || rec.rules.len() != m {
             return Err(Error::new(
                 "invalid inductive recursor type or rule count".into(),
             ));
@@ -446,12 +453,12 @@ impl Kernel {
             }
             let body = self.bind(&rule_fields, body, true);
             let expected = self.bind(&prefix, body, true);
-            if rhs != expected {
+            if !self.arena.expr_eq(rhs, expected) {
                 return Err(Error::new("invalid inductive recursor rule".into()));
             }
-            reductions.push((name, expected, fields));
+            reductions.push((name, rhs, fields));
         }
-        self.add_lowered(rec.name, rec.params.clone(), ty, None, false, false)?;
+        self.add_lowered(rec.name, rec.params.clone(), rec.ty, None, false, false)?;
         let mut structure = None;
         let mut structure_sort = None;
         if let [ctor] = constructors.as_slice()
@@ -479,6 +486,12 @@ impl Kernel {
         }
         let is_nat = rec.name.as_str() == super::literal::NAT_REC;
         let rec_name = rec.name;
+        let k_indices = rec.k.then(|| constructors[0].indices.clone());
+        if let Some(indices) = &k_indices
+            && !indices.is_empty()
+        {
+            self.pinned_nodes = self.pinned_nodes.max(self.arena.checkpoint());
+        }
         Arc::make_mut(&mut self.recursors).insert(
             rec_name,
             Recursor {
@@ -493,7 +506,7 @@ impl Kernel {
                 num_minors: m,
                 num_indices: n,
                 is_recursive: constructors.iter().any(|c| !c.recursive.is_empty()),
-                k_indices: rec.k.then(|| constructors[0].indices.clone()),
+                k_indices,
             },
         );
         self.sync_fast_const(rec_name);

@@ -63,6 +63,10 @@ pub struct Arena {
     slots: Vec<u64>,
     /// The table never shrinks below this (`reserve`).
     reserved: usize,
+    /// When true on a base arena, `intern` appends without hash-consing (used
+    /// when loading large already-hash-consed exports whose base index would
+    /// be dropped before parallel checking anyway).
+    unindexed: bool,
 }
 
 struct Entry {
@@ -141,11 +145,22 @@ impl Arena {
     /// Size the index for `nodes` nodes at once: growing it while loading a
     /// large export rewrites the whole table each time it doubles.
     pub fn reserve(&mut self, nodes: usize) {
+        if self.unindexed {
+            return;
+        }
         let capacity = (nodes / 3 * 4 + 1).next_power_of_two();
         self.reserved = self.reserved.max(capacity);
         if capacity > self.slots.len() {
             self.rebuild(capacity);
         }
+    }
+
+    /// Disable hash-consing on this base arena (avoids allocating and randomly
+    /// probing a multi-GB hash table during large export loading).
+    pub fn disable_index(&mut self) {
+        self.unindexed = true;
+        self.slots = Vec::new();
+        self.reserved = 0;
     }
 
     /// Drop the index that shares equal nodes, before freezing a large arena:
@@ -215,6 +230,13 @@ impl Arena {
     }
 
     pub fn intern(&mut self, node: Node) -> ExprId {
+        if self.unindexed && self.base.is_none() {
+            crate::diag::count(crate::diag::Counter::InternMiss);
+            let id = ExprId::from_index(self.base_len + self.nodes.len);
+            let (bvar, local) = self.compute_meta(&node);
+            self.nodes.push(Entry { node, bvar, local });
+            return id;
+        }
         let hash = self.hash(&node);
         // A node with a child of this layer cannot be in the base.
         if let Some(base) = &self.base
@@ -234,10 +256,18 @@ impl Arena {
         }
         crate::diag::count(crate::diag::Counter::InternMiss);
         let id = ExprId::from_index(self.base_len + self.nodes.len);
+        let (bvar, local) = self.compute_meta(&node);
+        self.nodes.push(Entry { node, bvar, local });
+        self.slots[at] = slot(id, hash);
+        id
+    }
+
+    #[inline]
+    fn compute_meta(&self, node: &Node) -> (u32, u32) {
         // One more than the highest index, 0 for none; under a binder, the
         // body's indices drop by one.
         let under = |n: u32| n.saturating_sub(1);
-        let (bvar, local) = match &node {
+        match node {
             Node::Bvar(index) => (
                 u32::try_from(*index + 1).expect("bound variable index limit"),
                 0,
@@ -257,10 +287,7 @@ impl Arena {
             }
             Node::Proj(_, _, a) => self.meta(*a),
             _ => (0, 0),
-        };
-        self.nodes.push(Entry { node, bvar, local });
-        self.slots[at] = slot(id, hash);
-        id
+        }
     }
 
     /// One more than the highest loose bound variable and local of a node.
@@ -283,8 +310,90 @@ impl Arena {
         self.base_len + self.nodes.len
     }
 
+    /// Structural expression equality that works even when hash-consing is
+    /// disabled (`disable_index()` / `drop_index()`). Fast-paths `a == b`.
+    pub(crate) fn expr_eq(&self, a: ExprId, b: ExprId) -> bool {
+        if a == b {
+            return true;
+        }
+        let mut stack = vec![(a, b)];
+        let mut seen: crate::hash::HashSet<(ExprId, ExprId)> = crate::hash::HashSet::default();
+        let mut steps = 0usize;
+        while let Some((x, y)) = stack.pop() {
+            if x == y {
+                continue;
+            }
+            steps += 1;
+            if steps > 16 && !seen.insert((x, y)) {
+                continue;
+            }
+            match (self.get(x), self.get(y)) {
+                (Node::Bvar(i), Node::Bvar(j)) => {
+                    if i != j {
+                        return false;
+                    }
+                }
+                (Node::Local(i), Node::Local(j)) => {
+                    if i != j {
+                        return false;
+                    }
+                }
+                (Node::Sort(u), Node::Sort(v)) => {
+                    if u != v {
+                        return false;
+                    }
+                }
+                (Node::Const(n, us), Node::Const(m, vs)) => {
+                    if n != m || us != vs {
+                        return false;
+                    }
+                }
+                (Node::App(f1, a1), Node::App(f2, a2)) => {
+                    stack.push((*a1, *a2));
+                    stack.push((*f1, *f2));
+                }
+                (Node::Lam(d1, b1), Node::Lam(d2, b2))
+                | (Node::Pi(d1, b1), Node::Pi(d2, b2)) => {
+                    stack.push((*b1, *b2));
+                    stack.push((*d1, *d2));
+                }
+                (Node::Let(t1, v1, b1), Node::Let(t2, v2, b2)) => {
+                    stack.push((*b1, *b2));
+                    stack.push((*v1, *v2));
+                    stack.push((*t1, *t2));
+                }
+                (Node::Proj(n1, i1, e1), Node::Proj(n2, i2, e2)) => {
+                    if n1 != n2 || i1 != i2 {
+                        return false;
+                    }
+                    stack.push((*e1, *e2));
+                }
+                (Node::Nat(n1), Node::Nat(n2)) => {
+                    if n1 != n2 {
+                        return false;
+                    }
+                }
+                (Node::String(s1), Node::String(s2)) => {
+                    if s1 != s2 {
+                        return false;
+                    }
+                }
+                (Node::ErasedProof, Node::ErasedProof) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(crate) fn truncate(&mut self, size: usize) {
         let size = size.checked_sub(self.base_len).expect("cannot truncate a shared base");
+        if self.unindexed || self.slots.is_empty() {
+            while self.nodes.len > size {
+                self.nodes.pop();
+            }
+            self.nodes.shrink();
+            return;
+        }
         while self.nodes.len > size {
             let newest = ExprId::from_index(self.base_len + self.nodes.len - 1);
             let (at, found) = self.find(self.get(newest));

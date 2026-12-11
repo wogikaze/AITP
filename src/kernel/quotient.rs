@@ -57,7 +57,7 @@ impl Kernel {
         ));
         let refl = self.apply_vars(eq_term, &[1, 0, 0]);
         let ctor_expected = self.bind(&[sort, a0], refl, false);
-        if eq_ty != eq_expected || ctor_ty != ctor_expected {
+        if !self.arena.expr_eq(eq_ty, eq_expected) || !self.arena.expr_eq(ctor_ty, ctor_expected) {
             return Err(Error::new("invalid Eq signature for quotient".into()));
         }
         Ok(())
@@ -146,7 +146,7 @@ impl Kernel {
                 self.bind(&[sort, relation, motive, method, major], result, false)
             }
         };
-        if ty != expected {
+        if !self.arena.expr_eq(ty, expected) {
             return Err(Error::new(format!("invalid quotient {kind} signature")));
         }
         self.add_lowered(name, params, ty, None, false, false)?;
