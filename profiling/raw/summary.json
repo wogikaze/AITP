@@ -1,0 +1,98 @@
+{
+ "reachability": {
+  "size_bytes": 19031110,
+  "decls": 4413,
+  "A_wall_median": 21.46,
+  "A_wall_min": 16.83,
+  "A_wall_max": 32.62,
+  "A_cpu_median": 31.88,
+  "A_rss_mib_median": 385.4,
+  "B_load_wall_median": 0.37,
+  "B_load_mbps_median": 51.5,
+  "cpu_per_decl_ms": 7.224
+ },
+ "init": {
+  "size_bytes": 347772063,
+  "decls": 58547,
+  "A_wall_median": 21.08,
+  "A_wall_min": 16.49,
+  "A_wall_max": 37.79,
+  "A_cpu_median": 141.47,
+  "A_rss_mib_median": 835.2,
+  "B_load_wall_median": 4.19,
+  "B_load_mbps_median": 85.1,
+  "cpu_per_decl_ms": 2.416
+ },
+ "std": {
+  "size_bytes": 584315500,
+  "decls": 101146,
+  "A_wall_median": 44.85,
+  "A_wall_min": 27.08,
+  "A_wall_max": 46.97,
+  "A_cpu_median": 273.71,
+  "A_rss_mib_median": 1176.0,
+  "B_load_wall_median": 13.36,
+  "B_load_mbps_median": 46.65,
+  "cpu_per_decl_ms": 2.706
+ },
+ "con-leche": {
+  "size_bytes": 701947717,
+  "decls": 36747,
+  "A_wall_median": 113.43,
+  "A_wall_min": 86.42,
+  "A_wall_max": 119.18,
+  "A_cpu_median": 583.93,
+  "A_rss_mib_median": 2120.9,
+  "B_load_wall_median": 14.25,
+  "B_load_mbps_median": 51.45,
+  "cpu_per_decl_ms": 15.891
+ },
+ "cedar": {
+  "size_bytes": 904722064,
+  "decls": 146058,
+  "A_wall_median": 53.75,
+  "A_wall_min": 48.45,
+  "A_wall_max": 54.14,
+  "A_cpu_median": 335.69,
+  "A_rss_mib_median": 1328.2,
+  "B_load_wall_median": 16.35,
+  "B_load_mbps_median": 55.6,
+  "cpu_per_decl_ms": 2.298
+ },
+ "navier-stokes-euler": {
+  "size_bytes": 1559685706,
+  "decls": 126468,
+  "A_wall_median": 84.67,
+  "A_wall_min": 81.73,
+  "A_wall_max": 99.33,
+  "A_cpu_median": 605.31,
+  "A_rss_mib_median": 2091.6,
+  "B_load_wall_median": 34.14,
+  "B_load_mbps_median": 45.75,
+  "cpu_per_decl_ms": 4.786
+ },
+ "cslib": {
+  "size_bytes": 2500956112,
+  "decls": 401985,
+  "A_wall_median": 110.36,
+  "A_wall_min": 98.57,
+  "A_wall_max": 128.7,
+  "A_cpu_median": 761.63,
+  "A_rss_mib_median": 2393.5,
+  "B_load_wall_median": 44.47,
+  "B_load_mbps_median": 56.45,
+  "cpu_per_decl_ms": 1.895
+ },
+ "mathlib": {
+  "size_bytes": 6326141213,
+  "decls": 721845,
+  "A_wall_median": 539.73,
+  "A_wall_min": 401.01,
+  "A_wall_max": 899.74,
+  "A_cpu_median": 3091.02,
+  "A_rss_mib_median": 5874.1,
+  "B_load_wall_median": 164.37,
+  "B_load_mbps_median": 38.5,
+  "cpu_per_decl_ms": 4.282
+ }
+}

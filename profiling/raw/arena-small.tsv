@@ -1,0 +1,238 @@
+case	expected	outcome	exit_code	seconds	max_rss_bytes	diagnostic	log
+good/bugs/nat-log2-not-native.ndjson	accept	accept	0	0.0551	12550144	checked 27 declaration(s)	profiling/raw/arena-logs/good__bugs__nat-log2-not-native.log
+good/bugs/nat-shift-huge.ndjson	accept	accept	0	0.0567	12763136	checked 163 declaration(s)	profiling/raw/arena-logs/good__bugs__nat-shift-huge.log
+good/bugs/str-lit-utf8.ndjson	accept	accept	0	0.0553	12763136	checked 295 declaration(s)	profiling/raw/arena-logs/good__bugs__str-lit-utf8.log
+good/corner-cases/proof-param-ok.ndjson	accept	accept	0	0.0558	12763136	checked 1 declaration(s)	profiling/raw/arena-logs/good__corner-cases__proof-param-ok.log
+good/init-prelude.ndjson	accept	accept	0	0.1556	67801088	checked 1840 declaration(s)	profiling/raw/arena-logs/good__init-prelude.log
+good/other/level-index-out-of-order.ndjson	accept	accept	0	0.0565	12763136	checked 1 declaration(s)	profiling/raw/arena-logs/good__other__level-index-out-of-order.log
+good/other/nat-lit-add.ndjson	accept	accept	0	0.0572	12767232	checked 16 declaration(s)	profiling/raw/arena-logs/good__other__nat-lit-add.log
+good/other/nat-lit-ble.ndjson	accept	accept	0	0.0553	12767232	checked 17 declaration(s)	profiling/raw/arena-logs/good__other__nat-lit-ble.log
+good/other/nat-lit-sub.ndjson	accept	accept	0	0.0559	12771328	checked 20 declaration(s)	profiling/raw/arena-logs/good__other__nat-lit-sub.log
+good/other/sparse-name-index.ndjson	accept	accept	0	0.0555	12771328	checked 1 declaration(s)	profiling/raw/arena-logs/good__other__sparse-name-index.log
+good/perf/app-lam.ndjson	accept	accept	0	0.0560	26198016	checked 22 declaration(s)	profiling/raw/arena-logs/good__perf__app-lam.log
+good/perf/args-before-unfold.ndjson	accept	accept	0	0.0549	12771328	checked 5 declaration(s)	profiling/raw/arena-logs/good__perf__args-before-unfold.log
+good/perf/beta-ladder.ndjson	accept	accept	0	0.0550	12771328	checked 12 declaration(s)	profiling/raw/arena-logs/good__perf__beta-ladder.log
+good/perf/church-numerals.ndjson	accept	accept	0	0.0567	19726336	checked 4 declaration(s)	profiling/raw/arena-logs/good__perf__church-numerals.log
+good/perf/discarded-argument-match.ndjson	accept	accept	0	0.0550	12775424	checked 17 declaration(s)	profiling/raw/arena-logs/good__perf__discarded-argument-match.log
+good/perf/discarded-argument.ndjson	accept	accept	0	0.0564	12775424	checked 6 declaration(s)	profiling/raw/arena-logs/good__perf__discarded-argument.log
+good/perf/folded-constant-first.ndjson	accept	accept	0	0.0559	12775424	checked 9 declaration(s)	profiling/raw/arena-logs/good__perf__folded-constant-first.log
+good/perf/folded-constant-last.ndjson	accept	accept	0	0.0561	12775424	checked 9 declaration(s)	profiling/raw/arena-logs/good__perf__folded-constant-last.log
+good/perf/fueled-chain.ndjson	accept	accept	0	0.0556	12775424	checked 149 declaration(s)	profiling/raw/arena-logs/good__perf__fueled-chain.log
+good/perf/gf3-matrix-product.ndjson	accept	accept	0	0.8178	22257664	checked 364 declaration(s)	profiling/raw/arena-logs/good__perf__gf3-matrix-product.log
+good/perf/grind-field-kernel-cancel.ndjson	accept	accept	0	0.4093	109645824	checked 808 declaration(s)	profiling/raw/arena-logs/good__perf__grind-field-kernel-cancel.log
+good/perf/grind-ring-5.ndjson	accept	accept	0	0.8773	187904000	checked 2328 declaration(s)	profiling/raw/arena-logs/good__perf__grind-ring-5.log
+good/perf/identical-nesting.ndjson	accept	accept	0	0.0562	12783616	checked 8 declaration(s)	profiling/raw/arena-logs/good__perf__identical-nesting.log
+good/perf/irrelevance-before-evaluation.ndjson	accept	accept	0	0.0552	12783616	checked 7 declaration(s)	profiling/raw/arena-logs/good__perf__irrelevance-before-evaluation.log
+good/perf/irrelevance-refutes.ndjson	accept	accept	0	0.0557	12783616	checked 9 declaration(s)	profiling/raw/arena-logs/good__perf__irrelevance-refutes.log
+good/perf/ite-taken-branch.ndjson	accept	accept	0	0.1655	84574208	checked 1442 declaration(s)	profiling/raw/arena-logs/good__perf__ite-taken-branch.log
+good/perf/let-fold.ndjson	accept	accept	0	0.2596	73842688	checked 157 declaration(s)	profiling/raw/arena-logs/good__perf__let-fold.log
+good/perf/let-ladder.ndjson	accept	accept	0	0.0552	12783616	checked 14 declaration(s)	profiling/raw/arena-logs/good__perf__let-ladder.log
+good/perf/loop-unfolded-once.ndjson	accept	accept	0	0.1640	78065664	checked 1366 declaration(s)	profiling/raw/arena-logs/good__perf__loop-unfolded-once.log
+good/perf/magma-list-deep-n21.ndjson	accept	accept	0	0.0544	17862656	checked 525 declaration(s)	profiling/raw/arena-logs/good__perf__magma-list-deep-n21.log
+good/perf/magma-list-deep-n36.ndjson	accept	accept	0	0.1570	18210816	checked 525 declaration(s)	profiling/raw/arena-logs/good__perf__magma-list-deep-n36.log
+good/perf/magma-list-pair-n21.ndjson	accept	accept	0	0.1566	14438400	checked 280 declaration(s)	profiling/raw/arena-logs/good__perf__magma-list-pair-n21.log
+good/perf/magma-list-pair-n7.ndjson	accept	accept	0	0.0549	12787712	checked 280 declaration(s)	profiling/raw/arena-logs/good__perf__magma-list-pair-n7.log
+good/perf/proj-app-lazy-delta.ndjson	accept	accept	0	0.0557	12791808	checked 70 declaration(s)	profiling/raw/arena-logs/good__perf__proj-app-lazy-delta.log
+good/perf/proj-applied-struct.ndjson	accept	accept	0	0.0547	12787712	checked 66 declaration(s)	profiling/raw/arena-logs/good__perf__proj-applied-struct.log
+good/perf/proj-cheap-struct.ndjson	accept	accept	0	0.0553	12787712	checked 57 declaration(s)	profiling/raw/arena-logs/good__perf__proj-cheap-struct.log
+good/perf/proj-lazy-struct.ndjson	accept	accept	0	0.0558	12791808	checked 31 declaration(s)	profiling/raw/arena-logs/good__perf__proj-lazy-struct.log
+good/perf/proj-stuck-struct.ndjson	accept	accept	0	0.0553	12791808	checked 34 declaration(s)	profiling/raw/arena-logs/good__perf__proj-stuck-struct.log
+good/perf/prop-struct-projections.ndjson	accept	accept	0	0.0556	12791808	checked 223 declaration(s)	profiling/raw/arena-logs/good__perf__prop-struct-projections.log
+good/perf/repeated-subproblem.ndjson	accept	accept	0	0.0556	12791808	checked 5 declaration(s)	profiling/raw/arena-logs/good__perf__repeated-subproblem.log
+good/perf/shared-subterm.ndjson	accept	accept	0	0.0566	12791808	checked 8 declaration(s)	profiling/raw/arena-logs/good__perf__shared-subterm.log
+good/perf/shift-cascade.ndjson	accept	accept	0	0.0576	12791808	checked 5 declaration(s)	profiling/raw/arena-logs/good__perf__shift-cascade.log
+good/perf/short-circuit-and.ndjson	accept	accept	0	0.1647	68333568	checked 1324 declaration(s)	profiling/raw/arena-logs/good__perf__short-circuit-and.log
+good/perf/unfold-before-literal-fallback.ndjson	accept	accept	0	0.1071	12791808	checked 43 declaration(s)	profiling/raw/arena-logs/good__perf__unfold-before-literal-fallback.log
+good/perf/unfold-before-literal.ndjson	accept	accept	0	0.0553	12791808	checked 43 declaration(s)	profiling/raw/arena-logs/good__perf__unfold-before-literal.log
+good/perf/unroll-versus-evaluate.ndjson	accept	accept	0	0.0566	12791808	checked 5 declaration(s)	profiling/raw/arena-logs/good__perf__unroll-versus-evaluate.log
+good/tutorial/001_basicDef.ndjson	accept	accept	0	0.0634	12800000	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__001_basicDef.log
+good/tutorial/003_arrowType.ndjson	accept	accept	0	0.0561	12795904	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__003_arrowType.log
+good/tutorial/004_dependentType.ndjson	accept	accept	0	0.0550	12795904	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__004_dependentType.log
+good/tutorial/005_constType.ndjson	accept	accept	0	0.0559	12795904	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__005_constType.log
+good/tutorial/006_betaReduction.ndjson	accept	accept	0	0.0560	12795904	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__006_betaReduction.log
+good/tutorial/007_betaReduction2.ndjson	accept	accept	0	0.0563	12795904	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__007_betaReduction2.log
+good/tutorial/008_forallSortWhnf.ndjson	accept	accept	0	0.0558	12795904	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__008_forallSortWhnf.log
+good/tutorial/013_thmProof.ndjson	accept	accept	0	0.0567	12800000	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__013_thmProof.log
+good/tutorial/015_levelComp1.ndjson	accept	accept	0	0.0560	12800000	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__015_levelComp1.log
+good/tutorial/016_levelComp2.ndjson	accept	accept	0	0.0567	12804096	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__016_levelComp2.log
+good/tutorial/017_levelComp3.ndjson	accept	accept	0	0.0560	12804096	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__017_levelComp3.log
+good/tutorial/018_levelParams.ndjson	accept	accept	0	0.0555	12804096	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__018_levelParams.log
+good/tutorial/020_levelComp4.ndjson	accept	accept	0	0.0560	12804096	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__020_levelComp4.log
+good/tutorial/021_levelComp5.ndjson	accept	accept	0	0.0563	12804096	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__021_levelComp5.log
+good/tutorial/022_imax1.ndjson	accept	accept	0	0.0565	12804096	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__022_imax1.log
+good/tutorial/023_imax2.ndjson	accept	accept	0	0.0558	12808192	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__023_imax2.log
+good/tutorial/024_levelMaxComm.ndjson	accept	accept	0	0.0558	12808192	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__024_levelMaxComm.log
+good/tutorial/025_levelMaxAssoc.ndjson	accept	accept	0	0.0561	12808192	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__025_levelMaxAssoc.log
+good/tutorial/026_levelMaxIdem.ndjson	accept	accept	0	0.0563	12808192	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__026_levelMaxIdem.log
+good/tutorial/027_levelMaxAbsorb.ndjson	accept	accept	0	0.0553	12808192	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__027_levelMaxAbsorb.log
+good/tutorial/028_inferVar.ndjson	accept	accept	0	0.0578	12808192	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__028_inferVar.log
+good/tutorial/029_defEqLambda.ndjson	accept	accept	0	0.0566	12808192	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__029_defEqLambda.log
+good/tutorial/030_peano1.ndjson	accept	accept	0	0.0568	12808192	checked 7 declaration(s)	profiling/raw/arena-logs/good__tutorial__030_peano1.log
+good/tutorial/031_peano2.ndjson	accept	accept	0	0.0553	12808192	checked 8 declaration(s)	profiling/raw/arena-logs/good__tutorial__031_peano2.log
+good/tutorial/032_peano3.ndjson	accept	accept	0	0.0561	12808192	checked 10 declaration(s)	profiling/raw/arena-logs/good__tutorial__032_peano3.log
+good/tutorial/033_letType.ndjson	accept	accept	0	0.0547	12812288	checked 1 declaration(s)	profiling/raw/arena-logs/good__tutorial__033_letType.log
+good/tutorial/034_letTypeDep.ndjson	accept	accept	0	0.0560	12816384	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__034_letTypeDep.log
+good/tutorial/035_letRed.ndjson	accept	accept	0	0.0565	12820480	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__035_letRed.log
+good/tutorial/036_empty.ndjson	accept	accept	0	0.0558	12824576	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__036_empty.log
+good/tutorial/037_boolType.ndjson	accept	accept	0	0.0558	12824576	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__037_boolType.log
+good/tutorial/038_twoBool.ndjson	accept	accept	0	0.0556	12828672	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__038_twoBool.log
+good/tutorial/039_andType.ndjson	accept	accept	0	0.0566	12828672	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__039_andType.log
+good/tutorial/040_prodType.ndjson	accept	accept	0	0.0557	12828672	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__040_prodType.log
+good/tutorial/041_pprodType.ndjson	accept	accept	0	0.0556	12828672	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__041_pprodType.log
+good/tutorial/042_pUnitType.ndjson	accept	accept	0	0.0565	12828672	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__042_pUnitType.log
+good/tutorial/043_eqType.ndjson	accept	accept	0	0.0558	12828672	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__043_eqType.log
+good/tutorial/044_natDef.ndjson	accept	accept	0	0.0561	12832768	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__044_natDef.log
+good/tutorial/045_rbTreeDef.ndjson	accept	accept	0	0.0559	12832768	checked 4 declaration(s)	profiling/raw/arena-logs/good__tutorial__045_rbTreeDef.log
+good/tutorial/055_reduceCtorParam.mk.ndjson	accept	accept	0	0.0566	12832768	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__055_reduceCtorParam.mk.log
+good/tutorial/058_predWithTypeField.ndjson	accept	accept	0	0.0562	12832768	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__058_predWithTypeField.log
+good/tutorial/059_typeWithTypeField.ndjson	accept	accept	0	0.0564	12832768	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__059_typeWithTypeField.log
+good/tutorial/060_typeWithTypeFieldPoly.ndjson	accept	accept	0	0.0558	12832768	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__060_typeWithTypeFieldPoly.log
+good/tutorial/062_emptyRec.ndjson	accept	accept	0	0.0555	12832768	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__062_emptyRec.log
+good/tutorial/063_boolRec.ndjson	accept	accept	0	0.0580	12836864	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__063_boolRec.log
+good/tutorial/064_twoBoolRec.ndjson	accept	accept	0	0.0560	12836864	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__064_twoBoolRec.log
+good/tutorial/065_andRec.ndjson	accept	accept	0	0.0560	12836864	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__065_andRec.log
+good/tutorial/066_prodRec.ndjson	accept	accept	0	0.0559	12836864	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__066_prodRec.log
+good/tutorial/067_pprodRec.ndjson	accept	accept	0	0.0573	12836864	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__067_pprodRec.log
+good/tutorial/068_punitRec.ndjson	accept	accept	0	0.0556	12840960	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__068_punitRec.log
+good/tutorial/069_eqRec.ndjson	accept	accept	0	0.0562	12840960	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__069_eqRec.log
+good/tutorial/070_nRec.ndjson	accept	accept	0	0.0564	12840960	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__070_nRec.log
+good/tutorial/071_rbTreeRef.ndjson	accept	accept	0	0.0571	12845056	checked 4 declaration(s)	profiling/raw/arena-logs/good__tutorial__071_rbTreeRef.log
+good/tutorial/072_boolPropRec.ndjson	accept	accept	0	0.0563	12845056	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__072_boolPropRec.log
+good/tutorial/074_existsRec.ndjson	accept	accept	0	0.0553	12845056	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__074_existsRec.log
+good/tutorial/075_typeSingletonRecReduction.ndjson	accept	accept	0	0.0566	12845056	checked 5 declaration(s)	profiling/raw/arena-logs/good__tutorial__075_typeSingletonRecReduction.log
+good/tutorial/076_sortElimPropRec.ndjson	accept	accept	0	0.0552	12849152	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__076_sortElimPropRec.log
+good/tutorial/077_sortElimProp2Rec.ndjson	accept	accept	0	0.0572	12849152	checked 4 declaration(s)	profiling/raw/arena-logs/good__tutorial__077_sortElimProp2Rec.log
+good/tutorial/078_boolRecEqns.ndjson	accept	accept	0	0.0560	12849152	checked 4 declaration(s)	profiling/raw/arena-logs/good__tutorial__078_boolRecEqns.log
+good/tutorial/079_prodRecEqns.ndjson	accept	accept	0	0.0567	12849152	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__079_prodRecEqns.log
+good/tutorial/080_nRecReduction.ndjson	accept	accept	0	0.0552	12849152	checked 6 declaration(s)	profiling/raw/arena-logs/good__tutorial__080_nRecReduction.log
+good/tutorial/081_listRecReduction.ndjson	accept	accept	0	0.0563	12857344	checked 7 declaration(s)	profiling/raw/arena-logs/good__tutorial__081_listRecReduction.log
+good/tutorial/082_RBTree.id_spec.ndjson	accept	accept	0	0.0553	12853248	checked 7 declaration(s)	profiling/raw/arena-logs/good__tutorial__082_RBTree.id_spec.log
+good/tutorial/083_And.right.ndjson	accept	accept	0	0.0562	12853248	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__083_And.right.log
+good/tutorial/084_Prod.snd.ndjson	accept	accept	0	0.0558	12853248	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__084_Prod.snd.log
+good/tutorial/085_PProd.snd.ndjson	accept	accept	0	0.0555	12853248	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__085_PProd.snd.log
+good/tutorial/086_PSigma.snd.ndjson	accept	accept	0	0.0562	12853248	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__086_PSigma.snd.log
+good/tutorial/089_projProp1.ndjson	accept	accept	0	0.0564	12853248	checked 4 declaration(s)	profiling/raw/arena-logs/good__tutorial__089_projProp1.log
+good/tutorial/091_projProp3.ndjson	accept	accept	0	0.0561	12853248	checked 4 declaration(s)	profiling/raw/arena-logs/good__tutorial__091_projProp3.log
+good/tutorial/095_projDataIndexRec.ndjson	accept	accept	0	0.0556	12853248	checked 4 declaration(s)	profiling/raw/arena-logs/good__tutorial__095_projDataIndexRec.log
+good/tutorial/098_projRed.ndjson	accept	accept	0	0.0553	12853248	checked 6 declaration(s)	profiling/raw/arena-logs/good__tutorial__098_projRed.log
+good/tutorial/099_ruleK.ndjson	accept	accept	0	0.0559	12857344	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__099_ruleK.log
+good/tutorial/102_aNatLit.ndjson	accept	accept	0	0.0559	12857344	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__102_aNatLit.log
+good/tutorial/103_natLitEq.ndjson	accept	accept	0	0.0558	12857344	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__103_natLitEq.log
+good/tutorial/104_proofIrrelevance.ndjson	accept	accept	0	0.0556	12857344	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__104_proofIrrelevance.log
+good/tutorial/106_proofIrrelevanceWhnf.ndjson	accept	accept	0	0.0555	12857344	checked 4 declaration(s)	profiling/raw/arena-logs/good__tutorial__106_proofIrrelevanceWhnf.log
+good/tutorial/107_proofIrrelevanceUnderBinder.ndjson	accept	accept	0	0.0563	12857344	checked 7 declaration(s)	profiling/raw/arena-logs/good__tutorial__107_proofIrrelevanceUnderBinder.log
+good/tutorial/108_unitEta1.ndjson	accept	accept	0	0.0558	12857344	checked 5 declaration(s)	profiling/raw/arena-logs/good__tutorial__108_unitEta1.log
+good/tutorial/109_unitEta2.ndjson	accept	accept	0	0.0559	12857344	checked 4 declaration(s)	profiling/raw/arena-logs/good__tutorial__109_unitEta2.log
+good/tutorial/110_unitEta3.ndjson	accept	accept	0	0.0566	12857344	checked 4 declaration(s)	profiling/raw/arena-logs/good__tutorial__110_unitEta3.log
+good/tutorial/112_structEta.ndjson	accept	accept	0	0.0562	12861440	checked 7 declaration(s)	profiling/raw/arena-logs/good__tutorial__112_structEta.log
+good/tutorial/114_funEta.ndjson	accept	accept	0	0.0548	12861440	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__114_funEta.log
+good/tutorial/115_funEtaDep.ndjson	accept	accept	0	0.0547	12861440	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__115_funEtaDep.log
+good/tutorial/119_reduceCtorParamRefl.mk.ndjson	accept	accept	0	0.0550	12865536	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__119_reduceCtorParamRefl.mk.log
+good/tutorial/120_reduceCtorParamRefl2.mk.ndjson	accept	accept	0	0.0547	12869632	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__120_reduceCtorParamRefl2.mk.log
+good/tutorial/121_rTreeRec.ndjson	accept	accept	0	0.0560	12869632	checked 3 declaration(s)	profiling/raw/arena-logs/good__tutorial__121_rTreeRec.log
+good/tutorial/122_rtreeRecReduction.ndjson	accept	accept	0	0.0552	12869632	checked 6 declaration(s)	profiling/raw/arena-logs/good__tutorial__122_rtreeRecReduction.log
+good/tutorial/123_accRecType.ndjson	accept	accept	0	0.0557	12869632	checked 2 declaration(s)	profiling/raw/arena-logs/good__tutorial__123_accRecType.log
+good/tutorial/124_accRecReduction.ndjson	accept	accept	0	0.0553	12869632	checked 4 declaration(s)	profiling/raw/arena-logs/good__tutorial__124_accRecReduction.log
+good/tutorial/126_quotMkType.ndjson	accept	accept	0	0.0566	12869632	checked 6 declaration(s)	profiling/raw/arena-logs/good__tutorial__126_quotMkType.log
+good/tutorial/127_quotIndType.ndjson	accept	accept	0	0.0552	12869632	checked 6 declaration(s)	profiling/raw/arena-logs/good__tutorial__127_quotIndType.log
+good/tutorial/128_quotLiftType.ndjson	accept	accept	0	0.0559	12873728	checked 6 declaration(s)	profiling/raw/arena-logs/good__tutorial__128_quotLiftType.log
+good/tutorial/129_quotSoundType.ndjson	accept	accept	0	0.0548	12873728	checked 7 declaration(s)	profiling/raw/arena-logs/good__tutorial__129_quotSoundType.log
+good/tutorial/130_quotLiftReduction.ndjson	accept	accept	0	0.0576	12877824	checked 6 declaration(s)	profiling/raw/arena-logs/good__tutorial__130_quotLiftReduction.log
+good/tutorial/131_quotIndReduction.ndjson	accept	accept	0	0.0556	12873728	checked 6 declaration(s)	profiling/raw/arena-logs/good__tutorial__131_quotIndReduction.log
+bad/bugs/closure-level-subst.ndjson	reject	reject	1	0.0543	12873728	line 53: type mismatch in s5:lower	profiling/raw/arena-logs/bad__bugs__closure-level-subst.log
+bad/bugs/const-level-arity.ndjson	reject	reject	1	0.0559	12873728	line 27: incorrect universe arity for s4:mono	profiling/raw/arena-logs/bad__bugs__const-level-arity.log
+bad/bugs/constlevels.ndjson	reject	reject	1	0.0552	12873728	line 283: let value type mismatch	profiling/raw/arena-logs/bad__bugs__constlevels.log
+bad/bugs/ctor-num-fields.ndjson	reject	reject	1	0.0554	12873728	line 338: invalid inductive constructor result	profiling/raw/arena-logs/bad__bugs__ctor-num-fields.log
+bad/bugs/eta-ctor-alias.ndjson	reject	reject	1	0.0549	12873728	line 122: type mismatch in s12:etaCtorAlias	profiling/raw/arena-logs/bad__bugs__eta-ctor-alias.log
+bad/bugs/inductive-forged-all.ndjson	reject	reject	1	0.0573	12873728	line 20: invalid enumeration metadata	profiling/raw/arena-logs/bad__bugs__inductive-forged-all.log
+bad/bugs/inductive-split-all.ndjson	reject	reject	1	0.0557	12873728	line 59: invalid inductive block membership	profiling/raw/arena-logs/bad__bugs__inductive-split-all.log
+bad/bugs/k-rec-conv.ndjson	reject	reject	1	0.0564	12873728	line 232: type mismatch in s3:bad	profiling/raw/arena-logs/bad__bugs__k-rec-conv.log
+bad/bugs/large-elim-param.ndjson	reject	reject	1	0.0563	12873728	line 86: large elimination from an inductive that may be in Prop	profiling/raw/arena-logs/bad__bugs__large-elim-param.log
+bad/bugs/large-elim-prop-bool.ndjson	reject	reject	1	0.0555	12873728	line 307: large elimination from an inductive that may be in Prop	profiling/raw/arena-logs/bad__bugs__large-elim-prop-bool.log
+bad/bugs/level-imax-leq.ndjson	reject	reject	1	0.0564	12873728	line 69: invalid recursor K rule	profiling/raw/arena-logs/bad__bugs__level-imax-leq.log
+bad/bugs/level-imax-normalization.ndjson	reject	reject	1	0.0545	12873728	line 77: type mismatch in s4:down	profiling/raw/arena-logs/bad__bugs__level-imax-normalization.log
+bad/bugs/loose-bvar-value.ndjson	reject	reject	1	0.0573	12873728	line 9: unbound variable 0	profiling/raw/arena-logs/bad__bugs__loose-bvar-value.log
+bad/bugs/nat-log2-not-native-bad.ndjson	reject	reject	1	0.0548	12877824	line 794: argument type mismatch: expected (Eq Nat (Nat.log2 (OfNat.ofNat Nat 8 (instOfNatNat 8))) (OfNat.ofNat Nat 3 (instOfNatNat 3))), found (Eq Nat 3 3)	profiling/raw/arena-logs/bad__bugs__nat-log2-not-native-bad.log
+bad/bugs/nat-rec-k-lie.ndjson	reject	reject	1	0.0554	12881920	line 59: invalid recursor K rule	profiling/raw/arena-logs/bad__bugs__nat-rec-k-lie.log
+bad/bugs/nat-rec-rules.ndjson	reject	reject	1	0.0556	12881920	line 91: invalid recursor K rule	profiling/raw/arena-logs/bad__bugs__nat-rec-rules.log
+bad/bugs/nested-name-capture.ndjson	reject	reject	1	0.0554	12881920	line 394: invalid generated mutual/nested recursor reduction	profiling/raw/arena-logs/bad__bugs__nested-name-capture.log
+bad/bugs/nested-rec-hijack.ndjson	reject	reject	1	0.0558	12886016	line 187: invalid grouped recursor metadata	profiling/raw/arena-logs/bad__bugs__nested-rec-hijack.log
+bad/bugs/nested-rec-rule-nfields.ndjson	reject	reject	1	0.0564	12886016	line 651: invalid generated mutual/nested rule constructor or arity	profiling/raw/arena-logs/bad__bugs__nested-rec-rule-nfields.log
+bad/bugs/nested-unused-param.ndjson	reject	reject	1	0.0562	12886016	line 1036: projection source type mismatch	profiling/raw/arena-logs/bad__bugs__nested-unused-param.log
+bad/bugs/open-term-cache-context.ndjson	reject	reject	1	0.0552	12890112	line 32: argument type mismatch: expected (Sort → #0), found (Sort → (#0 → #1))	profiling/raw/arena-logs/bad__bugs__open-term-cache-context.log
+bad/bugs/orphan-rec.ndjson	reject	reject	1	0.0556	12890112	line 18: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__bugs__orphan-rec.log
+bad/bugs/pi-closure-context.ndjson	reject	reject	1	0.0550	12890112	line 23: type mismatch in s3:bad	profiling/raw/arena-logs/bad__bugs__pi-closure-context.log
+bad/bugs/proj-non-structure.ndjson	reject	reject	1	0.0556	12890112	line 75: invalid projection structure	profiling/raw/arena-logs/bad__bugs__proj-non-structure.log
+bad/bugs/proj-of-imax-prop.ndjson	reject	reject	1	0.0556	12890112	line 245: projection from Prop into data	profiling/raw/arena-logs/bad__bugs__proj-of-imax-prop.log
+bad/bugs/proj-of-param-prop.ndjson	reject	reject	1	0.0560	12890112	line 143: projection from Prop into data	profiling/raw/arena-logs/bad__bugs__proj-of-param-prop.log
+bad/bugs/proj-of-stuck-prop.ndjson	reject	reject	1	0.0563	12890112	line 4727: invalid inductive result sort	profiling/raw/arena-logs/bad__bugs__proj-of-stuck-prop.log
+bad/bugs/proj-of-subst-prop.ndjson	reject	reject	1	0.0565	12898304	line 4593: invalid inductive result sort	profiling/raw/arena-logs/bad__bugs__proj-of-subst-prop.log
+bad/bugs/quot-bad-type.ndjson	reject	reject	1	0.0556	12894208	line 70: invalid quotient type signature	profiling/raw/arena-logs/bad__bugs__quot-bad-type.log
+bad/bugs/rec-k-lie.ndjson	reject	reject	1	0.0547	12894208	line 35: invalid recursor K rule	profiling/raw/arena-logs/bad__bugs__rec-k-lie.log
+bad/bugs/rec-missing-ih.ndjson	reject	reject	1	0.0552	12894208	line 4811: recursive occurrence under a recursor in a constructor field	profiling/raw/arena-logs/bad__bugs__rec-missing-ih.log
+bad/bugs/rec-of-subst-prop.ndjson	reject	reject	1	0.0576	12894208	line 4410: invalid inductive result sort	profiling/raw/arena-logs/bad__bugs__rec-of-subst-prop.log
+bad/bugs/rec-rule-proof-irrel-nested.ndjson	reject	reject	1	0.0578	12894208	line 543: invalid generated mutual/nested recursor reduction	profiling/raw/arena-logs/bad__bugs__rec-rule-proof-irrel-nested.log
+bad/bugs/rec-rule-proof-irrel.ndjson	reject	reject	1	0.0558	12894208	line 445: invalid inductive recursor rule	profiling/raw/arena-logs/bad__bugs__rec-rule-proof-irrel.log
+bad/bugs/rec-rule-wrong-arg.ndjson	reject	reject	1	0.0562	12894208	line 276: invalid inductive recursor rule	profiling/raw/arena-logs/bad__bugs__rec-rule-wrong-arg.log
+bad/bugs/rec-type-proof-irrel.ndjson	reject	reject	1	0.0562	12898304	line 443: invalid inductive recursor type or rule count	profiling/raw/arena-logs/bad__bugs__rec-type-proof-irrel.log
+bad/bugs/str-lit-utf8-bad.ndjson	reject	reject	1	0.0564	12898304	line 10742: type mismatch in s13:strLitUtf8Bad	profiling/raw/arena-logs/bad__bugs__str-lit-utf8-bad.log
+bad/bugs/unit-rec-rule.ndjson	reject	reject	1	0.0552	12898304	line 26: invalid inductive recursor rule	profiling/raw/arena-logs/bad__bugs__unit-rec-rule.log
+bad/other/extra-rec.ndjson	reject	reject	1	0.0545	12898304	line 18: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__other__extra-rec.log
+bad/other/inductive-undeclared-universe.ndjson	reject	reject	1	0.0557	12898304	line 38: undeclared universe parameter s1:u	profiling/raw/arena-logs/bad__other__inductive-undeclared-universe.log
+bad/other/nat-lit-add-bad.ndjson	reject	reject	1	0.0569	12898304	line 465: type mismatch in s12:natAddLitBad	profiling/raw/arena-logs/bad__other__nat-lit-add-bad.log
+bad/other/orphan-ctor.ndjson	reject	reject	1	0.0554	12898304	line 19: invalid enumeration constructor metadata	profiling/raw/arena-logs/bad__other__orphan-ctor.log
+bad/other/proj-of-prop.ndjson	reject	reject	1	0.0547	12902400	line 56: argument type mismatch: expected False, found True	profiling/raw/arena-logs/bad__other__proj-of-prop.log
+bad/perf/loop-unfolded-once-bad.ndjson	reject	reject	1	0.5650	112164864	line 84733: type mismatch in s22:loop_unfolded_once_bad	profiling/raw/arena-logs/bad__perf__loop-unfolded-once-bad.log
+bad/perf/proj-applied-struct-arg-bad.ndjson	reject	reject	1	0.2078	37412864	line 2009: type mismatch in s29:proj_applied_struct_arg_bad_1	profiling/raw/arena-logs/bad__perf__proj-applied-struct-arg-bad.log
+bad/perf/proj-applied-struct-bad.ndjson	reject	reject	1	0.2066	37306368	line 1998: type mismatch in s23:proj_applied_struct_bad	profiling/raw/arena-logs/bad__perf__proj-applied-struct-bad.log
+bad/perf/refute-cheap-first.ndjson	reject	reject	1	0.0554	12902400	line 439: type mismatch in s25:kernel_refute_cheap_first	profiling/raw/arena-logs/bad__perf__refute-cheap-first.log
+bad/perf/refute-cheap-last.ndjson	reject	reject	1	1.1112	12902400	line 439: type mismatch in s24:kernel_refute_cheap_last	profiling/raw/arena-logs/bad__perf__refute-cheap-last.log
+bad/perf/short-circuit-and-bad.ndjson	reject	reject	1	0.8167	199290880	line 77499: type mismatch in s21:short_circuit_and_bad	profiling/raw/arena-logs/bad__perf__short-circuit-and-bad.log
+bad/perf/unfold-before-literal-bad.ndjson	reject	reject	1	0.0555	12906496	line 1182: type mismatch in s25:unfold_before_literal_bad	profiling/raw/arena-logs/bad__perf__unfold-before-literal-bad.log
+bad/tutorial/002_badDef.ndjson	reject	reject	1	0.0551	12906496	line 6: type mismatch in s6:badDef	profiling/raw/arena-logs/bad__tutorial__002_badDef.log
+bad/tutorial/009_forallSortBad.ndjson	reject	reject	1	0.0562	12906496	line 26: expected a type	profiling/raw/arena-logs/bad__tutorial__009_forallSortBad.log
+bad/tutorial/010_nonTypeType.ndjson	reject	reject	1	0.0566	12906496	line 21: expected a type	profiling/raw/arena-logs/bad__tutorial__010_nonTypeType.log
+bad/tutorial/011_nonTypeAxiom.ndjson	reject	reject	1	0.0552	12906496	line 20: expected a type	profiling/raw/arena-logs/bad__tutorial__011_nonTypeAxiom.log
+bad/tutorial/012_nonPropThm.ndjson	reject	reject	1	0.0555	12910592	line 7: theorem type must be a proposition	profiling/raw/arena-logs/bad__tutorial__012_nonPropThm.log
+bad/tutorial/014_selfProof.ndjson	reject	reject	1	0.0556	12910592	line 8: unknown constant s9:selfProof	profiling/raw/arena-logs/bad__tutorial__014_selfProof.log
+bad/tutorial/019_tut06_bad01.ndjson	reject	reject	1	0.0554	12910592	line 8: duplicate universe parameter	profiling/raw/arena-logs/bad__tutorial__019_tut06_bad01.log
+bad/tutorial/046_inductBadNonSort.ndjson	reject	reject	1	0.0551	12910592	line 20: invalid inductive recursor name or count	profiling/raw/arena-logs/bad__tutorial__046_inductBadNonSort.log
+bad/tutorial/047_inductBadNonSort2.ndjson	reject	reject	1	0.0554	12910592	line 8: invalid inductive recursor name or count	profiling/raw/arena-logs/bad__tutorial__047_inductBadNonSort2.log
+bad/tutorial/048_inductLevelParam.ndjson	reject	reject	1	0.0550	12910592	line 7: invalid inductive recursor name or count	profiling/raw/arena-logs/bad__tutorial__048_inductLevelParam.log
+bad/tutorial/049_inductTooFewParams.ndjson	reject	reject	1	0.0551	12910592	line 6: invalid inductive recursor name or count	profiling/raw/arena-logs/bad__tutorial__049_inductTooFewParams.log
+bad/tutorial/050_inductWrongCtorParams.ndjson	reject	reject	1	0.0551	12910592	line 16: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__tutorial__050_inductWrongCtorParams.log
+bad/tutorial/051_inductWrongCtorResParams.ndjson	reject	reject	1	0.0554	12910592	line 19: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__tutorial__051_inductWrongCtorResParams.log
+bad/tutorial/052_inductWrongCtorResLevel.ndjson	reject	reject	1	0.0556	12914688	line 23: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__tutorial__052_inductWrongCtorResLevel.log
+bad/tutorial/053_inductInIndex.ndjson	reject	reject	1	0.0556	12918784	line 14: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__tutorial__053_inductInIndex.log
+bad/tutorial/054_indNeg.ndjson	reject	reject	1	0.0551	12918784	line 12: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__tutorial__054_indNeg.log
+bad/tutorial/056_reduceCtorType.mk.ndjson	reject	reject	1	0.0548	12926976	line 26: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__tutorial__056_reduceCtorType.mk.log
+bad/tutorial/057_indNegReducible.ndjson	reject	reject	1	0.0550	12926976	line 31: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__tutorial__057_indNegReducible.log
+bad/tutorial/061_typeWithTooHighTypeField.mk.ndjson	reject	reject	1	0.0546	12926976	line 11: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__tutorial__061_typeWithTooHighTypeField.mk.log
+bad/tutorial/073_BogusRecursor.ndjson	reject	reject	1	0.0563	12926976	line 24: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__tutorial__073_BogusRecursor.log
+bad/tutorial/087_projOutOfRange.ndjson	reject	reject	1	0.0556	12926976	line 67: projection field index out of range	profiling/raw/arena-logs/bad__tutorial__087_projOutOfRange.log
+bad/tutorial/088_projNotStruct.ndjson	reject	reject	1	0.0559	12926976	line 64: invalid projection structure	profiling/raw/arena-logs/bad__tutorial__088_projNotStruct.log
+bad/tutorial/090_projProp2.ndjson	reject	reject	1	0.0556	12926976	line 143: projection from Prop into data	profiling/raw/arena-logs/bad__tutorial__090_projProp2.log
+bad/tutorial/092_projProp4.ndjson	reject	reject	1	0.0561	12931072	line 143: projection from Prop into data	profiling/raw/arena-logs/bad__tutorial__092_projProp4.log
+bad/tutorial/093_projProp5.ndjson	reject	reject	1	0.0555	12931072	line 148: projection from Prop into data	profiling/raw/arena-logs/bad__tutorial__093_projProp5.log
+bad/tutorial/094_projProp6.ndjson	reject	reject	1	0.0552	12935168	line 143: dependent projection through a data field of Prop	profiling/raw/arena-logs/bad__tutorial__094_projProp6.log
+bad/tutorial/096_projIndexData.ndjson	reject	reject	1	0.0551	12931072	line 226: projection source type mismatch	profiling/raw/arena-logs/bad__tutorial__096_projIndexData.log
+bad/tutorial/097_projIndexData2.ndjson	reject	reject	1	0.0555	12931072	line 226: projection source type mismatch	profiling/raw/arena-logs/bad__tutorial__097_projIndexData2.log
+bad/tutorial/100_ruleKbad.ndjson	reject	reject	1	0.0553	12931072	line 121: type mismatch in s8:ruleKbad	profiling/raw/arena-logs/bad__tutorial__100_ruleKbad.log
+bad/tutorial/101_ruleKAcc.ndjson	reject	reject	1	0.0556	12931072	line 229: type mismatch in s8:ruleKAcc	profiling/raw/arena-logs/bad__tutorial__101_ruleKAcc.log
+bad/tutorial/105_proofIrrelevanceBad.ndjson	reject	reject	1	0.0543	12931072	line 93: type mismatch in s19:proofIrrelevanceBad	profiling/raw/arena-logs/bad__tutorial__105_proofIrrelevanceBad.log
+bad/tutorial/111_indexedUnitEta.ndjson	reject	reject	1	0.0561	12931072	line 121: type mismatch in s14:indexedUnitEta	profiling/raw/arena-logs/bad__tutorial__111_indexedUnitEta.log
+bad/tutorial/113_indexedStructEta.ndjson	reject	reject	1	0.0562	12931072	line 138: type mismatch in s16:indexedStructEta	profiling/raw/arena-logs/bad__tutorial__113_indexedStructEta.log
+bad/tutorial/116_funEtaBad.ndjson	reject	reject	1	0.0557	12931072	line 97: type mismatch in s9:funEtaBad	profiling/raw/arena-logs/bad__tutorial__116_funEtaBad.log
+bad/tutorial/117_reflOccLeft.ndjson	reject	reject	1	0.0556	12931072	line 61: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__tutorial__117_reflOccLeft.log
+bad/tutorial/118_reflOccInIndex.ndjson	reject	reject	1	0.0545	12931072	line 66: invalid enumeration recursor metadata	profiling/raw/arena-logs/bad__tutorial__118_reflOccInIndex.log
+bad/tutorial/125_accRecNoEta.ndjson	reject	reject	1	0.0563	12931072	line 235: type mismatch in s11:accRecNoEta	profiling/raw/arena-logs/bad__tutorial__125_accRecNoEta.log
+bad/tutorial/132_dup_defs.ndjson	reject	reject	1	0.0542	12931072	line 7: duplicate declaration s8:dup_defs	profiling/raw/arena-logs/bad__tutorial__132_dup_defs.log
+bad/tutorial/133_dup_ind_def.ndjson	reject	reject	1	0.0548	12931072	line 27: duplicate declaration s11:dup_ind_def	profiling/raw/arena-logs/bad__tutorial__133_dup_ind_def.log
+bad/tutorial/134_dup_ctor_def.ndjson	reject	reject	1	0.0551	12931072	line 27: duplicate declaration s12:dup_ctor_defs2:mk	profiling/raw/arena-logs/bad__tutorial__134_dup_ctor_def.log
+bad/tutorial/135_dup_rec_def.ndjson	reject	reject	1	0.0558	12931072	line 27: duplicate declaration s11:dup_rec_defs3:rec	profiling/raw/arena-logs/bad__tutorial__135_dup_rec_def.log
+bad/tutorial/136_misnamed_rec_user.ndjson	reject	reject	1	0.0552	12935168	line 25: invalid inductive recursor name or count	profiling/raw/arena-logs/bad__tutorial__136_misnamed_rec_user.log
+bad/tutorial/137_dup_rec_def2.ndjson	reject	reject	1	0.0570	12939264	line 28: invalid inductive recursor name or count	profiling/raw/arena-logs/bad__tutorial__137_dup_rec_def2.log
+bad/tutorial/138_dup_ctor_rec.ndjson	reject	reject	1	0.0556	12939264	line 24: duplicate declaration s12:dup_ctor_recs3:rec	profiling/raw/arena-logs/bad__tutorial__138_dup_ctor_rec.log
+bad/tutorial/139_DupConCon.ndjson	reject	reject	1	0.0558	12939264	line 34: invalid enumeration constructor metadata	profiling/raw/arena-logs/bad__tutorial__139_DupConCon.log
+bad/tutorial/140_falseFromUnsafe.ndjson	reject	reject	1	0.0555	12943360	line 22: disallowed unsafe or partial reference s10:unsafeLoop	profiling/raw/arena-logs/bad__tutorial__140_falseFromUnsafe.log
+bad/tutorial/141_falseFromPartial.ndjson	reject	reject	1	0.0550	12939264	line 22: disallowed unsafe or partial reference s11:partialLoop	profiling/raw/arena-logs/bad__tutorial__141_falseFromPartial.log

@@ -1,0 +1,184 @@
+131072 samples
+== self
+  12.4%  aitp::arena::interner::Arena::find_hashed
+   8.2%  <aitp::profiler::CountingAllocator as core::alloc::global::GlobalAlloc>::alloc
+   7.0%  <aitp::profiler::CountingAllocator as core::alloc::global::GlobalAlloc>::dealloc
+   5.4%  nbe::<impl Kernel>::v_eval_thinned
+   4.5%  _fini
+   4.4%  nbe::Nbe::intern_sparse_env
+   4.0%  nbe::<impl Kernel>::v_free_bvars
+   3.6%  nbe::<impl Kernel>::v_conv
+   3.4%  aitp::reader::fast::Scanner::value
+   3.2%  nbe::<impl Kernel>::v_delay_thinned
+   2.9%  hashbrown::map::HashMap<K,V,S,A>::insert
+   2.8%  nbe::<impl Kernel>::v_infer_thinned
+   2.7%  nbe::<impl Kernel>::v_thin_env
+   2.1%  aitp::reader::fast::Scanner::object
+   1.9%  aitp::arena::interner::Arena::intern
+   1.5%  hashbrown::raw::RawTable<T,A>::reserve_rehash
+   1.5%  nbe::<impl Kernel>::v_delay
+   1.4%  nbe::Nbe::alloc_const_atom
+   1.3%  nbe::<impl Kernel>::v_eval_in_frame
+   1.2%  nbe::Nbe::alloc_neu
+   1.1%  nbe::<impl Kernel>::v_whnf_core
+   1.1%  nbe::<impl Kernel>::v_struct_eta
+   1.0%  nbe::<impl Kernel>::v_conv_uncached_body
+   1.0%  aitp::reader::export::Table<T>::get
+   1.0%  nbe::<impl Kernel>::v_same
+   0.9%  aitp::arena::intern::Interner<T>::find
+   0.9%  nbe::<impl Kernel>::v_sub_for
+   0.8%  nbe::<impl Kernel>::v_eval
+   0.8%  nbe::<impl Kernel>::v_apply
+   0.8%  aitp::scheduler::scan_block
+   0.7%  nbe::<impl Kernel>::v_subst_levels
+   0.7%  nbe::<impl Kernel>::v_conv_structural
+   0.7%  <aitp::arena::level::Levels as core::ops::deref::Deref>::deref
+   0.7%  core::str::converts::from_utf8
+   0.7%  nbe::<impl Kernel>::proof_args
+   0.7%  aitp::reader::export::scan
+   0.6%  nbe::<impl Kernel>::v_not_proof
+   0.4%  std::thread::scoped::scope
+   0.4%  nbe::<impl Kernel>::v_type
+   0.4%  <aitp::arena::level::Level as core::cmp::PartialEq>::eq
+   0.4%  nbe::Nbe::alloc_sort
+   0.3%  aitp::reader::export::Export::apply
+   0.3%  subst::<impl Kernel>::rewrite_cached
+   0.3%  nbe::<impl Kernel>::v_force_slow
+   0.3%  nbe::<impl Kernel>::v_subst_univ
+   0.3%  nbe::<impl Kernel>::v_unfold
+   0.3%  <aitp::arena::level::Level as core::hash::Hash>::hash
+   0.2%  aitp::arena::level::Level::substitute
+   0.2%  <aitp::arena::level::Level as core::clone::Clone>::clone
+   0.2%  nbe::<impl Kernel>::v_type_uncached
+   0.2%  nbe::<impl Kernel>::v_whnf
+   0.2%  aitp::reader::export::Table<T>::put
+   0.2%  nbe::Nbe::alloc_binder
+   0.2%  aitp::reader::fast::Members<_>::get
+   0.2%  nbe::Nbe::push_env
+   0.2%  aitp::arena::interner::Arena::rebuild
+   0.2%  nbe::<impl Kernel>::v_try_fast_bool
+   0.2%  nbe::<impl Kernel>::v_with_local
+   0.2%  nbe::<impl Kernel>::v_same_non_ctor_head
+   0.1%  core::ptr::drop_in_place<aitp::arena::level::Level>
+== inclusive
+  29.3%  _fini
+  27.1%  std::sys::backtrace::__rust_begin_short_backtrace
+  27.0%  core::ops::function::FnOnce::call_once{{vtable.shim}}
+  26.8%  std::sys::thread::unix::Thread::new::thread_start
+  19.7%  aitp::scheduler::check
+  19.6%  aitp::run
+  19.6%  std::thread::scoped::scope
+  16.1%  aitp::reader::export::Export::apply
+  14.2%  aitp::arena::interner::Arena::intern
+  12.4%  aitp::arena::interner::Arena::find_hashed
+  10.8%  nbe::<impl Kernel>::v_infer_thinned
+   9.4%  nbe::<impl Kernel>::v_conv
+   8.8%  <aitp::profiler::CountingAllocator as core::alloc::global::GlobalAlloc>::alloc
+   8.6%  nbe::<impl Kernel>::v_eval_thinned
+   8.4%  nbe::<impl Kernel>::v_infer
+   7.8%  nbe::<impl Kernel>::v_with_local
+   7.2%  <aitp::profiler::CountingAllocator as core::alloc::global::GlobalAlloc>::dealloc
+   7.0%  nbe::<impl Kernel>::v_conv_uncached_body
+   6.4%  nbe::<impl Kernel>::v_conv_structural
+   4.6%  aitp::scheduler::scan_block
+   4.4%  nbe::Nbe::intern_sparse_env
+   4.0%  nbe::<impl Kernel>::v_free_bvars
+   4.0%  aitp::reader::export::scan
+   4.0%  hashbrown::map::HashMap<K,V,S,A>::insert
+   3.8%  nbe::<impl Kernel>::v_eval_in_frame
+   3.8%  Kernel::check_constant
+   3.8%  aitp::reader::fast::Scanner::object
+   3.6%  infer::<impl Kernel>::infer_uncached
+   3.6%  infer::<impl Kernel>::infer_scoped
+   3.6%  nbe::<impl Kernel>::nbe_check_inner
+   3.4%  nbe::<impl Kernel>::v_thin_env
+   3.4%  nbe::<impl Kernel>::v_delay_thinned
+   3.4%  aitp::reader::fast::Scanner::value
+   3.4%  Kernel::check_task
+   3.0%  defeq::<impl Kernel>::defeq
+   2.7%  nbe::<impl Kernel>::v_whnf_core
+   2.5%  whnf::<impl Kernel>::whnf_uncached
+   2.5%  defeq::<impl Kernel>::compare_heads
+   2.3%  nbe::<impl Kernel>::v_delay
+   2.3%  whnf::<impl Kernel>::whnf
+   2.3%  nbe::<impl Kernel>::v_apply
+   2.2%  subst::<impl Kernel>::rewrite_cached
+   2.1%  recursor::<impl Kernel>::reduce_recursor
+   2.1%  nbe::<impl Kernel>::v_eval
+   2.1%  hashbrown::raw::RawTable<T,A>::reserve_rehash
+   2.0%  nbe::<impl Kernel>::v_force_slow
+   1.7%  aitp::reader::export::Export::record
+   1.7%  nbe::<impl Kernel>::v_whnf
+   1.6%  nbe::<impl Kernel>::v_unfold
+   1.5%  nbe::<impl Kernel>::v_subst_levels
+   1.4%  whnf::<impl Kernel>::core_whnf
+   1.4%  nbe::<impl Kernel>::v_proof_irrelevance
+   1.4%  nbe::Nbe::alloc_const_atom
+   1.3%  subst::<impl Kernel>::apply_lambdas
+   1.3%  whnf::<impl Kernel>::bounded_whnf
+   1.2%  nbe::<impl Kernel>::v_struct_eta
+   1.2%  aitp::reader::export::Export::simple_inductive
+   1.2%  nbe::Nbe::alloc_neu
+   1.2%  inductive::<impl Kernel>::add_simple_inductive
+   1.2%  std::thread::local::LocalKey<T>::with
+== library time by caller
+  12.1%  <aitp::profiler::CountingAllocator as co  <- ?
+   3.9%  _fini                                     <- ?
+   2.4%  hashbrown::map::HashMap<K,V,S,A>::insert  <- ?
+   1.2%  hashbrown::raw::RawTable<T,A>::reserve_r  <- ?
+   1.2%  nbe::Nbe::alloc_const_atom                <- ?
+   1.0%  nbe::Nbe::alloc_neu                       <- ?
+   0.6%  <aitp::profiler::CountingAllocator as co  <- nbe::<impl Kernel>::v_subst_levels
+   0.4%  <aitp::profiler::CountingAllocator as co  <- subst::<impl Kernel>::rewrite_cached
+   0.3%  nbe::Nbe::alloc_sort                      <- ?
+   0.3%  <aitp::profiler::CountingAllocator as co  <- subst::<impl Kernel>::instantiate_levels
+   0.2%  <aitp::profiler::CountingAllocator as co  <- nbe::<impl Kernel>::v_subst_univ
+   0.2%  <aitp::profiler::CountingAllocator as co  <- nbe::<impl Kernel>::v_imax_univ
+   0.2%  <aitp::profiler::CountingAllocator as co  <- nbe::<impl Kernel>::v_sub_for
+   0.2%  nbe::Nbe::alloc_const_atom                <- nbe::<impl Kernel>::v_eval
+   0.2%  nbe::Nbe::alloc_binder                    <- ?
+   0.2%  <aitp::profiler::CountingAllocator as co  <- Kernel::check_constant
+   0.2%  <aitp::profiler::CountingAllocator as co  <- nbe::<impl Kernel>::v_try_fast_bool
+   0.2%  nbe::Nbe::alloc_neu                       <- nbe::<impl Kernel>::v_apply
+   0.1%  <aitp::profiler::CountingAllocator as co  <- fast_eval::<impl Kernel>::fast_eval_bool_expr
+   0.1%  hashbrown::map::HashMap<K,V,S,A>::insert  <- nbe::<impl Kernel>::v_eval_thinned
+   0.1%  <aitp::profiler::CountingAllocator as co  <- recursor::<impl Kernel>::spine
+   0.1%  hashbrown::raw::RawTable<T,A>::reserve_r  <- subst::<impl Kernel>::rewrite_cached
+   0.1%  <aitp::profiler::CountingAllocator as co  <- whnf::<impl Kernel>::whnf_uncached
+   0.1%  hashbrown::map::HashMap<K,V,S,A>::insert  <- nbe::<impl Kernel>::v_delay_thinned
+   0.1%  <aitp::profiler::CountingAllocator as co  <- recursor::<impl Kernel>::reduce_recursor
+   0.1%  <aitp::profiler::CountingAllocator as co  <- Kernel::from_seed
+   0.1%  hashbrown::map::HashMap<K,V,S,A>::insert  <- Kernel::register
+   0.1%  <aitp::profiler::CountingAllocator as co  <- universe::<impl Kernel>::level_eq
+   0.1%  __rustc::__rust_alloc                     <- ?
+   0.1%  <aitp::profiler::CountingAllocator as co  <- infer::<impl Kernel>::infer_uncached
+   0.1%  _fini                                     <- nbe::<impl Kernel>::v_subst_levels
+   0.1%  hashbrown::raw::RawTable<T,A>::reserve_r  <- nbe::<impl Kernel>::v_eval_thinned
+   0.1%  <aitp::profiler::CountingAllocator as co  <- subst::<impl Kernel>::apply_lambdas
+   0.1%  _fini                                     <- Kernel::check_constant
+   0.1%  hashbrown::map::HashMap<K,V,S,A>::insert  <- subst::<impl Kernel>::rewrite_cached
+   0.1%  hashbrown::map::HashMap<K,V,S,A>::insert  <- nbe::<impl Kernel>::v_free_bvars
+   0.1%  _fini                                     <- nbe::<impl Kernel>::v_imax_univ
+   0.1%  _fini                                     <- subst::<impl Kernel>::rewrite_cached
+   0.1%  __rustc::__rust_no_alloc_shim_is_unstabl  <- ?
+   0.1%  <aitp::profiler::CountingAllocator as co  <- universe::<impl Kernel>::maximum
+   0.1%  __rustc::__rust_dealloc                   <- ?
+   0.0%  <aitp::profiler::CountingAllocator as co  <- defeq::<impl Kernel>::defeq
+   0.0%  <aitp::profiler::CountingAllocator as co  <- infer::<impl Kernel>::sort_scoped
+   0.0%  _fini                                     <- nbe::<impl Kernel>::v_subst_univ
+   0.0%  <alloc::vec::Vec<T> as alloc::vec::spec_  <- ?
+   0.0%  hashbrown::raw::RawTable<T,A>::reserve_r  <- nbe::<impl Kernel>::v_free_bvars
+   0.0%  hashbrown::map::HashMap<K,V,S,A>::insert  <- nbe::<impl Kernel>::v_infer_thinned
+   0.0%  _fini                                     <- nbe::<impl Kernel>::v_apply
+   0.0%  hashbrown::raw::RawTable<T,A>::reserve_r  <- nbe::<impl Kernel>::v_delay_thinned
+   0.0%  _fini                                     <- nbe::<impl Kernel>::v_sub_for
+   0.0%  <aitp::profiler::CountingAllocator as co  <- infer::<impl Kernel>::sort_of
+   0.0%  <aitp::arena::level::Levels as core::con  <- ?
+   0.0%  alloc::collections::btree::map::entry::V  <- ?
+   0.0%  nbe::Nbe::alloc_sort                      <- nbe::<impl Kernel>::v_eval_in_frame
+   0.0%  hashbrown::raw::RawTable<T,A>::reserve_r  <- Kernel::register
+   0.0%  _fini                                     <- nbe::<impl Kernel>::v_try_fast_bool
+   0.0%  alloc::collections::btree::map::BTreeMap  <- ?
+   0.0%  hashbrown::map::HashMap<K,V,S,A>::get_in  <- ?
+   0.0%  alloc::raw_vec::RawVec<T,A>::grow_one     <- ?
+   0.0%  nbe::Nbe::alloc_binder                    <- nbe::<impl Kernel>::v_eval_thinned
