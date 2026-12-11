@@ -387,16 +387,16 @@ impl Kernel {
         while let Node::Pi(_, body) = self.arena.get(sort) {
             sort = *body;
         }
-        let Node::Sort(level) = self.arena.get(sort) else {
+        let Node::Sort(level) = *self.arena.get(sort) else {
             return None;
         };
-        fn never_zero(level: &crate::arena::level::Level) -> bool {
-            use crate::arena::level::Level;
-            match level {
-                Level::Succ(_) => true,
-                Level::Max(a, b) => never_zero(a) || never_zero(b),
-                Level::Imax(_, b) => never_zero(b),
-                Level::Zero | Level::Param(_) => false,
+        fn never_zero(level: crate::arena::level::Univ) -> bool {
+            use crate::arena::level::LevelNode;
+            match level.node() {
+                LevelNode::Succ(_) => true,
+                LevelNode::Max(a, b) => never_zero(a) || never_zero(b),
+                LevelNode::Imax(_, b) => never_zero(b),
+                LevelNode::Zero | LevelNode::Param(_) => false,
             }
         }
         Some((recursor.constructor_params, fields, never_zero(level)))
@@ -878,32 +878,7 @@ impl Kernel {
     /// track how definitions' universe parameters are instantiated, so such a
     /// term may stand for different instantiations and is never called equal.
     fn has_level_params(&mut self, id: ExprId) -> bool {
-        if let Some(&result) = self.level_param_terms.get(&id) {
-            return result;
-        }
-        fn has_param(u: &crate::arena::level::Level) -> bool {
-            use crate::arena::level::Level;
-            match u {
-                Level::Param(_) => true,
-                Level::Zero => false,
-                Level::Succ(a) => has_param(a),
-                Level::Max(a, b) | Level::Imax(a, b) => has_param(a) || has_param(b),
-            }
-        }
-        let result = match self.arena.get(id).clone() {
-            Node::Sort(u) => has_param(&u),
-            Node::Const(_, levels) => levels.iter().any(has_param),
-            Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                self.has_level_params(a) || self.has_level_params(b)
-            }
-            Node::Let(a, b, c) => {
-                self.has_level_params(a) || self.has_level_params(b) || self.has_level_params(c)
-            }
-            Node::Proj(_, _, value) => self.has_level_params(value),
-            _ => false,
-        };
-        self.level_param_terms.insert(id, result);
-        result
+        self.arena.has_univ_param(id)
     }
 
     /// Whether the universe levels of a constant applied to `args` arguments
@@ -937,15 +912,18 @@ impl Kernel {
     }
 
     fn collect_level_params(&self, id: ExprId, found: &mut crate::hash::HashSet<Name>) {
-        fn level(u: &crate::arena::level::Level, found: &mut crate::hash::HashSet<Name>) {
-            use crate::arena::level::Level;
-            match u {
-                Level::Param(name) => {
-                    found.insert(*name);
+        fn level(u: crate::arena::level::Univ, found: &mut crate::hash::HashSet<Name>) {
+            use crate::arena::level::LevelNode;
+            if !u.has_param() {
+                return;
+            }
+            match u.node() {
+                LevelNode::Param(name) => {
+                    found.insert(name);
                 }
-                Level::Zero => {}
-                Level::Succ(a) => level(a, found),
-                Level::Max(a, b) | Level::Imax(a, b) => {
+                LevelNode::Zero => {}
+                LevelNode::Succ(a) => level(a, found),
+                LevelNode::Max(a, b) | LevelNode::Imax(a, b) => {
                     level(a, found);
                     level(b, found);
                 }
@@ -957,12 +935,12 @@ impl Kernel {
             if !seen.insert(id) {
                 continue;
             }
-            match self.arena.get(id) {
+            match *self.arena.get(id) {
                 Node::Sort(u) => level(u, found),
-                Node::Const(_, levels) => levels.iter().for_each(|u| level(u, found)),
-                &Node::App(a, b) | &Node::Lam(a, b) | &Node::Pi(a, b) => pending.extend([a, b]),
-                &Node::Let(a, b, c) => pending.extend([a, b, c]),
-                &Node::Proj(_, _, value) => pending.push(value),
+                Node::Const(_, levels) => levels.iter().copied().for_each(|u| level(u, found)),
+                Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => pending.extend([a, b]),
+                Node::Let(a, b, c) => pending.extend([a, b, c]),
+                Node::Proj(_, _, value) => pending.push(value),
                 _ => {}
             }
         }

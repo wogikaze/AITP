@@ -239,7 +239,7 @@ pub struct Kernel {
     whnf_cache: HashMap<ExprId, ExprId>,
     instantiate_cache: HashMap<(ExprId, ExprId), ExprId>,
     lift_cache: HashMap<(ExprId, usize, usize), ExprId>,
-    level_cache: HashMap<(ExprId, Vec<crate::arena::level::Level>, Vec<Name>), ExprId>,
+    level_cache: HashMap<(ExprId, crate::arena::level::Levels, Vec<Name>), ExprId>,
     materialize_cache: HashMap<(ExprId, u64), ExprId>,
     scoped_infer_cache: HashMap<(ExprId, u64), ExprId>,
     /// `loose_mask` results.
@@ -491,7 +491,7 @@ impl Kernel {
         self.eval_fuel = self.fuel;
         let result = (|| {
             let sort = self.sort_of(ty, &mut Vec::new(), 0)?;
-            if theorem && !self.level_eq(&sort, &crate::arena::level::Level::Zero)? {
+            if theorem && !self.level_eq(sort, crate::arena::level::Univ::ZERO)? {
                 return Err(Error::kinded(
                     ErrKind::TheoremNotProp,
                     "theorem type must be a proposition",

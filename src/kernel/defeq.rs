@@ -2,7 +2,7 @@ use super::Kernel;
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        level::Level,
+        level::Univ,
     },
     error::Result,
 };
@@ -313,7 +313,7 @@ impl Kernel {
             return Ok(false);
         }
         for (u, v) in us.iter().zip(vs.iter()) {
-            if !self.level_eq(u, v)? {
+            if !self.level_eq(*u, *v)? {
                 return Ok(false);
             }
         }
@@ -389,7 +389,7 @@ impl Kernel {
         ) && a_ty == b_ty
         {
             let sort = self.sort_of_type(a_ty, ctx, depth)?;
-            return self.level_eq(&sort, &Level::Zero);
+            return self.level_eq(sort, Univ::ZERO);
         }
         Ok(false)
     }
@@ -413,7 +413,7 @@ impl Kernel {
             },
         };
         let sort = self.sort_of_type(a_ty, ctx, depth)?;
-        if !self.level_eq(&sort, &Level::Zero)? {
+        if !self.level_eq(sort, Univ::ZERO)? {
             return Ok(None);
         }
         let b_context = self.term_context(b, ctx);
@@ -466,11 +466,11 @@ impl Kernel {
         let equal = match (self.arena.get(a).clone(), self.arena.get(b).clone()) {
             (Node::Local(x), Node::Local(y)) => x == y,
             (Node::Bvar(x), Node::Bvar(y)) => x == y,
-            (Node::Sort(u), Node::Sort(v)) => self.level_eq(&u, &v)?,
+            (Node::Sort(u), Node::Sort(v)) => self.level_eq(u, v)?,
             (Node::Const(n, us), Node::Const(m, vs)) if n == m && us.len() == vs.len() => {
                 let mut equal = true;
                 for (u, v) in us.iter().zip(vs.iter()) {
-                    if !self.level_eq(u, v)? {
+                    if !self.level_eq(*u, *v)? {
                         equal = false;
                         break;
                     }
@@ -511,7 +511,7 @@ impl Kernel {
             return Ok(true);
         }
         let sort = self.sort_of_type(a_ty, ctx, next)?;
-        if !self.level_eq(&sort, &Level::Zero)? {
+        if !self.level_eq(sort, Univ::ZERO)? {
             return Ok(false);
         }
         crate::diag::count(crate::diag::Counter::ProofIrrelevance);

@@ -2,7 +2,7 @@ use super::Kernel;
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        level::Level,
+        level::Univ,
         name::Name,
     },
     error::{Error, Result},
@@ -51,7 +51,7 @@ impl Kernel {
             field_type = self.instantiate_projection_telescope(field_type, arg, depth + 1)?;
         }
         let source_sort = self.sort_of(ty, ctx, depth + 1)?;
-        let is_prop = self.level_eq(&source_sort, &Level::Zero)?;
+        let is_prop = self.level_eq(source_sort, Univ::ZERO)?;
         for previous in 0..index {
             field_type = self.whnf(field_type, depth + 1)?;
             let Node::Pi(domain, body) = *self.arena.get(field_type) else {
@@ -59,7 +59,7 @@ impl Kernel {
             };
             if is_prop && self.uses_binder(body, depth + 1)? {
                 let domain_sort = self.sort_of(domain, ctx, depth + 1)?;
-                if !self.level_eq(&domain_sort, &Level::Zero)? {
+                if !self.level_eq(domain_sort, Univ::ZERO)? {
                     return Err(Error::new(
                         "dependent projection through a data field of Prop".into(),
                     ));
@@ -74,7 +74,7 @@ impl Kernel {
         };
         if is_prop {
             let field_sort = self.sort_of(field, ctx, depth + 1)?;
-            if !self.level_eq(&field_sort, &Level::Zero)? {
+            if !self.level_eq(field_sort, Univ::ZERO)? {
                 return Err(Error::new("projection from Prop into data".into()));
             }
         }
@@ -133,7 +133,7 @@ impl Kernel {
             return Ok(false);
         };
         let sort = self.sort_of_type(ty, ctx, depth + 1)?;
-        if self.level_eq(&sort, &Level::Zero)? {
+        if self.level_eq(sort, Univ::ZERO)? {
             return Ok(false);
         }
         let b_ty = self.infer_type(b, ctx, depth + 1)?;

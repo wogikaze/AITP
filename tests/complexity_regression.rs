@@ -404,6 +404,7 @@ fn family_17_arena_expr_eq_on_diamond_dag() {
 fn family_18_bvar_mask_deep_binders_exact() {
     assert_linear("18_bvar_mask_deep_binders_exact", 2048, |n| {
         let mut arena = Arena::default();
+        arena.reserve(n + 2);
         let ty = arena.intern(Node::Sort(Univ::from(Level::Zero)));
         let mut cur = arena.intern(Node::Bvar(0));
         for _ in 0..n {

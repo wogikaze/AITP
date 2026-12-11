@@ -1,9 +1,13 @@
-use super::{
-    intern::{lookup, update, with_interner},
-    name::Name,
-};
+use super::name::Name;
+use crate::hash::HashMap;
 use serde::Deserialize;
+use std::{cell::RefCell, sync::Arc};
 
+const PARAM_BIT: u32 = 1u32 << 31;
+const INDEX_MASK: u32 = !PARAM_BIT;
+
+/// Deserializable universe level syntax (used only for the custom NDJSON format).
+/// All kernel, NbE, and export hot paths use the 4-byte `Copy` handle [`Univ`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -15,10 +19,6 @@ pub enum Level {
 }
 
 impl Level {
-    /// `max a b` with `max 0 x = max x 0 = x` and `max x x = x` folded away,
-    /// so levels that are equal as functions compare equal syntactically
-    /// (Lean's generated recursors simplify these; e.g. `List.{max 0 0}`
-    /// from a container constructor becomes `List.{0}`).
     pub fn max(a: Self, b: Self) -> Self {
         if a == b || matches!(b, Self::Zero) {
             a
@@ -29,8 +29,6 @@ impl Level {
         }
     }
 
-    /// `imax a b` with `imax a 0 = 0`, `imax 0 b = b` and `imax b b = b`
-    /// folded away (the same cases `v_imax_univ` handles).
     pub fn imax(a: Self, b: Self) -> Self {
         if matches!(b, Self::Zero) {
             Self::Zero
@@ -41,42 +39,207 @@ impl Level {
         }
     }
 
-    pub fn substitute(&self, f: &impl Fn(&Name) -> Self) -> Self {
+    pub fn to_univ(&self) -> Univ {
         match self {
-            Self::Zero => Self::Zero,
-            Self::Param(name) => f(name),
-            Self::Succ(a) => Self::Succ(Box::new(a.substitute(f))),
-            Self::Max(a, b) => Self::max(a.substitute(f), b.substitute(f)),
-            Self::Imax(a, b) => Self::imax(a.substitute(f), b.substitute(f)),
-        }
-    }
-
-    pub fn has_param(&self) -> bool {
-        match self {
-            Self::Zero => false,
-            Self::Param(_) => true,
-            Self::Succ(a) => a.has_param(),
-            Self::Max(a, b) | Self::Imax(a, b) => a.has_param() || b.has_param(),
+            Self::Zero => Univ::ZERO,
+            Self::Succ(a) => Univ::succ(a.to_univ()),
+            Self::Max(a, b) => Univ::max(a.to_univ(), b.to_univ()),
+            Self::Imax(a, b) => Univ::imax(a.to_univ(), b.to_univ()),
+            Self::Param(name) => Univ::param(*name),
         }
     }
 }
 
-with_interner!(UNIVERSES, Level);
-with_interner!(LEVEL_LISTS, [Level]);
+/// Compact, `Copy`, `!needs_drop` interned universe level node (12 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LevelNode {
+    Zero,
+    Succ(Univ),
+    Max(Univ, Univ),
+    Imax(Univ, Univ),
+    Param(Name),
+}
+
+const _: () = assert!(!std::mem::needs_drop::<LevelNode>());
+
+pub(crate) struct LevelTable {
+    base: Option<Arc<LevelTable>>,
+    base_len: u32,
+    nodes: Vec<LevelNode>,
+    ids: HashMap<LevelNode, u32>,
+}
+
+impl LevelTable {
+    fn new() -> Self {
+        let mut t = Self {
+            base: None,
+            base_len: 0,
+            nodes: Vec::with_capacity(64),
+            ids: HashMap::default(),
+        };
+        // Pre-populate index 0 = Zero, index 1 = Succ(Zero) so Univ::ZERO and
+        // Univ::ONE are valid on every thread without any interner lookup.
+        t.nodes.push(LevelNode::Zero);
+        t.ids.insert(LevelNode::Zero, 0);
+        t.nodes.push(LevelNode::Succ(Univ::ZERO));
+        t.ids.insert(LevelNode::Succ(Univ::ZERO), 1);
+        t
+    }
+
+    fn overlay(base: Arc<LevelTable>) -> Self {
+        Self {
+            base_len: base.len(),
+            base: Some(base),
+            nodes: Vec::new(),
+            ids: HashMap::default(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> u32 {
+        self.base_len + self.nodes.len() as u32
+    }
+
+    #[inline]
+    fn find(&self, node: &LevelNode) -> Option<u32> {
+        if let Some(base) = &self.base
+            && let Some(id) = base.find(node)
+        {
+            return Some(id);
+        }
+        self.ids.get(node).copied()
+    }
+
+    fn intern(&mut self, node: LevelNode) -> u32 {
+        if let Some(id) = self.find(&node) {
+            return id;
+        }
+        crate::diag::count(crate::diag::Counter::LevelsCreated);
+        let id = self.len();
+        debug_assert!(id < PARAM_BIT, "universe level table overflow");
+        self.nodes.push(node);
+        self.ids.insert(node, id);
+        id
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> LevelNode {
+        match &self.base {
+            Some(base) if id < self.base_len => base.get(id),
+            _ => self.nodes[(id - self.base_len) as usize],
+        }
+    }
+}
+
+pub(crate) struct LevelListTable {
+    base: Option<Arc<LevelListTable>>,
+    base_len: u32,
+    lists: Vec<&'static [Univ]>,
+    ids: HashMap<&'static [Univ], u32>,
+}
+
+impl LevelListTable {
+    fn new() -> Self {
+        let mut t = Self {
+            base: None,
+            base_len: 0,
+            lists: Vec::with_capacity(64),
+            ids: HashMap::default(),
+        };
+        let empty: &'static [Univ] = &[];
+        t.lists.push(empty);
+        t.ids.insert(empty, 0);
+        t
+    }
+
+    fn overlay(base: Arc<LevelListTable>) -> Self {
+        Self {
+            base_len: base.len(),
+            base: Some(base),
+            lists: Vec::new(),
+            ids: HashMap::default(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> u32 {
+        self.base_len + self.lists.len() as u32
+    }
+
+    #[inline]
+    fn find(&self, slice: &[Univ]) -> Option<u32> {
+        if let Some(base) = &self.base
+            && let Some(id) = base.find(slice)
+        {
+            return Some(id);
+        }
+        self.ids.get(slice).copied()
+    }
+
+    fn intern(&mut self, slice: &[Univ]) -> u32 {
+        if slice.is_empty() {
+            return 0;
+        }
+        if let Some(id) = self.find(slice) {
+            return id;
+        }
+        crate::diag::count(crate::diag::Counter::LevelsCreated);
+        let id = self.len();
+        debug_assert!(id < PARAM_BIT, "universe level list table overflow");
+        let leaked: &'static [Univ] = Box::leak(slice.to_vec().into_boxed_slice());
+        self.lists.push(leaked);
+        self.ids.insert(leaked, id);
+        id
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> &'static [Univ] {
+        if id == 0 {
+            return &[];
+        }
+        match &self.base {
+            Some(base) if id < self.base_len => base.get(id),
+            _ => self.lists[(id - self.base_len) as usize],
+        }
+    }
+}
+
+impl Drop for LevelListTable {
+    fn drop(&mut self) {
+        self.ids.clear();
+        // Index 0 in a base table is the static `&[]` slice (not heap-allocated).
+        let skip = usize::from(self.base.is_none());
+        for slice in self.lists.drain(skip..) {
+            drop(unsafe { Box::from_raw(slice as *const [Univ] as *mut [Univ]) });
+        }
+    }
+}
 
 thread_local! {
-    static EMPTY_LEVELS: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    static LEVEL_NODES: RefCell<LevelTable> = RefCell::new(LevelTable::new());
+    static LEVEL_LISTS: RefCell<LevelListTable> = RefCell::new(LevelListTable::new());
 }
 
-/// An interned universe level, as stored in `Sort` nodes.
+/// An interned universe level (4 bytes, `Copy`, `!needs_drop`).
+/// Bit 31 is set iff this level contains any `LevelNode::Param`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Univ(u32);
 
+const _: () = assert!(std::mem::size_of::<Univ>() == 4);
+const _: () = assert!(!std::mem::needs_drop::<Univ>());
+
 impl Univ {
-    /// Borrow the underlying interned level without cloning.
+    pub const ZERO: Self = Self(0);
+    pub const ONE: Self = Self(1);
+
     #[inline]
-    pub fn as_level(self) -> &'static Level {
-        lookup(&UNIVERSES, self.0)
+    pub fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub fn has_param(self) -> bool {
+        (self.0 & PARAM_BIT) != 0
     }
 
     #[inline]
@@ -85,49 +248,141 @@ impl Univ {
     }
 
     #[inline]
-    pub fn has_param(self) -> bool {
-        self.as_level().has_param()
+    pub fn node(self) -> LevelNode {
+        if self.0 == 0 {
+            return LevelNode::Zero;
+        }
+        if self.0 == 1 {
+            return LevelNode::Succ(Self::ZERO);
+        }
+        LEVEL_NODES.with(|t| t.borrow().get(self.0 & INDEX_MASK))
+    }
+
+    #[inline]
+    pub fn succ(a: Self) -> Self {
+        if a == Self::ZERO {
+            return Self::ONE;
+        }
+        let id = LEVEL_NODES.with(|t| t.borrow_mut().intern(LevelNode::Succ(a)));
+        Self(id | (a.0 & PARAM_BIT))
+    }
+
+    #[inline]
+    pub fn param(name: Name) -> Self {
+        let id = LEVEL_NODES.with(|t| t.borrow_mut().intern(LevelNode::Param(name)));
+        Self(id | PARAM_BIT)
+    }
+
+    /// `max a b` with `max 0 x = max x 0 = x` and `max x x = x` folded away.
+    #[inline]
+    pub fn max(a: Self, b: Self) -> Self {
+        if a == b || b.is_zero() {
+            a
+        } else if a.is_zero() {
+            b
+        } else {
+            let id = LEVEL_NODES.with(|t| t.borrow_mut().intern(LevelNode::Max(a, b)));
+            Self(id | ((a.0 | b.0) & PARAM_BIT))
+        }
+    }
+
+    /// `imax a b` with `imax a 0 = 0`, `imax 0 b = b` and `imax b b = b` folded away.
+    #[inline]
+    pub fn imax(a: Self, b: Self) -> Self {
+        if b.is_zero() {
+            Self::ZERO
+        } else if a == b || a.is_zero() {
+            b
+        } else {
+            let id = LEVEL_NODES.with(|t| t.borrow_mut().intern(LevelNode::Imax(a, b)));
+            Self(id | ((a.0 | b.0) & PARAM_BIT))
+        }
+    }
+
+    /// Substitute universe parameters using `f` without heap allocation.
+    #[inline]
+    pub fn substitute(self, f: &impl Fn(Name) -> Self) -> Self {
+        if !self.has_param() {
+            return self;
+        }
+        self.substitute_inner(f)
+    }
+
+    fn substitute_inner(self, f: &impl Fn(Name) -> Self) -> Self {
+        if !self.has_param() {
+            return self;
+        }
+        match self.node() {
+            LevelNode::Zero => Self::ZERO,
+            LevelNode::Param(name) => f(name),
+            LevelNode::Succ(a) => {
+                let na = a.substitute_inner(f);
+                if na == a { self } else { Self::succ(na) }
+            }
+            LevelNode::Max(a, b) => {
+                let na = a.substitute_inner(f);
+                let nb = b.substitute_inner(f);
+                if na == a && nb == b {
+                    self
+                } else {
+                    Self::max(na, nb)
+                }
+            }
+            LevelNode::Imax(a, b) => {
+                let na = a.substitute_inner(f);
+                let nb = b.substitute_inner(f);
+                if na == a && nb == b {
+                    self
+                } else {
+                    Self::imax(na, nb)
+                }
+            }
+        }
     }
 }
 
 impl From<Level> for Univ {
     fn from(level: Level) -> Self {
-        Self(update(&UNIVERSES, |table| {
-            table.intern(&level, |level| Box::leak(Box::new(level.clone())))
-        }))
-    }
-}
-
-impl std::ops::Deref for Univ {
-    type Target = Level;
-
-    fn deref(&self) -> &Level {
-        lookup(&UNIVERSES, self.0)
+        level.to_univ()
     }
 }
 
 impl std::fmt::Debug for Univ {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        (**self).fmt(f)
+        match self.node() {
+            LevelNode::Zero => write!(f, "Zero"),
+            LevelNode::Succ(a) => write!(f, "Succ({a:?})"),
+            LevelNode::Max(a, b) => write!(f, "Max({a:?}, {b:?})"),
+            LevelNode::Imax(a, b) => write!(f, "Imax({a:?}, {b:?})"),
+            LevelNode::Param(n) => write!(f, "Param({n:?})"),
+        }
     }
 }
 
-/// An interned list of universe levels, as stored in `Const` nodes.
+/// An interned slice of universe levels (`&[Univ]`), 4 bytes, `Copy`, `!needs_drop`.
+/// Bit 31 is set iff any element has `has_param()`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Levels(u32);
 
+const _: () = assert!(std::mem::size_of::<Levels>() == 4);
+const _: () = assert!(!std::mem::needs_drop::<Levels>());
+
 impl Levels {
+    pub const EMPTY: Self = Self(0);
+
     #[inline]
     pub fn empty() -> Self {
-        let cached = EMPTY_LEVELS.with(|c| c.get());
-        if cached != u32::MAX {
-            return Self(cached);
-        }
-        let id = update(&LEVEL_LISTS, |table| {
-            table.intern(&[][..], |_| Box::leak(Vec::new().into_boxed_slice()))
-        });
-        EMPTY_LEVELS.with(|c| c.set(id));
-        Self(id)
+        Self::EMPTY
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub fn has_param(self) -> bool {
+        (self.0 & PARAM_BIT) != 0
     }
 
     #[inline]
@@ -136,20 +391,43 @@ impl Levels {
     }
 
     #[inline]
-    pub fn has_param(self) -> bool {
-        let cached = EMPTY_LEVELS.with(|c| c.get());
-        if cached != u32::MAX && self.0 == cached {
-            return false;
+    pub fn as_slice(self) -> &'static [Univ] {
+        if self.0 == 0 {
+            return &[];
         }
-        self.iter().any(Level::has_param)
+        LEVEL_LISTS.with(|t| t.borrow().get(self.0 & INDEX_MASK))
+    }
+
+    #[inline]
+    pub fn from_univs(levels: &[Univ]) -> Self {
+        if levels.is_empty() {
+            return Self::EMPTY;
+        }
+        let mut param_bit = 0u32;
+        for &u in levels {
+            param_bit |= u.0 & PARAM_BIT;
+        }
+        let id = LEVEL_LISTS.with(|t| t.borrow_mut().intern(levels));
+        Self(id | param_bit)
+    }
+}
+
+impl From<&[Univ]> for Levels {
+    #[inline]
+    fn from(levels: &[Univ]) -> Self {
+        Self::from_univs(levels)
+    }
+}
+
+impl From<Vec<Univ>> for Levels {
+    #[inline]
+    fn from(levels: Vec<Univ>) -> Self {
+        Self::from_univs(&levels)
     }
 }
 
 impl From<Vec<Level>> for Levels {
     fn from(levels: Vec<Level>) -> Self {
-        if levels.is_empty() {
-            return Self::empty();
-        }
         Self::from(levels.as_slice())
     }
 }
@@ -157,41 +435,47 @@ impl From<Vec<Level>> for Levels {
 impl From<&[Level]> for Levels {
     fn from(levels: &[Level]) -> Self {
         if levels.is_empty() {
-            return Self::empty();
+            return Self::EMPTY;
         }
-        Self(update(&LEVEL_LISTS, |table| {
-            table.intern(levels, |levels| {
-                Box::leak(levels.to_vec().into_boxed_slice())
-            })
-        }))
+        let univs: Vec<Univ> = levels.iter().map(Level::to_univ).collect();
+        Self::from_univs(&univs)
     }
 }
 
 impl std::ops::Deref for Levels {
-    type Target = [Level];
+    type Target = [Univ];
 
-    fn deref(&self) -> &[Level] {
-        lookup(&LEVEL_LISTS, self.0)
+    #[inline]
+    fn deref(&self) -> &[Univ] {
+        self.as_slice()
     }
 }
 
 impl std::fmt::Debug for Levels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        (**self).fmt(f)
+        self.as_slice().fmt(f)
     }
 }
 
-pub(crate) type FrozenLevels = (
-    std::sync::Arc<super::intern::Interner<Level>>,
-    std::sync::Arc<super::intern::Interner<[Level]>>,
-);
+pub(crate) type FrozenLevels = (Arc<LevelTable>, Arc<LevelListTable>);
 
 pub(crate) fn freeze_levels() -> FrozenLevels {
-    (super::intern::freeze(&UNIVERSES), super::intern::freeze(&LEVEL_LISTS))
+    let nodes = LEVEL_NODES.with(|t| {
+        let mut table = t.borrow_mut();
+        let frozen = Arc::new(std::mem::replace(&mut *table, LevelTable::new()));
+        *table = LevelTable::overlay(frozen.clone());
+        frozen
+    });
+    let lists = LEVEL_LISTS.with(|t| {
+        let mut table = t.borrow_mut();
+        let frozen = Arc::new(std::mem::replace(&mut *table, LevelListTable::new()));
+        *table = LevelListTable::overlay(frozen.clone());
+        frozen
+    });
+    (nodes, lists)
 }
 
-pub(crate) fn adopt_levels((universes, lists): FrozenLevels) {
-    EMPTY_LEVELS.with(|c| c.set(u32::MAX));
-    super::intern::adopt(&UNIVERSES, universes);
-    super::intern::adopt(&LEVEL_LISTS, lists);
+pub(crate) fn adopt_levels((nodes, lists): FrozenLevels) {
+    LEVEL_NODES.with(|t| *t.borrow_mut() = LevelTable::overlay(nodes));
+    LEVEL_LISTS.with(|t| *t.borrow_mut() = LevelListTable::overlay(lists));
 }

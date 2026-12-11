@@ -2,7 +2,7 @@ use super::Kernel;
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        level::Level,
+        level::{Levels, Univ},
         name::Name,
     },
     error::{Error, Result},
@@ -15,7 +15,7 @@ impl Kernel {
         binders: usize,
         depth: usize,
         var: &impl Fn(&mut Self, usize, usize, usize) -> Result<Node>,
-        level: &impl Fn(&Level) -> Level,
+        level: &impl Fn(Univ) -> Univ,
         change_levels: bool,
     ) -> Result<ExprId> {
         let _frame = crate::diag::enter(crate::diag::Phase::Subst, id.raw(), 0);
@@ -36,7 +36,7 @@ impl Kernel {
         binders: usize,
         depth: usize,
         var: &impl Fn(&mut Self, usize, usize, usize) -> Result<Node>,
-        level: &impl Fn(&Level) -> Level,
+        level: &impl Fn(Univ) -> Univ,
         change_levels: bool,
         cache: &mut crate::hash::HashMap<(ExprId, usize), ExprId>,
     ) -> Result<ExprId> {
@@ -71,7 +71,7 @@ impl Kernel {
                 if !change_levels || !u.has_param() {
                     id
                 } else {
-                    let next = crate::arena::level::Univ::from(level(&u));
+                    let next = level(u);
                     if next == u {
                         id
                     } else {
@@ -83,8 +83,8 @@ impl Kernel {
                 if !change_levels || !us.has_param() {
                     id
                 } else {
-                    let next = crate::arena::level::Levels::from(
-                        us.iter().map(level).collect::<Vec<_>>(),
+                    let next = Levels::from_univs(
+                        &us.iter().copied().map(level).collect::<Vec<_>>(),
                     );
                     if next == us {
                         id
@@ -212,7 +212,7 @@ impl Kernel {
                 }
                 Ok(kernel.arena.get(locals[locals.len() - 1 - offset]).clone())
             },
-            &Level::clone,
+            &|u| u,
             false,
         )?;
         self.materialize_cache.insert(key, result);
@@ -502,7 +502,7 @@ impl Kernel {
                     index - amount
                 }))
             },
-            &Level::clone,
+            &|u| u,
             false,
         )
     }
@@ -539,7 +539,7 @@ impl Kernel {
                 };
                 Ok(Node::Bvar(index))
             },
-            &Level::clone,
+            &|u| u,
             false,
         )?;
         self.lift_cache.insert(key, result);
@@ -573,7 +573,7 @@ impl Kernel {
                     Ok(Node::Bvar(if i > cutoff { i - 1 } else { i }))
                 }
             },
-            &Level::clone,
+            &|u| u,
             false,
         )?;
         self.instantiate_cache.insert(key, result);
@@ -612,7 +612,7 @@ impl Kernel {
                             Ok(Node::Bvar(index + scope - used))
                         }
                     },
-                    &Level::clone,
+                    &|u| u,
                     false,
                 )
             }
@@ -652,7 +652,7 @@ impl Kernel {
                         Ok(Node::Bvar(index + scope - used))
                     }
                 },
-                &Level::clone,
+                &|u| u,
                 false,
             )?;
         }
@@ -663,7 +663,7 @@ impl Kernel {
         &mut self,
         id: ExprId,
         params: &[Name],
-        levels: &[Level],
+        levels: &[Univ],
         depth: usize,
     ) -> Result<ExprId> {
         if params.len() != levels.len() {
@@ -679,7 +679,8 @@ impl Kernel {
         if params.is_empty() || !self.arena.has_univ_param(id) {
             return Ok(id);
         }
-        let key = (id, levels.to_vec(), params.to_vec());
+        let level_list = Levels::from_univs(levels);
+        let key = (id, level_list, params.to_vec());
         if let Some(&result) = self.level_cache.get(&key) {
             return Ok(result);
         }
@@ -692,8 +693,8 @@ impl Kernel {
                 level.substitute(&|name| {
                     params
                         .iter()
-                        .position(|p| p == name)
-                        .map_or_else(|| Level::Param(*name), |i| levels[i].clone())
+                        .position(|&p| p == name)
+                        .map_or_else(|| Univ::param(name), |i| levels[i])
                 })
             },
             true,

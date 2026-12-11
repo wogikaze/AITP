@@ -1,7 +1,7 @@
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        level::{Level, Univ},
+        level::{Levels, Univ},
         name::Name,
     },
     error::{Error, Result},
@@ -73,8 +73,8 @@ pub(crate) struct Export {
     /// Reusable scratch buffers for zero-allocation fast-path loading.
     name_buf: String,
     u64_buf: Vec<u64>,
-    level_buf: Vec<Level>,
-    empty_levels: crate::arena::level::Levels,
+    level_buf: Vec<Univ>,
+    empty_levels: Levels,
     /// Diagnostics for the declaration being checked.
     declaration: Option<crate::diag::DeclarationStart>,
 }
@@ -129,7 +129,7 @@ impl Export {
         }
         Ok(Self {
             names: Table::with(0, Name::new("")),
-            levels: Table::with(0, Univ::from(Level::Zero)),
+            levels: Table::with(0, Univ::ZERO),
             exprs: Table {
                 dense: Vec::new(),
                 sparse: HashMap::new(),
@@ -201,14 +201,14 @@ impl Export {
                 if self.levels.get(id).is_some() {
                     return None;
                 }
-                let level = |n: u64| self.levels.get(index(n)?).map(|u| u.as_level().clone());
+                let level = |n: u64| self.levels.get(index(n)?).copied();
                 let item = match item {
-                    ScannedLevel::Succ(a) => Level::Succ(Box::new(level(a)?)),
-                    ScannedLevel::Param(n) => Level::Param(*self.names.get(index(n)?)?),
-                    ScannedLevel::Max(a, b) => Level::max(level(a)?, level(b)?),
-                    ScannedLevel::Imax(a, b) => Level::imax(level(a)?, level(b)?),
+                    ScannedLevel::Succ(a) => Univ::succ(level(a)?),
+                    ScannedLevel::Param(n) => Univ::param(*self.names.get(index(n)?)?),
+                    ScannedLevel::Max(a, b) => Univ::max(level(a)?, level(b)?),
+                    ScannedLevel::Imax(a, b) => Univ::imax(level(a)?, level(b)?),
                 };
-                self.levels.put(id, Univ::from(item)).ok()?;
+                self.levels.put(id, item).ok()?;
                 return Some(());
             }
             Scanned::Expr(id, node) => (index(id)?, node),
@@ -231,10 +231,9 @@ impl Export {
                     self.level_buf.clear();
                     let us = &u64_pool[off as usize..off as usize + len as usize];
                     for &u in us {
-                        self.level_buf
-                            .push(self.levels.get(index(u)?)?.as_level().clone());
+                        self.level_buf.push(*self.levels.get(index(u)?)?);
                     }
-                    crate::arena::level::Levels::from(self.level_buf.as_slice())
+                    Levels::from_univs(self.level_buf.as_slice())
                 };
                 Node::Const(name, levels)
             }
@@ -300,19 +299,13 @@ impl Export {
             insert(&mut self.names, id, Name::new(&parent))?;
         } else if let Some(id) = fields.get("il") {
             let item = match tag.as_str() {
-                "succ" => Level::Succ(Box::new(level(data)?.as_level().clone())),
-                "param" => Level::Param(name(data)?),
-                "max" => Level::max(
-                    level(&data[0])?.as_level().clone(),
-                    level(&data[1])?.as_level().clone(),
-                ),
-                "imax" => Level::imax(
-                    level(&data[0])?.as_level().clone(),
-                    level(&data[1])?.as_level().clone(),
-                ),
+                "succ" => Univ::succ(level(data)?),
+                "param" => Univ::param(name(data)?),
+                "max" => Univ::max(level(&data[0])?, level(&data[1])?),
+                "imax" => Univ::imax(level(&data[0])?, level(&data[1])?),
                 _ => return Err(invalid(format!("unsupported: level record {tag}"))),
             };
-            insert(&mut self.levels, id, Univ::from(item))?;
+            insert(&mut self.levels, id, item)?;
         } else if let Some(id) = fields.get("ie") {
             let node = match tag.as_str() {
                 "proj" => Node::Proj(
@@ -336,11 +329,8 @@ impl Export {
                 )),
                 "sort" => Node::Sort(level(data)?),
                 "const" => {
-                    let us: Vec<Level> = indices(&self.levels, &data["us"])?
-                        .into_iter()
-                        .map(|u| u.as_level().clone())
-                        .collect();
-                    Node::Const(name(&data["name"])?, crate::arena::level::Levels::from(us))
+                    let us = indices(&self.levels, &data["us"])?;
+                    Node::Const(name(&data["name"])?, Levels::from_univs(&us))
                 }
                 "app" => Node::App(expr(&data["fn"])?, expr(&data["arg"])?),
                 "lam" => Node::Lam(expr(&data["type"])?, expr(&data["body"])?),

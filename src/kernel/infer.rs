@@ -2,7 +2,7 @@ use super::Kernel;
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        level::Level,
+        level::Univ,
     },
     error::{ErrKind, Error, Result},
 };
@@ -13,11 +13,11 @@ impl Kernel {
         id: ExprId,
         ctx: &mut Vec<ExprId>,
         depth: usize,
-    ) -> Result<Level> {
+    ) -> Result<Univ> {
         let ty = self.infer(id, ctx, depth + 1)?;
         let ty = self.whnf(ty, depth + 1)?;
-        match self.arena.get(ty) {
-            Node::Sort(level) => Ok((**level).clone()),
+        match *self.arena.get(ty) {
+            Node::Sort(level) => Ok(level),
             _ => Err(Error::new("expected a type".into())),
         }
     }
@@ -60,7 +60,7 @@ impl Kernel {
         id: ExprId,
         ctx: &mut Vec<ExprId>,
         depth: usize,
-    ) -> Result<Level> {
+    ) -> Result<Univ> {
         let saved = std::mem::replace(&mut self.infer_only, true);
         let result = self.sort_of(id, ctx, depth);
         self.infer_only = saved;
@@ -133,11 +133,11 @@ impl Kernel {
         ctx: &mut Vec<ExprId>,
         locals: &mut Vec<ExprId>,
         depth: usize,
-    ) -> Result<Level> {
+    ) -> Result<Univ> {
         let ty = self.infer_scoped(id, ctx, locals, depth + 1)?;
         let ty = self.whnf(ty, depth + 1)?;
-        match self.arena.get(ty) {
-            Node::Sort(level) => Ok((**level).clone()),
+        match *self.arena.get(ty) {
+            Node::Sort(level) => Ok(level),
             _ => Err(Error::new("expected a type".into())),
         }
     }
@@ -218,9 +218,9 @@ impl Kernel {
             }
             Node::Sort(level) => {
                 if !self.infer_only {
-                    self.validate_level(&level, next)?;
+                    self.validate_level(level, next)?;
                 }
-                Node::Sort(Level::Succ(Box::new((*level).clone())).into())
+                Node::Sort(Univ::succ(level))
             }
             Node::Const(name, levels) => {
                 if (!self.allow_unsafe && self.unsafe_constants.contains(&name))
@@ -232,7 +232,7 @@ impl Kernel {
                     )));
                 }
                 if !self.infer_only {
-                    for level in levels.iter() {
+                    for &level in levels.iter() {
                         self.validate_level(level, next)?;
                     }
                 }
@@ -322,7 +322,7 @@ impl Kernel {
                 locals.push(local);
                 let b = self.sort_scoped(body, ctx, locals, next);
                 locals.pop();
-                Node::Sort(Level::imax(a, b?).into())
+                Node::Sort(Univ::imax(a, b?))
             }
             Node::Proj(name, index, value) => {
                 let value = self.materialize_locals(value, locals, next)?;

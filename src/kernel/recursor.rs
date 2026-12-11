@@ -53,7 +53,7 @@ impl Kernel {
     fn structure_eta_allowed(
         &mut self,
         name: &Name,
-        levels: &[crate::arena::level::Level],
+        levels: &[crate::arena::level::Univ],
         major: ExprId,
         depth: usize,
     ) -> Result<bool> {
@@ -72,19 +72,19 @@ impl Kernel {
                 return Ok(false);
             }
             let sort = self.sort_of_type(ty, &mut Vec::new(), depth + 1)?;
-            return Ok(!self.level_eq(&sort, &crate::arena::level::Level::Zero)?);
+            return Ok(!self.level_eq(sort, crate::arena::level::Univ::ZERO)?);
         }
         let Some(sort) = rec.structure_sort else {
             return Ok(true);
         };
         let params = rec.params.clone();
-        let sort = sort.as_level().substitute(&|param| {
-            params.iter().position(|p| p == param).map_or_else(
-                || crate::arena::level::Level::Param(*param),
-                |i| levels[i].clone(),
-            )
+        let sort = sort.substitute(&|param| {
+            params
+                .iter()
+                .position(|&p| p == param)
+                .map_or_else(|| crate::arena::level::Univ::param(param), |i| levels[i])
         });
-        Ok(!self.level_eq(&sort, &crate::arena::level::Level::Zero)?)
+        Ok(!self.level_eq(sort, crate::arena::level::Univ::ZERO)?)
     }
 
     pub(super) fn reduce_recursor(
@@ -169,9 +169,7 @@ impl Kernel {
                 .zip(args[1..1 + num_indices].iter().rev())
             {
                 let body = self.instantiate_levels(index, &params, &levels, depth + 1)?;
-                let zero = self.intern(Node::Sort(crate::arena::level::Univ::from(
-                    crate::arena::level::Level::Zero,
-                )));
+                let zero = self.intern(Node::Sort(crate::arena::level::Univ::ZERO));
                 let mut open = body;
                 for _ in 0..num_params {
                     open = self.intern(Node::Lam(zero, open));

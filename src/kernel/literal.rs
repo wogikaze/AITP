@@ -2,7 +2,7 @@ use super::Kernel;
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        level::Level,
+        level::{Levels, Univ},
         name::Name,
     },
     error::{Error, Result},
@@ -65,7 +65,7 @@ impl Kernel {
             return false;
         };
         inductive.params.is_empty()
-            && matches!(self.arena.get(inductive.ty), Node::Sort(u) if matches!(&**u, Level::Succ(level) if **level == Level::Zero))
+            && matches!(*self.arena.get(inductive.ty), Node::Sort(u) if u == Univ::ONE)
             && self.recursors.get(&Name::new(NAT_REC)).is_some_and(|rec| {
                 rec.num_params == 0 && rec.num_indices == 0
                     && matches!(rec.rules.as_slice(), [(z, _, 0), (s, _, 1)] if z.as_str() == NAT_ZERO && s.as_str() == NAT_SUCC)
@@ -118,11 +118,11 @@ impl Kernel {
         ));
         let nil = self.intern(Node::Const(
             Name::new("s4:Lists3:nil"),
-            crate::arena::level::Levels::from(vec![Level::Zero]),
+            Levels::from_univs(&[Univ::ZERO]),
         ));
         let cons = self.intern(Node::Const(
             Name::new("s4:Lists4:cons"),
-            vec![Level::Zero].into(),
+            Levels::from_univs(&[Univ::ZERO]),
         ));
         let mut chars = self.apply(nil, [char_ty]);
         for ch in value.chars().rev() {

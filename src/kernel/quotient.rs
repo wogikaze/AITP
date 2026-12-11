@@ -3,7 +3,7 @@ use super::Kernel;
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        level::Level,
+        level::{Levels, Univ},
         name::Name,
     },
     error::{Error, Result},
@@ -37,7 +37,7 @@ impl Kernel {
         if eq.params.len() != 1 {
             return Err(Error::new("invalid Eq universe parameters for quotient".into()));
         }
-        let u = Level::Param(eq.params[0]);
+        let u = Univ::param(eq.params[0]);
         let eq_ty = eq.ty;
         let Some(rec) = self.recursors.get(&Name::new(EQ_REC)) else {
             return Err(Error::new("quotient requires a checked Eq inductive".into()));
@@ -46,14 +46,14 @@ impl Kernel {
             return Err(Error::new("invalid Eq constructor for quotient".into()));
         };
         let ctor_ty = self.env[ctor].ty;
-        let sort = self.intern(Node::Sort(crate::arena::level::Univ::from(u.clone())));
-        let prop = self.intern(Node::Sort(crate::arena::level::Univ::from(Level::Zero)));
+        let sort = self.intern(Node::Sort(u));
+        let prop = self.intern(Node::Sort(Univ::ZERO));
         let a0 = self.var(0);
         let a1 = self.var(1);
         let eq_expected = self.bind(&[sort, a0, a1], prop, false);
         let eq_term = self.intern(Node::Const(
             Name::new(EQ),
-            crate::arena::level::Levels::from(vec![u]),
+            Levels::from_univs(&[u]),
         ));
         let refl = self.apply_vars(eq_term, &[1, 0, 0]);
         let ctor_expected = self.bind(&[sort, a0], refl, false);
@@ -89,15 +89,15 @@ impl Kernel {
         {
             return Err(Error::new("quotient declarations are out of order".into()));
         }
-        let u = Level::Param(params[0]);
-        let sort = self.intern(Node::Sort(crate::arena::level::Univ::from(u.clone())));
-        let prop = self.intern(Node::Sort(crate::arena::level::Univ::from(Level::Zero)));
+        let u = Univ::param(params[0]);
+        let sort = self.intern(Node::Sort(u));
+        let prop = self.intern(Node::Sort(Univ::ZERO));
         let alpha0 = self.var(0);
         let alpha1 = self.var(1);
         let relation = self.bind(&[alpha0, alpha1], prop, false);
         let quot = self.intern(Node::Const(
             Name::new(QUOT),
-            crate::arena::level::Levels::from(vec![u.clone()]),
+            Levels::from_univs(&[u]),
         ));
         let expected = match kind {
             "type" => self.bind(&[sort, relation], sort, false),
@@ -106,8 +106,8 @@ impl Kernel {
                 self.bind(&[sort, relation, alpha1], result, false)
             }
             "lift" => {
-                let v = Level::Param(params[1]);
-                let beta = self.intern(Node::Sort(crate::arena::level::Univ::from(v.clone())));
+                let v = Univ::param(params[1]);
+                let beta = self.intern(Node::Sort(v));
                 let alpha2 = self.var(2);
                 let function = self.arrow(alpha2, alpha1);
                 let alpha3 = self.var(3);
@@ -118,7 +118,7 @@ impl Kernel {
                 let beta4 = self.var(4);
                 let eq = self.intern(Node::Const(
                     Name::new(EQ),
-                    crate::arena::level::Levels::from(vec![v]),
+                    Levels::from_univs(&[v]),
                 ));
                 let equal = self.apply(eq, [beta4, f_a, f_b]);
                 let respects = self.bind(&[alpha3, alpha4, relation_ab], equal, false);
@@ -135,7 +135,7 @@ impl Kernel {
                 let motive = self.arrow(source, prop);
                 let mk = self.intern(Node::Const(
                     Name::new(MK),
-                    crate::arena::level::Levels::from(vec![u]),
+                    Levels::from_univs(&[u]),
                 ));
                 let representative = self.apply_vars(mk, &[3, 2, 0]);
                 let method_result = self.apply(alpha1, [representative]);

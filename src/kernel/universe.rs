@@ -1,6 +1,9 @@
 use super::Kernel;
 use crate::{
-    arena::{level::Level, name::Name},
+    arena::{
+        level::{LevelNode, Univ},
+        name::Name,
+    },
     error::{ErrKind, Error, Result},
     hash::HashSet,
 };
@@ -39,15 +42,18 @@ impl Maximum {
 }
 
 impl Kernel {
-    pub(super) fn validate_level(&mut self, level: &Level, depth: usize) -> Result<()> {
+    pub(super) fn validate_level(&mut self, level: Univ, depth: usize) -> Result<()> {
+        if !level.has_param() {
+            return Ok(());
+        }
         self.tick(depth)?;
-        match level {
-            Level::Param(name) if !self.params.contains(name) => Err(Error::kinded(
+        match level.node() {
+            LevelNode::Param(name) if !self.params.contains(&name) => Err(Error::kinded(
                 ErrKind::UndeclaredUniverseParameter,
                 format!("undeclared universe parameter {}", name.as_str()),
             )),
-            Level::Succ(a) => self.validate_level(a, depth + 1),
-            Level::Max(a, b) | Level::Imax(a, b) => {
+            LevelNode::Succ(a) => self.validate_level(a, depth + 1),
+            LevelNode::Max(a, b) | LevelNode::Imax(a, b) => {
                 self.validate_level(a, depth + 1)?;
                 self.validate_level(b, depth + 1)
             }
@@ -55,66 +61,64 @@ impl Kernel {
         }
     }
 
-    pub(super) fn level_eq(&mut self, a: &Level, b: &Level) -> Result<bool> {
+    pub(super) fn level_eq(&mut self, a: Univ, b: Univ) -> Result<bool> {
         if a == b {
             return Ok(true);
         }
         let _frame = crate::diag::enter(crate::diag::Phase::LevelEq, 0, 0);
-        match (a, b) {
-            (Level::Zero, level) | (level, Level::Zero) => return Ok(always_zero(level)),
-            _ => {}
+        if a.is_zero() {
+            return Ok(always_zero(b));
         }
-        let (a, b) = (&simplify(a), &simplify(b));
+        if b.is_zero() {
+            return Ok(always_zero(a));
+        }
+        let (a, b) = (simplify(a), simplify(b));
         if a == b {
             return Ok(true);
         }
-        // Whether a parameter is zero matters only under the right side of an
-        // `imax`; only those are split into the zero and positive cases (the
-        // split is exponential in their number), the others range over all
-        // levels.
         let mut guards = HashSet::default();
         collect_imax_params(a, &mut guards);
         collect_imax_params(b, &mut guards);
-        let mut guards: Vec<_> = guards.into_iter().collect();
+        let mut guards: Vec<Name> = guards.into_iter().collect();
         guards.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
         self.compare_levels(a, b, &guards, &guards, &mut HashSet::default(), 0)
     }
 
     fn compare_levels(
         &mut self,
-        a: &Level,
-        b: &Level,
-        guards: &[&Name],
-        guards_all: &[&Name],
+        a: Univ,
+        b: Univ,
+        guards: &[Name],
+        guards_all: &[Name],
         zero: &mut HashSet<Name>,
         depth: usize,
     ) -> Result<bool> {
         self.tick(depth)?;
-        let Some((name, rest)) = guards.split_first() else {
-            let positive = |name: &Name| !zero.contains(name) && guards_all.contains(&name);
+        let Some((&name, rest)) = guards.split_first() else {
+            let positive = |name: &Name| !zero.contains(name) && guards_all.contains(name);
             return Ok(self.maximum(a, zero, 0)?.canonical(positive)
                 == self.maximum(b, zero, 0)?.canonical(positive));
         };
         if !self.compare_levels(a, b, rest, guards_all, zero, depth + 1)? {
             return Ok(false);
         }
-        zero.insert(*(*name));
+        zero.insert(name);
         let equal = self.compare_levels(a, b, rest, guards_all, zero, depth + 1);
-        zero.remove(*name);
+        zero.remove(&name);
         equal
     }
 
-    fn maximum(&mut self, level: &Level, zero: &HashSet<Name>, depth: usize) -> Result<Maximum> {
+    fn maximum(&mut self, level: Univ, zero: &HashSet<Name>, depth: usize) -> Result<Maximum> {
         self.tick(depth)?;
         let next = depth + 1;
-        Ok(match level {
-            Level::Zero => Maximum::default(),
-            Level::Param(name) if zero.contains(name) => Maximum::default(),
-            Level::Param(name) => Maximum {
+        Ok(match level.node() {
+            LevelNode::Zero => Maximum::default(),
+            LevelNode::Param(name) if zero.contains(&name) => Maximum::default(),
+            LevelNode::Param(name) => Maximum {
                 constant: 0,
-                offsets: vec![(*name, 0)],
+                offsets: vec![(name, 0)],
             },
-            Level::Succ(a) => {
+            LevelNode::Succ(a) => {
                 let mut form = self.maximum(a, zero, next)?;
                 form.constant += 1;
                 for (_, offset) in &mut form.offsets {
@@ -122,10 +126,10 @@ impl Kernel {
                 }
                 form
             }
-            Level::Max(a, b) => self
+            LevelNode::Max(a, b) => self
                 .maximum(a, zero, next)?
                 .merge(self.maximum(b, zero, next)?),
-            Level::Imax(a, b) => {
+            LevelNode::Imax(a, b) => {
                 let right = self.maximum(b, zero, next)?;
                 if right == Maximum::default() {
                     right
@@ -137,73 +141,85 @@ impl Kernel {
     }
 }
 
-fn collect_params<'a>(level: &'a Level, params: &mut HashSet<&'a Name>) {
-    match level {
-        Level::Param(name) => {
+fn collect_params(level: Univ, params: &mut HashSet<Name>) {
+    if !level.has_param() {
+        return;
+    }
+    match level.node() {
+        LevelNode::Param(name) => {
             params.insert(name);
         }
-        Level::Succ(a) => collect_params(a, params),
-        Level::Max(a, b) | Level::Imax(a, b) => {
+        LevelNode::Succ(a) => collect_params(a, params),
+        LevelNode::Max(a, b) | LevelNode::Imax(a, b) => {
             collect_params(a, params);
             collect_params(b, params);
         }
-        Level::Zero => (),
+        LevelNode::Zero => (),
     }
 }
 
 /// Parameters occurring in the right side of some `imax`.
-fn collect_imax_params<'a>(level: &'a Level, params: &mut HashSet<&'a Name>) {
-    match level {
-        Level::Succ(a) => collect_imax_params(a, params),
-        Level::Max(a, b) => {
+fn collect_imax_params(level: Univ, params: &mut HashSet<Name>) {
+    if !level.has_param() {
+        return;
+    }
+    match level.node() {
+        LevelNode::Succ(a) => collect_imax_params(a, params),
+        LevelNode::Max(a, b) => {
             collect_imax_params(a, params);
             collect_imax_params(b, params);
         }
-        Level::Imax(a, b) => {
+        LevelNode::Imax(a, b) => {
             collect_imax_params(a, params);
             collect_params(b, params);
         }
-        Level::Param(_) | Level::Zero => (),
+        LevelNode::Param(_) | LevelNode::Zero => (),
     }
 }
 
 /// Whether a level is 0 for every value of its parameters.
-fn always_zero(level: &Level) -> bool {
-    match level {
-        Level::Zero => true,
-        Level::Param(_) | Level::Succ(_) => false,
-        Level::Max(a, b) => always_zero(a) && always_zero(b),
-        // `imax a b` is 0 when `b` is, and otherwise at least `b`.
-        Level::Imax(_, b) => always_zero(b),
+fn always_zero(level: Univ) -> bool {
+    match level.node() {
+        LevelNode::Zero => true,
+        LevelNode::Param(_) | LevelNode::Succ(_) => false,
+        LevelNode::Max(a, b) => always_zero(a) && always_zero(b),
+        LevelNode::Imax(_, b) => always_zero(b),
     }
 }
 
 /// Whether a level is positive for every value of its parameters.
-fn never_zero(level: &Level) -> bool {
-    match level {
-        Level::Succ(_) => true,
-        Level::Zero | Level::Param(_) => false,
-        Level::Max(a, b) => never_zero(a) || never_zero(b),
-        Level::Imax(_, b) => never_zero(b),
+fn never_zero(level: Univ) -> bool {
+    match level.node() {
+        LevelNode::Succ(_) => true,
+        LevelNode::Zero | LevelNode::Param(_) => false,
+        LevelNode::Max(a, b) => never_zero(a) || never_zero(b),
+        LevelNode::Imax(_, b) => never_zero(b),
     }
 }
 
 /// An equal level with each `imax` whose right side is never or always zero
 /// replaced by `max` or 0, leaving fewer parameters to split on.
-fn simplify(level: &Level) -> Level {
-    match level {
-        Level::Succ(a) => Level::Succ(Box::new(simplify(a))),
-        Level::Max(a, b) => Level::Max(Box::new(simplify(a)), Box::new(simplify(b))),
-        Level::Imax(a, b) => {
-            let b = simplify(b);
-            if always_zero(&b) {
-                Level::Zero
-            } else if never_zero(&b) {
-                Level::Max(Box::new(simplify(a)), Box::new(b))
+fn simplify(level: Univ) -> Univ {
+    match level.node() {
+        LevelNode::Zero | LevelNode::Param(_) => level,
+        LevelNode::Succ(a) => {
+            let sa = simplify(a);
+            if sa == a { level } else { Univ::succ(sa) }
+        }
+        LevelNode::Max(a, b) => {
+            let (sa, sb) = (simplify(a), simplify(b));
+            if sa == a && sb == b { level } else { Univ::max(sa, sb) }
+        }
+        LevelNode::Imax(a, b) => {
+            let sb = simplify(b);
+            if always_zero(sb) {
+                Univ::ZERO
+            } else if never_zero(sb) {
+                Univ::max(simplify(a), sb)
             } else {
-                Level::Imax(Box::new(simplify(a)), Box::new(b))
+                let sa = simplify(a);
+                if sa == a && sb == b { level } else { Univ::imax(sa, sb) }
             }
         }
-        Level::Zero | Level::Param(_) => level.clone(),
     }
 }

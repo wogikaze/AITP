@@ -21,7 +21,7 @@ use super::{
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        level::{Level, Levels, Univ},
+        level::{LevelNode, Levels, Univ},
         name::Name,
     },
     hash::HashMap,
@@ -865,7 +865,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Copy, const BITS: u32> Lossy<K, V, BITS>
 /// Universe substitution: parameters and the levels they stand for.
 struct Sub {
     params: Vec<Name>,
-    levels: Vec<Level>,
+    levels: Levels,
 }
 
 fn step_limit() -> u64 {
@@ -1100,7 +1100,7 @@ impl Nbe {
             self.subs.clear();
             self.subs.push(Sub {
                 params: Vec::new(),
-                levels: Vec::new(),
+                levels: Levels::EMPTY,
             });
             self.sub_ids.clear();
             self.univ_cache.clear();
@@ -1922,7 +1922,7 @@ impl Kernel {
         let id = u32::try_from(self.nbe.subs.len()).expect("substitution limit");
         self.nbe.subs.push(Sub {
             params,
-            levels: levels.to_vec(),
+            levels,
         });
         self.nbe.sub_ids.insert((name, levels), id);
         Ok(id)
@@ -1936,13 +1936,14 @@ impl Kernel {
             return result;
         }
         let entry = &self.nbe.subs[sub as usize];
-        let result = Univ::from(univ.substitute(&|name| {
+        let level_slice = entry.levels.as_slice();
+        let result = univ.substitute(&|name| {
             entry
                 .params
                 .iter()
-                .position(|param| param == name)
-                .map_or_else(|| Level::Param(*name), |i| entry.levels[i].clone())
-        }));
+                .position(|&param| param == name)
+                .map_or_else(|| Univ::param(name), |i| level_slice[i])
+        });
         self.nbe.univ_cache.insert((univ, sub), result);
         result
     }
@@ -1955,19 +1956,18 @@ impl Kernel {
             return result;
         }
         let entry = &self.nbe.subs[sub as usize];
-        let substituted: Vec<Level> = levels
-            .iter()
-            .map(|level| {
-                level.substitute(&|name| {
-                    entry
-                        .params
-                        .iter()
-                        .position(|param| param == name)
-                        .map_or_else(|| Level::Param(*name), |i| entry.levels[i].clone())
-                })
-            })
-            .collect();
-        let result = Levels::from(substituted);
+        let level_slice = entry.levels.as_slice();
+        let mut substituted = SmallBuf::<Univ, 8>::new();
+        for &level in levels.as_slice() {
+            substituted.push(level.substitute(&|name| {
+                entry
+                    .params
+                    .iter()
+                    .position(|&param| param == name)
+                    .map_or_else(|| Univ::param(name), |i| level_slice[i])
+            }));
+        }
+        let result = Levels::from_univs(substituted.as_slice());
         self.nbe.levels_cache.insert((levels, sub), result);
         result
     }
@@ -2903,41 +2903,36 @@ impl Kernel {
         if let Some(&res) = self.nbe.succ_cache.get(&u) {
             return res;
         }
-        let res = Univ::from(Level::Succ(Box::new(u.as_level().clone())));
+        let res = Univ::succ(u);
         self.nbe.succ_cache.insert(u, res);
         res
     }
 
     #[inline]
     fn v_imax_univ(&mut self, a: Univ, b: Univ) -> Univ {
-        if matches!(b.as_level(), Level::Zero) {
-            return b;
+        if b.is_zero() {
+            return Univ::ZERO;
         }
-        if matches!(a.as_level(), Level::Zero) || a == b {
+        if a.is_zero() || a == b {
             return b;
         }
         if let Some(&res) = self.nbe.imax_cache.get(&(a, b)) {
             return res;
         }
-        let res = Univ::from(Level::Imax(
-            Box::new(a.as_level().clone()),
-            Box::new(b.as_level().clone()),
-        ));
+        let res = Univ::imax(a, b);
         self.nbe.imax_cache.insert((a, b), res);
         res
     }
 
     #[inline]
     fn v_is_zero_univ(&mut self, u: Univ) -> R<bool> {
-        if matches!(u.as_level(), Level::Zero) {
+        if u.is_zero() {
             return Ok(true);
         }
         if let Some(&res) = self.nbe.zero_univ_cache.get(&u) {
             return Ok(res);
         }
-        let res = self
-            .level_eq(u.as_level(), &Level::Zero)
-            .map_err(|_| Bail(line!()))?;
+        let res = self.level_eq(u, Univ::ZERO).map_err(|_| Bail(line!()))?;
         self.nbe.zero_univ_cache.insert(u, res);
         Ok(res)
     }
@@ -2982,7 +2977,7 @@ impl Kernel {
         let ty = fc.ty.ok_or(Bail(line!()))?;
         if check {
             for level in levels.iter() {
-                self.validate_level(level, 0).map_err(|_| Bail(line!()))?;
+                self.validate_level(*level, 0).map_err(|_| Bail(line!()))?;
             }
         }
         let sub = self.v_sub_for(name, levels)?;
@@ -3240,7 +3235,7 @@ impl Kernel {
             }
             Node::Sort(univ) => {
                 if check {
-                    self.validate_level(univ.as_level(), 0)
+                    self.validate_level(univ, 0)
                         .map_err(|_| Bail(line!()))?;
                 }
                 let univ = self.v_subst_univ(univ, sub);
@@ -3837,7 +3832,7 @@ impl Kernel {
             return Ok(res);
         }
         let res = self
-            .level_eq(a.as_level(), b.as_level())
+            .level_eq(a, b)
             .map_err(|_| Bail(line!()))?;
         self.nbe.univ_eq_cache.insert((a, b), res);
         Ok(res)
@@ -3856,7 +3851,7 @@ impl Kernel {
         }
         let mut res = true;
         for (x, y) in a.iter().zip(b.iter()) {
-            if !self.level_eq(x, y).map_err(|_| Bail(line!()))? {
+            if !self.level_eq(*x, *y).map_err(|_| Bail(line!()))? {
                 res = false;
                 break;
             }
@@ -3997,11 +3992,11 @@ impl Kernel {
     /// Whether `name` applied to `count` arguments is a type of a sort
     /// that is never `Prop`.
     fn family_not_prop(&self, name: Name, count: usize) -> bool {
-        fn positive(level: &Level) -> bool {
-            match level {
-                Level::Succ(_) => true,
-                Level::Max(a, b) => positive(a) || positive(b),
-                Level::Imax(_, b) => positive(b),
+        fn positive(level: Univ) -> bool {
+            match level.node() {
+                LevelNode::Succ(_) => true,
+                LevelNode::Max(a, b) => positive(a) || positive(b),
+                LevelNode::Imax(_, b) => positive(b),
                 _ => false,
             }
         }
@@ -4009,7 +4004,7 @@ impl Kernel {
             return false;
         };
         self.strip_pis(constant.ty, count).is_some_and(|ty| {
-            matches!(self.arena.get(ty), Node::Sort(level) if positive(level))
+            matches!(*self.arena.get(ty), Node::Sort(level) if positive(level))
         })
     }
 
@@ -4118,7 +4113,7 @@ impl Kernel {
         match *self.arena.get(head) {
             Node::Const(family, _) => self.visible_constant(&family).is_some_and(|constant| {
                 self.strip_pis(constant.ty, count).is_some_and(|t| {
-                    matches!(self.arena.get(t), Node::Sort(level) if **level == Level::Zero)
+                    matches!(self.arena.get(t), Node::Sort(level) if level.is_zero())
                 })
             }),
             Node::Bvar(idx) => {
@@ -4128,7 +4123,7 @@ impl Kernel {
                     if rel < domains.len() {
                         let param_idx = domains.len() - 1 - rel;
                         return self.strip_pis(domains[param_idx], count).is_some_and(|t| {
-                            matches!(self.arena.get(t), Node::Sort(level) if **level == Level::Zero)
+                            matches!(self.arena.get(t), Node::Sort(level) if level.is_zero())
                         });
                     }
                 }
@@ -4299,7 +4294,7 @@ impl Kernel {
             Err(Bail(l)) => return format!("<bail {l}>"),
         };
         match v.tag() {
-            ValTag::Sort => format!("Sort({:?})", *v.as_sort().univ),
+            ValTag::Sort => format!("Sort({:?})", v.as_sort().univ),
             ValTag::NatSmall => format!("{}", v.as_nat_small().n),
             ValTag::NatBig => self.nbe.nats.display(v.as_nat_big().id, &self.arena),
             ValTag::Str => "str".into(),

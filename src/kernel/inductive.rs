@@ -3,7 +3,7 @@ use super::{Kernel, recursor::Recursor};
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        level::Level,
+        level::{LevelNode, Levels, Univ},
         name::Name,
     },
     error::{ErrKind, Error, Result},
@@ -42,11 +42,11 @@ struct RecursiveField {
     indices: Vec<ExprId>,
 }
 
-fn positive(level: &Level) -> bool {
-    match level {
-        Level::Succ(_) => true,
-        Level::Max(a, b) => positive(a) || positive(b),
-        Level::Imax(_, b) => positive(b),
+fn positive(level: Univ) -> bool {
+    match level.node() {
+        LevelNode::Succ(_) => true,
+        LevelNode::Max(a, b) => positive(a) || positive(b),
+        LevelNode::Imax(_, b) => positive(b),
         _ => false,
     }
 }
@@ -227,22 +227,21 @@ impl Kernel {
         }
         self.add_lowered(decl.name, decl.params.clone(), decl.ty, None, false, false)?;
         let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
-        let Node::Sort(level) = self.arena.get(sort).clone() else {
+        let Node::Sort(level) = *self.arena.get(sort) else {
             return Err(Error::new("invalid inductive result sort".into()));
         };
-        let level = (*level).clone();
         let (parameters, indices) = domains.split_at(p);
         let universes = decl
             .params
             .iter()
-            .cloned()
-            .map(Level::Param)
+            .copied()
+            .map(Univ::param)
             .collect::<Vec<_>>();
         let target = self.intern(Node::Const(
             decl.name,
-            crate::arena::level::Levels::from(universes.clone()),
+            Levels::from_univs(&universes),
         ));
-        let is_prop = self.level_eq(&level, &Level::Zero)?;
+        let is_prop = self.level_eq(level, Univ::ZERO)?;
         let mut singleton_elimination = decl.constructors.len() <= 1;
         let mut constructors = Vec::new();
         for (name, ty, fields) in decl.constructors {
@@ -312,27 +311,22 @@ impl Kernel {
                     }
                 }
                 let field_sort = self.sort_of(field, &mut ctx, 0)?;
-                if !is_prop
-                    && !self.level_eq(
-                        &Level::Max(Box::new(level.clone()), Box::new(field_sort.clone())),
-                        &level,
-                    )?
-                {
+                if !is_prop && !self.level_eq(Univ::max(level, field_sort), level)? {
                     return Err(Error::new("invalid inductive constructor field universe".into()));
                 }
-                proof_fields.push(self.level_eq(&field_sort, &Level::Zero)?);
+                proof_fields.push(self.level_eq(field_sort, Univ::ZERO)?);
                 let field_var = Node::Bvar(fields - i - 1);
                 singleton_elimination &= result_indices
                     .iter()
                     .any(|&idx| *self.arena.get(idx) == field_var)
-                    || self.level_eq(&field_sort, &Level::Zero)?;
+                    || self.level_eq(field_sort, Univ::ZERO)?;
                 ctx.push(field);
             }
             self.add_lowered(name, decl.params.clone(), ty, None, false, false)?;
             Arc::make_mut(&mut self.proof_fields).insert(name, proof_fields);
             let term = self.intern(Node::Const(
                 name,
-                crate::arena::level::Levels::from(universes.clone()),
+                Levels::from_univs(&universes),
             ));
             constructors.push(Constructor {
                 name,
@@ -349,16 +343,16 @@ impl Kernel {
         let rec = decl.recursors.into_iter().next().unwrap();
         let m = constructors.len();
         let motive_level = if rec.params == decl.params {
-            Level::Zero
+            Univ::ZERO
         } else if rec.params.get(1..) == Some(decl.params.as_slice())
             && !decl.params.contains(&rec.params[0])
         {
-            if !positive(&level) && !singleton_elimination {
+            if !positive(level) && !singleton_elimination {
                 return Err(Error::new(
                     "large elimination from an inductive that may be in Prop".into(),
                 ));
             }
-            Level::Param(rec.params[0])
+            Univ::param(rec.params[0])
         } else {
             return Err(Error::new("invalid recursor universe parameters".into()));
         };
@@ -366,7 +360,7 @@ impl Kernel {
         if rec.k != expected_k {
             return Err(Error::new("invalid recursor K rule".into()));
         }
-        let sort = self.intern(Node::Sort(crate::arena::level::Univ::from(motive_level)));
+        let sort = self.intern(Node::Sort(motive_level));
         let target_args = self.variables(p + n, 0, p + n);
         let major = self.apply(target, target_args);
         let motive = self.intern(Node::Pi(major, sort));
@@ -424,10 +418,10 @@ impl Kernel {
                 "invalid inductive recursor type or rule count".into(),
             ));
         }
-        let rec_levels: Vec<_> = rec.params.iter().cloned().map(Level::Param).collect();
+        let rec_levels: Vec<_> = rec.params.iter().copied().map(Univ::param).collect();
         let rec_term = self.intern(Node::Const(
             rec.name,
-            crate::arena::level::Levels::from(rec_levels),
+            Levels::from_univs(&rec_levels),
         ));
         let mut reductions = Vec::new();
         for (i, (ctor, (name, rhs, fields))) in constructors.iter().zip(rec.rules).enumerate() {
@@ -480,8 +474,8 @@ impl Kernel {
             && ctor.recursive.is_empty()
         {
             structure = Some(decl.name);
-            if !positive(&level) {
-                structure_sort = Some(crate::arena::level::Univ::from(level.clone()));
+            if !positive(level) {
+                structure_sort = Some(level);
             }
         }
         let is_nat = rec.name.as_str() == super::literal::NAT_REC;

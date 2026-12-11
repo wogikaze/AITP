@@ -18,7 +18,7 @@ use super::{
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        level::{Level, Levels, Univ},
+        level::{LevelNode, Levels, Univ},
         name::Name,
     },
     error::{ErrKind, Error, Result},
@@ -59,11 +59,11 @@ struct RecursiveField {
     indices: Vec<ExprId>,
 }
 
-fn positive(level: &Level) -> bool {
-    match level {
-        Level::Succ(_) => true,
-        Level::Max(a, b) => positive(a) || positive(b),
-        Level::Imax(_, b) => positive(b),
+fn positive(level: Univ) -> bool {
+    match level.node() {
+        LevelNode::Succ(_) => true,
+        LevelNode::Max(a, b) => positive(a) || positive(b),
+        LevelNode::Imax(_, b) => positive(b),
         _ => false,
     }
 }
@@ -97,11 +97,11 @@ impl Kernel {
         {
             return Err(Error::new("invalid inductive block parameters".into()));
         }
-        let universes = Levels::from(
-            universe_params
+        let universes = Levels::from_univs(
+            &universe_params
                 .iter()
                 .copied()
-                .map(Level::Param)
+                .map(Univ::param)
                 .collect::<Vec<_>>(),
         );
         let names = types.iter().map(|(ty, _)| ty.name).collect::<Vec<_>>();
@@ -127,14 +127,13 @@ impl Kernel {
             let n = decl.num_indices;
             let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
             self.check_parameters(&domains[..p], &parameters)?;
-            let Node::Sort(sort) = self.arena.get(sort).clone() else {
+            let Node::Sort(sort) = *self.arena.get(sort) else {
                 return Err(Error::new("invalid inductive result sort".into()));
             };
-            let sort = (*sort).clone();
-            match &level {
+            match level {
                 None => level = Some(sort),
                 Some(level) => {
-                    if !self.level_eq(level, &sort)? {
+                    if !self.level_eq(level, sort)? {
                         return Err(Error::new(
                             "mutually inductive types must live in the same universe".into(),
                         ));
@@ -151,7 +150,7 @@ impl Kernel {
             });
         }
         let level = level.expect("a non-empty block has a level");
-        let is_prop = self.level_eq(&level, &Level::Zero)?;
+        let is_prop = self.level_eq(level, Univ::ZERO)?;
         for (family, (decl, _)) in types.iter().enumerate() {
             let template = families[family].template;
             let n = decl.num_indices;
@@ -175,14 +174,11 @@ impl Kernel {
                     let field = self.erase_parameter_annotation(field)?;
                     let field_sort = self.sort_of(field, &mut ctx, 0)?;
                     if !is_prop
-                        && !self.level_eq(
-                            &Level::Max(Box::new(level.clone()), Box::new(field_sort.clone())),
-                            &level,
-                        )?
+                        && !self.level_eq(Univ::max(level, field_sort), level)?
                     {
                         return Err(Error::new("invalid inductive constructor field universe".into()));
                     }
-                    proof_fields.push(self.level_eq(&field_sort, &Level::Zero)?);
+                    proof_fields.push(self.level_eq(field_sort, Univ::ZERO)?);
                     ctx.push(field);
                     erased.push(field);
                 }
@@ -249,22 +245,22 @@ impl Kernel {
             ));
         }
         let motive_level = if rec_params == universe_params {
-            Level::Zero
+            Univ::ZERO
         } else if rec_params.get(1..) == Some(universe_params.as_slice())
             && !universe_params.contains(&rec_params[0])
         {
             // A block of several types eliminates only into `Prop` when it
             // may itself live in `Prop`.
-            if !positive(&level) {
+            if !positive(level) {
                 return Err(Error::new(
                     "large elimination from a mutual/nested block that may be in Prop".into(),
                 ));
             }
-            Level::Param(rec_params[0])
+            Univ::param(rec_params[0])
         } else {
             return Err(Error::new("invalid recursor universe parameters".into()));
         };
-        let sort = self.intern(Node::Sort(Univ::from(motive_level)));
+        let sort = self.intern(Node::Sort(motive_level));
 
         // Parameters, motives and minor premises shared by all recursors.
         let mut prefix = parameters.clone();
@@ -312,11 +308,11 @@ impl Kernel {
         let depth = prefix.len();
         let added = depth - p;
 
-        let rec_levels = Levels::from(
-            rec_params
+        let rec_levels = Levels::from_univs(
+            &rec_params
                 .iter()
                 .copied()
-                .map(Level::Param)
+                .map(Univ::param)
                 .collect::<Vec<_>>(),
         );
         let rec_terms = families
