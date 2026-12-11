@@ -74,13 +74,19 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
 
     let mut kernel = Kernel::default();
     let size = SIZE_HINT.load(std::sync::atomic::Ordering::Relaxed);
-    if size >= 64 << 20 && std::env::var("AITP_PRESIZE").map_or(true, |value| value != "0") {
+    if size >= 4096 && std::env::var("AITP_PRESIZE").map_or(true, |value| value != "0") {
         kernel.reserve_nodes(usize::try_from(size / BYTES_PER_NODE).unwrap_or(usize::MAX));
     }
     let threads = std::env::var("AITP_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .unwrap_or_else(|| {
+            if size > 0 && size < (1 << 20) && std::env::var_os("AITP_LOAD_ONLY").is_none() {
+                1
+            } else {
+                std::thread::available_parallelism().map_or(1, |n| n.get())
+            }
+        })
         .max(1);
     if threads > 1 {
         kernel.defer_checks();
@@ -91,6 +97,9 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
     {
         let load_span = crate::profiler::enter_span("load_export");
         let mut export = Export::new(meta).map_err(|err| Error(format!("line {line}: {err}")))?;
+        if size >= 4096 {
+            export.reserve(size);
+        }
         // Report declarations slower than AITP_SLOW seconds, for profiling.
         let slow = std::env::var("AITP_SLOW")
             .ok()
@@ -219,12 +228,58 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
             });
             result?;
         } else {
-            for bytes in input.split(b'\n') {
-                number += 1;
-                let bytes = bytes.map_err(|err| Error(format!("line {number}: {err}")))?;
-                let scanned = crate::reader::export::scan(&bytes);
-                if handle(&mut kernel, &mut export, number, &bytes, scanned)? {
-                    count += 1;
+            let mut scratch = Vec::new();
+            loop {
+                let avail = input
+                    .fill_buf()
+                    .map_err(|err| Error(format!("line {}: {err}", number + 1)))?;
+                if avail.is_empty() {
+                    if !scratch.is_empty() {
+                        number += 1;
+                        if export.scan_and_apply(&mut kernel, &scratch).is_none()
+                            && handle(&mut kernel, &mut export, number, &scratch, None)?
+                        {
+                            count += 1;
+                        }
+                        scratch.clear();
+                    }
+                    break;
+                }
+                if scratch.is_empty() {
+                    let mut pos = 0;
+                    while let Some(rel) = avail[pos..].iter().position(|&b| b == b'\n') {
+                        let line_bytes = &avail[pos..pos + rel];
+                        number += 1;
+                        diag::read_bytes(line_bytes.len(), number as u64);
+                        if !line_bytes.is_empty()
+                            && export.scan_and_apply(&mut kernel, line_bytes).is_none()
+                            && handle(&mut kernel, &mut export, number, line_bytes, None)?
+                        {
+                            count += 1;
+                        }
+                        pos += rel + 1;
+                    }
+                    if pos < avail.len() {
+                        scratch.extend_from_slice(&avail[pos..]);
+                    }
+                    let consumed = avail.len();
+                    input.consume(consumed);
+                } else if let Some(rel) = avail.iter().position(|&b| b == b'\n') {
+                    scratch.extend_from_slice(&avail[..rel]);
+                    input.consume(rel + 1);
+                    number += 1;
+                    diag::read_bytes(scratch.len(), number as u64);
+                    if !scratch.is_empty()
+                        && export.scan_and_apply(&mut kernel, &scratch).is_none()
+                        && handle(&mut kernel, &mut export, number, &scratch, None)?
+                    {
+                        count += 1;
+                    }
+                    scratch.clear();
+                } else {
+                    scratch.extend_from_slice(avail);
+                    let consumed = avail.len();
+                    input.consume(consumed);
                 }
             }
         }

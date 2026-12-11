@@ -319,7 +319,7 @@ impl Kernel {
                 locals.push(local);
                 let b = self.sort_scoped(body, ctx, locals, next);
                 locals.pop();
-                Node::Sort(Level::Imax(Box::new(a), Box::new(b?)).into())
+                Node::Sort(Level::imax(a, b?).into())
             }
             Node::Proj(name, index, value) => {
                 let value = self.materialize_locals(value, locals, next)?;

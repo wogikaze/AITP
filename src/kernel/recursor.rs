@@ -15,7 +15,7 @@ pub(super) struct Recursor {
     pub structure: Option<Name>,
     /// For a structure whose sort may be `Prop`, that sort; eta expansion of
     /// the major premise applies only where it is not instantiated to `Prop`.
-    pub structure_sort: Option<crate::arena::level::Level>,
+    pub structure_sort: Option<crate::arena::level::Univ>,
     /// For an auxiliary recursor of a nested block whose major premise is
     /// a structure (the container, e.g. `Prod`), whether that structure is
     /// a proposition is decided from the major premise's type, as Lean's
@@ -72,11 +72,11 @@ impl Kernel {
             let sort = self.sort_of_type(ty, &mut Vec::new(), depth + 1)?;
             return Ok(!self.level_eq(&sort, &crate::arena::level::Level::Zero)?);
         }
-        let Some(sort) = rec.structure_sort.clone() else {
+        let Some(sort) = rec.structure_sort else {
             return Ok(true);
         };
         let params = rec.params.clone();
-        let sort = sort.substitute(&|param| {
+        let sort = sort.as_level().substitute(&|param| {
             params.iter().position(|p| p == param).map_or_else(
                 || crate::arena::level::Level::Param(*param),
                 |i| levels[i].clone(),

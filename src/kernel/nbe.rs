@@ -44,11 +44,11 @@ type R<T> = Result<T, Bail>;
 // ---------------------------------------------------------------------------
 // Bump arena for values, environments, and inline argument slices
 
-/// Initial chunk size (64 KiB) and maximum chunk size (2 MiB).
+/// Initial chunk size (64 KiB) and maximum chunk size (512 KiB).
 const INIT_CHUNK: usize = 64 * 1024;
-const MAX_CHUNK: usize = 2 * 1024 * 1024;
-/// Maximum retained chunk memory kept warm across session resets (8 MiB).
-const RETAIN_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CHUNK: usize = 512 * 1024;
+/// Maximum retained chunk memory kept warm across session resets (4 MiB).
+const RETAIN_BYTES: usize = 4 * 1024 * 1024;
 
 struct Chunk {
     ptr: NonNull<u8>,
@@ -226,40 +226,231 @@ impl<T: Copy, const N: usize> SmallBuf<T, N> {
 }
 
 // ---------------------------------------------------------------------------
-// Environments: pointer-linked list with skip pointers
+// Environments: cons cells (`mask == 0`) + canonical sparse thinned envs (`mask != 0`)
 
-/// Cells between long skip links in environments.
+/// Cells between long skip links in cons environments.
 const SKIP: u32 = 16;
 
 #[repr(C)]
-struct EnvNode {
+struct EnvCons {
+    /// Always `0` for cons cells (distinguishes from `EnvSparseHeader`, which has `mask != 0`).
+    mask: u64,
     value: VPtr,
-    rest: Option<EnvPtr>,
-    jump: Option<EnvPtr>,
-    depth: u32,
+    rest: Env,
+    jump: Env,
+    /// Number of contiguous `EnvCons` cells from this node down to `None` or an `EnvSparse`.
+    cons_len: u32,
+    /// Strict upper bound on local variable levels reachable from this environment.
+    next_lvl: u16,
 }
 
-const _: () = assert!(std::mem::size_of::<EnvNode>() == 32);
-const _: () = assert!(std::mem::align_of::<EnvNode>() == 8);
+#[repr(C)]
+struct EnvSparseHeader {
+    /// Non-zero bitmask of live de Bruijn indices `0..63` (bit 63 is always `0`).
+    mask: u64,
+    /// Strict upper bound on local variable levels reachable from this environment.
+    next_lvl: u16,
+    // Followed immediately (after 6 bytes padding, at offset 16) by `mask.count_ones()` `VPtr`s.
+}
+
+const _: () = assert!(std::mem::size_of::<EnvCons>() == 40);
+const _: () = assert!(std::mem::align_of::<EnvCons>() == 8);
+const _: () = assert!(std::mem::size_of::<EnvSparseHeader>() == 16);
+const _: () = assert!(std::mem::align_of::<EnvSparseHeader>() == 8);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(transparent)]
-struct EnvPtr(NonNull<EnvNode>);
+struct EnvPtr(NonNull<u8>);
 
 impl EnvPtr {
     #[inline]
-    fn node(self) -> &'static EnvNode {
+    fn mask(self) -> u64 {
         // Sound for the lifetime of the current declaration / session.
-        unsafe { &*self.0.as_ptr() }
+        unsafe { *(self.0.as_ptr() as *const u64) }
     }
 
     #[inline]
-    fn depth(self) -> u32 {
-        self.node().depth
+    fn as_cons(self) -> &'static EnvCons {
+        debug_assert_eq!(self.mask(), 0);
+        unsafe { &*(self.0.as_ptr() as *const EnvCons) }
+    }
+
+    #[inline]
+    fn as_sparse_header(self) -> &'static EnvSparseHeader {
+        debug_assert!(self.mask() != 0);
+        unsafe { &*(self.0.as_ptr() as *const EnvSparseHeader) }
+    }
+
+    #[inline]
+    fn next_lvl(self) -> u16 {
+        if self.mask() == 0 {
+            self.as_cons().next_lvl
+        } else {
+            self.as_sparse_header().next_lvl
+        }
+    }
+
+    #[inline]
+    fn sparse_slice(self) -> &'static [VPtr] {
+        let mask = self.mask();
+        debug_assert!(mask != 0);
+        let len = mask.count_ones() as usize;
+        let ptr =
+            unsafe { self.0.as_ptr().add(std::mem::size_of::<EnvSparseHeader>()) as *const VPtr };
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+
+    #[inline]
+    fn sparse_val(self, slot: usize) -> VPtr {
+        unsafe {
+            *(self.0.as_ptr().add(std::mem::size_of::<EnvSparseHeader>()) as *const VPtr).add(slot)
+        }
     }
 }
 
 type Env = Option<EnvPtr>;
+
+#[inline]
+fn env_next_lvl(env: Env) -> u16 {
+    env.map_or(0, EnvPtr::next_lvl)
+}
+
+/// Zero-allocation hash-consing table for canonical sparse environments,
+/// with a cache-dense 1-byte fingerprint array (`0` = empty, non-zero = tag)
+/// so empty slots and hash collisions never dereference bump-arena pointers.
+#[derive(Default)]
+struct SparseEnvIntern {
+    tags: Vec<u8>,
+    slots: Vec<EnvPtr>,
+    len: usize,
+}
+
+impl SparseEnvIntern {
+    #[inline]
+    fn hash_key(mask: u64, vals: &[VPtr]) -> u64 {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = mask.wrapping_mul(K);
+        for &v in vals {
+            h = (h.rotate_left(5) ^ (v.0.as_ptr() as usize as u64)).wrapping_mul(K);
+        }
+        h ^ (h >> 32)
+    }
+
+    #[inline]
+    fn tag_of(hash: u64) -> u8 {
+        ((hash >> 56) as u8) | 1
+    }
+
+    #[inline]
+    fn get(&self, mask: u64, vals: &[VPtr], hash: u64) -> Option<EnvPtr> {
+        let cap = self.tags.len();
+        if cap == 0 {
+            return None;
+        }
+        let bitmask = cap - 1;
+        let tag = Self::tag_of(hash);
+        let mut idx = (hash as usize) & bitmask;
+        loop {
+            let t = self.tags[idx];
+            if t == 0 {
+                return None;
+            }
+            if t == tag {
+                let ep = self.slots[idx];
+                if ep.mask() == mask && ep.sparse_slice() == vals {
+                    return Some(ep);
+                }
+            }
+            idx = (idx + 1) & bitmask;
+        }
+    }
+
+    fn insert(&mut self, ep: EnvPtr, hash: u64) {
+        if self.tags.is_empty() || (self.len + 1) * 10 >= self.tags.len() * 7 {
+            self.grow();
+        }
+        let bitmask = self.tags.len() - 1;
+        let mut idx = (hash as usize) & bitmask;
+        while self.tags[idx] != 0 {
+            idx = (idx + 1) & bitmask;
+        }
+        self.tags[idx] = Self::tag_of(hash);
+        self.slots[idx] = ep;
+        self.len += 1;
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.tags.is_empty() {
+            1024
+        } else {
+            self.tags.len() * 2
+        };
+        let mut new_tags = vec![0u8; new_cap];
+        let mut new_slots = vec![EnvPtr(NonNull::dangling()); new_cap];
+        let bitmask = new_cap - 1;
+        for (i, &t) in self.tags.iter().enumerate() {
+            if t != 0 {
+                let ep = self.slots[i];
+                let h = Self::hash_key(ep.mask(), ep.sparse_slice());
+                let mut idx = (h as usize) & bitmask;
+                while new_tags[idx] != 0 {
+                    idx = (idx + 1) & bitmask;
+                }
+                new_tags[idx] = t;
+                new_slots[idx] = ep;
+            }
+        }
+        self.tags = new_tags;
+        self.slots = new_slots;
+    }
+
+    fn clear_or_shrink(&mut self) {
+        if self.tags.len() > 16_384 {
+            self.tags = Vec::new();
+            self.slots = Vec::new();
+        } else {
+            self.tags.fill(0);
+        }
+        self.len = 0;
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+/// Maximum arena size for enabling dense O(1) per-`ExprId` open-term caches
+/// (larger inputs like mathlib stay at 0 bytes for the dense arrays).
+const MAX_DENSE_EXPRS: usize = 131_072;
+
+#[derive(Clone, Copy)]
+struct DenseValSlot {
+    env: Env,
+    val: Option<VPtr>,
+}
+
+impl DenseValSlot {
+    const EMPTY: Self = Self {
+        env: None,
+        val: None,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct DenseTySlot {
+    checked_epoch: u32,
+    env: Env,
+    ty: Option<VPtr>,
+}
+
+impl DenseTySlot {
+    const EMPTY: Self = Self {
+        checked_epoch: 0,
+        env: None,
+        ty: None,
+    };
+}
 
 // ---------------------------------------------------------------------------
 // Values: compact tagged bump-allocated structs with inline memos & spines
@@ -326,30 +517,40 @@ impl Clo {
 #[repr(C)]
 struct SortVal {
     tag: ValTag,
+    _pad: u8,
+    next_lvl: u16,
     univ: Univ,
 }
 
 #[repr(C)]
 struct NatSmallVal {
     tag: ValTag,
+    _pad: u8,
+    next_lvl: u16,
     n: u64,
 }
 
 #[repr(C)]
 struct NatBigVal {
     tag: ValTag,
+    _pad: u8,
+    next_lvl: u16,
     id: NatId,
 }
 
 #[repr(C)]
 struct StrVal {
     tag: ValTag,
+    _pad: u8,
+    next_lvl: u16,
     term: ExprId,
 }
 
 #[repr(C)]
 struct BinderVal {
     tag: ValTag,
+    _pad: u8,
+    next_lvl: u16,
     sub_typed: u32,
     body: ExprId,
     domain: VPtr,
@@ -360,6 +561,8 @@ struct BinderVal {
 #[repr(C)]
 struct ThunkVal {
     tag: ValTag,
+    _pad: u8,
+    next_lvl: u16,
     sub: u32,
     term: ExprId,
     env: Env,
@@ -370,6 +573,8 @@ struct ThunkVal {
 #[repr(C)]
 struct NeuLocalVal {
     tag: ValTag,
+    _pad: u8,
+    next_lvl: u16,
     len: u32,
     local: u32,
     ty: Cell<Option<VPtr>>,
@@ -379,6 +584,8 @@ struct NeuLocalVal {
 #[repr(C)]
 struct NeuConstVal {
     tag: ValTag,
+    _pad: u8,
+    next_lvl: u16,
     len: u32,
     name: Name,
     levels: Levels,
@@ -391,6 +598,8 @@ struct NeuConstVal {
 #[repr(C)]
 struct NeuProjVal {
     tag: ValTag,
+    _pad: u8,
+    next_lvl: u16,
     len: u32,
     name: Name,
     index: u32,
@@ -423,6 +632,12 @@ impl VPtr {
     #[inline]
     fn tag(self) -> ValTag {
         unsafe { *(self.0.as_ptr() as *const ValTag) }
+    }
+
+    /// Strict upper bound on local variable levels reachable from this value.
+    #[inline]
+    fn next_lvl(self) -> u16 {
+        unsafe { *(self.0.as_ptr().add(2) as *const u16) }
     }
 
     #[inline]
@@ -746,15 +961,38 @@ pub(super) struct Nbe {
     succ_cache: HashMap<Univ, Univ>,
     imax_cache: HashMap<(Univ, Univ), Univ>,
     univ_eq_cache: HashMap<(Univ, Univ), bool>,
+    levels_eq_cache: HashMap<(Levels, Levels), bool>,
     zero_univ_cache: HashMap<Univ, bool>,
-    local_types: Vec<VPtr>,
-    /// L1/L2-friendly direct-mapped caches for closed and open evaluations,
-    /// types, and conversions (keyed by environment / value pointers).
-    closed_values: Lossy<(ExprId, u32), VPtr, 13>,
-    closed_types: Lossy<(ExprId, u32), VPtr, 12>,
-    checked_types: Lossy<ExprId, VPtr, 12>,
-    open_values: Lossy<(ExprId, u32, Env), VPtr, 10>,
-    open_checked: Lossy<(ExprId, u32, Env), VPtr, 11>,
+    /// `(type, level + 1)` for each allocated canonical local variable.
+    local_types: Vec<(VPtr, u16)>,
+    /// Canonical local variables interned by `(level, domain_ty)`.
+    local_intern: HashMap<(u16, VPtr), VPtr>,
+    /// Hash-consed canonical sparse environments `(mask, values) -> EnvPtr`.
+    sparse_envs: SparseEnvIntern,
+    /// Direct-mapped cache for `v_thin_env`: `(env, mask) -> thinned_env`.
+    thin_cache: Lossy<(EnvPtr, u64), Env, 12>,
+    /// Dense table of free de Bruijn variable bitmasks per `ExprId`
+    /// (`FREE_UNCOMPUTED` = uncomputed, bit 63 = overflow >= 63).
+    free_bvars: Vec<u64>,
+    /// Monotonically incremented per declaration so `open_types` checked entries
+    /// expire in O(1) without clearing the table between declarations.
+    decl_epoch: u32,
+    /// Whether dense per-`ExprId` open-term arrays are active for this session.
+    dense_active: bool,
+    /// Target length for dense arrays (= arena node count at start of declaration).
+    dense_target: usize,
+    /// Dense 1-entry-per-`ExprId` front caches for `sub == 0` open values & types.
+    dense_open_values: Vec<DenseValSlot>,
+    dense_open_types: Vec<DenseTySlot>,
+    /// L1/L2-friendly direct-mapped caches for closed evaluations/types and
+    /// conversions, plus exact DAG caches for open terms.
+    closed_values: Lossy<(ExprId, u32), VPtr, 12>,
+    closed_types: Lossy<(ExprId, u32), VPtr, 10>,
+    checked_types: Lossy<ExprId, VPtr, 11>,
+    /// Unified open value & thunk cache (overflow when dense is active).
+    open_values: HashMap<(ExprId, u32, Env), VPtr>,
+    /// Unified open type cache (overflow when dense is active).
+    open_types: HashMap<(ExprId, u32, Env), (VPtr, u32)>,
     conv_cache: Lossy<(VPtr, VPtr), bool, 13>,
     /// Whether a constant applied to a number of arguments is never a
     /// proof, by the shape of its type.
@@ -794,20 +1032,34 @@ impl Nbe {
     /// declarations (the environment only grows, and declarations are
     /// checked in order), except those checked against the declaration's
     /// universe parameters.
-    fn start_declaration(&mut self) {
+    fn start_declaration(&mut self, arena_nodes: usize) {
+        let want_dense = arena_nodes <= MAX_DENSE_EXPRS;
+        self.dense_target = arena_nodes.min(MAX_DENSE_EXPRS);
+        let bump_limit = if want_dense {
+            1536 * 1024
+        } else {
+            24 * 1024 * 1024
+        };
         if self.val_count > session_values()
-            || self.bump.total_bytes + self.nats.bytes() > 24 * 1024 * 1024
+            || self.bump.total_bytes + self.nats.bytes() > bump_limit
+            || self.open_values.len() + self.sparse_envs.len() > 24_000
             || self.subs.is_empty()
+            || (self.dense_active && !want_dense)
         {
-            self.reset();
+            self.reset(want_dense);
         }
         self.checked_types.clear();
-        self.open_checked.clear();
+        self.decl_epoch = self.decl_epoch.wrapping_add(1);
+        if self.decl_epoch == 0 {
+            self.open_types.clear();
+            self.dense_open_types.fill(DenseTySlot::EMPTY);
+            self.decl_epoch = 1;
+        }
         self.steps = 0;
         self.depth = 0;
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self, want_dense: bool) {
         crate::profile_span!("nbe_reset");
         self.bump.reset();
         self.val_count = 0;
@@ -828,14 +1080,118 @@ impl Nbe {
         self.succ_cache.clear();
         self.imax_cache.clear();
         self.univ_eq_cache.clear();
+        self.levels_eq_cache.clear();
         self.zero_univ_cache.clear();
         self.local_types.clear();
+        self.local_intern.clear();
+        self.sparse_envs.clear_or_shrink();
+        self.thin_cache.clear();
         self.closed_values.clear();
         self.closed_types.clear();
         self.checked_types.clear();
-        self.open_values.clear();
-        self.open_checked.clear();
+        if self.open_values.capacity() > 16_384 {
+            self.open_values = HashMap::default();
+        } else {
+            self.open_values.clear();
+        }
+        if self.open_types.capacity() > 16_384 {
+            self.open_types = HashMap::default();
+        } else {
+            self.open_types.clear();
+        }
+        self.dense_active = want_dense;
+        if !want_dense {
+            self.dense_open_values = Vec::new();
+            self.dense_open_types = Vec::new();
+        } else {
+            self.dense_open_values.fill(DenseValSlot::EMPTY);
+            self.dense_open_types.fill(DenseTySlot::EMPTY);
+        }
+        self.decl_epoch = 1;
         self.conv_cache.clear();
+    }
+
+    #[inline]
+    fn get_open_value(&self, term: ExprId, sub: u32, env: Env) -> Option<VPtr> {
+        if sub == 0 && self.dense_active {
+            let idx = term.raw() as usize;
+            let Some(slot) = self.dense_open_values.get(idx) else {
+                return None;
+            };
+            let val = slot.val?;
+            if slot.env == env {
+                return Some(val);
+            }
+        }
+        self.open_values.get(&(term, sub, env)).copied()
+    }
+
+    #[inline]
+    fn insert_open_value(&mut self, term: ExprId, sub: u32, env: Env, val: VPtr) {
+        if sub == 0 && self.dense_active {
+            let idx = term.raw() as usize;
+            if idx < MAX_DENSE_EXPRS {
+                if idx >= self.dense_open_values.len() {
+                    let new_len = (idx + 1).max(self.dense_target).min(MAX_DENSE_EXPRS);
+                    self.dense_open_values.resize(new_len, DenseValSlot::EMPTY);
+                }
+                let slot = &mut self.dense_open_values[idx];
+                if slot.val.is_none() || slot.env == env {
+                    *slot = DenseValSlot {
+                        env,
+                        val: Some(val),
+                    };
+                    return;
+                }
+            }
+        }
+        self.open_values.insert((term, sub, env), val);
+    }
+
+    #[inline]
+    fn get_open_type(&self, term: ExprId, sub: u32, env: Env, check: bool) -> Option<VPtr> {
+        let decl_epoch = self.decl_epoch;
+        if sub == 0 && self.dense_active {
+            let idx = term.raw() as usize;
+            let Some(slot) = self.dense_open_types.get(idx) else {
+                return None;
+            };
+            let ty = slot.ty?;
+            if slot.env == env {
+                return (!check || slot.checked_epoch == decl_epoch).then_some(ty);
+            }
+        }
+        if let Some(&(ty, checked_epoch)) = self.open_types.get(&(term, sub, env))
+            && (!check || checked_epoch == decl_epoch)
+        {
+            Some(ty)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert_open_type(&mut self, term: ExprId, sub: u32, env: Env, ty: VPtr, check: bool) {
+        let checked_epoch = if check { self.decl_epoch } else { 0 };
+        if sub == 0 && self.dense_active {
+            let idx = term.raw() as usize;
+            if idx < MAX_DENSE_EXPRS {
+                if idx >= self.dense_open_types.len() {
+                    let new_len = (idx + 1).max(self.dense_target).min(MAX_DENSE_EXPRS);
+                    self.dense_open_types.resize(new_len, DenseTySlot::EMPTY);
+                }
+                let slot = &mut self.dense_open_types[idx];
+                if slot.ty.is_none() || slot.env == env {
+                    *slot = DenseTySlot {
+                        checked_epoch,
+                        env,
+                        ty: Some(ty),
+                    };
+                    return;
+                }
+            }
+        }
+        self.open_types.insert((term, sub, env), (ty, checked_epoch));
     }
 
     #[inline]
@@ -849,6 +1205,8 @@ impl Nbe {
         self.val_count += 1;
         let ptr = self.bump.alloc_val(SortVal {
             tag: ValTag::Sort,
+            _pad: 0,
+            next_lvl: 0,
             univ,
         });
         let v = VPtr(ptr.cast());
@@ -862,6 +1220,8 @@ impl Nbe {
         self.val_count += 1;
         let ptr = self.bump.alloc_val(NatSmallVal {
             tag: ValTag::NatSmall,
+            _pad: 0,
+            next_lvl: 0,
             n,
         });
         VPtr(ptr.cast())
@@ -873,6 +1233,8 @@ impl Nbe {
         self.val_count += 1;
         let ptr = self.bump.alloc_val(NatBigVal {
             tag: ValTag::NatBig,
+            _pad: 0,
+            next_lvl: 0,
             id,
         });
         VPtr(ptr.cast())
@@ -884,6 +1246,8 @@ impl Nbe {
         self.val_count += 1;
         let ptr = self.bump.alloc_val(StrVal {
             tag: ValTag::Str,
+            _pad: 0,
+            next_lvl: 0,
             term,
         });
         VPtr(ptr.cast())
@@ -893,8 +1257,11 @@ impl Nbe {
     fn alloc_binder(&mut self, tag: ValTag, domain: VPtr, clo: Clo) -> VPtr {
         pcount(PC::ValsAlloc, 1);
         self.val_count += 1;
+        let next_lvl = domain.next_lvl().max(env_next_lvl(clo.env));
         let ptr = self.bump.alloc_val(BinderVal {
             tag,
+            _pad: 0,
+            next_lvl,
             sub_typed: clo.sub_typed,
             body: clo.body,
             domain,
@@ -908,8 +1275,11 @@ impl Nbe {
     fn alloc_thunk(&mut self, env: Env, sub: u32, term: ExprId) -> VPtr {
         pcount(PC::ValsAlloc, 1);
         self.val_count += 1;
+        let next_lvl = env_next_lvl(env);
         let ptr = self.bump.alloc_val(ThunkVal {
             tag: ValTag::Thunk,
+            _pad: 0,
+            next_lvl,
             sub,
             term,
             env,
@@ -940,6 +1310,8 @@ impl Nbe {
             self.val_count += 1;
             let ptr = self.bump.alloc_val(NeuConstVal {
                 tag: ValTag::NeuConst,
+                _pad: 0,
+                next_lvl: 0,
                 len: 0,
                 name,
                 levels,
@@ -970,9 +1342,19 @@ impl Nbe {
     }
 
     #[inline]
-    fn alloc_neu_local(&mut self, local: u32, old: (*const VPtr, usize), extra: &[VPtr]) -> VPtr {
+    fn alloc_neu_local(
+        &mut self,
+        local: u32,
+        base_lvl: u16,
+        old: (*const VPtr, usize),
+        extra: &[VPtr],
+    ) -> VPtr {
         let total = old.1 + extra.len();
         let len = u32::try_from(total).expect("spine length limit");
+        let mut next_lvl = base_lvl;
+        for &a in extra {
+            next_lvl = next_lvl.max(a.next_lvl());
+        }
         pcount(PC::ValsAlloc, 1);
         self.val_count += 1;
         let header_size = std::mem::size_of::<NeuLocalVal>();
@@ -980,6 +1362,8 @@ impl Nbe {
         unsafe {
             raw.cast::<NeuLocalVal>().as_ptr().write(NeuLocalVal {
                 tag: ValTag::NeuLocal,
+                _pad: 0,
+                next_lvl,
                 len,
                 local,
                 ty: Cell::new(None),
@@ -1000,6 +1384,7 @@ impl Nbe {
         &mut self,
         name: Name,
         levels: Levels,
+        base_lvl: u16,
         old: (*const VPtr, usize),
         extra: &[VPtr],
     ) -> VPtr {
@@ -1008,6 +1393,10 @@ impl Nbe {
             return self.alloc_const_atom(name, levels);
         }
         let len = u32::try_from(total).expect("spine length limit");
+        let mut next_lvl = base_lvl;
+        for &a in extra {
+            next_lvl = next_lvl.max(a.next_lvl());
+        }
         pcount(PC::ValsAlloc, 1);
         self.val_count += 1;
         let header_size = std::mem::size_of::<NeuConstVal>();
@@ -1015,6 +1404,8 @@ impl Nbe {
         unsafe {
             raw.cast::<NeuConstVal>().as_ptr().write(NeuConstVal {
                 tag: ValTag::NeuConst,
+                _pad: 0,
+                next_lvl,
                 len,
                 name,
                 levels,
@@ -1039,11 +1430,16 @@ impl Nbe {
         name: Name,
         index: u32,
         structure: VPtr,
+        base_lvl: u16,
         old: (*const VPtr, usize),
         extra: &[VPtr],
     ) -> VPtr {
         let total = old.1 + extra.len();
         let len = u32::try_from(total).expect("spine length limit");
+        let mut next_lvl = base_lvl.max(structure.next_lvl());
+        for &a in extra {
+            next_lvl = next_lvl.max(a.next_lvl());
+        }
         pcount(PC::ValsAlloc, 1);
         self.val_count += 1;
         let header_size = std::mem::size_of::<NeuProjVal>();
@@ -1051,6 +1447,8 @@ impl Nbe {
         unsafe {
             raw.cast::<NeuProjVal>().as_ptr().write(NeuProjVal {
                 tag: ValTag::NeuProj,
+                _pad: 0,
+                next_lvl,
                 len,
                 name,
                 index,
@@ -1071,36 +1469,78 @@ impl Nbe {
     }
 
     #[inline]
-    fn alloc_neu(&mut self, head: Head, old: (*const VPtr, usize), extra: &[VPtr]) -> VPtr {
+    fn alloc_neu(
+        &mut self,
+        head: Head,
+        base_lvl: u16,
+        old: (*const VPtr, usize),
+        extra: &[VPtr],
+    ) -> VPtr {
         match head {
-            Head::Local(local) => self.alloc_neu_local(local, old, extra),
-            Head::Const(name, levels) => self.alloc_neu_const(name, levels, old, extra),
+            Head::Local(local) => {
+                let base_lvl = base_lvl.max(self.local_types[local as usize].1);
+                self.alloc_neu_local(local, base_lvl, old, extra)
+            }
+            Head::Const(name, levels) => self.alloc_neu_const(name, levels, base_lvl, old, extra),
             Head::Proj(name, index, structure) => {
-                self.alloc_neu_proj(name, index, structure, old, extra)
+                self.alloc_neu_proj(name, index, structure, base_lvl, old, extra)
             }
         }
     }
 
     #[inline]
     fn push_env(&mut self, env: Env, value: VPtr) -> Env {
-        let depth = env.map_or(0, EnvPtr::depth) + 1;
-        let jump = if depth % SKIP == 0 && depth > SKIP {
+        let cons_len = match env {
+            Some(e) if e.mask() == 0 => e.as_cons().cons_len + 1,
+            _ => 1,
+        };
+        let next_lvl = value.next_lvl().max(env_next_lvl(env));
+        let jump = if cons_len % SKIP == 0 && cons_len > SKIP {
             let mut below = env;
             for _ in 1..SKIP {
-                below = below.and_then(|e| e.node().rest);
+                below = below.and_then(|e| e.as_cons().rest);
             }
             below
         } else {
             None
         };
         pcount(PC::EnvsAlloc, 1);
-        let ptr = self.bump.alloc_val(EnvNode {
+        let ptr = self.bump.alloc_val(EnvCons {
+            mask: 0,
             value,
             rest: env,
             jump,
-            depth,
+            cons_len,
+            next_lvl,
         });
-        Some(EnvPtr(ptr))
+        Some(EnvPtr(ptr.cast()))
+    }
+
+    fn intern_sparse_env(&mut self, mask: u64, vals: &[VPtr]) -> EnvPtr {
+        debug_assert!(mask != 0 && mask.count_ones() as usize == vals.len());
+        let hash = SparseEnvIntern::hash_key(mask, vals);
+        if let Some(ep) = self.sparse_envs.get(mask, vals, hash) {
+            return ep;
+        }
+        let mut next_lvl = 0u16;
+        for &v in vals {
+            next_lvl = next_lvl.max(v.next_lvl());
+        }
+        pcount(PC::EnvsAlloc, 1);
+        let header_size = std::mem::size_of::<EnvSparseHeader>();
+        let raw = self
+            .bump
+            .alloc_raw(header_size + vals.len() * std::mem::size_of::<VPtr>());
+        unsafe {
+            raw.cast::<EnvSparseHeader>()
+                .as_ptr()
+                .write(EnvSparseHeader { mask, next_lvl });
+            let dst = raw.as_ptr().add(header_size) as *mut VPtr;
+            std::ptr::copy_nonoverlapping(vals.as_ptr(), dst, vals.len());
+        }
+        let ep = EnvPtr(raw);
+        self.sparse_envs.insert(ep, hash);
+        ep
     }
 }
 
@@ -1114,7 +1554,7 @@ impl Kernel {
     /// Try to show that a declaration is well typed: `true` if it is.
     pub(super) fn nbe_check(&mut self, ty: ExprId, value: Option<ExprId>, theorem: bool) -> bool {
         crate::profile_span!("nbe_check");
-        self.nbe.start_declaration();
+        self.nbe.start_declaration(self.arena.checkpoint());
         let debug = nbe_debug();
         let t0 = debug.then(std::time::Instant::now);
         if debug {
@@ -1178,7 +1618,7 @@ impl Kernel {
 
     #[inline]
     fn v_neu(&mut self, head: Head, args: &[VPtr]) -> VPtr {
-        self.nbe.alloc_neu(head, (std::ptr::null(), 0), args)
+        self.nbe.alloc_neu(head, 0, (std::ptr::null(), 0), args)
     }
 
     #[inline]
@@ -1187,37 +1627,198 @@ impl Kernel {
     }
 
     #[inline]
-    fn v_lookup(&self, env: Env, index: usize) -> R<VPtr> {
-        let Some(mut cur) = env else {
-            return Err(Bail(line!()));
-        };
-        let depth = cur.depth();
-        let Some(target) = u32::try_from(index).ok().and_then(|i| depth.checked_sub(i)) else {
-            return Err(Bail(line!()));
-        };
-        if target == 0 {
-            return Err(Bail(line!()));
-        }
+    fn v_lookup(&self, env: Env, mut index: usize) -> R<VPtr> {
+        let mut cur = env.ok_or(Bail(line!()))?;
         loop {
-            let node = cur.node();
-            if node.depth == target {
+            let mask = cur.mask();
+            if mask != 0 {
+                if index >= 63 {
+                    return Err(Bail(line!()));
+                }
+                let bit = 1u64 << index;
+                if (mask & bit) == 0 {
+                    return Err(Bail(line!()));
+                }
+                let slot = (mask & (bit - 1)).count_ones() as usize;
+                return Ok(cur.sparse_val(slot));
+            }
+            let node = cur.as_cons();
+            if index == 0 {
                 return Ok(node.value);
             }
-            cur = if let Some(jump) = node.jump
-                && node.depth - SKIP >= target
+            if let Some(jump) = node.jump
+                && index >= SKIP as usize
             {
-                jump
+                cur = jump;
+                index -= SKIP as usize;
             } else {
-                node.rest.ok_or(Bail(line!()))?
-            };
+                cur = node.rest.ok_or(Bail(line!()))?;
+                index -= 1;
+            }
         }
     }
 
+    /// Bitmask of free de Bruijn variables `0..63` in `term` (bit 63 set if
+    /// any free variable has index >= 63). Cached in a dense `Vec<u64>`.
+    fn v_free_bvars(&mut self, term: ExprId) -> u64 {
+        const OVERFLOW: u64 = 1u64 << 63;
+        const UNCOMPUTED: u64 = u64::MAX - 1;
+        let idx = term.raw() as usize;
+        if let Some(&mask) = self.nbe.free_bvars.get(idx)
+            && mask != UNCOMPUTED
+        {
+            return mask;
+        }
+        let (node, closed) = self.arena.node_and_closed(term);
+        if closed {
+            return 0;
+        }
+        let mask = match *node {
+            Node::Bvar(bidx) => {
+                if bidx < 63 {
+                    1u64 << bidx
+                } else {
+                    OVERFLOW
+                }
+            }
+            Node::App(f, a) => self.v_free_bvars(f) | self.v_free_bvars(a),
+            Node::Lam(d, b) | Node::Pi(d, b) => {
+                let dm = self.v_free_bvars(d);
+                let bm = self.v_free_bvars(b);
+                if (bm & OVERFLOW) != 0 {
+                    OVERFLOW
+                } else {
+                    dm | (bm >> 1)
+                }
+            }
+            Node::Let(t, v, b) => {
+                let tm = self.v_free_bvars(t);
+                let vm = self.v_free_bvars(v);
+                let bm = self.v_free_bvars(b);
+                if (bm & OVERFLOW) != 0 {
+                    OVERFLOW
+                } else {
+                    tm | vm | (bm >> 1)
+                }
+            }
+            Node::Proj(_, _, s) => self.v_free_bvars(s),
+            Node::Sort(_)
+            | Node::Const(..)
+            | Node::Nat(_)
+            | Node::String(_)
+            | Node::Local(_)
+            | Node::ErasedProof => 0,
+        };
+        if idx >= self.nbe.free_bvars.len() {
+            self.nbe.free_bvars.resize(idx + 1, UNCOMPUTED);
+        }
+        self.nbe.free_bvars[idx] = mask;
+        mask
+    }
+
+    /// Restrict `env` to a canonical hash-consed sparse environment containing
+    /// only the free de Bruijn variables of `term`.
     #[inline]
-    fn v_fresh(&mut self, ty: VPtr) -> VPtr {
-        let index = u32::try_from(self.nbe.local_types.len()).expect("local limit");
-        self.nbe.local_types.push(ty);
-        self.nbe.alloc_neu_local(index, (std::ptr::null(), 0), &[])
+    fn v_thin_env(&mut self, term: ExprId, env: Env) -> Env {
+        const OVERFLOW: u64 = 1u64 << 63;
+        let Some(ep) = env else {
+            return None;
+        };
+        let mask = self.v_free_bvars(term);
+        if mask == 0 {
+            return None;
+        }
+        if (mask & OVERFLOW) != 0 {
+            return env;
+        }
+        if ep.mask() == mask {
+            return env;
+        }
+        if let Some(cached) = self.nbe.thin_cache.get(&(ep, mask)) {
+            return cached;
+        }
+        let out = self.v_thin_env_slow(ep, mask);
+        self.nbe.thin_cache.insert((ep, mask), out);
+        out
+    }
+
+    fn v_thin_env_slow(&mut self, ep: EnvPtr, mask: u64) -> Env {
+        let mut vals = [VPtr(NonNull::dangling()); 64];
+        let mut count = 0usize;
+        let mut rem = mask;
+        let mut cur = ep;
+        while rem != 0 {
+            let cmask = cur.mask();
+            if cmask != 0 {
+                if (cmask & rem) != rem {
+                    return Some(ep);
+                }
+                while rem != 0 {
+                    let bit = rem & rem.wrapping_neg();
+                    let slot = (cmask & (bit - 1)).count_ones() as usize;
+                    vals[count] = cur.sparse_val(slot);
+                    count += 1;
+                    rem ^= bit;
+                }
+                break;
+            }
+            let node = cur.as_cons();
+            if let Some(jump) = node.jump
+                && rem.trailing_zeros() >= SKIP
+            {
+                cur = jump;
+                rem >>= SKIP;
+                continue;
+            }
+            if (rem & 1) != 0 {
+                vals[count] = node.value;
+                count += 1;
+            }
+            rem >>= 1;
+            if rem == 0 {
+                break;
+            }
+            let Some(next) = node.rest else {
+                return Some(ep);
+            };
+            cur = next;
+        }
+        Some(self.nbe.intern_sparse_env(mask, &vals[..count]))
+    }
+
+    /// Run `f` under a canonical local variable at the minimal fresh level
+    /// `>= min_level` (strictly greater than all local levels in the operands
+    /// and in `ty`), with immutable type `ty`.
+    #[inline]
+    fn v_with_local<T>(
+        &mut self,
+        min_level: u16,
+        ty: VPtr,
+        f: impl FnOnce(&mut Self, VPtr) -> R<T>,
+    ) -> R<T> {
+        let ty = if ty.tag() == ValTag::Thunk
+            && let Some(forced) = ty.as_thunk().force.get()
+        {
+            forced
+        } else {
+            ty
+        };
+        let level = min_level.max(ty.next_lvl());
+        if level == u16::MAX {
+            return Err(Bail(line!()));
+        }
+        let local = if let Some(&existing) = self.nbe.local_intern.get(&(level, ty)) {
+            existing
+        } else {
+            let index = u32::try_from(self.nbe.local_types.len()).expect("local limit");
+            self.nbe.local_types.push((ty, level + 1));
+            let ptr = self
+                .nbe
+                .alloc_neu_local(index, level + 1, (std::ptr::null(), 0), &[]);
+            self.nbe.local_intern.insert((level, ty), ptr);
+            ptr
+        };
+        f(self, local)
     }
 
     #[inline]
@@ -1367,9 +1968,60 @@ impl Kernel {
                 return Ok(value);
             }
             pcount(PC::ClosedValMiss, 1);
-            return Ok(self.nbe.alloc_thunk(None, sub, term));
+            if let Some(existing) = self.nbe.get_open_value(term, sub, None) {
+                return Ok(existing);
+            }
+            let thunk = self.nbe.alloc_thunk(None, sub, term);
+            self.nbe.insert_open_value(term, sub, None, thunk);
+            return Ok(thunk);
         }
-        Ok(self.nbe.alloc_thunk(env, sub, term))
+        let env = self.v_thin_env(term, env);
+        self.v_delay_thinned(term, env, sub)
+    }
+
+    #[inline]
+    fn v_delay_thinned(&mut self, term: ExprId, env: Env, sub: u32) -> R<VPtr> {
+        let (node, closed) = self.arena.node_and_closed(term);
+        match *node {
+            Node::Bvar(index) => return self.v_lookup(env, index),
+            Node::Sort(univ) => {
+                let univ = self.v_subst_univ(univ, sub);
+                return Ok(self.nbe.alloc_sort(univ));
+            }
+            Node::Const(name, levels) => {
+                let levels = self.v_subst_levels(levels, sub);
+                return Ok(self.nbe.alloc_const_atom(name, levels));
+            }
+            Node::Nat(_) | Node::String(_) => {
+                return self.v_eval_atom(term);
+            }
+            _ => {}
+        }
+        if closed {
+            if let Some(value) = self.nbe.closed_values.get(&(term, sub)) {
+                pcount(PC::ClosedValHit, 1);
+                return Ok(value);
+            }
+            pcount(PC::ClosedValMiss, 1);
+            if let Some(existing) = self.nbe.get_open_value(term, sub, None) {
+                return Ok(existing);
+            }
+            let thunk = self.nbe.alloc_thunk(None, sub, term);
+            self.nbe.insert_open_value(term, sub, None, thunk);
+            return Ok(thunk);
+        }
+        if let Some(existing) = self.nbe.get_open_value(term, sub, env) {
+            pcount(PC::OpenValHit, 1);
+            if existing.tag() == ValTag::Thunk
+                && let Some(forced) = existing.as_thunk().force.get()
+            {
+                return Ok(forced);
+            }
+            return Ok(existing);
+        }
+        let thunk = self.nbe.alloc_thunk(env, sub, term);
+        self.nbe.insert_open_value(term, sub, env, thunk);
+        Ok(thunk)
     }
 
     fn v_eval_atom(&mut self, term: ExprId) -> R<VPtr> {
@@ -1401,49 +2053,51 @@ impl Kernel {
                 return Ok(self.nbe.alloc_const_atom(name, levels));
             }
             Node::Nat(_) | Node::String(_) => return self.v_eval_atom(term),
-            // Open binders & projections are cheaper to bump-allocate than to
-            // probe a cache table that rarely hits under pointer-linked envs.
-            Node::Lam(domain, body) if !closed => {
-                self.v_step()?;
-                let domain = self.v_delay(domain, env, sub)?;
-                return Ok(self
-                    .nbe
-                    .alloc_binder(ValTag::Lam, domain, Clo::new(env, body, sub, false)));
-            }
-            Node::Pi(domain, body) if !closed => {
-                self.v_step()?;
-                let domain = self.v_delay(domain, env, sub)?;
-                return Ok(self
-                    .nbe
-                    .alloc_binder(ValTag::Pi, domain, Clo::new(env, body, sub, false)));
-            }
-            Node::Proj(name, index, value) if !closed => {
-                self.v_step()?;
-                let value = self.v_delay(value, env, sub)?;
-                return Ok(self.v_neu(Head::Proj(name, index, value), &[]));
-            }
             _ => {}
         }
+        let env = if closed { None } else { self.v_thin_env(term, env) };
+        self.v_eval_thinned(term, env, closed, sub)
+    }
+
+    fn v_eval_thinned(&mut self, term: ExprId, env: Env, closed: bool, sub: u32) -> R<VPtr> {
+        let mut existing_thunk: Option<VPtr> = None;
         if closed {
             if let Some(value) = self.nbe.closed_values.get(&(term, sub)) {
                 pcount(PC::ClosedValHit, 1);
                 return Ok(value);
             }
             pcount(PC::ClosedValMiss, 1);
-        } else if let Some(value) = self.nbe.open_values.get(&(term, sub, env)) {
-            pcount(PC::OpenValHit, 1);
-            return Ok(value);
+        } else if let Some(value) = self.nbe.get_open_value(term, sub, env) {
+            if value.tag() != ValTag::Thunk {
+                pcount(PC::OpenValHit, 1);
+                return Ok(value);
+            }
+            if let Some(forced) = value.as_thunk().force.get() {
+                pcount(PC::OpenValHit, 1);
+                return Ok(forced);
+            }
+            existing_thunk = Some(value);
+            pcount(PC::OpenValMiss, 1);
         } else {
             pcount(PC::OpenValMiss, 1);
         }
         self.v_enter()?;
-        let result = self.v_eval_uncached(term, if closed { None } else { env }, sub);
+        let result = self.v_eval_uncached(term, env, sub);
         self.v_leave();
         let value = result?;
+        if let Some(thunk) = existing_thunk {
+            let mut forced = value;
+            while forced.tag() == ValTag::Thunk {
+                forced = self.v_force(forced)?;
+            }
+            thunk.as_thunk().force.set(Some(forced));
+            self.nbe.insert_open_value(term, sub, env, forced);
+            return Ok(forced);
+        }
         if closed {
             self.nbe.closed_values.insert((term, sub), value);
         } else {
-            self.nbe.open_values.insert((term, sub, env), value);
+            self.nbe.insert_open_value(term, sub, env, value);
         }
         Ok(value)
     }
@@ -1511,19 +2165,168 @@ impl Kernel {
         }
     }
 
+    #[inline]
+    fn v_frame_lookup(&self, base: Env, frame: &[VPtr], index: usize) -> R<VPtr> {
+        if index < frame.len() {
+            Ok(frame[frame.len() - 1 - index])
+        } else {
+            self.v_lookup(base, index - frame.len())
+        }
+    }
+
+    /// Materialize the live bindings of `(base, frame)` referenced by `term`
+    /// directly into a canonical `EnvSparse`, avoiding intermediate `EnvCons`.
+    fn v_materialize_frame(&mut self, term: ExprId, base: Env, frame: &[VPtr]) -> Env {
+        const OVERFLOW: u64 = 1u64 << 63;
+        if frame.is_empty() {
+            return base;
+        }
+        let (_, closed) = self.arena.node_and_closed(term);
+        if closed {
+            return None;
+        }
+        let mask = self.v_free_bvars(term);
+        if mask == 0 {
+            return None;
+        }
+        if (mask & OVERFLOW) != 0 {
+            let mut env = base;
+            for &v in frame {
+                env = self.v_push(env, v);
+            }
+            return env;
+        }
+        let mut vals = [VPtr(NonNull::dangling()); 64];
+        let mut count = 0usize;
+        let mut rem = mask;
+        let flen = frame.len();
+        for i in 0..flen {
+            if rem == 0 {
+                break;
+            }
+            if (rem & 1) != 0 {
+                vals[count] = frame[flen - 1 - i];
+                count += 1;
+            }
+            rem >>= 1;
+        }
+        if rem != 0 {
+            let Some(mut cur) = base else {
+                let mut env = base;
+                for &v in frame {
+                    env = self.v_push(env, v);
+                }
+                return env;
+            };
+            while rem != 0 {
+                let cmask = cur.mask();
+                if cmask != 0 {
+                    if (cmask & rem) != rem {
+                        let mut env = base;
+                        for &v in frame {
+                            env = self.v_push(env, v);
+                        }
+                        return env;
+                    }
+                    while rem != 0 {
+                        let bit = rem & rem.wrapping_neg();
+                        let slot = (cmask & (bit - 1)).count_ones() as usize;
+                        vals[count] = cur.sparse_val(slot);
+                        count += 1;
+                        rem ^= bit;
+                    }
+                    break;
+                }
+                let node = cur.as_cons();
+                if let Some(jump) = node.jump
+                    && rem.trailing_zeros() >= SKIP
+                {
+                    cur = jump;
+                    rem >>= SKIP;
+                    continue;
+                }
+                if (rem & 1) != 0 {
+                    vals[count] = node.value;
+                    count += 1;
+                }
+                rem >>= 1;
+                if rem == 0 {
+                    break;
+                }
+                let Some(next) = node.rest else {
+                    let mut env = base;
+                    for &v in frame {
+                        env = self.v_push(env, v);
+                    }
+                    return env;
+                };
+                cur = next;
+            }
+        }
+        Some(self.nbe.intern_sparse_env(mask, &vals[..count]))
+    }
+
+    #[inline]
+    fn v_eval_in_frame(&mut self, term: ExprId, base: Env, frame: &[VPtr], sub: u32) -> R<VPtr> {
+        let (node, closed) = self.arena.node_and_closed(term);
+        match *node {
+            Node::Bvar(index) => return self.v_frame_lookup(base, frame, index),
+            Node::Sort(univ) => {
+                let univ = self.v_subst_univ(univ, sub);
+                return Ok(self.nbe.alloc_sort(univ));
+            }
+            Node::Const(name, levels) => {
+                let levels = self.v_subst_levels(levels, sub);
+                return Ok(self.nbe.alloc_const_atom(name, levels));
+            }
+            Node::Nat(_) | Node::String(_) => return self.v_eval_atom(term),
+            _ => {}
+        }
+        let env = if closed {
+            None
+        } else {
+            self.v_materialize_frame(term, base, frame)
+        };
+        self.v_eval_thinned(term, env, closed, sub)
+    }
+
     fn v_apply(&mut self, mut fun: VPtr, args: &[VPtr]) -> R<VPtr> {
-        for (index, &arg) in args.iter().enumerate() {
+        let mut index = 0;
+        while index < args.len() {
             fun = self.v_force(fun)?;
             match fun.tag() {
                 ValTag::Lam => {
                     let (_, clo) = fun.binder_clo();
-                    fun = self.v_inst(clo, arg)?;
+                    if !clo.typed() {
+                        let start = index;
+                        let mut body = clo.body;
+                        let clo_sub = clo.sub();
+                        loop {
+                            index += 1;
+                            if index < args.len()
+                                && let Node::Lam(_, next_body) = *self.arena.get(body)
+                            {
+                                body = next_body;
+                                continue;
+                            }
+                            fun = self.v_eval_in_frame(body, clo.env, &args[start..index], clo_sub)?;
+                            break;
+                        }
+                    } else {
+                        fun = self.v_inst(clo, args[index])?;
+                        index += 1;
+                    }
                 }
                 ValTag::NeuLocal | ValTag::NeuConst | ValTag::NeuProj => {
                     let Some((head, old_ptr, old_len)) = fun.neu_parts() else {
                         return Err(Bail(line!()));
                     };
-                    return Ok(self.nbe.alloc_neu(head, (old_ptr, old_len), &args[index..]));
+                    return Ok(self.nbe.alloc_neu(
+                        head,
+                        fun.next_lvl(),
+                        (old_ptr, old_len),
+                        &args[index..],
+                    ));
                 }
                 _ => return Err(Bail(line!())),
             }
@@ -1553,9 +2356,11 @@ impl Kernel {
         let value = self.v_force(value)?;
         if value.tag() == ValTag::NeuConst {
             let c = value.as_neu_const();
-            if let Some(fc) = self.fast_const(c.name)
-                && (fc.flags & (FLAG_RECURSOR | FLAG_QUOTIENT)) == 0
-            {
+            if let Some(fc) = self.fast_const(c.name) {
+                if (fc.flags & (FLAG_RECURSOR | FLAG_QUOTIENT)) == 0 {
+                    return Ok(value);
+                }
+            } else if !self.recursors.contains_key(&c.name) && !self.quotients.contains(&c.name) {
                 return Ok(value);
             }
         }
@@ -1774,15 +2579,19 @@ impl Kernel {
         let rec = &self.recursors[&name];
         let (np, num_indices) = (rec.num_params, rec.num_indices);
         let before = np + rec.num_motives + rec.num_minors;
-        if let Some(indices) = rec.k_indices.clone() {
+        if let Some(ref k_indices) = rec.k_indices {
             let [(_, rule, 0)] = rec.rules[..] else {
                 return Ok(None);
             };
+            let mut indices = SmallBuf::<ExprId, 8>::new();
+            for &idx in k_indices.iter().take(num_indices) {
+                indices.push(idx);
+            }
             let mut env = None;
             for i in 0..np {
                 env = self.v_push(env, neu.neu_arg(i));
             }
-            for (offset, index) in indices.into_iter().enumerate().take(num_indices) {
+            for (offset, &index) in indices.as_slice().iter().enumerate() {
                 let expected = self.v_eval(index, env, sub)?;
                 let actual = neu.neu_arg(before + offset);
                 if !self.v_conv(expected, actual)? {
@@ -1797,19 +2606,17 @@ impl Kernel {
         if rec.major_sort_check {
             return Err(Bail(line!()));
         }
-        if let Some(sort) = rec.structure_sort.clone() {
-            let params = rec.params.clone();
-            let levels = levels.to_vec();
-            let sort = sort.substitute(&|param| {
-                params
-                    .iter()
-                    .position(|p| p == param)
-                    .map_or_else(|| Level::Param(*param), |i| levels[i].clone())
-            });
-            if self.level_eq(&sort, &Level::Zero).map_err(|_| Bail(line!()))? {
+        if let Some(sort) = rec.structure_sort {
+            let univ = if sub == 0 {
+                sort
+            } else {
+                self.v_subst_univ(sort, sub)
+            };
+            if self.v_is_zero_univ(univ)? {
                 return Ok(None);
             }
         }
+        let _ = levels;
         let rec = &self.recursors[&name];
         let (_, rule, arity) = rec.rules[0];
         let mut fields = SmallBuf::<VPtr, 16>::new();
@@ -1826,23 +2633,13 @@ impl Kernel {
             return Ok(None);
         }
         let c = value.as_neu_const();
-        let (body, params_len) = if self.fast_consts.is_some() {
-            let Some(fc) = self.fast_const(c.name) else {
-                return Err(Bail(line!()));
-            };
-            let Some(body) = fc.value else {
-                return Ok(None);
-            };
-            (body, fc.params_len as usize)
-        } else {
-            let Some(constant) = self.visible_constant(&c.name) else {
-                return Err(Bail(line!()));
-            };
-            let Some(body) = constant.value else {
-                return Ok(None);
-            };
-            (body, constant.params.len())
+        let Some(fc) = self.fast_const(c.name) else {
+            return Err(Bail(line!()));
         };
+        let Some(body) = fc.value else {
+            return Ok(None);
+        };
+        let params_len = fc.params_len as usize;
         if nbe_debug() {
             DEBUG_UNFOLDS.with(|d| {
                 if let Some(map) = d.borrow_mut().as_mut() {
@@ -1865,12 +2662,8 @@ impl Kernel {
             return None;
         }
         let name = value.as_neu_const().name;
-        if self.fast_consts.is_some() {
-            let fc = self.fast_const(name)?;
-            return (fc.flags & FLAG_HAS_VALUE != 0).then_some(fc.height);
-        }
-        self.visible_constant(&name)?.value?;
-        Some(self.heights.get(&name).copied().unwrap_or(0))
+        let fc = self.fast_const(name)?;
+        (fc.flags & FLAG_HAS_VALUE != 0).then_some(fc.height)
     }
 
     /// A native `Nat` operation on literals (zero-allocation `u64` fast path).
@@ -1882,19 +2675,11 @@ impl Kernel {
         if c.len != 2 || !c.levels.is_empty() {
             return Ok(None);
         }
-        let op = if self.fast_consts.is_some() {
-            let Some(fc) = self.fast_const(c.name) else {
-                return Ok(None);
-            };
-            let Some(op) = fc.native_op else {
-                return Ok(None);
-            };
-            op
-        } else {
-            let Some(op) = self.native_operation(&c.name) else {
-                return Ok(None);
-            };
-            op
+        let Some(fc) = self.fast_const(c.name) else {
+            return Ok(None);
+        };
+        let Some(op) = fc.native_op else {
+            return Ok(None);
         };
         let (a, b) = (value.neu_arg(0), value.neu_arg(1));
         let (Some(a), Some(b)) = (self.v_nat_literal(a)?, self.v_nat_literal(b)?) else {
@@ -2106,26 +2891,15 @@ impl Kernel {
     }
 
     fn v_const_type(&mut self, name: Name, levels: Levels, check: bool) -> R<VPtr> {
-        let ty = if self.fast_consts.is_some() {
-            let Some(fc) = self.fast_const(name) else {
-                return Err(Bail(line!()));
-            };
-            if (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) != 0
-                || fc.params_len as usize != levels.len()
-            {
-                return Err(Bail(line!()));
-            }
-            fc.ty.ok_or(Bail(line!()))?
-        } else {
-            if self.unsafe_constants.contains(&name) || self.partial_constants.contains(&name) {
-                return Err(Bail(line!()));
-            }
-            let constant = self.visible_constant(&name).ok_or(Bail(line!()))?;
-            if constant.params.len() != levels.len() {
-                return Err(Bail(line!()));
-            }
-            constant.ty
+        let Some(fc) = self.fast_const(name) else {
+            return Err(Bail(line!()));
         };
+        if (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) != 0
+            || fc.params_len as usize != levels.len()
+        {
+            return Err(Bail(line!()));
+        }
+        let ty = fc.ty.ok_or(Bail(line!()))?;
         if check {
             for level in levels.iter() {
                 self.validate_level(level, 0).map_err(|_| Bail(line!()))?;
@@ -2182,10 +2956,12 @@ impl Kernel {
                 let (domain, clo) = value.binder_clo();
                 let a = self.v_type(domain)?;
                 let a = self.v_ensure_sort(a)?;
-                let local = self.v_fresh(domain);
-                let body = self.v_inst(clo, local)?;
-                let b = self.v_type(body)?;
-                let b = self.v_ensure_sort(b)?;
+                let level = env_next_lvl(clo.env);
+                let b = self.v_with_local(level, domain, |this, local| {
+                    let body = this.v_inst(clo, local)?;
+                    let b = this.v_type(body)?;
+                    this.v_ensure_sort(b)
+                })?;
                 let univ = self.v_imax_univ(a, b);
                 Ok(self.nbe.alloc_sort(univ))
             }
@@ -2205,7 +2981,7 @@ impl Kernel {
                 let (mut ty, len) = match value.tag() {
                     ValTag::NeuLocal => {
                         let n = value.as_neu_local();
-                        (self.nbe.local_types[n.local as usize], n.len as usize)
+                        (self.nbe.local_types[n.local as usize].0, n.len as usize)
                     }
                     ValTag::NeuConst => {
                         let c = value.as_neu_const();
@@ -2220,9 +2996,29 @@ impl Kernel {
                     }
                     _ => unreachable!(),
                 };
-                for i in 0..len {
+                let mut i = 0;
+                while i < len {
                     let (_, clo) = self.v_ensure_pi(ty)?;
-                    ty = self.v_inst(clo, value.neu_arg(i))?;
+                    if !clo.typed() {
+                        let mut frame = SmallBuf::<VPtr, 16>::new();
+                        let mut body = clo.body;
+                        let clo_sub = clo.sub();
+                        loop {
+                            frame.push(value.neu_arg(i));
+                            i += 1;
+                            if i < len
+                                && let Node::Pi(_, next_body) = *self.arena.get(body)
+                            {
+                                body = next_body;
+                                continue;
+                            }
+                            ty = self.v_eval_in_frame(body, clo.env, frame.as_slice(), clo_sub)?;
+                            break;
+                        }
+                    } else {
+                        ty = self.v_inst(clo, value.neu_arg(i))?;
+                        i += 1;
+                    }
                 }
                 Ok(ty)
             }
@@ -2297,6 +3093,22 @@ impl Kernel {
             let value = self.v_lookup(env, index)?;
             return self.v_type(value);
         }
+        let env = if closed { None } else { self.v_thin_env(term, env) };
+        self.v_infer_thinned(term, env, closed, sub, check)
+    }
+
+    fn v_infer_thinned(
+        &mut self,
+        term: ExprId,
+        env: Env,
+        closed: bool,
+        sub: u32,
+        check: bool,
+    ) -> R<VPtr> {
+        if let Node::Bvar(index) = *self.arena.get(term) {
+            let value = self.v_lookup(env, index)?;
+            return self.v_type(value);
+        }
         if closed {
             if sub == 0 {
                 if let Some(ty) = self.nbe.checked_types.get(&term) {
@@ -2312,15 +3124,15 @@ impl Kernel {
                 }
                 pcount(PC::ClosedTyMiss, 1);
             }
-        } else if check {
-            if let Some(ty) = self.nbe.open_checked.get(&(term, sub, env)) {
+        } else {
+            if let Some(ty) = self.nbe.get_open_type(term, sub, env, check) {
                 pcount(PC::OpenCheckedHit, 1);
                 return Ok(ty);
             }
             pcount(PC::OpenCheckedMiss, 1);
         }
         self.v_enter()?;
-        let result = self.v_infer_uncached(term, if closed { None } else { env }, sub, check);
+        let result = self.v_infer_uncached(term, env, sub, check);
         self.v_leave();
         let ty = result?;
         if closed {
@@ -2329,8 +3141,8 @@ impl Kernel {
             } else if !check {
                 self.nbe.closed_types.insert((term, sub), ty);
             }
-        } else if check {
-            self.nbe.open_checked.insert((term, sub, env), ty);
+        } else {
+            self.nbe.insert_open_type(term, sub, env, ty, check);
         }
         Ok(ty)
     }
@@ -2363,51 +3175,132 @@ impl Kernel {
                     head = fun;
                 }
                 let mut ty = self.v_infer(head, env, sub, check)?;
-                for &arg in args.as_slice().iter().rev() {
-                    let (domain, clo) = self.v_ensure_pi(ty)?;
-                    if check {
-                        let actual = self.v_infer(arg, env, sub, true)?;
-                        if !self.v_conv(actual, domain)? {
-                            if nbe_debug() {
-                                let a = self.v_whnf(actual)?;
-                                let d = self.v_whnf(domain)?;
-                                eprintln!(
-                                    "MISMATCH\n  actual {}\n  domain {}",
-                                    self.v_show(a, 4),
-                                    self.v_show(d, 4)
-                                );
+                let slice = args.as_slice();
+                let mut i = slice.len();
+                while i > 0 {
+                    let (mut domain, clo) = self.v_ensure_pi(ty)?;
+                    if !clo.typed() {
+                        let mut frame = SmallBuf::<VPtr, 16>::new();
+                        let mut body = clo.body;
+                        let clo_sub = clo.sub();
+                        loop {
+                            i -= 1;
+                            let arg = slice[i];
+                            let (arg_node, arg_closed) = self.arena.node_and_closed(arg);
+                            let value = if let Node::Bvar(idx) = *arg_node {
+                                let v = self.v_lookup(env, idx)?;
+                                if check {
+                                    let actual = self.v_type(v)?;
+                                    if !self.v_conv(actual, domain)? {
+                                        return Err(Bail(line!()));
+                                    }
+                                }
+                                v
+                            } else {
+                                let arg_env = if arg_closed {
+                                    None
+                                } else {
+                                    self.v_thin_env(arg, env)
+                                };
+                                if check {
+                                    let actual =
+                                        self.v_infer_thinned(arg, arg_env, arg_closed, sub, true)?;
+                                    if !self.v_conv(actual, domain)? {
+                                        if nbe_debug() {
+                                            let a = self.v_whnf(actual)?;
+                                            let d = self.v_whnf(domain)?;
+                                            eprintln!(
+                                                "MISMATCH\n  actual {}\n  domain {}",
+                                                self.v_show(a, 4),
+                                                self.v_show(d, 4)
+                                            );
+                                        }
+                                        return Err(Bail(line!()));
+                                    }
+                                }
+                                self.v_delay_thinned(arg, arg_env, sub)?
+                            };
+                            frame.push(value);
+                            if i > 0
+                                && let Node::Pi(next_dom, next_body) = *self.arena.get(body)
+                            {
+                                if check {
+                                    domain = self.v_eval_in_frame(
+                                        next_dom,
+                                        clo.env,
+                                        frame.as_slice(),
+                                        clo_sub,
+                                    )?;
+                                }
+                                body = next_body;
+                                continue;
                             }
-                            return Err(Bail(line!()));
+                            ty = self.v_eval_in_frame(body, clo.env, frame.as_slice(), clo_sub)?;
+                            break;
                         }
+                    } else {
+                        i -= 1;
+                        let arg = slice[i];
+                        if check {
+                            let actual = self.v_infer(arg, env, sub, true)?;
+                            if !self.v_conv(actual, domain)? {
+                                if nbe_debug() {
+                                    let a = self.v_whnf(actual)?;
+                                    let d = self.v_whnf(domain)?;
+                                    eprintln!(
+                                        "MISMATCH\n  actual {}\n  domain {}",
+                                        self.v_show(a, 4),
+                                        self.v_show(d, 4)
+                                    );
+                                }
+                                return Err(Bail(line!()));
+                            }
+                        }
+                        let value = self.v_delay(arg, env, sub)?;
+                        ty = self.v_inst(clo, value)?;
                     }
-                    let value = self.v_delay(arg, env, sub)?;
-                    ty = self.v_inst(clo, value)?;
                 }
                 Ok(ty)
             }
             Node::Lam(domain, body) => {
+                let (_, dom_closed) = self.arena.node_and_closed(domain);
+                let dom_env = if dom_closed {
+                    None
+                } else {
+                    self.v_thin_env(domain, env)
+                };
                 if check {
-                    let sort = self.v_infer(domain, env, sub, true)?;
+                    let sort = self.v_infer_thinned(domain, dom_env, dom_closed, sub, true)?;
                     self.v_ensure_sort(sort)?;
                 }
-                let domain_value = self.v_delay(domain, env, sub)?;
+                let domain_value = self.v_delay_thinned(domain, dom_env, sub)?;
                 if check {
-                    let local = self.v_fresh(domain_value);
-                    let inner = self.v_push(env, local);
-                    self.v_infer(body, inner, sub, true)?;
+                    let level = env_next_lvl(env);
+                    self.v_with_local(level, domain_value, |this, local| {
+                        let inner = this.v_push(env, local);
+                        this.v_infer(body, inner, sub, true).map(|_| ())
+                    })?;
                 }
                 Ok(self
                     .nbe
                     .alloc_binder(ValTag::Pi, domain_value, Clo::new(env, body, sub, true)))
             }
             Node::Pi(domain, body) => {
-                let a = self.v_infer(domain, env, sub, check)?;
+                let (_, dom_closed) = self.arena.node_and_closed(domain);
+                let dom_env = if dom_closed {
+                    None
+                } else {
+                    self.v_thin_env(domain, env)
+                };
+                let a = self.v_infer_thinned(domain, dom_env, dom_closed, sub, check)?;
                 let a = self.v_ensure_sort(a)?;
-                let domain_value = self.v_delay(domain, env, sub)?;
-                let local = self.v_fresh(domain_value);
-                let inner = self.v_push(env, local);
-                let b = self.v_infer(body, inner, sub, check)?;
-                let b = self.v_ensure_sort(b)?;
+                let domain_value = self.v_delay_thinned(domain, dom_env, sub)?;
+                let level = env_next_lvl(env);
+                let b = self.v_with_local(level, domain_value, |this, local| {
+                    let inner = this.v_push(env, local);
+                    let b = this.v_infer(body, inner, sub, check)?;
+                    this.v_ensure_sort(b)
+                })?;
                 let univ = self.v_imax_univ(a, b);
                 Ok(self.nbe.alloc_sort(univ))
             }
@@ -2426,10 +3319,16 @@ impl Kernel {
                 self.v_infer(body, inner, sub, check)
             }
             Node::Proj(name, index, structure) => {
+                let (_, s_closed) = self.arena.node_and_closed(structure);
+                let s_env = if s_closed {
+                    None
+                } else {
+                    self.v_thin_env(structure, env)
+                };
                 if check {
-                    self.v_infer(structure, env, sub, true)?;
+                    self.v_infer_thinned(structure, s_env, s_closed, sub, true)?;
                 }
-                let structure = self.v_delay(structure, env, sub)?;
+                let structure = self.v_delay_thinned(structure, s_env, sub)?;
                 self.v_proj_type(name, index, structure)
             }
             Node::Nat(_) => self.v_literal_type(super::literal::NAT),
@@ -2441,8 +3340,20 @@ impl Kernel {
     // ------------------------------------------------------------------
     // Conversion
 
+    #[inline]
+    fn v_unwrap_forced(mut v: VPtr) -> VPtr {
+        while v.tag() == ValTag::Thunk
+            && let Some(f) = v.as_thunk().force.get()
+        {
+            v = f;
+        }
+        v
+    }
+
     fn v_conv(&mut self, a: VPtr, b: VPtr) -> R<bool> {
-        if a == b || self.v_same(a, b, &mut 64) {
+        let a = Self::v_unwrap_forced(a);
+        let b = Self::v_unwrap_forced(b);
+        if a == b {
             pcount(PC::ConvSameFast, 1);
             return Ok(true);
         }
@@ -2451,12 +3362,22 @@ impl Kernel {
             pcount(PC::ConvHit, 1);
             return Ok(result);
         }
+        if self.v_same(a, b, &mut 16) {
+            pcount(PC::ConvSameFast, 1);
+            return Ok(true);
+        }
         pcount(PC::ConvMiss, 1);
         self.v_enter()?;
         let result = self.v_conv_uncached(a, b);
         self.v_leave();
         let result = result?;
         self.nbe.conv_cache.insert(key, result);
+        let fa = Self::v_unwrap_forced(a);
+        let fb = Self::v_unwrap_forced(b);
+        if (fa != a || fb != b) && fa != fb {
+            let fkey = if fa <= fb { (fa, fb) } else { (fb, fa) };
+            self.nbe.conv_cache.insert(fkey, result);
+        }
         Ok(result)
     }
 
@@ -2560,9 +3481,15 @@ impl Kernel {
         if let Some(equal) = self.v_try_fast_bool(a, b) {
             return Ok(equal);
         }
-        let (a, b) = (self.v_force(a)?, self.v_force(b)?);
-        if a == b {
+        let (fa, fb) = (self.v_force(a)?, self.v_force(b)?);
+        if fa == fb {
             return Ok(true);
+        }
+        let (a, b) = (fa, fb);
+        let forced_key = if a <= b { (a, b) } else { (b, a) };
+        if let Some(result) = self.nbe.conv_cache.get(&forced_key) {
+            pcount(PC::ConvHit, 1);
+            return Ok(result);
         }
         if let Some(equal) = self.v_try_fast_bool(a, b) {
             return Ok(equal);
@@ -2596,11 +3523,24 @@ impl Kernel {
             match (ha, hb) {
                 (None, None) => return self.v_conv_stuck(a, b),
                 (Some(x), Some(y)) if x == y => {
-                    if self.v_same_head(a, b)? && self.v_args_eq(a, b)? {
-                        return Ok(true);
+                    // `v_conv_structural` above already checked `v_same_head && v_args_eq`.
+                    if self.v_same_head(a, b)? {
+                        a = self.v_unfold_core(a)?;
+                        b = self.v_unfold_core(b)?;
+                    } else {
+                        let a1 = self.v_unfold_core(a)?;
+                        if a1 == b || self.v_same_head(a1, b)? {
+                            a = a1;
+                        } else {
+                            let b1 = self.v_unfold_core(b)?;
+                            if a == b1 || self.v_same_head(a, b1)? {
+                                b = b1;
+                            } else {
+                                a = a1;
+                                b = b1;
+                            }
+                        }
                     }
-                    a = self.v_unfold_core(a)?;
-                    b = self.v_unfold_core(b)?;
                 }
                 (Some(x), Some(y)) if x > y => a = self.v_unfold_core(a)?,
                 (Some(_), None) => a = self.v_unfold_core(a)?,
@@ -2638,12 +3578,19 @@ impl Kernel {
         if a.len() != b.len() {
             return Ok(false);
         }
+        let key = if a.raw() <= b.raw() { (a, b) } else { (b, a) };
+        if let Some(&res) = self.nbe.levels_eq_cache.get(&key) {
+            return Ok(res);
+        }
+        let mut res = true;
         for (x, y) in a.iter().zip(b.iter()) {
             if !self.level_eq(x, y).map_err(|_| Bail(line!()))? {
-                return Ok(false);
+                res = false;
+                break;
             }
         }
-        Ok(true)
+        self.nbe.levels_eq_cache.insert(key, res);
+        Ok(res)
     }
 
     /// Whether two neutral values have the same head (not comparing their
@@ -2689,6 +3636,8 @@ impl Kernel {
 
     /// Bounded structural equality, without reduction: `false` when unknown.
     fn v_same(&self, a: VPtr, b: VPtr, fuel: &mut u32) -> bool {
+        let a = Self::v_unwrap_forced(a);
+        let b = Self::v_unwrap_forced(b);
         if a == b {
             return true;
         }
@@ -2821,7 +3770,7 @@ impl Kernel {
                 if l.len != 0 {
                     return false;
                 }
-                let ty = self.nbe.local_types[l.local as usize];
+                let ty = self.nbe.local_types[l.local as usize].0;
                 match ty.tag() {
                     ValTag::Sort => true,
                     ValTag::NeuConst => {
@@ -2836,11 +3785,13 @@ impl Kernel {
     }
 
     /// Which of the first `count` arguments of `name` are proofs: those
-    /// whose declared type is a proposition, by its shape.
+    /// whose declared type is a proposition, by its syntactic telescope shape
+    /// (including dependent predicates `p val : Prop` like `Subtype.mk`).
     fn proof_args(&mut self, name: Name, count: u32) -> ProofMask {
         if let Some(mask) = self.nbe.proof_args.get(&(name, count)) {
             return mask.clone();
         }
+        let mut domains = Vec::with_capacity((count as usize).min(64));
         let mask = if count <= 64 {
             let mut bits = 0u64;
             if let Some(ty) = self
@@ -2853,9 +3804,10 @@ impl Kernel {
                     let Node::Pi(domain, body) = *self.arena.get(ty) else {
                         break;
                     };
-                    if self.is_prop_shape(domain) {
+                    if self.is_prop_in_telescope(domain, &domains) {
                         bits |= 1u64 << i;
                     }
+                    domains.push(domain);
                     ty = body;
                 }
             }
@@ -2868,7 +3820,8 @@ impl Kernel {
                     let Node::Pi(domain, body) = *self.arena.get(ty) else {
                         break;
                     };
-                    *slot = self.is_prop_shape(domain);
+                    *slot = self.is_prop_in_telescope(domain, &domains);
+                    domains.push(domain);
                     ty = body;
                 }
             }
@@ -2878,20 +3831,39 @@ impl Kernel {
         mask
     }
 
-    /// Whether a type is a proposition by its shape: a telescope ending in
-    /// a constant family whose type ends in `Prop`.
-    fn is_prop_shape(&self, mut ty: ExprId) -> bool {
+    /// Whether a parameter's type is guaranteed to be a proposition (`: Prop`)
+    /// in the telescope `domains` (outermost to innermost): a Pi-telescope
+    /// ending in either a constant family whose codomain is `Prop`, or an
+    /// earlier parameter `Bvar` whose declared type ends in `Prop` (e.g.
+    /// `p : α → Prop` applied to `val` in `Subtype.mk`).
+    fn is_prop_in_telescope(&self, mut ty: ExprId, domains: &[ExprId]) -> bool {
+        let mut extra_pis = 0usize;
         while let Node::Pi(_, body) = *self.arena.get(ty) {
             ty = body;
+            extra_pis += 1;
         }
         let (head, count) = self.arena.application_shape(ty);
-        let Node::Const(family, _) = *self.arena.get(head) else {
-            return false;
-        };
-        self.visible_constant(&family).is_some_and(|constant| {
-            self.strip_pis(constant.ty, count)
-                .is_some_and(|ty| matches!(self.arena.get(ty), Node::Sort(level) if **level == Level::Zero))
-        })
+        match *self.arena.get(head) {
+            Node::Const(family, _) => self.visible_constant(&family).is_some_and(|constant| {
+                self.strip_pis(constant.ty, count).is_some_and(|t| {
+                    matches!(self.arena.get(t), Node::Sort(level) if **level == Level::Zero)
+                })
+            }),
+            Node::Bvar(idx) => {
+                let idx = idx as usize;
+                if idx >= extra_pis {
+                    let rel = idx - extra_pis;
+                    if rel < domains.len() {
+                        let param_idx = domains.len() - 1 - rel;
+                        return self.strip_pis(domains[param_idx], count).is_some_and(|t| {
+                            matches!(self.arena.get(t), Node::Sort(level) if **level == Level::Zero)
+                        });
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Comparisons decided by the shapes of the values in weak head normal
@@ -2906,23 +3878,32 @@ impl Kernel {
                 if !self.v_conv(da, db)? {
                     return Ok(Some(false));
                 }
-                let local = self.v_fresh(da);
-                let (x, y) = (self.v_inst(ca, local)?, self.v_inst(cb, local)?);
-                Ok(Some(self.v_conv(x, y)?))
+                let level = a.next_lvl().max(b.next_lvl());
+                let eq = self.v_with_local(level, da, |this, local| {
+                    let (x, y) = (this.v_inst(ca, local)?, this.v_inst(cb, local)?);
+                    this.v_conv(x, y)
+                })?;
+                Ok(Some(eq))
             }
             (ValTag::Lam, _) => {
                 let (domain, clo) = a.binder_clo();
-                let local = self.v_fresh(domain);
-                let x = self.v_inst(clo, local)?;
-                let y = self.v_apply(b, &[local])?;
-                Ok(Some(self.v_conv(x, y)?))
+                let level = a.next_lvl().max(b.next_lvl());
+                let eq = self.v_with_local(level, domain, |this, local| {
+                    let x = this.v_inst(clo, local)?;
+                    let y = this.v_apply(b, &[local])?;
+                    this.v_conv(x, y)
+                })?;
+                Ok(Some(eq))
             }
             (_, ValTag::Lam) => {
                 let (domain, clo) = b.binder_clo();
-                let local = self.v_fresh(domain);
-                let x = self.v_apply(a, &[local])?;
-                let y = self.v_inst(clo, local)?;
-                Ok(Some(self.v_conv(x, y)?))
+                let level = a.next_lvl().max(b.next_lvl());
+                let eq = self.v_with_local(level, domain, |this, local| {
+                    let x = this.v_apply(a, &[local])?;
+                    let y = this.v_inst(clo, local)?;
+                    this.v_conv(x, y)
+                })?;
+                Ok(Some(eq))
             }
             (ValTag::NatSmall, ValTag::NatSmall) => {
                 Ok(Some(a.as_nat_small().n == b.as_nat_small().n))
@@ -2984,7 +3965,11 @@ impl Kernel {
         if !self.v_conv(ta, tb)? {
             return Ok(false);
         }
+        let proofs = self.proof_args(c.name, (params + fields) as u32);
         for field in 0..fields {
+            if proofs.is_proof(params + field) {
+                continue;
+            }
             let x = a.neu_arg(params + field);
             let y = self.v_neu(Head::Proj(name, field as u32, b), &[]);
             if !self.v_conv(x, y)? {
@@ -3065,6 +4050,8 @@ mod tests {
         for i in 0..5000u64 {
             let p = bump.alloc_val(NatSmallVal {
                 tag: ValTag::NatSmall,
+                _pad: 0,
+                next_lvl: 0,
                 n: i,
             });
             assert_eq!(p.as_ptr() as usize % 8, 0);
@@ -3075,6 +4062,8 @@ mod tests {
         assert_eq!(bump.total_bytes, 0);
         let p = bump.alloc_val(NatSmallVal {
             tag: ValTag::NatSmall,
+            _pad: 0,
+            next_lvl: 0,
             n: 42,
         });
         assert_eq!(unsafe { (*p.as_ptr()).n }, 42);

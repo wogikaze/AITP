@@ -35,6 +35,10 @@ impl<T: Clone> Table<T> {
         table
     }
 
+    fn reserve(&mut self, cap: usize) {
+        self.dense.reserve(cap);
+    }
+
     fn get(&self, index: usize) -> Option<&T> {
         match self.dense.get(index) {
             Some(slot) => slot.as_ref(),
@@ -62,6 +66,11 @@ pub(crate) struct Export {
     names: Table<Name>,
     levels: Table<Level>,
     exprs: Table<ExprId>,
+    /// Reusable scratch buffers for zero-allocation fast-path loading.
+    name_buf: String,
+    u64_buf: Vec<u64>,
+    level_buf: Vec<Level>,
+    empty_levels: crate::arena::level::Levels,
     /// Diagnostics for the declaration being checked.
     declaration: Option<crate::diag::DeclarationStart>,
 }
@@ -103,6 +112,13 @@ impl Export {
         self.declaration.take()
     }
 
+    pub(crate) fn reserve(&mut self, file_bytes: u64) {
+        let est_exprs = usize::try_from(file_bytes / 56).unwrap_or(0).min(1 << 25);
+        self.exprs.reserve(est_exprs);
+        self.names.reserve((est_exprs / 8).max(64));
+        self.levels.reserve((est_exprs / 64).max(32));
+    }
+
     pub(crate) fn new(meta: &Value) -> Result<Self> {
         if !matches!(meta["format"]["version"].as_str(), Some("3.1.0" | "3.2.0")) {
             return Err(invalid("unsupported: lean4export version"));
@@ -114,8 +130,399 @@ impl Export {
                 dense: Vec::new(),
                 sparse: HashMap::new(),
             },
+            name_buf: String::with_capacity(128),
+            u64_buf: Vec::with_capacity(8),
+            level_buf: Vec::with_capacity(8),
+            empty_levels: crate::arena::level::Levels::empty(),
             declaration: None,
         })
+    }
+
+    /// Single-pass, zero-allocation fast path for name, level, and expression
+    /// records on `&[u8]`. Returns `None` for declarations or anything unusual,
+    /// leaving `Export` and `Kernel` untouched so `serde_json` handles it.
+    pub(crate) fn scan_and_apply(&mut self, kernel: &mut Kernel, line: &[u8]) -> Option<()> {
+        use super::fast::Scanner;
+        use std::fmt::Write as _;
+
+        enum Parsed<'a> {
+            App(u64, u64),
+            Lam(u64, u64),
+            Pi(u64, u64),
+            Bvar(u64),
+            Sort(u64),
+            Const(u64), // level indices stored in `u64_buf`
+            Let(u64, u64, u64),
+            Proj(u64, u64, u64),
+            Nat(&'a str),
+            Str(&'a str),
+            NameStr(u64, &'a str),
+            NameNum(u64, u64),
+            Level(ScannedLevel),
+        }
+
+        fn parse_payload<'a>(
+            tag: &[u8],
+            s: &mut Scanner<'a>,
+            u64_buf: &mut Vec<u64>,
+        ) -> Option<(&'static [u8], Parsed<'a>)> {
+            match tag {
+                b"app" => {
+                    s.eat(b'{')?;
+                    let (mut seen, mut f, mut a) = (0u8, 0u64, 0u64);
+                    for _ in 0..2 {
+                        match s.string_bytes()? {
+                            b"fn" if seen & 1 == 0 => {
+                                s.eat(b':')?;
+                                f = s.number()?;
+                                seen |= 1;
+                            }
+                            b"arg" if seen & 2 == 0 => {
+                                s.eat(b':')?;
+                                a = s.number()?;
+                                seen |= 2;
+                            }
+                            _ => return None,
+                        }
+                        if seen != 3 {
+                            s.eat(b',')?;
+                        }
+                    }
+                    s.eat(b'}')?;
+                    Some((b"ie", Parsed::App(f, a)))
+                }
+                b"lam" | b"forallE" => {
+                    s.eat(b'{')?;
+                    let (mut seen, mut ty, mut body) = (0u8, 0u64, 0u64);
+                    for _ in 0..4 {
+                        match s.string_bytes()? {
+                            b"type" if seen & 1 == 0 => {
+                                s.eat(b':')?;
+                                ty = s.number()?;
+                                seen |= 1;
+                            }
+                            b"body" if seen & 2 == 0 => {
+                                s.eat(b':')?;
+                                body = s.number()?;
+                                seen |= 2;
+                            }
+                            b"name" if seen & 4 == 0 => {
+                                s.eat(b':')?;
+                                s.number()?;
+                                seen |= 4;
+                            }
+                            b"binderInfo" if seen & 8 == 0 => {
+                                s.eat(b':')?;
+                                // Validate UTF-8 only if non-ASCII; standard values are ASCII.
+                                let bi = s.string_bytes()?;
+                                if !bi.is_ascii() {
+                                    std::str::from_utf8(bi).ok()?;
+                                }
+                                seen |= 8;
+                            }
+                            _ => return None,
+                        }
+                        if seen != 15 {
+                            s.eat(b',')?;
+                        }
+                    }
+                    s.eat(b'}')?;
+                    let p = if tag == b"lam" {
+                        Parsed::Lam(ty, body)
+                    } else {
+                        Parsed::Pi(ty, body)
+                    };
+                    Some((b"ie", p))
+                }
+                b"bvar" => Some((b"ie", Parsed::Bvar(s.number()?))),
+                b"sort" => Some((b"ie", Parsed::Sort(s.number()?))),
+                b"const" => {
+                    s.eat(b'{')?;
+                    let (mut seen, mut name) = (0u8, 0u64);
+                    for _ in 0..2 {
+                        match s.string_bytes()? {
+                            b"name" if seen & 1 == 0 => {
+                                s.eat(b':')?;
+                                name = s.number()?;
+                                seen |= 1;
+                            }
+                            b"us" if seen & 2 == 0 => {
+                                s.eat(b':')?;
+                                s.number_array(u64_buf)?;
+                                seen |= 2;
+                            }
+                            _ => return None,
+                        }
+                        if seen != 3 {
+                            s.eat(b',')?;
+                        }
+                    }
+                    s.eat(b'}')?;
+                    Some((b"ie", Parsed::Const(name)))
+                }
+                b"letE" => {
+                    s.eat(b'{')?;
+                    let (mut seen, mut ty, mut val, mut body) = (0u8, 0u64, 0u64, 0u64);
+                    for _ in 0..5 {
+                        match s.string_bytes()? {
+                            b"type" if seen & 1 == 0 => {
+                                s.eat(b':')?;
+                                ty = s.number()?;
+                                seen |= 1;
+                            }
+                            b"value" if seen & 2 == 0 => {
+                                s.eat(b':')?;
+                                val = s.number()?;
+                                seen |= 2;
+                            }
+                            b"body" if seen & 4 == 0 => {
+                                s.eat(b':')?;
+                                body = s.number()?;
+                                seen |= 4;
+                            }
+                            b"name" if seen & 8 == 0 => {
+                                s.eat(b':')?;
+                                s.number()?;
+                                seen |= 8;
+                            }
+                            b"nondep" if seen & 16 == 0 => {
+                                s.eat(b':')?;
+                                s.bool_val()?;
+                                seen |= 16;
+                            }
+                            _ => return None,
+                        }
+                        if seen != 31 {
+                            s.eat(b',')?;
+                        }
+                    }
+                    s.eat(b'}')?;
+                    Some((b"ie", Parsed::Let(ty, val, body)))
+                }
+                b"proj" => {
+                    s.eat(b'{')?;
+                    let (mut seen, mut tn, mut idx, mut st) = (0u8, 0u64, 0u64, 0u64);
+                    for _ in 0..3 {
+                        match s.string_bytes()? {
+                            b"typeName" if seen & 1 == 0 => {
+                                s.eat(b':')?;
+                                tn = s.number()?;
+                                seen |= 1;
+                            }
+                            b"idx" if seen & 2 == 0 => {
+                                s.eat(b':')?;
+                                idx = s.number()?;
+                                seen |= 2;
+                            }
+                            b"struct" if seen & 4 == 0 => {
+                                s.eat(b':')?;
+                                st = s.number()?;
+                                seen |= 4;
+                            }
+                            _ => return None,
+                        }
+                        if seen != 7 {
+                            s.eat(b',')?;
+                        }
+                    }
+                    s.eat(b'}')?;
+                    Some((b"ie", Parsed::Proj(tn, idx, st)))
+                }
+                b"natVal" => Some((b"ie", Parsed::Nat(s.string()?))),
+                b"strVal" => Some((b"ie", Parsed::Str(s.string()?))),
+                b"str" => {
+                    s.eat(b'{')?;
+                    let (mut seen, mut pre, mut part) = (0u8, 0u64, "");
+                    for _ in 0..2 {
+                        match s.string_bytes()? {
+                            b"pre" if seen & 1 == 0 => {
+                                s.eat(b':')?;
+                                pre = s.number()?;
+                                seen |= 1;
+                            }
+                            b"str" if seen & 2 == 0 => {
+                                s.eat(b':')?;
+                                part = s.string()?;
+                                seen |= 2;
+                            }
+                            _ => return None,
+                        }
+                        if seen != 3 {
+                            s.eat(b',')?;
+                        }
+                    }
+                    s.eat(b'}')?;
+                    Some((b"in", Parsed::NameStr(pre, part)))
+                }
+                b"num" => {
+                    s.eat(b'{')?;
+                    let (mut seen, mut pre, mut i) = (0u8, 0u64, 0u64);
+                    for _ in 0..2 {
+                        match s.string_bytes()? {
+                            b"pre" if seen & 1 == 0 => {
+                                s.eat(b':')?;
+                                pre = s.number()?;
+                                seen |= 1;
+                            }
+                            b"i" if seen & 2 == 0 => {
+                                s.eat(b':')?;
+                                i = s.number()?;
+                                seen |= 2;
+                            }
+                            _ => return None,
+                        }
+                        if seen != 3 {
+                            s.eat(b',')?;
+                        }
+                    }
+                    s.eat(b'}')?;
+                    Some((b"in", Parsed::NameNum(pre, i)))
+                }
+                b"succ" => Some((b"il", Parsed::Level(ScannedLevel::Succ(s.number()?)))),
+                b"param" => Some((b"il", Parsed::Level(ScannedLevel::Param(s.number()?)))),
+                b"max" | b"imax" => {
+                    s.number_array(u64_buf)?;
+                    let [a, b] = u64_buf[..] else {
+                        return None;
+                    };
+                    let l = if tag == b"max" {
+                        ScannedLevel::Max(a, b)
+                    } else {
+                        ScannedLevel::Imax(a, b)
+                    };
+                    Some((b"il", Parsed::Level(l)))
+                }
+                _ => None,
+            }
+        }
+
+        let mut s = Scanner::new(line);
+        s.eat(b'{')?;
+        let k1 = s.string_bytes()?;
+        s.eat(b':')?;
+        let (id, parsed) = if matches!(k1, b"ie" | b"in" | b"il") {
+            let id = s.number()?;
+            s.eat(b',')?;
+            let tag = s.string_bytes()?;
+            s.eat(b':')?;
+            let (kind, parsed) = parse_payload(tag, &mut s, &mut self.u64_buf)?;
+            if kind != k1 {
+                return None;
+            }
+            s.eat(b'}')?;
+            if !s.at_end() {
+                return None;
+            }
+            (id, parsed)
+        } else {
+            let (kind, parsed) = parse_payload(k1, &mut s, &mut self.u64_buf)?;
+            s.eat(b',')?;
+            let k2 = s.string_bytes()?;
+            if k2 != kind {
+                return None;
+            }
+            s.eat(b':')?;
+            let id = s.number()?;
+            s.eat(b'}')?;
+            if !s.at_end() {
+                return None;
+            }
+            (id, parsed)
+        };
+
+        let index = |n: u64| usize::try_from(n).ok();
+        let id = index(id)?;
+        match parsed {
+            Parsed::NameStr(parent, part) => {
+                if self.names.get(id).is_some() {
+                    return None;
+                }
+                let parent = self.names.get(index(parent)?)?.as_str();
+                self.name_buf.clear();
+                self.name_buf.push_str(parent);
+                let _ = write!(self.name_buf, "s{}:{part}", part.len());
+                let name = Name::new(&self.name_buf);
+                self.names.put(id, name).ok()?;
+                return Some(());
+            }
+            Parsed::NameNum(parent, num) => {
+                if self.names.get(id).is_some() {
+                    return None;
+                }
+                let parent = self.names.get(index(parent)?)?.as_str();
+                let num = index(num)?;
+                self.name_buf.clear();
+                self.name_buf.push_str(parent);
+                let _ = write!(self.name_buf, "n{num}:");
+                let name = Name::new(&self.name_buf);
+                self.names.put(id, name).ok()?;
+                return Some(());
+            }
+            Parsed::Level(item) => {
+                if self.levels.get(id).is_some() {
+                    return None;
+                }
+                let level = |n: u64| self.levels.get(index(n)?).cloned();
+                let item = match item {
+                    ScannedLevel::Succ(a) => Level::Succ(Box::new(level(a)?)),
+                    ScannedLevel::Param(n) => Level::Param(*self.names.get(index(n)?)?),
+                    ScannedLevel::Max(a, b) => Level::max(level(a)?, level(b)?),
+                    ScannedLevel::Imax(a, b) => Level::imax(level(a)?, level(b)?),
+                };
+                self.levels.put(id, item).ok()?;
+                return Some(());
+            }
+            expr_parsed => {
+                if self.exprs.get(id).is_some() {
+                    return None;
+                }
+                let expr = |exprs: &Table<ExprId>, n: u64| exprs.get(index(n)?).copied();
+                let node = match expr_parsed {
+                    Parsed::App(f, a) => Node::App(expr(&self.exprs, f)?, expr(&self.exprs, a)?),
+                    Parsed::Lam(t, b) => Node::Lam(expr(&self.exprs, t)?, expr(&self.exprs, b)?),
+                    Parsed::Pi(t, b) => Node::Pi(expr(&self.exprs, t)?, expr(&self.exprs, b)?),
+                    Parsed::Bvar(n) => Node::Bvar(index(n)?),
+                    Parsed::Sort(l) => Node::Sort(crate::arena::level::Univ::from(
+                        self.levels.get(index(l)?)?.clone(),
+                    )),
+                    Parsed::Const(name) => {
+                        let name = *self.names.get(index(name)?)?;
+                        let levels = if self.u64_buf.is_empty() {
+                            self.empty_levels
+                        } else {
+                            self.level_buf.clear();
+                            for &u in &self.u64_buf {
+                                self.level_buf.push(self.levels.get(index(u)?)?.clone());
+                            }
+                            crate::arena::level::Levels::from(self.level_buf.as_slice())
+                        };
+                        Node::Const(name, levels)
+                    }
+                    Parsed::Let(t, v, b) => Node::Let(
+                        expr(&self.exprs, t)?,
+                        expr(&self.exprs, v)?,
+                        expr(&self.exprs, b)?,
+                    ),
+                    Parsed::Proj(name, idx, e) => Node::Proj(
+                        *self.names.get(index(name)?)?,
+                        u32::try_from(idx).ok()?,
+                        expr(&self.exprs, e)?,
+                    ),
+                    Parsed::Nat(digits) => {
+                        let term = kernel.lower_nat_literal(digits).ok()?;
+                        self.exprs.put(id, term).ok()?;
+                        return Some(());
+                    }
+                    Parsed::Str(text) => Node::String(Box::new(text.to_owned())),
+                    Parsed::NameStr(..) | Parsed::NameNum(..) | Parsed::Level(..) => {
+                        unreachable!()
+                    }
+                };
+                let term = kernel.intern(node);
+                self.exprs.put(id, term).ok()?;
+                Some(())
+            }
+        }
     }
 
     /// A name, level or expression record read without `serde_json`
@@ -134,11 +541,19 @@ impl Export {
                     return None;
                 }
                 let parent = self.names.get(index(parent)?)?.as_str();
-                let name = match part {
-                    Part::Str(part) => format!("{parent}s{}:{part}", part.len()),
-                    Part::Num(i) => format!("{parent}n{}:", index(i)?),
-                };
-                self.names.put(id, Name::new(&name)).ok()?;
+                self.name_buf.clear();
+                self.name_buf.push_str(parent);
+                match part {
+                    Part::Str(part) => {
+                        use std::fmt::Write as _;
+                        let _ = write!(self.name_buf, "s{}:{part}", part.len());
+                    }
+                    Part::Num(i) => {
+                        use std::fmt::Write as _;
+                        let _ = write!(self.name_buf, "n{}:", index(i)?);
+                    }
+                }
+                self.names.put(id, Name::new(&self.name_buf)).ok()?;
                 return Some(());
             }
             Scanned::Level(id, item) => {
@@ -150,10 +565,8 @@ impl Export {
                 let item = match item {
                     ScannedLevel::Succ(a) => Level::Succ(Box::new(level(a)?)),
                     ScannedLevel::Param(n) => Level::Param(*self.names.get(index(n)?)?),
-                    ScannedLevel::Max(a, b) => Level::Max(Box::new(level(a)?), Box::new(level(b)?)),
-                    ScannedLevel::Imax(a, b) => {
-                        Level::Imax(Box::new(level(a)?), Box::new(level(b)?))
-                    }
+                    ScannedLevel::Max(a, b) => Level::max(level(a)?, level(b)?),
+                    ScannedLevel::Imax(a, b) => Level::imax(level(a)?, level(b)?),
                 };
                 self.levels.put(id, item).ok()?;
                 return Some(());
@@ -174,11 +587,16 @@ impl Export {
             }
             ScannedExpr::Const(name, us) => {
                 let name = *self.names.get(index(name)?)?;
-                let levels = us
-                    .iter()
-                    .map(|&u| self.levels.get(index(u)?).cloned())
-                    .collect::<Option<Vec<_>>>()?;
-                Node::Const(name, crate::arena::level::Levels::from(levels))
+                let levels = if us.is_empty() {
+                    self.empty_levels
+                } else {
+                    self.level_buf.clear();
+                    for &u in us.iter() {
+                        self.level_buf.push(self.levels.get(index(u)?)?.clone());
+                    }
+                    crate::arena::level::Levels::from(self.level_buf.as_slice())
+                };
+                Node::Const(name, levels)
             }
             ScannedExpr::Let(t, v, b) => {
                 Node::Let(expr(exprs, t)?, expr(exprs, v)?, expr(exprs, b)?)
@@ -241,8 +659,8 @@ impl Export {
             let item = match tag.as_str() {
                 "succ" => Level::Succ(Box::new(level(data)?)),
                 "param" => Level::Param(name(data)?),
-                "max" => Level::Max(Box::new(level(&data[0])?), Box::new(level(&data[1])?)),
-                "imax" => Level::Imax(Box::new(level(&data[0])?), Box::new(level(&data[1])?)),
+                "max" => Level::max(level(&data[0])?, level(&data[1])?),
+                "imax" => Level::imax(level(&data[0])?, level(&data[1])?),
                 _ => return Err(invalid(format!("unsupported: level record {tag}"))),
             };
             insert(&mut self.levels, id, item)?;

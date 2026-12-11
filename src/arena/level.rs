@@ -15,19 +15,49 @@ pub enum Level {
 }
 
 impl Level {
+    /// `max a b` with `max 0 x = max x 0 = x` and `max x x = x` folded away,
+    /// so levels that are equal as functions compare equal syntactically
+    /// (Lean's generated recursors simplify these; e.g. `List.{max 0 0}`
+    /// from a container constructor becomes `List.{0}`).
+    pub fn max(a: Self, b: Self) -> Self {
+        if a == b || matches!(b, Self::Zero) {
+            a
+        } else if matches!(a, Self::Zero) {
+            b
+        } else {
+            Self::Max(Box::new(a), Box::new(b))
+        }
+    }
+
+    /// `imax a b` with `imax a 0 = 0`, `imax 0 b = b` and `imax b b = b`
+    /// folded away (the same cases `v_imax_univ` handles).
+    pub fn imax(a: Self, b: Self) -> Self {
+        if matches!(b, Self::Zero) {
+            Self::Zero
+        } else if a == b || matches!(a, Self::Zero) {
+            b
+        } else {
+            Self::Imax(Box::new(a), Box::new(b))
+        }
+    }
+
     pub fn substitute(&self, f: &impl Fn(&Name) -> Self) -> Self {
         match self {
             Self::Zero => Self::Zero,
             Self::Param(name) => f(name),
             Self::Succ(a) => Self::Succ(Box::new(a.substitute(f))),
-            Self::Max(a, b) => Self::Max(Box::new(a.substitute(f)), Box::new(b.substitute(f))),
-            Self::Imax(a, b) => Self::Imax(Box::new(a.substitute(f)), Box::new(b.substitute(f))),
+            Self::Max(a, b) => Self::max(a.substitute(f), b.substitute(f)),
+            Self::Imax(a, b) => Self::imax(a.substitute(f), b.substitute(f)),
         }
     }
 }
 
 with_interner!(UNIVERSES, Level);
 with_interner!(LEVEL_LISTS, [Level]);
+
+thread_local! {
+    static EMPTY_LEVELS: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
 
 /// An interned universe level, as stored in `Sort` nodes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,6 +68,11 @@ impl Univ {
     #[inline]
     pub fn as_level(self) -> &'static Level {
         lookup(&UNIVERSES, self.0)
+    }
+
+    #[inline]
+    pub(crate) fn raw(self) -> u32 {
+        self.0
     }
 }
 
@@ -68,8 +103,17 @@ impl std::fmt::Debug for Univ {
 pub struct Levels(u32);
 
 impl Levels {
+    #[inline]
     pub fn empty() -> Self {
-        Self::from(Vec::new())
+        let cached = EMPTY_LEVELS.with(|c| c.get());
+        if cached != u32::MAX {
+            return Self(cached);
+        }
+        let id = update(&LEVEL_LISTS, |table| {
+            table.intern(&[][..], |_| Box::leak(Vec::new().into_boxed_slice()))
+        });
+        EMPTY_LEVELS.with(|c| c.set(id));
+        Self(id)
     }
 
     #[inline]
@@ -80,12 +124,18 @@ impl Levels {
 
 impl From<Vec<Level>> for Levels {
     fn from(levels: Vec<Level>) -> Self {
+        if levels.is_empty() {
+            return Self::empty();
+        }
         Self::from(levels.as_slice())
     }
 }
 
 impl From<&[Level]> for Levels {
     fn from(levels: &[Level]) -> Self {
+        if levels.is_empty() {
+            return Self::empty();
+        }
         Self(update(&LEVEL_LISTS, |table| {
             table.intern(levels, |levels| {
                 Box::leak(levels.to_vec().into_boxed_slice())
@@ -118,6 +168,7 @@ pub(crate) fn freeze_levels() -> FrozenLevels {
 }
 
 pub(crate) fn adopt_levels((universes, lists): FrozenLevels) {
+    EMPTY_LEVELS.with(|c| c.set(u32::MAX));
     super::intern::adopt(&UNIVERSES, universes);
     super::intern::adopt(&LEVEL_LISTS, lists);
 }

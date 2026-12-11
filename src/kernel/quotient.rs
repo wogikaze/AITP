@@ -151,6 +151,7 @@ impl Kernel {
         }
         self.add_lowered(name, params, ty, None, false, false)?;
         Arc::make_mut(&mut self.quotients).insert(name);
+        self.sync_fast_const(name);
         Ok(())
     }
 

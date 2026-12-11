@@ -17,7 +17,7 @@ fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
             if let Ok(metadata) = file.metadata() {
                 aitp::scheduler::set_size_hint(metadata.len());
             }
-            Ok(aitp::scheduler::check(BufReader::new(file))?)
+            Ok(aitp::scheduler::check(BufReader::with_capacity(64 * 1024, file))?)
         }
         _ => Ok(aitp::scheduler::check(io::stdin().lock())?),
     }

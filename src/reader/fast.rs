@@ -22,30 +22,64 @@ pub(super) struct Scanner<'a> {
 }
 
 impl<'a> Scanner<'a> {
+    #[inline]
     pub(super) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, at: 0 }
     }
 
-    fn peek(&self) -> Option<u8> {
+    #[inline]
+    pub(super) fn at_end(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+
+    #[inline]
+    pub(super) fn peek(&self) -> Option<u8> {
         self.bytes.get(self.at).copied()
     }
 
-    fn eat(&mut self, byte: u8) -> Option<()> {
+    #[inline]
+    pub(super) fn eat(&mut self, byte: u8) -> Option<()> {
         (self.peek()? == byte).then(|| self.at += 1)
     }
 
-    fn string(&mut self) -> Option<&'a str> {
+    #[inline]
+    pub(super) fn bool_val(&mut self) -> Option<bool> {
+        match self.peek()? {
+            b't' if self.bytes[self.at..].starts_with(b"true") => {
+                self.at += 4;
+                Some(true)
+            }
+            b'f' if self.bytes[self.at..].starts_with(b"false") => {
+                self.at += 5;
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    /// Scan a JSON string without escapes as raw bytes (avoids UTF-8 validation
+    /// for known ASCII keys and skipped fields).
+    #[inline]
+    pub(super) fn string_bytes(&mut self) -> Option<&'a [u8]> {
         self.eat(b'"')?;
         let start = self.at;
-        let len = self.bytes[start..].iter().position(|&b| b == b'"' || b == b'\\' || b < 0x20)?;
+        let len = self.bytes[start..]
+            .iter()
+            .position(|&b| b == b'"' || b == b'\\' || b < 0x20)?;
         if self.bytes[start + len] != b'"' {
             return None;
         }
         self.at = start + len + 1;
-        std::str::from_utf8(&self.bytes[start..start + len]).ok()
+        Some(&self.bytes[start..start + len])
     }
 
-    fn number(&mut self) -> Option<u64> {
+    #[inline]
+    pub(super) fn string(&mut self) -> Option<&'a str> {
+        std::str::from_utf8(self.string_bytes()?).ok()
+    }
+
+    #[inline]
+    pub(super) fn number(&mut self) -> Option<u64> {
         let start = self.at;
         let mut value: u64 = 0;
         while let Some(digit @ b'0'..=b'9') = self.peek() {
@@ -61,6 +95,23 @@ impl<'a> Scanner<'a> {
             return None;
         }
         Some(value)
+    }
+
+    /// Parse a JSON array of unsigned integers directly into `out`.
+    #[inline]
+    pub(super) fn number_array(&mut self, out: &mut Vec<u64>) -> Option<()> {
+        out.clear();
+        self.eat(b'[')?;
+        if self.eat(b']').is_some() {
+            return Some(());
+        }
+        loop {
+            out.push(self.number()?);
+            if self.eat(b',').is_none() {
+                break;
+            }
+        }
+        self.eat(b']')
     }
 
     /// Skip a balanced array or object without escapes in its strings.

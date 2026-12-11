@@ -85,9 +85,36 @@ fn slot_id(slot: u64) -> Option<ExprId> {
 
 impl Arena {
     /// 32 well-mixed bits: linear probing uses the low ones.
+    #[inline]
     fn hash(&self, node: &Node) -> u64 {
-        let hash = self.fingerprints.hash_one(node);
-        (hash ^ (hash >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
+        const K: u64 = 0x517cc1b727220a95;
+        let h = match node {
+            Node::App(a, b) => {
+                (1u64 ^ ((u64::from(a.raw()) << 32) | u64::from(b.raw()))).wrapping_mul(K)
+            }
+            Node::Lam(a, b) => {
+                (2u64 ^ ((u64::from(a.raw()) << 32) | u64::from(b.raw()))).wrapping_mul(K)
+            }
+            Node::Pi(a, b) => {
+                (3u64 ^ ((u64::from(a.raw()) << 32) | u64::from(b.raw()))).wrapping_mul(K)
+            }
+            Node::Const(name, levels) => {
+                (4u64 ^ ((u64::from(name.raw()) << 32) | u64::from(levels.raw()))).wrapping_mul(K)
+            }
+            Node::Bvar(i) => (5u64 ^ (*i as u64).wrapping_mul(K)).wrapping_mul(K),
+            Node::Sort(u) => (6u64 ^ u64::from(u.raw()).wrapping_mul(K)).wrapping_mul(K),
+            Node::Let(a, b, c) => {
+                let x = (7u64 ^ ((u64::from(a.raw()) << 32) | u64::from(b.raw()))).wrapping_mul(K);
+                (x ^ u64::from(c.raw())).wrapping_mul(K)
+            }
+            Node::Proj(name, idx, s) => {
+                let x = (8u64 ^ ((u64::from(name.raw()) << 32) | u64::from(*idx))).wrapping_mul(K);
+                (x ^ u64::from(s.raw())).wrapping_mul(K)
+            }
+            Node::Local(i) => (9u64 ^ (*i as u64).wrapping_mul(K)).wrapping_mul(K),
+            _ => self.fingerprints.hash_one(node),
+        };
+        (h ^ (h >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
     }
 
     #[inline]

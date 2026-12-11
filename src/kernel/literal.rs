@@ -36,7 +36,14 @@ impl Kernel {
     }
 
     pub(super) fn refresh_nat(&mut self) {
+        let was = self.canonical_nat;
         self.canonical_nat = self.check_nat_signature();
+        if !was && self.canonical_nat {
+            let names: Vec<Name> = self.env.keys().copied().collect();
+            for name in names {
+                self.sync_fast_const(name);
+            }
+        }
     }
 
     fn check_nat_signature(&self) -> bool {

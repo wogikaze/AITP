@@ -472,12 +472,13 @@ impl Kernel {
         {
             structure = Some(decl.name);
             if !positive(&level) {
-                structure_sort = Some(level.clone());
+                structure_sort = Some(crate::arena::level::Univ::from(level.clone()));
             }
         }
         let is_nat = rec.name.as_str() == super::literal::NAT_REC;
+        let rec_name = rec.name;
         Arc::make_mut(&mut self.recursors).insert(
-            rec.name,
+            rec_name,
             Recursor {
                 rules: reductions,
                 structure,
@@ -492,6 +493,7 @@ impl Kernel {
                 k_indices: rec.k.then(|| constructors[0].indices.clone()),
             },
         );
+        self.sync_fast_const(rec_name);
         if is_nat {
             self.refresh_nat();
         }

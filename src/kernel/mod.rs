@@ -158,6 +158,7 @@ pub struct Kernel {
     arena: Arena,
     env: Arc<Environment>,
     fast_consts: Option<Arc<[FastConst]>>,
+    local_fast: Vec<FastConst>,
     params: HashSet<Name>,
     fuel: usize,
     erase_decidable: bool,
@@ -287,6 +288,7 @@ impl Kernel {
 
     pub(crate) fn set_height(&mut self, name: Name, height: u64) {
         Arc::make_mut(&mut self.heights).insert(name, height);
+        self.sync_fast_const(name);
     }
 
     pub(crate) fn intern(&mut self, node: Node) -> ExprId {
@@ -376,6 +378,7 @@ impl Kernel {
                 order,
             },
         );
+        self.sync_fast_const(name);
         order
     }
 
@@ -450,11 +453,54 @@ impl Kernel {
             .filter(|constant| self.order_limit.is_none_or(|limit| constant.order < limit))
     }
 
-    /// O(1) array lookup of frozen constant metadata (available on all parallel
-    /// worker threads after `Kernel::seed`).
+    /// Update the dense `local_fast` entry for `name` to match current metadata.
+    pub(super) fn sync_fast_const(&mut self, name: Name) {
+        let idx = name.raw() as usize;
+        let Some(constant) = self.env.get(&name) else {
+            if let Some(slot) = self.local_fast.get_mut(idx) {
+                *slot = FastConst::EMPTY;
+            }
+            return;
+        };
+        let mut flags = 0u8;
+        if self.unsafe_constants.contains(&name) {
+            flags |= FLAG_UNSAFE;
+        }
+        if self.partial_constants.contains(&name) {
+            flags |= FLAG_PARTIAL;
+        }
+        if self.recursors.contains_key(&name) {
+            flags |= FLAG_RECURSOR;
+        }
+        if self.quotients.contains(&name) {
+            flags |= FLAG_QUOTIENT;
+        }
+        let native_op = self.native_operation(&name);
+        if native_op.is_some() {
+            flags |= FLAG_NATIVE;
+        }
+        if constant.value.is_some() {
+            flags |= FLAG_HAS_VALUE;
+        }
+        if idx >= self.local_fast.len() {
+            self.local_fast.resize(idx + 1, FastConst::EMPTY);
+        }
+        self.local_fast[idx] = FastConst {
+            height: self.heights.get(&name).copied().unwrap_or(0),
+            ty: Some(constant.ty),
+            value: constant.value,
+            order: constant.order,
+            params_len: u16::try_from(constant.params.len()).unwrap_or(u16::MAX),
+            flags,
+            native_op,
+        };
+    }
+
+    /// O(1) array lookup of constant metadata (works both single-threaded via
+    /// `local_fast` and on parallel worker threads via `fast_consts`).
     #[inline]
     pub(super) fn fast_const(&self, name: Name) -> Option<&FastConst> {
-        let table = self.fast_consts.as_deref()?;
+        let table = self.fast_consts.as_deref().unwrap_or(&self.local_fast);
         let entry = table.get(name.raw() as usize)?;
         if entry.ty.is_some() && self.order_limit.is_none_or(|limit| entry.order < limit) {
             Some(entry)
@@ -482,6 +528,7 @@ impl Kernel {
         } else {
             Arc::make_mut(&mut self.partial_constants).insert(name);
         }
+        self.sync_fast_const(name);
         Ok(())
     }
 
@@ -505,6 +552,7 @@ impl Kernel {
             })();
             if result.is_err() {
                 Arc::make_mut(&mut self.env).remove(name);
+                self.sync_fast_const(*name);
             }
             result?;
         }
@@ -543,45 +591,7 @@ impl Kernel {
         }
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
-        let max_name = self
-            .env
-            .keys()
-            .map(|name| name.raw() as usize)
-            .max()
-            .unwrap_or(0);
-        let mut fast = vec![FastConst::EMPTY; max_name + 1];
-        for (&name, constant) in self.env.iter() {
-            let mut flags = 0u8;
-            if self.unsafe_constants.contains(&name) {
-                flags |= FLAG_UNSAFE;
-            }
-            if self.partial_constants.contains(&name) {
-                flags |= FLAG_PARTIAL;
-            }
-            if self.recursors.contains_key(&name) {
-                flags |= FLAG_RECURSOR;
-            }
-            if self.quotients.contains(&name) {
-                flags |= FLAG_QUOTIENT;
-            }
-            let native_op = self.native_operation(&name);
-            if native_op.is_some() {
-                flags |= FLAG_NATIVE;
-            }
-            if constant.value.is_some() {
-                flags |= FLAG_HAS_VALUE;
-            }
-            fast[name.raw() as usize] = FastConst {
-                height: self.heights.get(&name).copied().unwrap_or(0),
-                ty: Some(constant.ty),
-                value: constant.value,
-                order: constant.order,
-                params_len: u16::try_from(constant.params.len()).unwrap_or(u16::MAX),
-                flags,
-                native_op,
-            };
-        }
-        let fast_consts: Arc<[FastConst]> = fast.into();
+        let fast_consts: Arc<[FastConst]> = self.local_fast.clone().into();
         Seed {
             arena,
             tables: crate::arena::SharedTables::freeze(),

@@ -412,7 +412,11 @@ impl Kernel {
                 },
             ));
         }
+        let rec_names: Vec<Name> = checked.iter().map(|(n, _)| *n).collect();
         Arc::make_mut(&mut self.recursors).extend(checked);
+        for rec_name in rec_names {
+            self.sync_fast_const(rec_name);
+        }
         for (fam, name) in families.iter().zip(&names) {
             if let [ctor] = fam.constructors.as_slice()
                 && fam.index_domains.is_empty()
