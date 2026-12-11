@@ -316,46 +316,41 @@ fn env_next_lvl(env: Env) -> u16 {
 }
 
 /// Zero-allocation hash-consing table for canonical sparse environments,
-/// with a cache-dense 1-byte fingerprint array (`0` = empty, non-zero = tag)
-/// so empty slots and hash collisions never dereference bump-arena pointers.
+/// with a 32-bit hash array (`0` = empty, non-zero = `hash32 | 1`) so empty
+/// slots, hash collisions, and table growth never dereference bump-arena pointers.
 #[derive(Default)]
 struct SparseEnvIntern {
-    tags: Vec<u8>,
+    hashes: Vec<u32>,
     slots: Vec<EnvPtr>,
     len: usize,
 }
 
 impl SparseEnvIntern {
     #[inline]
-    fn hash_key(mask: u64, vals: &[VPtr]) -> u64 {
+    fn hash_key(mask: u64, vals: &[VPtr]) -> u32 {
         const K: u64 = 0x517cc1b727220a95;
         let mut h = mask.wrapping_mul(K);
         for &v in vals {
             h = (h.rotate_left(5) ^ (v.0.as_ptr() as usize as u64)).wrapping_mul(K);
         }
-        h ^ (h >> 32)
+        let h = h ^ (h >> 32);
+        (h as u32) | 1
     }
 
     #[inline]
-    fn tag_of(hash: u64) -> u8 {
-        ((hash >> 56) as u8) | 1
-    }
-
-    #[inline]
-    fn get(&self, mask: u64, vals: &[VPtr], hash: u64) -> Option<EnvPtr> {
-        let cap = self.tags.len();
+    fn get(&self, mask: u64, vals: &[VPtr], hash: u32) -> Option<EnvPtr> {
+        let cap = self.hashes.len();
         if cap == 0 {
             return None;
         }
         let bitmask = cap - 1;
-        let tag = Self::tag_of(hash);
         let mut idx = (hash as usize) & bitmask;
         loop {
-            let t = self.tags[idx];
-            if t == 0 {
+            let h = self.hashes[idx];
+            if h == 0 {
                 return None;
             }
-            if t == tag {
+            if h == hash {
                 let ep = self.slots[idx];
                 if ep.mask() == mask && ep.sparse_slice() == vals {
                     return Some(ep);
@@ -365,51 +360,49 @@ impl SparseEnvIntern {
         }
     }
 
-    fn insert(&mut self, ep: EnvPtr, hash: u64) {
-        if self.tags.is_empty() || (self.len + 1) * 10 >= self.tags.len() * 7 {
+    fn insert(&mut self, ep: EnvPtr, hash: u32) {
+        if self.hashes.is_empty() || (self.len + 1) * 10 >= self.hashes.len() * 7 {
             self.grow();
         }
-        let bitmask = self.tags.len() - 1;
+        let bitmask = self.hashes.len() - 1;
         let mut idx = (hash as usize) & bitmask;
-        while self.tags[idx] != 0 {
+        while self.hashes[idx] != 0 {
             idx = (idx + 1) & bitmask;
         }
-        self.tags[idx] = Self::tag_of(hash);
+        self.hashes[idx] = hash;
         self.slots[idx] = ep;
         self.len += 1;
     }
 
     fn grow(&mut self) {
-        let new_cap = if self.tags.is_empty() {
+        let new_cap = if self.hashes.is_empty() {
             1024
         } else {
-            self.tags.len() * 2
+            self.hashes.len() * 2
         };
-        let mut new_tags = vec![0u8; new_cap];
+        let mut new_hashes = vec![0u32; new_cap];
         let mut new_slots = vec![EnvPtr(NonNull::dangling()); new_cap];
         let bitmask = new_cap - 1;
-        for (i, &t) in self.tags.iter().enumerate() {
-            if t != 0 {
-                let ep = self.slots[i];
-                let h = Self::hash_key(ep.mask(), ep.sparse_slice());
+        for (i, &h) in self.hashes.iter().enumerate() {
+            if h != 0 {
                 let mut idx = (h as usize) & bitmask;
-                while new_tags[idx] != 0 {
+                while new_hashes[idx] != 0 {
                     idx = (idx + 1) & bitmask;
                 }
-                new_tags[idx] = t;
-                new_slots[idx] = ep;
+                new_hashes[idx] = h;
+                new_slots[idx] = self.slots[i];
             }
         }
-        self.tags = new_tags;
+        self.hashes = new_hashes;
         self.slots = new_slots;
     }
 
     fn clear_or_shrink(&mut self) {
-        if self.tags.len() > 16_384 {
-            self.tags = Vec::new();
+        if self.hashes.len() > 65_536 {
+            self.hashes = Vec::new();
             self.slots = Vec::new();
         } else {
-            self.tags.fill(0);
+            self.hashes.fill(0);
         }
         self.len = 0;
     }
@@ -971,7 +964,7 @@ pub(super) struct Nbe {
     /// Hash-consed canonical sparse environments `(mask, values) -> EnvPtr`.
     sparse_envs: SparseEnvIntern,
     /// Direct-mapped cache for `v_thin_env`: `(env, mask) -> thinned_env`.
-    thin_cache: Lossy<(EnvPtr, u64), Env, 12>,
+    thin_cache: Lossy<(EnvPtr, u64), Env, 14>,
     /// Direct-mapped front cache for `v_free_bvars` (32 KiB, L1/L2 resident).
     free_bvars_fast: Lossy<ExprId, u64, 11>,
     /// Exact per-session DAG cache of free de Bruijn variable bitmasks
@@ -1805,7 +1798,7 @@ impl Kernel {
     }
 
     fn v_thin_env_slow(&mut self, ep: EnvPtr, mask: u64) -> Env {
-        let mut vals = [VPtr(NonNull::dangling()); 64];
+        let mut vals = [const { MaybeUninit::<VPtr>::uninit() }; 64];
         let mut count = 0usize;
         let mut rem = mask;
         let mut cur = ep;
@@ -1818,7 +1811,7 @@ impl Kernel {
                 while rem != 0 {
                     let bit = rem & rem.wrapping_neg();
                     let slot = (cmask & (bit - 1)).count_ones() as usize;
-                    vals[count] = cur.sparse_val(slot);
+                    vals[count].write(cur.sparse_val(slot));
                     count += 1;
                     rem ^= bit;
                 }
@@ -1833,7 +1826,7 @@ impl Kernel {
                 continue;
             }
             if (rem & 1) != 0 {
-                vals[count] = node.value;
+                vals[count].write(node.value);
                 count += 1;
             }
             rem >>= 1;
@@ -1845,7 +1838,8 @@ impl Kernel {
             };
             cur = next;
         }
-        Some(self.nbe.intern_sparse_env(mask, &vals[..count]))
+        let slice = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const VPtr, count) };
+        Some(self.nbe.intern_sparse_env(mask, slice))
     }
 
     /// Run `f` under a canonical local variable at the minimal fresh level
@@ -2275,7 +2269,7 @@ impl Kernel {
             }
             return env;
         }
-        let mut vals = [VPtr(NonNull::dangling()); 64];
+        let mut vals = [const { MaybeUninit::<VPtr>::uninit() }; 64];
         let mut count = 0usize;
         let mut rem = mask;
         let flen = frame.len();
@@ -2284,7 +2278,7 @@ impl Kernel {
                 break;
             }
             if (rem & 1) != 0 {
-                vals[count] = frame[flen - 1 - i];
+                vals[count].write(frame[flen - 1 - i]);
                 count += 1;
             }
             rem >>= 1;
@@ -2310,7 +2304,7 @@ impl Kernel {
                     while rem != 0 {
                         let bit = rem & rem.wrapping_neg();
                         let slot = (cmask & (bit - 1)).count_ones() as usize;
-                        vals[count] = cur.sparse_val(slot);
+                        vals[count].write(cur.sparse_val(slot));
                         count += 1;
                         rem ^= bit;
                     }
@@ -2325,7 +2319,7 @@ impl Kernel {
                     continue;
                 }
                 if (rem & 1) != 0 {
-                    vals[count] = node.value;
+                    vals[count].write(node.value);
                     count += 1;
                 }
                 rem >>= 1;
@@ -2342,7 +2336,8 @@ impl Kernel {
                 cur = next;
             }
         }
-        Some(self.nbe.intern_sparse_env(mask, &vals[..count]))
+        let slice = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const VPtr, count) };
+        Some(self.nbe.intern_sparse_env(mask, slice))
     }
 
     #[inline]
