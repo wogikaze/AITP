@@ -782,10 +782,11 @@ fn report_progress(previous: &Rates, memory: &Memory) {
     let decl_rate = (declarations - previous.declarations) as f64 / interval;
     let (name, kind, line, running) = current_declaration();
     let nodes = ARENA_NODES.load(Relaxed);
+    let displayed_bytes = if size == 0 { bytes } else { bytes.min(size) };
     let percent = if size == 0 {
         0.0
     } else {
-        bytes as f64 * 100.0 / size as f64
+        (displayed_bytes as f64 * 100.0 / size as f64).min(100.0)
     };
     let input = INPUT.try_lock().map(|i| i.clone()).unwrap_or_default();
     let mut phase = String::new();
@@ -801,7 +802,7 @@ fn report_progress(previous: &Rates, memory: &Memory) {
         std::path::Path::new(&input)
             .file_name()
             .map_or_else(|| input.clone(), |f| f.to_string_lossy().into_owned()),
-        megabytes(bytes),
+        megabytes(displayed_bytes),
         megabytes(size),
         bytes_rate / 1e6,
         megabytes(memory.rss),

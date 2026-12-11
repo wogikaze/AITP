@@ -490,6 +490,7 @@ impl Kernel {
                 num_motives: 1,
                 num_minors: m,
                 num_indices: n,
+                is_recursive: constructors.iter().any(|c| !c.recursive.is_empty()),
                 k_indices: rec.k.then(|| constructors[0].indices.clone()),
             },
         );

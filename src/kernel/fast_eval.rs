@@ -27,6 +27,9 @@ const BOOL_REC: &str = "s4:Bools3:rec";
 const NAT_ZERO: &str = super::literal::NAT_ZERO;
 const NAT_SUCC: &str = super::literal::NAT_SUCC;
 const NAT_REC: &str = super::literal::NAT_REC;
+const LIST_NIL: &str = "s4:Lists3:nil";
+const LIST_CONS: &str = "s4:Lists4:cons";
+const LIST_REC: &str = "s4:Lists3:rec";
 const QUOT_MK: &str = "s4:Quots2:mk";
 const QUOT_LIFT: &str = "s4:Quots4:lift";
 const QUOT_IND: &str = "s4:Quots3:ind";
@@ -54,7 +57,7 @@ const H_IMM_BIT: u32 = 0x8000_0000;
 const H_SPECIAL_MASK: u32 = 0xC000_0000;
 const SMALL_NAT_LIMIT: u32 = 1 << 30;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct H(u32);
 
 impl H {
@@ -151,6 +154,14 @@ enum Ir {
         on_zero: IrId,
         on_succ: IrId,
     },
+    /// Specialized non-recursive `List.casesOn` / `List.rec`: if `target` is
+    /// `List.nil` evaluates `on_nil`, else pushes `hd` (`Bvar(1)`) and `tl`
+    /// (`Bvar(0)`) onto `cur_env` and evaluates `on_cons`.
+    CaseList {
+        target: IrId,
+        on_nil: IrId,
+        on_cons: IrId,
+    },
     /// Specialized saturated binary native `Nat` operation.
     Native2 {
         op: NatOp,
@@ -198,6 +209,7 @@ enum DefKind {
         ctor_params: u16,
         is_nat_rec: bool,
         is_bool_rec: bool,
+        is_list_rec: bool,
         /// Bit `i` (0..64) set iff argument `i` (0..=major_at) is referenced by
         /// any rule or is the major premise.
         used_mask: u64,
@@ -223,6 +235,8 @@ struct Compiler {
     ir_capture: Vec<u16>,
     /// Cached `(arity, used_mask)` per closure body `IrId` for O(1) `EtaWrap` checks.
     clo_used: Vec<(u16, u64)>,
+    /// Cached `(depth_plus_1, free_bvar_mask)` per `IrId` for `extract_closed_key`.
+    ir_free: Vec<(u16, u64)>,
     /// Active recursive resolutions (prevents caching incomplete optimizations).
     resolving_depth: u32,
     bool_true_def: u32,
@@ -230,6 +244,8 @@ struct Compiler {
     bool_rec_def: u32,
     nat_zero_def: u32,
     nat_succ_def: u32,
+    list_nil_def: u32,
+    list_cons_def: u32,
     quot_mk_def: u32,
     erased_ir: IrId,
     bool_true_ir: IrId,
@@ -248,12 +264,15 @@ impl Compiler {
             opt_cache: HashMap::default(),
             ir_capture: Vec::with_capacity(1024),
             clo_used: Vec::with_capacity(1024),
+            ir_free: Vec::with_capacity(1024),
             resolving_depth: 0,
             bool_true_def: 0,
             bool_false_def: 0,
             bool_rec_def: 0,
             nat_zero_def: 0,
             nat_succ_def: 0,
+            list_nil_def: 0,
+            list_cons_def: 0,
             quot_mk_def: 0,
             erased_ir: IrId(0),
             bool_true_ir: IrId(0),
@@ -265,6 +284,8 @@ impl Compiler {
         c.bool_rec_def = c.intern_def(Name::new(BOOL_REC));
         c.nat_zero_def = c.intern_def(Name::new(NAT_ZERO));
         c.nat_succ_def = c.intern_def(Name::new(NAT_SUCC));
+        c.list_nil_def = c.intern_def(Name::new(LIST_NIL));
+        c.list_cons_def = c.intern_def(Name::new(LIST_CONS));
         c.quot_mk_def = c.intern_def(Name::new(QUOT_MK));
         c.erased_ir = c.push_ir_raw(Ir::Erased, 0);
         c.bool_true_ir = c.push_ir_raw(Ir::Bool(true), 0);
@@ -289,7 +310,100 @@ impl Compiler {
         self.ir.push(node);
         self.ir_capture.push(capture);
         self.clo_used.push((0, 0));
+        self.ir_free.push((0, 0));
         id
+    }
+
+    /// Bitmask of outer `Bvar` indices (`0..63`, bit 63 = overflow) referenced
+    /// by `id` when evaluated under `depth` extra local binders.
+    fn free_bvars(&mut self, id: IrId, depth: u16) -> u64 {
+        const OVERFLOW: u64 = 1u64 << 63;
+        fn walk(c: &Compiler, id: IrId, depth: u32, mask: &mut u64) {
+            match c.ir[id.0 as usize] {
+                Ir::Bvar(idx) => {
+                    let idx = u32::from(idx);
+                    if idx >= depth {
+                        let outer = idx - depth;
+                        if outer < 63 {
+                            *mask |= 1u64 << outer;
+                        } else {
+                            *mask |= OVERFLOW;
+                        }
+                    }
+                }
+                Ir::App {
+                    head,
+                    args_start,
+                    args_len,
+                } => {
+                    walk(c, head, depth, mask);
+                    let s = args_start as usize;
+                    for i in 0..args_len as usize {
+                        walk(c, c.ir_args[s + i], depth, mask);
+                    }
+                }
+                Ir::Lam {
+                    arity: lam_arity,
+                    body,
+                    ..
+                } => walk(c, body, depth + u32::from(lam_arity), mask),
+                Ir::Let { val, body } => {
+                    walk(c, val, depth, mask);
+                    walk(c, body, depth + 1, mask);
+                }
+                Ir::Proj { target, .. } => walk(c, target, depth, mask),
+                Ir::IfBool {
+                    cond,
+                    on_false,
+                    on_true,
+                } => {
+                    walk(c, cond, depth, mask);
+                    walk(c, on_false, depth, mask);
+                    walk(c, on_true, depth, mask);
+                }
+                Ir::CaseNat {
+                    target,
+                    on_zero,
+                    on_succ,
+                } => {
+                    walk(c, target, depth, mask);
+                    walk(c, on_zero, depth, mask);
+                    walk(c, on_succ, depth + 1, mask);
+                }
+                Ir::CaseList {
+                    target,
+                    on_nil,
+                    on_cons,
+                } => {
+                    walk(c, target, depth, mask);
+                    walk(c, on_nil, depth, mask);
+                    walk(c, on_cons, depth + 2, mask);
+                }
+                Ir::Native2 { a, b, .. } => {
+                    walk(c, a, depth, mask);
+                    walk(c, b, depth, mask);
+                }
+                Ir::EtaWrap { fallback_lam, .. } => walk(c, fallback_lam, depth, mask),
+                Ir::Erased
+                | Ir::SmallNat(_)
+                | Ir::Nat(_)
+                | Ir::Bool(_)
+                | Ir::Const(_)
+                | Ir::Stuck => {}
+            }
+        }
+        let idx = id.0 as usize;
+        let tag = depth.saturating_add(1);
+        let (cached_tag, cached_mask) = self.ir_free[idx];
+        if cached_tag == tag {
+            return cached_mask;
+        }
+        let mut mask = 0u64;
+        walk(self, id, u32::from(depth), &mut mask);
+        if cached_tag == 0 && tag != 0 {
+            self.ir_free[idx] = (tag, mask);
+        }
+        mask
     }
 
     #[inline(always)]
@@ -356,6 +470,13 @@ impl Compiler {
             } => self.ir_capture[target.0 as usize]
                 .max(self.ir_capture[on_zero.0 as usize])
                 .max(self.ir_capture[on_succ.0 as usize].saturating_sub(1)),
+            Ir::CaseList {
+                target,
+                on_nil,
+                on_cons,
+            } => self.ir_capture[target.0 as usize]
+                .max(self.ir_capture[on_nil.0 as usize])
+                .max(self.ir_capture[on_cons.0 as usize].saturating_sub(2)),
             Ir::Native2 { a, b, .. } => {
                 self.ir_capture[a.0 as usize].max(self.ir_capture[b.0 as usize])
             }
@@ -422,6 +543,15 @@ impl Compiler {
                     walk(c, target, count, limit);
                     walk(c, on_zero, count, limit);
                     walk(c, on_succ, count, limit);
+                }
+                Ir::CaseList {
+                    target,
+                    on_nil,
+                    on_cons,
+                } => {
+                    walk(c, target, count, limit);
+                    walk(c, on_nil, count, limit);
+                    walk(c, on_cons, count, limit);
                 }
                 Ir::Native2 { a, b, .. } => {
                     walk(c, a, count, limit);
@@ -501,6 +631,15 @@ impl Compiler {
                     walk(c, target, arity, depth, mask);
                     walk(c, on_zero, arity, depth, mask);
                     walk(c, on_succ, arity, depth + 1, mask);
+                }
+                Ir::CaseList {
+                    target,
+                    on_nil,
+                    on_cons,
+                } => {
+                    walk(c, target, arity, depth, mask);
+                    walk(c, on_nil, arity, depth, mask);
+                    walk(c, on_cons, arity, depth + 2, mask);
                 }
                 Ir::Native2 { a, b, .. } => {
                     walk(c, a, arity, depth, mask);
@@ -680,6 +819,24 @@ impl Compiler {
                     })
                 }
             }
+            Ir::CaseList {
+                target,
+                on_nil,
+                on_cons,
+            } => {
+                let nt = self.shift_ir(target, cutoff, delta);
+                let nn = self.shift_ir(on_nil, cutoff, delta);
+                let nc = self.shift_ir(on_cons, cutoff.saturating_add(2), delta);
+                if nt == target && nn == on_nil && nc == on_cons {
+                    id
+                } else {
+                    self.push_ir(Ir::CaseList {
+                        target: nt,
+                        on_nil: nn,
+                        on_cons: nc,
+                    })
+                }
+            }
             Ir::Native2 { op, a, b } => {
                 let na = self.shift_ir(a, cutoff, delta);
                 let nb = self.shift_ir(b, cutoff, delta);
@@ -791,6 +948,15 @@ impl Compiler {
                     walk(c, target, arity, depth, in_lam, uses, under_lam);
                     walk(c, on_zero, arity, depth, in_lam, uses, under_lam);
                     walk(c, on_succ, arity, depth + 1, in_lam, uses, under_lam);
+                }
+                Ir::CaseList {
+                    target,
+                    on_nil,
+                    on_cons,
+                } => {
+                    walk(c, target, arity, depth, in_lam, uses, under_lam);
+                    walk(c, on_nil, arity, depth, in_lam, uses, under_lam);
+                    walk(c, on_cons, arity, depth + 2, in_lam, uses, under_lam);
                 }
                 Ir::Native2 { a, b, .. } => {
                     walk(c, a, arity, depth, in_lam, uses, under_lam);
@@ -961,6 +1127,20 @@ impl Compiler {
                         on_succ: ns,
                     })
                 }
+                Ir::CaseList {
+                    target,
+                    on_nil,
+                    on_cons,
+                } => {
+                    let nt = go(c, target, ar, k, depth, plans);
+                    let nn = go(c, on_nil, ar, k, depth, plans);
+                    let nc = go(c, on_cons, ar, k, depth + 2, plans);
+                    c.push_ir(Ir::CaseList {
+                        target: nt,
+                        on_nil: nn,
+                        on_cons: nc,
+                    })
+                }
                 Ir::Native2 { op, a, b } => {
                     let na = go(c, a, ar, k, depth, plans);
                     let nb = go(c, b, ar, k, depth, plans);
@@ -996,6 +1176,7 @@ impl Compiler {
             Ir::Bvar(idx) => idx == var_idx,
             Ir::IfBool { cond, .. } => self.is_strict_bvar(cond, var_idx),
             Ir::CaseNat { target, .. } => self.is_strict_bvar(target, var_idx),
+            Ir::CaseList { target, .. } => self.is_strict_bvar(target, var_idx),
             Ir::Proj { target, .. } => self.is_strict_bvar(target, var_idx),
             Ir::Native2 { a, b, .. } => {
                 self.is_strict_bvar(a, var_idx) || self.is_strict_bvar(b, var_idx)
@@ -1146,6 +1327,9 @@ impl Compiler {
         if self.ir.len() >= MAX_IR_NODES {
             return id;
         }
+        if depth > 0 && self.resolving_depth == 0 && self.ir_capture[id.0 as usize] == 0 {
+            return self.opt_ir(kernel, nats, id, 0);
+        }
         let cacheable = depth == 0 && self.resolving_depth == 0;
         if cacheable && let Some(&cached) = self.opt_cache.get(&id) {
             return cached;
@@ -1153,6 +1337,7 @@ impl Compiler {
         let out = self.opt_ir_inner(kernel, nats, id, depth);
         if cacheable {
             self.opt_cache.insert(id, out);
+            self.opt_cache.insert(out, out);
         }
         out
     }
@@ -1393,6 +1578,45 @@ impl Compiler {
                     })
                 }
             }
+            Ir::CaseList {
+                target,
+                on_nil,
+                on_cons,
+            } => {
+                let nt = self.opt_ir(kernel, nats, target, depth);
+                if let Ir::App {
+                    head,
+                    args_start,
+                    args_len,
+                } = self.ir[nt.0 as usize]
+                    && let Ir::Const(d) = self.ir[head.0 as usize]
+                {
+                    if d == self.list_nil_def && args_len == 1 {
+                        return self.opt_ir(kernel, nats, on_nil, depth);
+                    }
+                    if d == self.list_cons_def && args_len == 3 {
+                        let s = args_start as usize;
+                        let hd = self.ir_args[s + 1];
+                        let tl = self.ir_args[s + 2];
+                        let reduced = self.beta_subst(on_cons, 2, &[hd, tl]);
+                        if depth < MAX_INLINE_DEPTH {
+                            return self.opt_ir(kernel, nats, reduced, depth + 1);
+                        }
+                        return reduced;
+                    }
+                }
+                let nn = self.opt_ir(kernel, nats, on_nil, depth);
+                let nc = self.opt_ir(kernel, nats, on_cons, depth);
+                if nt == target && nn == on_nil && nc == on_cons {
+                    id
+                } else {
+                    self.push_ir(Ir::CaseList {
+                        target: nt,
+                        on_nil: nn,
+                        on_cons: nc,
+                    })
+                }
+            }
             Ir::Native2 { op, a, b } => {
                 let na = self.opt_ir(kernel, nats, a, depth);
                 let nb = self.opt_ir(kernel, nats, b, depth);
@@ -1587,6 +1811,31 @@ impl Compiler {
                             });
                             return self.wrap_lets(&let_vals, cn);
                         }
+                        Ir::CaseList {
+                            target,
+                            on_nil,
+                            on_cons,
+                        } => {
+                            let (let_vals, btail) = self.bind_branch_tail(&args);
+                            let k = let_vals.len() as i32;
+                            let target_s = self.shift_ir(target, 0, k);
+                            let n_s = self.shift_ir(on_nil, 0, k);
+                            let c_s = self.shift_ir(on_cons, 2, k);
+                            let n_app = self.push_app(n_s, &btail);
+                            let mut c_tail = Vec::with_capacity(btail.len());
+                            for &ta in &btail {
+                                c_tail.push(self.shift_ir(ta, 0, 2));
+                            }
+                            let c_app = self.push_app(c_s, &c_tail);
+                            let nn = self.opt_ir(kernel, nats, n_app, depth + 1);
+                            let nc = self.opt_ir(kernel, nats, c_app, depth + 1);
+                            let cl = self.push_ir(Ir::CaseList {
+                                target: target_s,
+                                on_nil: nn,
+                                on_cons: nc,
+                            });
+                            return self.wrap_lets(&let_vals, cl);
+                        }
                         _ => {}
                     }
                 }
@@ -1644,6 +1893,7 @@ impl Compiler {
                         ctor_params,
                         is_nat_rec,
                         is_bool_rec,
+                        is_list_rec,
                         ..
                     } = self.defs[def_id as usize]
                         && args.len() > major_at as usize
@@ -1742,6 +1992,54 @@ impl Compiler {
                                 on_succ: ns,
                             });
                             return self.wrap_lets(&let_vals, cn);
+                        }
+
+                        // (iii-b) Lower non-recursive `List.rec _ _ nil (λ hd tl _ => c_body) l [tail...]`
+                        // -> `Ir::CaseList` (captures `List.casesOn` & `_sparseCasesOn_1` with zero allocs!).
+                        if is_list_rec
+                            && before == 4
+                            && major_at == 4
+                            && let Ir::Lam {
+                                arity: c_arity,
+                                body: c_body,
+                                ..
+                            } = self.ir[args[3].0 as usize]
+                            && c_arity >= 3
+                            && (self.used_params(c_body, c_arity) & 4) == 0
+                        {
+                            let tail = &args[5..];
+                            let (let_vals, btail) = self.bind_branch_tail(tail);
+                            let k = let_vals.len() as i32;
+                            let target_s = self.shift_ir(args[4], 0, k);
+                            let n_base = self.shift_ir(args[2], 0, k);
+                            let n_app = self.push_app(n_base, &btail);
+                            let nn = if depth < MAX_INLINE_DEPTH {
+                                self.opt_ir(kernel, nats, n_app, depth + 1)
+                            } else {
+                                n_app
+                            };
+                            let c_shifted = self.shift_ir(args[3], 0, k + 2);
+                            let hd_var = self.push_ir(Ir::Bvar(1));
+                            let tl_var = self.push_ir(Ir::Bvar(0));
+                            let mut c_call_args = Vec::with_capacity(3 + btail.len());
+                            c_call_args.push(hd_var);
+                            c_call_args.push(tl_var);
+                            c_call_args.push(self.erased_ir);
+                            for &ta in &btail {
+                                c_call_args.push(self.shift_ir(ta, 0, 2));
+                            }
+                            let c_app = self.push_app(c_shifted, &c_call_args);
+                            let nc = if depth < MAX_INLINE_DEPTH {
+                                self.opt_ir(kernel, nats, c_app, depth + 1)
+                            } else {
+                                c_app
+                            };
+                            let cl = self.push_ir(Ir::CaseList {
+                                target: target_s,
+                                on_nil: nn,
+                                on_cons: nc,
+                            });
+                            return self.wrap_lets(&let_vals, cl);
                         }
 
                         // (iv) Lower 1-constructor structure recursors (like `Decidable.rec`)
@@ -2014,6 +2312,45 @@ impl Compiler {
                 // `finish_rec` never reads the motive (param 0) of `Nat.rec`.
                 used_mask &= !1u64;
             }
+            // Verify `List.rec` rule shapes structurally before enabling
+            // `CaseList` and the direct `List.rec` fast path.
+            let is_list_rec = name.as_str() == LIST_REC
+                && before == 4
+                && major_at == 4
+                && ctor_params == 1
+                && rules.len() == 2
+                && rules[0].0 == self.list_nil_def
+                && rules[0].1 == 0
+                && matches!(
+                    self.ir[rules[0].2.0 as usize],
+                    Ir::Lam { arity: 4, body, capture: 0 }
+                        if matches!(self.ir[body.0 as usize], Ir::Bvar(1))
+                )
+                && rules[1].0 == self.list_cons_def
+                && rules[1].1 == 2
+                && matches!(
+                    self.ir[rules[1].2.0 as usize],
+                    Ir::Lam { arity: 6, body, capture: 0 }
+                        if matches!(
+                            self.ir[body.0 as usize],
+                            Ir::App { head, args_start, args_len: 3 }
+                                if matches!(self.ir[head.0 as usize], Ir::Bvar(2))
+                                    && matches!(self.ir[self.ir_args[args_start as usize].0 as usize], Ir::Bvar(1))
+                                    && matches!(self.ir[self.ir_args[args_start as usize + 1].0 as usize], Ir::Bvar(0))
+                                    && matches!(
+                                        self.ir[self.ir_args[args_start as usize + 2].0 as usize],
+                                        Ir::App { head: rh, args_start: rs, args_len: 5 }
+                                            if matches!(self.ir[rh.0 as usize], Ir::Const(rd) if rd == def_id)
+                                                && matches!(self.ir[self.ir_args[rs as usize + 2].0 as usize], Ir::Bvar(3))
+                                                && matches!(self.ir[self.ir_args[rs as usize + 3].0 as usize], Ir::Bvar(2))
+                                                && matches!(self.ir[self.ir_args[rs as usize + 4].0 as usize], Ir::Bvar(0))
+                                    )
+                        )
+                );
+            if is_list_rec {
+                // `finish_rec` never reads `α` (param 0) or `motive` (param 1) of `List.rec`.
+                used_mask &= !3u64;
+            }
             self.resolving_depth -= 1;
             self.defs[def_id as usize] = DefKind::Rec {
                 before,
@@ -2021,6 +2358,7 @@ impl Compiler {
                 ctor_params,
                 is_nat_rec,
                 is_bool_rec,
+                is_list_rec,
                 used_mask,
                 rules,
             };
@@ -2118,6 +2456,15 @@ impl Compiler {
                     || self.references_def(on_zero, target_def)
                     || self.references_def(on_succ, target_def)
             }
+            Ir::CaseList {
+                target,
+                on_nil,
+                on_cons,
+            } => {
+                self.references_def(target, target_def)
+                    || self.references_def(on_nil, target_def)
+                    || self.references_def(on_cons, target_def)
+            }
             Ir::Native2 { a, b, .. } => {
                 self.references_def(a, target_def) || self.references_def(b, target_def)
             }
@@ -2208,7 +2555,10 @@ impl Heap {
     }
 
     /// Cheney copying collection: copies all objects reachable from roots into
-    /// `to_nodes` / `to_args`, collapsing `Ind` chains along the way.
+    /// `to_nodes` / `to_args`, collapsing `Ind` chains along the way. Also
+    /// runs an ephemeron pass for `rec_memo` (preserving cached `List.rec`
+    /// results whose `major` list is live) and forwards live `clo_memo` keys.
+    #[allow(clippy::too_many_arguments)]
     fn collect(
         &mut self,
         arg_stack: &mut [H],
@@ -2216,6 +2566,9 @@ impl Heap {
         cur_env: &mut [H],
         env_save: &mut [H],
         cafs: &mut [Option<H>],
+        closed_cafs: &mut [Option<H>],
+        rec_memo: &mut HashMap<RecMemoKey, H>,
+        clo_memo: &mut HashMap<CloMemoKey, SmallVal>,
     ) {
         self.to_nodes.clear();
         self.to_args.clear();
@@ -2234,11 +2587,22 @@ impl Heap {
                 *h = self.copy_handle(*h);
             }
         }
+        for slot in closed_cafs.iter_mut() {
+            if let Some(h) = slot {
+                *h = self.copy_handle(*h);
+            }
+        }
         for frame in frames.iter_mut() {
             match frame {
                 Frame::UpdateThunk(h) => *h = self.copy_handle(*h),
                 Frame::QuotMajor { fn_arg, .. } => *fn_arg = self.copy_handle(*fn_arg),
                 Frame::NativeFirst { second, .. } => *second = self.copy_handle(*second),
+                Frame::CloMemoFinish { key, .. } => key.clo = self.copy_handle(key.clo),
+                Frame::RecMemoFinish { key } => {
+                    key.major = self.copy_handle(key.major);
+                    key.nil_key.copy_handles(self);
+                    key.step_key.copy_handles(self);
+                }
                 Frame::Apply { .. }
                 | Frame::Proj { .. }
                 | Frame::RecMajor { .. }
@@ -2246,14 +2610,60 @@ impl Heap {
                 | Frame::Native2B { .. }
                 | Frame::IfBool { .. }
                 | Frame::CaseNat { .. }
+                | Frame::CaseList { .. }
                 | Frame::MemoFinish { .. } => {}
             }
         }
 
         // Cheney BFS scan of `to_nodes`.
         let mut scan = 0usize;
-        while scan < self.to_nodes.len() {
-            let obj = self.to_nodes[scan];
+        self.cheney_scan(&mut scan);
+
+        // Ephemeron pass for `rec_memo`: retain entries whose `major` (and any
+        // captured handle in `nil_key` / `step_key`) is live and keep their
+        // cached values alive.
+        if !rec_memo.is_empty() {
+            let mut next = HashMap::default();
+            for (mut k, v) in rec_memo.drain() {
+                if !k.major.is_imm()
+                    && let Obj::Fwd(new_major) = self.nodes[k.major.0 as usize]
+                    && let Some(nn) = k.nil_key.forward_live(&self.nodes)
+                    && let Some(ns) = k.step_key.forward_live(&self.nodes)
+                {
+                    k.major = new_major;
+                    k.nil_key = nn;
+                    k.step_key = ns;
+                    let new_v = self.copy_handle(v);
+                    next.insert(k, new_v);
+                }
+            }
+            *rec_memo = next;
+            self.cheney_scan(&mut scan);
+        }
+
+        // Forward live closure handles in `clo_memo` and drop dead closures.
+        if !clo_memo.is_empty() {
+            let mut next = HashMap::default();
+            for (mut k, v) in clo_memo.drain() {
+                if !k.clo.is_imm()
+                    && let Obj::Fwd(new_clo) = self.nodes[k.clo.0 as usize]
+                {
+                    k.clo = new_clo;
+                    next.insert(k, v);
+                }
+            }
+            *clo_memo = next;
+        }
+
+        std::mem::swap(&mut self.nodes, &mut self.to_nodes);
+        std::mem::swap(&mut self.args, &mut self.to_args);
+        self.to_nodes.clear();
+        self.to_args.clear();
+    }
+
+    fn cheney_scan(&mut self, scan: &mut usize) {
+        while *scan < self.to_nodes.len() {
+            let obj = self.to_nodes[*scan];
             match obj {
                 Obj::Clo {
                     arity,
@@ -2262,7 +2672,7 @@ impl Heap {
                     env_len,
                 } => {
                     let new_start = self.copy_arg_slice(env_start, env_len);
-                    self.to_nodes[scan] = Obj::Clo {
+                    self.to_nodes[*scan] = Obj::Clo {
                         arity,
                         body,
                         env_start: new_start,
@@ -2275,7 +2685,7 @@ impl Heap {
                     args_len,
                 } => {
                     let new_start = self.copy_arg_slice(args_start, args_len);
-                    self.to_nodes[scan] = Obj::App {
+                    self.to_nodes[*scan] = Obj::App {
                         def_id,
                         args_start: new_start,
                         args_len,
@@ -2287,7 +2697,7 @@ impl Heap {
                     env_len,
                 } => {
                     let new_start = self.copy_arg_slice(env_start, env_len);
-                    self.to_nodes[scan] = Obj::Thunk {
+                    self.to_nodes[*scan] = Obj::Thunk {
                         ir,
                         env_start: new_start,
                         env_len,
@@ -2296,13 +2706,8 @@ impl Heap {
                 Obj::Nat(_) => {}
                 Obj::Fwd(_) | Obj::Ind(_) => unreachable!("unreachable variant in to-space"),
             }
-            scan += 1;
+            *scan += 1;
         }
-
-        std::mem::swap(&mut self.nodes, &mut self.to_nodes);
-        std::mem::swap(&mut self.args, &mut self.to_args);
-        self.to_nodes.clear();
-        self.to_args.clear();
     }
 
     fn copy_arg_slice(&mut self, old_start: u32, len: u16) -> u32 {
@@ -2370,6 +2775,92 @@ struct MemoKey {
 
 const MEMO_BITS: u32 = 13;
 const MEMO_SIZE: usize = 1 << MEMO_BITS;
+const MAX_CLO_MEMO: usize = 16_384;
+const MAX_REC_MEMO: usize = 16_384;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CloMemoKey {
+    clo: H,
+    arity: u8,
+    args: [SmallVal; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CapturedKey {
+    Small(SmallVal),
+    Handle(H),
+    Clo0(IrId),
+    Clo1Handle(IrId, H),
+    Clo1Small(IrId, SmallVal),
+}
+
+impl CapturedKey {
+    fn copy_handles(&mut self, heap: &mut Heap) {
+        match self {
+            Self::Handle(h) | Self::Clo1Handle(_, h) => *h = heap.copy_handle(*h),
+            _ => {}
+        }
+    }
+
+    fn forward_live(self, old_nodes: &[Obj]) -> Option<Self> {
+        match self {
+            Self::Handle(h) => {
+                if h.is_imm() {
+                    Some(Self::Handle(h))
+                } else if let Obj::Fwd(nh) = old_nodes[h.0 as usize] {
+                    Some(Self::Handle(nh))
+                } else {
+                    None
+                }
+            }
+            Self::Clo1Handle(ir, h) => {
+                if h.is_imm() {
+                    Some(Self::Clo1Handle(ir, h))
+                } else if let Obj::Fwd(nh) = old_nodes[h.0 as usize] {
+                    Some(Self::Clo1Handle(ir, nh))
+                } else {
+                    None
+                }
+            }
+            other => Some(other),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ClosedArgKey {
+    Imm(H),
+    Thunk0(IrId),
+    Thunk1(IrId, CapturedKey),
+    Clo0(IrId),
+    Clo1(IrId, CapturedKey),
+    App0(u32),
+}
+
+impl ClosedArgKey {
+    fn copy_handles(&mut self, heap: &mut Heap) {
+        match self {
+            Self::Thunk1(_, ck) | Self::Clo1(_, ck) => ck.copy_handles(heap),
+            _ => {}
+        }
+    }
+
+    fn forward_live(self, old_nodes: &[Obj]) -> Option<Self> {
+        match self {
+            Self::Thunk1(ir, ck) => Some(Self::Thunk1(ir, ck.forward_live(old_nodes)?)),
+            Self::Clo1(ir, ck) => Some(Self::Clo1(ir, ck.forward_live(old_nodes)?)),
+            other => Some(other),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RecMemoKey {
+    rec_def: u32,
+    nil_key: ClosedArgKey,
+    step_key: ClosedArgKey,
+    major: H,
+}
 
 struct FnMemo {
     slots: Vec<Option<(MemoKey, SmallVal)>>,
@@ -2459,8 +2950,20 @@ enum Frame {
         on_succ: IrId,
         env_base: usize,
     },
+    CaseList {
+        on_nil: IrId,
+        on_cons: IrId,
+        env_base: usize,
+    },
     MemoFinish {
         key: MemoKey,
+    },
+    CloMemoFinish {
+        key: CloMemoKey,
+        body: IrId,
+    },
+    RecMemoFinish {
+        key: RecMemoKey,
     },
 }
 
@@ -2473,6 +2976,9 @@ struct Machine<'a> {
     heap: Heap,
     nats: NatStore,
     memo: FnMemo,
+    clo_memo: HashMap<CloMemoKey, SmallVal>,
+    clo_memo_bodies: Vec<IrId>,
+    rec_memo: HashMap<RecMemoKey, H>,
     frames: Vec<Frame>,
     arg_stack: Vec<H>,
     cur_env: Vec<H>,
@@ -2480,6 +2986,9 @@ struct Machine<'a> {
     tmp_args: Vec<H>,
     /// Shared thunks for 0-arg constant definitions (CAFs), evaluated at most once.
     cafs: Vec<Option<H>>,
+    /// Shared thunks for closed compound IR subexpressions (`ir_capture == 0`)
+    /// evaluated inside lambdas (full laziness / closed-subexpression sharing).
+    closed_cafs: Vec<Option<H>>,
     steps: u64,
 }
 
@@ -2491,12 +3000,16 @@ impl<'a> Machine<'a> {
             heap: Heap::new(),
             nats: NatStore::default(),
             memo: FnMemo::new(),
+            clo_memo: HashMap::default(),
+            clo_memo_bodies: Vec::with_capacity(8),
+            rec_memo: HashMap::default(),
             frames: Vec::with_capacity(256),
             arg_stack: Vec::with_capacity(512),
             cur_env: Vec::with_capacity(64),
             env_save: Vec::with_capacity(256),
             tmp_args: Vec::with_capacity(64),
             cafs: Vec::new(),
+            closed_cafs: Vec::new(),
             steps: 0,
         }
     }
@@ -2516,6 +3029,24 @@ impl<'a> Machine<'a> {
             env_len: 0,
         });
         self.cafs[idx] = Some(th);
+        th
+    }
+
+    #[inline]
+    fn get_or_init_closed_ir(&mut self, ir: IrId) -> H {
+        let idx = ir.0 as usize;
+        if idx >= self.closed_cafs.len() {
+            self.closed_cafs.resize(idx + 1, None);
+        }
+        if let Some(h) = self.closed_cafs[idx] {
+            return self.heap.deref(h);
+        }
+        let th = self.heap.alloc(Obj::Thunk {
+            ir,
+            env_start: 0,
+            env_len: 0,
+        });
+        self.closed_cafs[idx] = Some(th);
         th
     }
 
@@ -2548,6 +3079,9 @@ impl<'a> Machine<'a> {
                 &mut self.cur_env,
                 &mut self.env_save,
                 &mut self.cafs,
+                &mut self.closed_cafs,
+                &mut self.rec_memo,
+                &mut self.clo_memo,
             );
         }
     }
@@ -2559,6 +3093,108 @@ impl<'a> Machine<'a> {
         } else {
             let id = self.nats.small(n);
             self.heap.alloc(Obj::Nat(id))
+        }
+    }
+
+    #[inline]
+    fn extract_captured_key(&mut self, h: H) -> CapturedKey {
+        const OVERFLOW: u64 = 1u64 << 63;
+        let h = self.heap.deref(h);
+        if let Some(sv) = self.extract_small(h) {
+            return CapturedKey::Small(sv);
+        }
+        if !h.is_imm()
+            && let Obj::Clo {
+                arity,
+                body,
+                env_start,
+                env_len,
+            } = self.heap.nodes[h.0 as usize]
+        {
+            if env_len == 0 {
+                return CapturedKey::Clo0(body);
+            }
+            let mask = self.compiler.free_bvars(body, arity);
+            if mask == 0 {
+                return CapturedKey::Clo0(body);
+            }
+            if (mask & OVERFLOW) == 0 && mask.count_ones() == 1 {
+                let k = mask.trailing_zeros() as usize;
+                if k < env_len as usize {
+                    let slot = env_start as usize + env_len as usize - 1 - k;
+                    let inner = self.heap.deref(self.heap.args[slot]);
+                    if let Some(sv) = self.extract_small(inner) {
+                        return CapturedKey::Clo1Small(body, sv);
+                    }
+                    return CapturedKey::Clo1Handle(body, inner);
+                }
+            }
+        }
+        CapturedKey::Handle(h)
+    }
+
+    #[inline]
+    fn extract_closed_key(&mut self, h: H) -> Option<ClosedArgKey> {
+        const OVERFLOW: u64 = 1u64 << 63;
+        if h.is_imm() {
+            return Some(ClosedArgKey::Imm(h));
+        }
+        match self.heap.nodes[h.0 as usize] {
+            Obj::Thunk {
+                ir,
+                env_start,
+                env_len,
+            } => {
+                if env_len == 0 {
+                    return Some(ClosedArgKey::Thunk0(ir));
+                }
+                let mask = self.compiler.free_bvars(ir, 0);
+                if mask == 0 {
+                    Some(ClosedArgKey::Thunk0(ir))
+                } else if (mask & OVERFLOW) == 0 && mask.count_ones() == 1 {
+                    let k = mask.trailing_zeros() as usize;
+                    if k < env_len as usize {
+                        let slot = env_start as usize + env_len as usize - 1 - k;
+                        let captured = self.heap.args[slot];
+                        Some(ClosedArgKey::Thunk1(ir, self.extract_captured_key(captured)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Obj::Clo {
+                arity,
+                body,
+                env_start,
+                env_len,
+            } => {
+                if env_len == 0 {
+                    return Some(ClosedArgKey::Clo0(body));
+                }
+                let mask = self.compiler.free_bvars(body, arity);
+                if mask == 0 {
+                    Some(ClosedArgKey::Clo0(body))
+                } else if (mask & OVERFLOW) == 0 && mask.count_ones() == 1 {
+                    let k = mask.trailing_zeros() as usize;
+                    if k < env_len as usize {
+                        let slot = env_start as usize + env_len as usize - 1 - k;
+                        let captured = self.heap.args[slot];
+                        Some(ClosedArgKey::Clo1(body, self.extract_captured_key(captured)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Obj::App {
+                def_id,
+                args_len: 0,
+                ..
+            } => Some(ClosedArgKey::App0(def_id)),
+            _ => None,
         }
     }
 
@@ -2760,7 +3396,17 @@ impl<'a> Machine<'a> {
     /// without `Thunk`.
     #[inline]
     fn make_thunk(&mut self, ir: IrId) -> H {
-        match self.compiler.ir[ir.0 as usize] {
+        let node = self.compiler.ir[ir.0 as usize];
+        if !self.cur_env.is_empty()
+            && self.compiler.ir_capture[ir.0 as usize] == 0
+            && matches!(
+                node,
+                Ir::App { .. } | Ir::Lam { .. } | Ir::Let { .. } | Ir::Proj { .. }
+            )
+        {
+            return self.get_or_init_closed_ir(ir);
+        }
+        match node {
             Ir::Erased => H::ERASED,
             Ir::Stuck => H::STUCK,
             Ir::Bvar(idx) => {
@@ -3231,7 +3877,40 @@ impl<'a> Machine<'a> {
 
                 EvalMode::Eval(ir) => {
                     self.maybe_gc();
-                    match self.compiler.ir[ir.0 as usize] {
+                    let node = self.compiler.ir[ir.0 as usize];
+                    if !self.cur_env.is_empty()
+                        && self.compiler.ir_capture[ir.0 as usize] == 0
+                        && matches!(
+                            node,
+                            Ir::App { .. } | Ir::Lam { .. } | Ir::Let { .. } | Ir::Proj { .. }
+                        )
+                    {
+                        let idx = ir.0 as usize;
+                        if let Some(Some(existing)) = self.closed_cafs.get(idx).copied() {
+                            let h = self.heap.deref(existing);
+                            let same_unforced = !h.is_imm()
+                                && matches!(
+                                    self.heap.nodes[h.0 as usize],
+                                    Obj::Thunk { ir: th_ir, .. } if th_ir == ir
+                                );
+                            if !same_unforced {
+                                mode = EvalMode::Return(h);
+                                continue;
+                            }
+                        } else {
+                            if idx >= self.closed_cafs.len() {
+                                self.closed_cafs.resize(idx + 1, None);
+                            }
+                            let th = self.heap.alloc(Obj::Thunk {
+                                ir,
+                                env_start: 0,
+                                env_len: 0,
+                            });
+                            self.closed_cafs[idx] = Some(th);
+                            self.frames.push(Frame::UpdateThunk(th));
+                        }
+                    }
+                    match node {
                         Ir::Erased => return Err(Stuck),
                         Ir::Bvar(idx) => {
                             let len = self.cur_env.len();
@@ -3409,6 +4088,53 @@ impl<'a> Machine<'a> {
                             });
                             mode = EvalMode::Eval(target);
                         }
+                        Ir::CaseList {
+                            target,
+                            on_nil,
+                            on_cons,
+                        } => {
+                            // Zero-frame fast path when `target` is a `Bvar` already pointing to
+                            // `List.nil` or `List.cons`!
+                            if let Ir::Bvar(idx) = self.compiler.ir[target.0 as usize] {
+                                let h = self
+                                    .heap
+                                    .deref(self.cur_env[self.cur_env.len() - 1 - idx as usize]);
+                                if !h.is_imm()
+                                    && let Obj::App {
+                                        def_id,
+                                        args_start,
+                                        args_len,
+                                    } = self.heap.nodes[h.0 as usize]
+                                {
+                                    if def_id == self.compiler.list_nil_def && args_len == 1 {
+                                        mode = EvalMode::Eval(on_nil);
+                                        continue;
+                                    }
+                                    if def_id == self.compiler.list_cons_def && args_len == 3 {
+                                        let s = args_start as usize;
+                                        let hd = self.heap.args[s + 1];
+                                        let tl = self.heap.args[s + 2];
+                                        self.cur_env.push(hd);
+                                        self.cur_env.push(tl);
+                                        mode = EvalMode::Eval(on_cons);
+                                        continue;
+                                    }
+                                }
+                            }
+                            let need = self.compiler.ir_capture[on_nil.0 as usize]
+                                .max(self.compiler.ir_capture[on_cons.0 as usize].saturating_sub(2))
+                                as usize;
+                            let need = need.min(self.cur_env.len());
+                            let env_base = self.env_save.len();
+                            self.env_save
+                                .extend_from_slice(&self.cur_env[self.cur_env.len() - need..]);
+                            self.frames.push(Frame::CaseList {
+                                on_nil,
+                                on_cons,
+                                env_base,
+                            });
+                            mode = EvalMode::Eval(target);
+                        }
                         Ir::App {
                             head,
                             args_start,
@@ -3526,6 +4252,26 @@ impl<'a> Machine<'a> {
                             }
                             mode = EvalMode::Return(val);
                         }
+                        Frame::CloMemoFinish { key, body } => {
+                            if let Some(pos) =
+                                self.clo_memo_bodies.iter().rposition(|&b| b == body)
+                            {
+                                self.clo_memo_bodies.remove(pos);
+                            }
+                            if self.clo_memo.len() < MAX_CLO_MEMO
+                                && let Some(small) = self.extract_small(val)
+                            {
+                                self.clo_memo.insert(key, small);
+                            }
+                            mode = EvalMode::Return(val);
+                        }
+                        Frame::RecMemoFinish { key } => {
+                            let target = self.heap.deref(val);
+                            if self.rec_memo.len() < MAX_REC_MEMO {
+                                self.rec_memo.insert(key, target);
+                            }
+                            mode = EvalMode::Return(target);
+                        }
                         Frame::IfBool {
                             on_false,
                             on_true,
@@ -3612,6 +4358,44 @@ impl<'a> Machine<'a> {
                                 mode = EvalMode::Eval(on_succ);
                             } else {
                                 mode = EvalMode::Eval(on_zero);
+                            }
+                        }
+                        Frame::CaseList {
+                            on_nil,
+                            on_cons,
+                            env_base,
+                        } => {
+                            val = self.heap.deref(val);
+                            if val.is_imm() {
+                                return Err(Stuck);
+                            }
+                            match self.heap.nodes[val.0 as usize] {
+                                Obj::App {
+                                    def_id,
+                                    args_len: 1,
+                                    ..
+                                } if def_id == self.compiler.list_nil_def => {
+                                    self.cur_env.clear();
+                                    self.cur_env.extend_from_slice(&self.env_save[env_base..]);
+                                    self.env_save.truncate(env_base);
+                                    mode = EvalMode::Eval(on_nil);
+                                }
+                                Obj::App {
+                                    def_id,
+                                    args_start,
+                                    args_len: 3,
+                                } if def_id == self.compiler.list_cons_def => {
+                                    let s = args_start as usize;
+                                    let hd = self.heap.args[s + 1];
+                                    let tl = self.heap.args[s + 2];
+                                    self.cur_env.clear();
+                                    self.cur_env.extend_from_slice(&self.env_save[env_base..]);
+                                    self.env_save.truncate(env_base);
+                                    self.cur_env.push(hd);
+                                    self.cur_env.push(tl);
+                                    mode = EvalMode::Eval(on_cons);
+                                }
+                                _ => return Err(Stuck),
                             }
                         }
                         Frame::Proj {
@@ -4010,7 +4794,8 @@ impl<'a> Machine<'a> {
                     return Ok(EvalMode::Return(app));
                 }
                 let major = self.heap.deref(self.arg_stack[arg_base + major_at as usize]);
-                // Fast-path when `major` is ALREADY an immediate `SmallNat` or `Bool`!
+                // Fast-path when `major` is ALREADY an immediate `SmallNat` / `Bool`
+                // or a saturated constructor `Obj::App`!
                 if major.is_imm() {
                     if major == H::ERASED || major == H::STUCK {
                         return Err(Stuck);
@@ -4018,6 +4803,12 @@ impl<'a> Machine<'a> {
                     if is_nat_rec || major.as_bool().is_some() {
                         return self.finish_rec(def_id, major, arg_base, arg_count);
                     }
+                } else if let Obj::App {
+                    def_id: head_def, ..
+                } = self.heap.nodes[major.0 as usize]
+                    && matches!(self.compiler.defs[head_def as usize], DefKind::Ctor { .. })
+                {
+                    return self.finish_rec(def_id, major, arg_base, arg_count);
                 }
                 self.frames.push(Frame::RecMajor {
                     rec_def: def_id,
@@ -4101,6 +4892,58 @@ impl<'a> Machine<'a> {
                 let es = env_start as usize;
                 let el = env_len as usize;
                 if arg_count >= arity_usize {
+                    if (1..=4).contains(&arity_usize) && !self.clo_memo_bodies.contains(&body) {
+                        let mut key_args = [SmallVal::None; 4];
+                        let mut all_small = true;
+                        for (i, slot) in key_args.iter_mut().enumerate().take(arity_usize) {
+                            if let Some(sv) = self.extract_small(self.arg_stack[arg_base + i]) {
+                                *slot = sv;
+                            } else {
+                                all_small = false;
+                                break;
+                            }
+                        }
+                        if all_small {
+                            let key = CloMemoKey {
+                                clo: fun,
+                                arity: arity as u8,
+                                args: key_args,
+                            };
+                            if let Some(&cached) = self.clo_memo.get(&key) {
+                                let res = self.materialize_small(cached);
+                                if arg_count == arity_usize {
+                                    self.arg_stack.truncate(arg_base);
+                                    return Ok(EvalMode::Return(res));
+                                } else {
+                                    self.arg_stack.drain(arg_base..arg_base + arity_usize);
+                                    return self.apply_value(
+                                        res,
+                                        arg_base,
+                                        arg_count - arity_usize,
+                                    );
+                                }
+                            }
+                            if self.clo_memo.len() < MAX_CLO_MEMO {
+                                self.cur_env.clear();
+                                self.cur_env.extend_from_slice(&self.heap.args[es..es + el]);
+                                self.cur_env.extend_from_slice(
+                                    &self.arg_stack[arg_base..arg_base + arity_usize],
+                                );
+                                if arg_count > arity_usize {
+                                    self.arg_stack.drain(arg_base..arg_base + arity_usize);
+                                    self.frames.push(Frame::Apply {
+                                        arg_base,
+                                        arg_count: arg_count - arity_usize,
+                                    });
+                                } else {
+                                    self.arg_stack.truncate(arg_base);
+                                }
+                                self.clo_memo_bodies.push(body);
+                                self.frames.push(Frame::CloMemoFinish { key, body });
+                                return Ok(EvalMode::Eval(body));
+                            }
+                        }
+                    }
                     self.cur_env.clear();
                     self.cur_env.extend_from_slice(&self.heap.args[es..es + el]);
                     self.cur_env
@@ -4162,19 +5005,21 @@ impl<'a> Machine<'a> {
         arg_count: usize,
     ) -> R<EvalMode> {
         let major = self.heap.deref(major);
-        let (before, major_at, ctor_params, is_nat_rec) =
+        let (before, major_at, ctor_params, is_nat_rec, is_list_rec) =
             match &self.compiler.defs[rec_def as usize] {
                 &DefKind::Rec {
                     before,
                     major_at,
                     ctor_params,
                     is_nat_rec,
+                    is_list_rec,
                     ..
                 } => (
                     before as usize,
                     major_at as usize,
                     ctor_params as usize,
                     is_nat_rec,
+                    is_list_rec,
                 ),
                 _ => return Err(Stuck),
             };
@@ -4267,6 +5112,133 @@ impl<'a> Machine<'a> {
                         arg_count: 2 + tail_count,
                     });
                     return Ok(EvalMode::Force(s_d));
+                }
+            }
+        }
+
+        // Direct fast-path + closed-minor ephemeron memoization for `List.rec`
+        // (`before == 4, major_at == 4`): shares `List.brecOn` spines across
+        // repeated lookups into the same persistent list!
+        if is_list_rec && before == 4 && major_at == 4 {
+            if major.is_imm() {
+                return Err(Stuck);
+            }
+            let nil_val = self.arg_stack[arg_base + 2];
+            let cons_fn = self.arg_stack[arg_base + 3];
+            let tail_count = arg_count - 5;
+            let memo_key = match (
+                self.extract_closed_key(nil_val),
+                self.extract_closed_key(cons_fn),
+            ) {
+                (Some(nil_key), Some(step_key)) => Some(RecMemoKey {
+                    rec_def,
+                    nil_key,
+                    step_key,
+                    major,
+                }),
+                _ => None,
+            };
+            if let Some(key) = memo_key
+                && let Some(&cached) = self.rec_memo.get(&key)
+            {
+                if tail_count == 0 {
+                    self.arg_stack.truncate(arg_base);
+                    return Ok(EvalMode::Return(cached));
+                } else {
+                    self.arg_stack.drain(arg_base..arg_base + 5);
+                    return self.apply_value(cached, arg_base, tail_count);
+                }
+            }
+            let cons_fields = match self.heap.nodes[major.0 as usize] {
+                Obj::App {
+                    def_id,
+                    args_len: 1,
+                    ..
+                } if def_id == self.compiler.list_nil_def => None,
+                Obj::App {
+                    def_id,
+                    args_start,
+                    args_len: 3,
+                } if def_id == self.compiler.list_cons_def => {
+                    let s = args_start as usize;
+                    Some((self.heap.args[s + 1], self.heap.args[s + 2]))
+                }
+                _ => return Err(Stuck),
+            };
+            let record_memo = memo_key.filter(|_| self.rec_memo.len() < MAX_REC_MEMO);
+            match cons_fields {
+                None => {
+                    if tail_count > 0 {
+                        self.arg_stack.drain(arg_base..arg_base + 5);
+                        self.frames.push(Frame::Apply {
+                            arg_base,
+                            arg_count: tail_count,
+                        });
+                    } else {
+                        self.arg_stack.truncate(arg_base);
+                    }
+                    if let Some(key) = record_memo {
+                        self.frames.push(Frame::RecMemoFinish { key });
+                    }
+                    return Ok(EvalMode::Force(nil_val));
+                }
+                Some((hd, tl)) => {
+                    let rec_args = [H::ERASED, H::ERASED, nil_val, cons_fn, tl];
+                    let (ra_start, ra_len) = self.heap.push_args(&rec_args);
+                    let ih = self.heap.alloc(Obj::App {
+                        def_id: rec_def,
+                        args_start: ra_start,
+                        args_len: ra_len,
+                    });
+                    if let Some(key) = record_memo {
+                        // Record the memoized result of `List.rec ... major` BEFORE
+                        // applying any extra `tail_count` arguments.
+                        if tail_count > 0 {
+                            self.arg_stack.drain(arg_base..arg_base + 5);
+                            self.frames.push(Frame::Apply {
+                                arg_base,
+                                arg_count: tail_count,
+                            });
+                        } else {
+                            self.arg_stack.truncate(arg_base);
+                        }
+                        self.frames.push(Frame::RecMemoFinish { key });
+                        let call_base = self.arg_stack.len();
+                        self.arg_stack.push(hd);
+                        self.arg_stack.push(tl);
+                        self.arg_stack.push(ih);
+                        let c_d = self.heap.deref(cons_fn);
+                        if !c_d.is_imm()
+                            && matches!(self.heap.nodes[c_d.0 as usize], Obj::Clo { .. })
+                        {
+                            return self.apply_value(c_d, call_base, 3);
+                        }
+                        self.frames.push(Frame::Apply {
+                            arg_base: call_base,
+                            arg_count: 3,
+                        });
+                        return Ok(EvalMode::Force(c_d));
+                    }
+                    if tail_count == 0 {
+                        self.arg_stack[arg_base] = hd;
+                        self.arg_stack[arg_base + 1] = tl;
+                        self.arg_stack[arg_base + 2] = ih;
+                        self.arg_stack.truncate(arg_base + 3);
+                    } else {
+                        self.arg_stack[arg_base + 2] = hd;
+                        self.arg_stack[arg_base + 3] = tl;
+                        self.arg_stack[arg_base + 4] = ih;
+                        self.arg_stack.drain(arg_base..arg_base + 2);
+                    }
+                    let c_d = self.heap.deref(cons_fn);
+                    if !c_d.is_imm() && matches!(self.heap.nodes[c_d.0 as usize], Obj::Clo { .. }) {
+                        return self.apply_value(c_d, arg_base, 3 + tail_count);
+                    }
+                    self.frames.push(Frame::Apply {
+                        arg_base,
+                        arg_count: 3 + tail_count,
+                    });
+                    return Ok(EvalMode::Force(c_d));
                 }
             }
         }
@@ -4444,6 +5416,68 @@ impl Machine<'_> {
 }
 
 impl Kernel {
+    /// The `Decidable.decide` value of a literal-argument instance such as
+    /// `instDecidableEqString "not" "and"`, without compiling the instance's
+    /// definition closure (string literals compile to `Ir::Stuck`, so the
+    /// generic evaluator always fails on these after paying the compile
+    /// cost, and the kernel evaluator then reduces them slowly). Each case
+    /// matches the instance's definition in Lean core, and anything else
+    /// returns `None`.
+    fn decide_literal_bool(&mut self, expr: ExprId) -> Option<bool> {
+        fn instance_bool(kernel: &mut Kernel, inst: ExprId, depth: usize) -> Option<bool> {
+            if depth > 32 {
+                return None;
+            }
+            let (head, mut args) = kernel.spine(inst, 0).ok()?;
+            args.reverse();
+            let name = match kernel.arena.get(head) {
+                Node::Const(name, _) => name.as_str(),
+                _ => return None,
+            };
+            let lit_str = |kernel: &Kernel, id: ExprId| match kernel.arena.get(id) {
+                Node::String(s) => Some(s.to_string()),
+                _ => None,
+            };
+            if name.ends_with("instDecidableEqString") || name == "s6:Strings6:decEq" {
+                let [a, b] = args.as_slice() else { return None };
+                return Some(lit_str(kernel, *a)? == lit_str(kernel, *b)?);
+            }
+            if name.ends_with("instDecidableNot") {
+                let [_, inner] = args.as_slice() else { return None };
+                return instance_bool(kernel, *inner, depth + 1).map(|b| !b);
+            }
+            if name.ends_with("instDecidableAnd") {
+                let [_, _, dp, dq] = args.as_slice() else { return None };
+                return Some(
+                    instance_bool(kernel, *dp, depth + 1)?
+                        && instance_bool(kernel, *dq, depth + 1)?,
+                );
+            }
+            if name.ends_with("instDecidableOr") {
+                let [_, _, dp, dq] = args.as_slice() else { return None };
+                return Some(
+                    instance_bool(kernel, *dp, depth + 1)?
+                        || instance_bool(kernel, *dq, depth + 1)?,
+                );
+            }
+            if name == "s9:Decidables6:isTrue" {
+                return Some(true);
+            }
+            if name == "s9:Decidables7:isFalse" {
+                return Some(false);
+            }
+            None
+        }
+        let (head, mut args) = self.spine(expr, 0).ok()?;
+        args.reverse();
+        if !matches!(self.arena.get(head), Node::Const(name, _) if name.as_str() == "s9:Decidables6:decide")
+            || args.len() != 2
+        {
+            return None;
+        }
+        instance_bool(self, args[1], 0)
+    }
+
     /// Evaluate a closed `ExprId` of Boolean type to `Some(true)` (`Bool.true`)
     /// or `Some(false)` (`Bool.false`), returning `None` if stuck/unsupported.
     pub(super) fn fast_eval_bool_expr(&mut self, expr: ExprId) -> Option<bool> {
@@ -4452,6 +5486,9 @@ impl Kernel {
             || self.arena.highest_local(expr).is_some()
         {
             return None;
+        }
+        if let Some(value) = self.decide_literal_bool(expr) {
+            return Some(value);
         }
         crate::profile_span!("fast_eval_bool");
         let mut machine = Machine::new(self);

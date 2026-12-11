@@ -408,6 +408,7 @@ impl Kernel {
                     num_motives: m,
                     num_minors: minors,
                     constructor_params: fam.constructor_params,
+                    is_recursive: true,
                     k_indices: None,
                 },
             ));

@@ -92,6 +92,15 @@ pub(super) struct FastConst {
     pub params_len: u16,
     pub flags: u8,
     pub native_op: Option<natural::NatOp>,
+    /// If non-zero: `value` is a structure projection wrapper
+    /// `λ p_0..p_{k-1} => Proj(S, _, #0)` with `proj_arg = k` (1-based).
+    pub proj_arg: u8,
+    /// Constructor of the projected structure when `proj_arg != 0`.
+    pub proj_ctor: Option<Name>,
+    /// If non-zero: `value` is a non-recursive >=2-branch eliminator wrapper
+    /// scrutinizing argument `branch_arg - 1` (requires `argc >= branch_arity`).
+    pub branch_arg: u8,
+    pub branch_arity: u8,
 }
 
 impl FastConst {
@@ -103,6 +112,10 @@ impl FastConst {
         params_len: 0,
         flags: 0,
         native_op: None,
+        proj_arg: 0,
+        proj_ctor: None,
+        branch_arg: 0,
+        branch_arity: 0,
     };
 }
 
@@ -479,8 +492,90 @@ impl Kernel {
         if native_op.is_some() {
             flags |= FLAG_NATIVE;
         }
-        if constant.value.is_some() {
+        let mut proj_arg = 0u8;
+        let mut proj_ctor = None;
+        let mut branch_arg = 0u8;
+        let mut branch_arity = 0u8;
+        if let Some(val) = constant.value {
             flags |= FLAG_HAS_VALUE;
+            let mut body = val;
+            let mut lam_count = 0usize;
+            while let Node::Lam(_, inner) = *self.arena.get(body) {
+                body = inner;
+                lam_count += 1;
+            }
+            if lam_count > 0 && lam_count <= 255 {
+                match *self.arena.get(body) {
+                    Node::Proj(struct_name, _, inner)
+                        if *self.arena.get(inner) == Node::Bvar(0) =>
+                    {
+                        if let Some(info) = self.structures.get(&struct_name) {
+                            proj_arg = lam_count as u8;
+                            proj_ctor = Some(info.ctor);
+                        }
+                    }
+                    Node::App(..) => {
+                        let mut cur = body;
+                        let mut matched_bvar = None;
+                        for hop in 0..4 {
+                            let mut args_rev = [cur; 16];
+                            let mut argc = 0usize;
+                            let mut head = cur;
+                            while let Node::App(fun, arg) = *self.arena.get(head) {
+                                if argc < args_rev.len() {
+                                    args_rev[argc] = arg;
+                                }
+                                argc += 1;
+                                head = fun;
+                            }
+                            if argc > args_rev.len() {
+                                break;
+                            }
+                            let Node::Const(head_name, _) = *self.arena.get(head) else {
+                                break;
+                            };
+                            let scrut_idx = if let Some(rec) = self.recursors.get(&head_name)
+                                && !rec.is_recursive
+                                && rec.rules.len() >= 2
+                            {
+                                let major_at = rec.num_params
+                                    + rec.num_motives
+                                    + rec.num_minors
+                                    + rec.num_indices;
+                                (argc > major_at).then_some(major_at)
+                            } else if let Some(hfc) = self.local_fast.get(head_name.raw() as usize)
+                                && hfc.branch_arg != 0
+                                && argc >= hfc.branch_arity as usize
+                            {
+                                Some((hfc.branch_arg - 1) as usize)
+                            } else if hop > 0
+                                && let Some(hfc) = self.local_fast.get(head_name.raw() as usize)
+                                && hfc.proj_arg != 0
+                                && argc >= hfc.proj_arg as usize
+                            {
+                                Some((hfc.proj_arg - 1) as usize)
+                            } else {
+                                None
+                            };
+                            let Some(si) = scrut_idx else {
+                                break;
+                            };
+                            cur = args_rev[argc - 1 - si];
+                            if let Node::Bvar(b) = *self.arena.get(cur)
+                                && b < lam_count
+                            {
+                                matched_bvar = Some(b);
+                                break;
+                            }
+                        }
+                        if let Some(b) = matched_bvar {
+                            branch_arg = (lam_count - b) as u8;
+                            branch_arity = lam_count as u8;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         if idx >= self.local_fast.len() {
             self.local_fast.resize(idx + 1, FastConst::EMPTY);
@@ -493,6 +588,10 @@ impl Kernel {
             params_len: u16::try_from(constant.params.len()).unwrap_or(u16::MAX),
             flags,
             native_op,
+            proj_arg,
+            proj_ctor,
+            branch_arg,
+            branch_arity,
         };
     }
 

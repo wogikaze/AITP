@@ -892,6 +892,7 @@ fn nbe_debug() -> bool {
 }
 
 const DEPTH_LIMIT: usize = 4_000;
+const SOFT_BAIL_LINE: u32 = u32::MAX;
 
 /// Values a session may create before it starts over.
 fn session_values() -> usize {
@@ -1000,6 +1001,8 @@ pub(super) struct Nbe {
     /// Which arguments of a constant are proofs, by the shape of its type.
     proof_args: HashMap<(Name, u32), ProofMask>,
     steps: u64,
+    step_cap: u64,
+    hard_step_limit: u64,
     depth: usize,
 }
 
@@ -1056,6 +1059,9 @@ impl Nbe {
             self.decl_epoch = 1;
         }
         self.steps = 0;
+        let limit = step_limit();
+        self.hard_step_limit = limit;
+        self.step_cap = limit;
         self.depth = 0;
     }
 
@@ -1824,7 +1830,10 @@ impl Kernel {
     #[inline]
     fn v_step(&mut self) -> R<()> {
         self.nbe.steps += 1;
-        if self.nbe.steps > step_limit() {
+        if self.nbe.steps > self.nbe.step_cap {
+            if self.nbe.step_cap < self.nbe.hard_step_limit {
+                return Err(Bail(SOFT_BAIL_LINE));
+            }
             return Err(Bail(line!()));
         }
         Ok(())
@@ -3404,14 +3413,13 @@ impl Kernel {
         match v.tag() {
             ValTag::Thunk => {
                 let t = v.as_thunk();
+                if t.env.is_none() && t.sub == 0 {
+                    return Some(FastArg::Expr(t.term));
+                }
                 if let Some(forced) = t.force.get() {
                     return Self::v_as_fast_arg(forced, depth - 1);
                 }
-                if t.env.is_none() && t.sub == 0 {
-                    Some(FastArg::Expr(t.term))
-                } else {
-                    None
-                }
+                None
             }
             ValTag::NatSmall => Some(FastArg::Nat(v.as_nat_small().n)),
             ValTag::NeuConst => {
@@ -3434,53 +3442,214 @@ impl Kernel {
 
     /// Fast closed-Boolean evaluation shortcut for `decide ... = true/false`
     /// comparisons, using the copying-GC IR evaluator (`fast_eval`).
-    fn v_try_fast_bool(&mut self, a: VPtr, b: VPtr) -> Option<bool> {
-        let (target, other) = match (Self::v_bool_const(a), Self::v_bool_const(b)) {
+    fn v_try_fast_bool(&mut self, a: VPtr, b: VPtr, forced: bool) -> Option<bool> {
+        let fa = Self::v_unwrap_forced(a);
+        let fb = Self::v_unwrap_forced(b);
+        let (target, other) = match (Self::v_bool_const(fa), Self::v_bool_const(fb)) {
             (Some(t), None) => (t, b),
             (None, Some(t)) => (t, a),
             _ => return None,
         };
-        // Trigger immediately on `Decidable.decide` (closed reflection proofs)
-        // or once NbE has already spent significant steps on a closed Bool term.
-        match other.tag() {
-            ValTag::Thunk => {
-                let t = other.as_thunk();
-                if t.env.is_some() || t.sub != 0 {
-                    return None;
-                }
-                let is_decide = {
+        // Trigger immediately on `Decidable.decide` (closed reflection proofs),
+        // when `forced` (after spending steps inside `v_conv_uncached`), or
+        // once NbE has already spent significant steps on a closed Bool term.
+        if other.tag() == ValTag::Thunk {
+            let t = other.as_thunk();
+            if t.env.is_none() && t.sub == 0 {
+                if !forced && self.nbe.steps < 50_000 {
                     let (head, _) = self.arena.application_shape(t.term);
-                    matches!(self.arena.get(head), Node::Const(name, _) if name.as_str() == "s9:Decidables6:decide")
-                };
-                if !is_decide && self.nbe.steps < 50_000 {
-                    return None;
+                    let is_decide = matches!(
+                        self.arena.get(head),
+                        Node::Const(name, _) if name.as_str() == "s9:Decidables6:decide"
+                    );
+                    if !is_decide {
+                        return None;
+                    }
                 }
                 let res = self.fast_eval_bool_expr(t.term)?;
-                Some(res == target)
+                return Some(res == target);
             }
-            ValTag::NeuConst => {
-                let c = other.as_neu_const();
-                if !c.levels.is_empty() {
-                    return None;
-                }
-                if c.name.as_str() != "s9:Decidables6:decide" && self.nbe.steps < 50_000 {
-                    return None;
-                }
-                let mut args = Vec::with_capacity(c.len as usize);
-                for i in 0..c.len as usize {
-                    args.push(Self::v_as_fast_arg(other.neu_arg(i), 8)?);
-                }
-                let res = self.fast_eval_bool_app(c.name, &args)?;
-                Some(res == target)
+        }
+        let other = Self::v_unwrap_forced(other);
+        if other.tag() == ValTag::NeuConst {
+            let c = other.as_neu_const();
+            if !c.levels.is_empty() {
+                return None;
             }
-            _ => None,
+            if !forced && c.name.as_str() != "s9:Decidables6:decide" && self.nbe.steps < 50_000 {
+                return None;
+            }
+            let mut args = Vec::with_capacity(c.len as usize);
+            for i in 0..c.len as usize {
+                args.push(Self::v_as_fast_arg(other.neu_arg(i), 64)?);
+            }
+            let res = self.fast_eval_bool_app(c.name, &args)?;
+            return Some(res == target);
+        }
+        None
+    }
+
+    /// Whether two values share the same non-constructor head (so comparing
+    /// projection arguments directly can succeed without unfolding).
+    fn v_same_non_ctor_head(&mut self, s1: VPtr, s2: VPtr, ctor: Option<Name>) -> R<bool> {
+        let s1 = self.v_force(s1)?;
+        let s2 = self.v_force(s2)?;
+        if s1 == s2 {
+            return Ok(true);
+        }
+        match (s1.tag(), s2.tag()) {
+            (ValTag::NeuConst, ValTag::NeuConst) => {
+                let (c1, c2) = (s1.as_neu_const(), s2.as_neu_const());
+                Ok(c1.name == c2.name && Some(c1.name) != ctor)
+            }
+            (ValTag::NeuLocal, ValTag::NeuLocal) => {
+                Ok(s1.as_neu_local().local == s2.as_neu_local().local)
+            }
+            (ValTag::NeuProj, ValTag::NeuProj) => {
+                let (p1, p2) = (s1.as_neu_proj(), s2.as_neu_proj());
+                Ok(p1.name == p2.name && p1.index == p2.index)
+            }
+            _ => Ok(false),
         }
     }
 
+    /// Whether `expr` is closed or is a nested branch-eliminator application
+    /// whose own scrutinee is closed (up to `depth` levels).
+    fn expr_scrutinee_reduces(&self, mut expr: ExprId, mut depth: u8) -> bool {
+        loop {
+            let (node, closed) = self.arena.node_and_closed(expr);
+            if closed {
+                return true;
+            }
+            if depth == 0 {
+                return false;
+            }
+            if !matches!(*node, Node::App(..)) {
+                return false;
+            }
+            let mut args_rev = [expr; 16];
+            let mut argc = 0usize;
+            let mut head = expr;
+            while let Node::App(fun, arg) = *self.arena.get(head) {
+                if argc < args_rev.len() {
+                    args_rev[argc] = arg;
+                }
+                argc += 1;
+                head = fun;
+            }
+            if argc > args_rev.len() {
+                return false;
+            }
+            let Node::Const(name, _) = *self.arena.get(head) else {
+                return false;
+            };
+            let Some(fc) = self.fast_const(name) else {
+                return false;
+            };
+            if fc.branch_arg == 0 || argc < fc.branch_arity as usize {
+                return false;
+            }
+            let idx = (fc.branch_arg - 1) as usize;
+            if idx >= argc {
+                return false;
+            }
+            expr = args_rev[argc - 1 - idx];
+            depth -= 1;
+        }
+    }
+
+    /// Whether a branch scrutinee value is closed or is a nested branch
+    /// eliminator whose own scrutinee is closed (up to `depth` levels).
+    fn v_scrutinee_reduces(&self, v: VPtr, depth: u8) -> bool {
+        let v = Self::v_unwrap_forced(v);
+        if v.next_lvl() == 0 {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        match v.tag() {
+            ValTag::NeuConst => {
+                let c = v.as_neu_const();
+                let Some(fc) = self.fast_const(c.name) else {
+                    return false;
+                };
+                if fc.branch_arg == 0 || (c.len as usize) < (fc.branch_arity as usize) {
+                    return false;
+                }
+                let idx = (fc.branch_arg - 1) as usize;
+                idx < c.len as usize && self.v_scrutinee_reduces(v.neu_arg(idx), depth - 1)
+            }
+            ValTag::Thunk => self.expr_scrutinee_reduces(v.as_thunk().term, depth),
+            _ => false,
+        }
+    }
+
+    /// Whether `v` is a fully-applied non-recursive `>= 2`-branch eliminator
+    /// wrapper whose scrutinee argument reduces via a closed condition.
+    fn v_has_closed_branch_scrutinee(&self, v: VPtr) -> bool {
+        if v.tag() != ValTag::NeuConst {
+            return false;
+        }
+        let c = v.as_neu_const();
+        let Some(fc) = self.fast_const(c.name) else {
+            return false;
+        };
+        if fc.branch_arg == 0 || (c.len as usize) < (fc.branch_arity as usize) {
+            return false;
+        }
+        let idx = (fc.branch_arg - 1) as usize;
+        idx < c.len as usize && self.v_scrutinee_reduces(v.neu_arg(idx), 4)
+    }
+
+    /// Whether `(a, b)` compares a closed `Bool` value against `Bool.true` /
+    /// `Bool.false` and is eligible for the `fast_eval` shortcut on budget hit.
+    fn v_is_fast_bool_candidate(&self, a: VPtr, b: VPtr) -> bool {
+        let fa = Self::v_unwrap_forced(a);
+        let fb = Self::v_unwrap_forced(b);
+        let other = match (Self::v_bool_const(fa), Self::v_bool_const(fb)) {
+            (Some(_), None) => b,
+            (None, Some(_)) => a,
+            _ => return false,
+        };
+        if other.tag() == ValTag::Thunk {
+            let t = other.as_thunk();
+            if t.env.is_none() && t.sub == 0 {
+                return true;
+            }
+        }
+        let other = Self::v_unwrap_forced(other);
+        other.tag() == ValTag::NeuConst
+            && other.as_neu_const().levels.is_empty()
+            && other.next_lvl() == 0
+    }
+
     fn v_conv_uncached(&mut self, a: VPtr, b: VPtr) -> R<bool> {
-        if let Some(equal) = self.v_try_fast_bool(a, b) {
+        if let Some(equal) = self.v_try_fast_bool(a, b, false) {
             return Ok(equal);
         }
+        if self.nbe.step_cap == self.nbe.hard_step_limit && self.v_is_fast_bool_candidate(a, b) {
+            let old_cap = self.nbe.step_cap;
+            self.nbe.step_cap = old_cap.min(self.nbe.steps.saturating_add(2_000));
+            let res = self.v_conv_uncached_body(a, b);
+            self.nbe.step_cap = old_cap;
+            match res {
+                Err(Bail(SOFT_BAIL_LINE)) => {
+                    if let Some(equal) = self.v_try_fast_bool(a, b, true) {
+                        return Ok(equal);
+                    }
+                    return self.v_conv_uncached_body(a, b);
+                }
+                other => return other,
+            }
+        }
+        self.v_conv_uncached_body(a, b)
+    }
+
+    fn v_conv_uncached_body(&mut self, a: VPtr, b: VPtr) -> R<bool> {
+        let (orig_a, orig_b) = (a, b);
+        let start_steps = self.nbe.steps;
+        let mut tried_fast_bool = false;
         let (fa, fb) = (self.v_force(a)?, self.v_force(b)?);
         if fa == fb {
             return Ok(true);
@@ -3491,7 +3660,7 @@ impl Kernel {
             pcount(PC::ConvHit, 1);
             return Ok(result);
         }
-        if let Some(equal) = self.v_try_fast_bool(a, b) {
+        if let Some(equal) = self.v_try_fast_bool(a, b, false) {
             return Ok(equal);
         }
         self.v_step()?;
@@ -3508,6 +3677,15 @@ impl Kernel {
         }
         loop {
             self.v_step()?;
+            if !tried_fast_bool && self.nbe.steps.saturating_sub(start_steps) >= 4_000 {
+                tried_fast_bool = true;
+                if let Some(equal) = self
+                    .v_try_fast_bool(orig_a, orig_b, true)
+                    .or_else(|| self.v_try_fast_bool(a, b, true))
+                {
+                    return Ok(equal);
+                }
+            }
             if let Some(result) = self.v_conv_structural(a, b)? {
                 return Ok(result);
             }
@@ -3522,29 +3700,40 @@ impl Kernel {
             let (ha, hb) = (self.v_height(a), self.v_height(b));
             match (ha, hb) {
                 (None, None) => return self.v_conv_stuck(a, b),
-                (Some(x), Some(y)) if x == y => {
-                    // `v_conv_structural` above already checked `v_same_head && v_args_eq`.
-                    if self.v_same_head(a, b)? {
+                (Some(x), Some(y)) => {
+                    let ba = self.v_has_closed_branch_scrutinee(a);
+                    let bb = self.v_has_closed_branch_scrutinee(b);
+                    if ba && !bb {
                         a = self.v_unfold_core(a)?;
+                    } else if bb && !ba {
                         b = self.v_unfold_core(b)?;
-                    } else {
-                        let a1 = self.v_unfold_core(a)?;
-                        if a1 == b || self.v_same_head(a1, b)? {
-                            a = a1;
+                    } else if x == y {
+                        // `v_conv_structural` above already checked `v_same_head && v_args_eq`.
+                        if self.v_same_head(a, b)? {
+                            a = self.v_unfold_core(a)?;
+                            b = self.v_unfold_core(b)?;
                         } else {
-                            let b1 = self.v_unfold_core(b)?;
-                            if a == b1 || self.v_same_head(a, b1)? {
-                                b = b1;
-                            } else {
+                            let a1 = self.v_unfold_core(a)?;
+                            if a1 == b || self.v_same_head(a1, b)? {
                                 a = a1;
-                                b = b1;
+                            } else {
+                                let b1 = self.v_unfold_core(b)?;
+                                if a == b1 || self.v_same_head(a, b1)? {
+                                    b = b1;
+                                } else {
+                                    a = a1;
+                                    b = b1;
+                                }
                             }
                         }
+                    } else if x > y {
+                        a = self.v_unfold_core(a)?;
+                    } else {
+                        b = self.v_unfold_core(b)?;
                     }
                 }
-                (Some(x), Some(y)) if x > y => a = self.v_unfold_core(a)?,
                 (Some(_), None) => a = self.v_unfold_core(a)?,
-                _ => b = self.v_unfold_core(b)?,
+                (None, Some(_)) => b = self.v_unfold_core(b)?,
             }
             if a == b {
                 return Ok(true);
@@ -3922,8 +4111,30 @@ impl Kernel {
                 ValTag::NeuLocal | ValTag::NeuConst | ValTag::NeuProj,
                 ValTag::NeuLocal | ValTag::NeuConst | ValTag::NeuProj,
             ) => {
-                if self.v_same_head(a, b)? && self.v_args_eq(a, b)? {
-                    return Ok(Some(true));
+                if self.v_same_head(a, b)? {
+                    if a.tag() == ValTag::NeuConst {
+                        let c = a.as_neu_const();
+                        if let Some(fc) = self.fast_const(c.name) {
+                            if fc.proj_arg != 0 && (c.len as usize) >= (fc.proj_arg as usize) {
+                                let idx = (fc.proj_arg - 1) as usize;
+                                if !self.v_same_non_ctor_head(
+                                    a.neu_arg(idx),
+                                    b.neu_arg(idx),
+                                    fc.proj_ctor,
+                                )? {
+                                    return Ok(None);
+                                }
+                            }
+                            if self.v_has_closed_branch_scrutinee(a)
+                                || self.v_has_closed_branch_scrutinee(b)
+                            {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    if self.v_args_eq(a, b)? {
+                        return Ok(Some(true));
+                    }
                 }
                 Ok(None)
             }

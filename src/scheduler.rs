@@ -84,7 +84,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
             if size > 0 && size < (1 << 20) && std::env::var_os("AITP_LOAD_ONLY").is_none() {
                 1
             } else {
-                std::thread::available_parallelism().map_or(1, |n| n.get())
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(12))
             }
         })
         .max(1);
@@ -155,7 +155,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
         if threads > 1 && (size == 0 || size >= 2 << 20) {
             // Lines are scanned on other threads, blocks of them ahead of
             // adding them here in order.
-            let scanners = (threads - 1).min(3);
+            let scanners = (threads - 1).min(6);
             let (jobs, job_queue) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
             let job_queue = std::sync::Mutex::new(job_queue);
             let result: Result<()> = std::thread::scope(|scope| {
@@ -236,9 +236,9 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                 if avail.is_empty() {
                     if !scratch.is_empty() {
                         number += 1;
-                        if export.scan_and_apply(&mut kernel, &scratch).is_none()
-                            && handle(&mut kernel, &mut export, number, &scratch, None)?
-                        {
+                        if export.scan_and_apply(&mut kernel, &scratch).is_some() {
+                            diag::read_bytes(scratch.len(), number as u64);
+                        } else if handle(&mut kernel, &mut export, number, &scratch, None)? {
                             count += 1;
                         }
                         scratch.clear();
@@ -250,11 +250,11 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                     while let Some(rel) = avail[pos..].iter().position(|&b| b == b'\n') {
                         let line_bytes = &avail[pos..pos + rel];
                         number += 1;
-                        diag::read_bytes(line_bytes.len(), number as u64);
-                        if !line_bytes.is_empty()
-                            && export.scan_and_apply(&mut kernel, line_bytes).is_none()
-                            && handle(&mut kernel, &mut export, number, line_bytes, None)?
+                        if line_bytes.is_empty()
+                            || export.scan_and_apply(&mut kernel, line_bytes).is_some()
                         {
+                            diag::read_bytes(line_bytes.len() + 1, number as u64);
+                        } else if handle(&mut kernel, &mut export, number, line_bytes, None)? {
                             count += 1;
                         }
                         pos += rel + 1;
@@ -268,11 +268,10 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                     scratch.extend_from_slice(&avail[..rel]);
                     input.consume(rel + 1);
                     number += 1;
-                    diag::read_bytes(scratch.len(), number as u64);
-                    if !scratch.is_empty()
-                        && export.scan_and_apply(&mut kernel, &scratch).is_none()
-                        && handle(&mut kernel, &mut export, number, &scratch, None)?
+                    if scratch.is_empty() || export.scan_and_apply(&mut kernel, &scratch).is_some()
                     {
+                        diag::read_bytes(scratch.len() + 1, number as u64);
+                    } else if handle(&mut kernel, &mut export, number, &scratch, None)? {
                         count += 1;
                     }
                     scratch.clear();

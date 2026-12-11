@@ -28,6 +28,8 @@ pub(super) struct Recursor {
     pub num_motives: usize,
     pub num_minors: usize,
     pub num_indices: usize,
+    /// True if any constructor has recursive arguments (e.g. `Nat`, `List`).
+    pub is_recursive: bool,
     pub k_indices: Option<Vec<ExprId>>,
 }
 
