@@ -137,13 +137,7 @@ impl Kernel {
                 && xs.len() == ys.len()
                 && !xs.is_empty()
                 && let Node::Const(name, _) = *self.arena.get(f)
-                && self
-                    .recursors
-                    .contains_key(&crate::arena::name::Name::from(format!(
-                        "{}s3:rec",
-                        name.as_str()
-                    )))
-                && !self.env.get(&name).is_some_and(|d| d.value.is_some())
+                && self.is_inductive(name)
             {
                 return self.compare_heads(a, b, ctx, next, proofs);
             }

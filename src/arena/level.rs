@@ -50,6 +50,15 @@ impl Level {
             Self::Imax(a, b) => Self::imax(a.substitute(f), b.substitute(f)),
         }
     }
+
+    pub fn has_param(&self) -> bool {
+        match self {
+            Self::Zero => false,
+            Self::Param(_) => true,
+            Self::Succ(a) => a.has_param(),
+            Self::Max(a, b) | Self::Imax(a, b) => a.has_param() || b.has_param(),
+        }
+    }
 }
 
 with_interner!(UNIVERSES, Level);
@@ -73,6 +82,11 @@ impl Univ {
     #[inline]
     pub(crate) fn raw(self) -> u32 {
         self.0
+    }
+
+    #[inline]
+    pub fn has_param(self) -> bool {
+        self.as_level().has_param()
     }
 }
 
@@ -119,6 +133,15 @@ impl Levels {
     #[inline]
     pub(crate) fn raw(self) -> u32 {
         self.0
+    }
+
+    #[inline]
+    pub fn has_param(self) -> bool {
+        let cached = EMPTY_LEVELS.with(|c| c.get());
+        if cached != u32::MAX && self.0 == cached {
+            return false;
+        }
+        self.iter().any(Level::has_param)
     }
 }
 

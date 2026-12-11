@@ -69,13 +69,28 @@ pub struct Arena {
     unindexed: bool,
 }
 
+/// Packed per-node metadata in 8 bytes so `Entry` stays 24 bytes:
+/// - bits `0..23`: exact loose-bvar bitmask for indices `0..23`
+/// - bit `23`: overflow flag (any loose bvar `>= 23`)
+/// - bits `24..44`: `min(highest_bvar + 1, BVAR_SAT)` (0 if closed)
+/// - bits `44..63`: `min(highest_local + 1, LOCAL_SAT)` (0 if none)
+/// - bit `63`: `has_univ_param` (1 if any `Level::Param` occurs)
+const BVAR_MASK_ALL: u64 = 0xFF_FFFF;
+pub(crate) const BVAR_MASK_OVERFLOW: u32 = 1 << 23;
+const BVAR_SHIFT: u32 = 24;
+const BVAR_FIELD_MASK: u64 = 0xF_FFFF;
+const BVAR_SAT: u64 = BVAR_FIELD_MASK;
+const LOCAL_SHIFT: u32 = 44;
+const LOCAL_FIELD_MASK: u64 = 0x7_FFFF;
+const LOCAL_SAT: u64 = LOCAL_FIELD_MASK;
+const UNIV_PARAM_BIT: u64 = 1u64 << 63;
+
 struct Entry {
     node: Node,
-    /// One more than the highest loose bound variable, or 0 if closed.
-    bvar: u32,
-    /// One more than the highest local, or 0 if none.
-    local: u32,
+    meta: u64,
 }
+
+const _: () = assert!(std::mem::size_of::<Entry>() == 24);
 
 #[inline]
 fn slot(id: ExprId, hash: u64) -> u64 {
@@ -233,8 +248,8 @@ impl Arena {
         if self.unindexed && self.base.is_none() {
             crate::diag::count(crate::diag::Counter::InternMiss);
             let id = ExprId::from_index(self.base_len + self.nodes.len);
-            let (bvar, local) = self.compute_meta(&node);
-            self.nodes.push(Entry { node, bvar, local });
+            let meta = self.compute_meta(&node);
+            self.nodes.push(Entry { node, meta });
             return id;
         }
         let hash = self.hash(&node);
@@ -256,45 +271,76 @@ impl Arena {
         }
         crate::diag::count(crate::diag::Counter::InternMiss);
         let id = ExprId::from_index(self.base_len + self.nodes.len);
-        let (bvar, local) = self.compute_meta(&node);
-        self.nodes.push(Entry { node, bvar, local });
+        let meta = self.compute_meta(&node);
+        self.nodes.push(Entry { node, meta });
         self.slots[at] = slot(id, hash);
         id
     }
 
     #[inline]
-    fn compute_meta(&self, node: &Node) -> (u32, u32) {
-        // One more than the highest index, 0 for none; under a binder, the
-        // body's indices drop by one.
-        let under = |n: u32| n.saturating_sub(1);
-        match node {
-            Node::Bvar(index) => (
-                u32::try_from(*index + 1).expect("bound variable index limit"),
-                0,
-            ),
-            Node::Local(index) => (0, u32::try_from(*index + 1).expect("local index limit")),
-            Node::App(a, b) => {
-                let (a, b) = (self.meta(*a), self.meta(*b));
-                (a.0.max(b.0), a.1.max(b.1))
-            }
-            Node::Lam(a, b) | Node::Pi(a, b) => {
-                let (a, b) = (self.meta(*a), self.meta(*b));
-                (a.0.max(under(b.0)), a.1.max(b.1))
-            }
-            Node::Let(a, b, c) => {
-                let (a, b, c) = (self.meta(*a), self.meta(*b), self.meta(*c));
-                (a.0.max(b.0).max(under(c.0)), a.1.max(b.1).max(c.1))
-            }
-            Node::Proj(_, _, a) => self.meta(*a),
-            _ => (0, 0),
-        }
+    fn combine_meta(a: u64, b: u64) -> u64 {
+        let mask = (a | b) & BVAR_MASK_ALL;
+        let bv = ((a >> BVAR_SHIFT) & BVAR_FIELD_MASK).max((b >> BVAR_SHIFT) & BVAR_FIELD_MASK);
+        let loc = ((a >> LOCAL_SHIFT) & LOCAL_FIELD_MASK).max((b >> LOCAL_SHIFT) & LOCAL_FIELD_MASK);
+        let univ = (a | b) & UNIV_PARAM_BIT;
+        mask | (bv << BVAR_SHIFT) | (loc << LOCAL_SHIFT) | univ
     }
 
-    /// One more than the highest loose bound variable and local of a node.
     #[inline]
-    fn meta(&self, id: ExprId) -> (u32, u32) {
-        let entry = self.entry(id);
-        (entry.bvar, entry.local)
+    fn under_binder_meta(m: u64) -> u64 {
+        let mask_in = m & BVAR_MASK_ALL;
+        let mask = (mask_in >> 1) | (mask_in & u64::from(BVAR_MASK_OVERFLOW));
+        let bv_in = (m >> BVAR_SHIFT) & BVAR_FIELD_MASK;
+        let bv = if bv_in == BVAR_SAT {
+            BVAR_SAT
+        } else {
+            bv_in.saturating_sub(1)
+        };
+        mask | (bv << BVAR_SHIFT) | (m & ((LOCAL_FIELD_MASK << LOCAL_SHIFT) | UNIV_PARAM_BIT))
+    }
+
+    #[inline]
+    fn compute_meta(&self, node: &Node) -> u64 {
+        match node {
+            Node::Bvar(index) => {
+                let idx = *index;
+                let mask = if idx < 23 {
+                    1u64 << idx
+                } else {
+                    u64::from(BVAR_MASK_OVERFLOW)
+                };
+                let bv = ((idx as u64).saturating_add(1)).min(BVAR_SAT);
+                mask | (bv << BVAR_SHIFT)
+            }
+            Node::Local(index) => {
+                let loc = ((*index as u64).saturating_add(1)).min(LOCAL_SAT);
+                loc << LOCAL_SHIFT
+            }
+            Node::Sort(u) => {
+                if u.has_param() {
+                    UNIV_PARAM_BIT
+                } else {
+                    0
+                }
+            }
+            Node::Const(_, us) => {
+                if us.has_param() {
+                    UNIV_PARAM_BIT
+                } else {
+                    0
+                }
+            }
+            Node::App(a, b) => Self::combine_meta(self.entry(*a).meta, self.entry(*b).meta),
+            Node::Lam(a, b) | Node::Pi(a, b) => {
+                Self::combine_meta(self.entry(*a).meta, Self::under_binder_meta(self.entry(*b).meta))
+            }
+            Node::Let(a, b, c) => Self::combine_meta(
+                Self::combine_meta(self.entry(*a).meta, self.entry(*b).meta),
+                Self::under_binder_meta(self.entry(*c).meta),
+            ),
+            Node::Proj(_, _, a) => self.entry(*a).meta,
+            _ => 0,
+        }
     }
 
     #[inline]
@@ -420,7 +466,32 @@ impl Arena {
     #[inline]
     pub(crate) fn node_and_closed(&self, id: ExprId) -> (&Node, bool) {
         let entry = self.entry(id);
-        (&entry.node, entry.bvar == 0)
+        (&entry.node, (entry.meta & BVAR_MASK_ALL) == 0)
+    }
+
+    /// Return the node, whether it is closed, and whether it contains any
+    /// universe parameters, in a single arena lookup.
+    #[inline]
+    pub(crate) fn node_closed_univ(&self, id: ExprId) -> (&Node, bool, bool) {
+        let entry = self.entry(id);
+        (
+            &entry.node,
+            (entry.meta & BVAR_MASK_ALL) == 0,
+            (entry.meta & UNIV_PARAM_BIT) != 0,
+        )
+    }
+
+    /// Exact loose-bvar bitmask for indices `0..23`, with `BVAR_MASK_OVERFLOW`
+    /// (bit 23) set if any loose bvar `>= 23` may occur.
+    #[inline]
+    pub(crate) fn bvar_mask(&self, id: ExprId) -> u32 {
+        (self.entry(id).meta & BVAR_MASK_ALL) as u32
+    }
+
+    /// Whether `id` contains any universe parameter (`Level::Param`).
+    #[inline]
+    pub(crate) fn has_univ_param(&self, id: ExprId) -> bool {
+        (self.entry(id).meta & UNIV_PARAM_BIT) != 0
     }
 
     /// The head of an application spine and its number of arguments.
@@ -435,12 +506,26 @@ impl Arena {
 
     #[inline]
     pub(crate) fn highest_bvar(&self, id: ExprId) -> Option<usize> {
-        (self.entry(id).bvar as usize).checked_sub(1)
+        let b = (self.entry(id).meta >> BVAR_SHIFT) & BVAR_FIELD_MASK;
+        if b == 0 {
+            None
+        } else if b == BVAR_SAT {
+            Some(usize::MAX)
+        } else {
+            Some((b - 1) as usize)
+        }
     }
 
     #[inline]
     pub(crate) fn highest_local(&self, id: ExprId) -> Option<usize> {
-        (self.entry(id).local as usize).checked_sub(1)
+        let l = (self.entry(id).meta >> LOCAL_SHIFT) & LOCAL_FIELD_MASK;
+        if l == 0 {
+            None
+        } else if l == LOCAL_SAT {
+            Some(usize::MAX)
+        } else {
+            Some((l - 1) as usize)
+        }
     }
 
     pub fn lower(&mut self, expr: Expr) -> ExprId {

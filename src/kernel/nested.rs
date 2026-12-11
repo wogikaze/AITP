@@ -415,8 +415,12 @@ impl Kernel {
         }
         let rec_names: Vec<Name> = checked.iter().map(|(n, _)| *n).collect();
         Arc::make_mut(&mut self.recursors).extend(checked);
+        Arc::make_mut(&mut self.inductives).extend(names.iter().copied());
         for rec_name in rec_names {
             self.sync_fast_const(rec_name);
+        }
+        for &ind_name in &names {
+            self.sync_fast_const(ind_name);
         }
         for (fam, name) in families.iter().zip(&names) {
             if let [ctor] = fam.constructors.as_slice()

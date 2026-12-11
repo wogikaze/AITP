@@ -57,21 +57,83 @@ impl Kernel {
         let mut go = |id, binders| {
             self.rewrite_cached(id, binders, depth + 1, var, level, change_levels, cache)
         };
-        let node = match original {
-            Node::Nat(_) | Node::String(_) | Node::Local(_) | Node::ErasedProof => original,
-            Node::Bvar(i) => var(self, i, binders, depth)?,
-            Node::Sort(u) => Node::Sort(crate::arena::level::Univ::from(level(&u))),
-            Node::Const(n, us) => Node::Const(
-                n,
-                crate::arena::level::Levels::from(us.iter().map(level).collect::<Vec<_>>()),
-            ),
-            Node::App(f, x) => Node::App(go(f, binders)?, go(x, binders)?),
-            Node::Lam(a, b) => Node::Lam(go(a, binders)?, go(b, binders + 1)?),
-            Node::Pi(a, b) => Node::Pi(go(a, binders)?, go(b, binders + 1)?),
-            Node::Proj(name, index, expr) => Node::Proj(name, index, go(expr, binders)?),
-            Node::Let(a, v, b) => Node::Let(go(a, binders)?, go(v, binders)?, go(b, binders + 1)?),
+        let result = match original {
+            Node::Nat(_) | Node::String(_) | Node::Local(_) | Node::ErasedProof => id,
+            Node::Bvar(i) => {
+                let next = var(self, i, binders, depth)?;
+                if matches!(next, Node::Bvar(j) if j == i) {
+                    id
+                } else {
+                    self.arena.intern(next)
+                }
+            }
+            Node::Sort(u) => {
+                if !change_levels || !u.has_param() {
+                    id
+                } else {
+                    let next = crate::arena::level::Univ::from(level(&u));
+                    if next == u {
+                        id
+                    } else {
+                        self.arena.intern(Node::Sort(next))
+                    }
+                }
+            }
+            Node::Const(n, us) => {
+                if !change_levels || !us.has_param() {
+                    id
+                } else {
+                    let next = crate::arena::level::Levels::from(
+                        us.iter().map(level).collect::<Vec<_>>(),
+                    );
+                    if next == us {
+                        id
+                    } else {
+                        self.arena.intern(Node::Const(n, next))
+                    }
+                }
+            }
+            Node::App(f, x) => {
+                let (nf, nx) = (go(f, binders)?, go(x, binders)?);
+                if nf == f && nx == x {
+                    id
+                } else {
+                    self.arena.intern(Node::App(nf, nx))
+                }
+            }
+            Node::Lam(a, b) => {
+                let (na, nb) = (go(a, binders)?, go(b, binders + 1)?);
+                if na == a && nb == b {
+                    id
+                } else {
+                    self.arena.intern(Node::Lam(na, nb))
+                }
+            }
+            Node::Pi(a, b) => {
+                let (na, nb) = (go(a, binders)?, go(b, binders + 1)?);
+                if na == a && nb == b {
+                    id
+                } else {
+                    self.arena.intern(Node::Pi(na, nb))
+                }
+            }
+            Node::Proj(name, index, expr) => {
+                let ne = go(expr, binders)?;
+                if ne == expr {
+                    id
+                } else {
+                    self.arena.intern(Node::Proj(name, index, ne))
+                }
+            }
+            Node::Let(a, v, b) => {
+                let (na, nv, nb) = (go(a, binders)?, go(v, binders)?, go(b, binders + 1)?);
+                if na == a && nv == v && nb == b {
+                    id
+                } else {
+                    self.arena.intern(Node::Let(na, nv, nb))
+                }
+            }
         };
-        let result = self.arena.intern(node);
         cache.insert((id, binders), result);
         Ok(result)
     }
@@ -205,15 +267,29 @@ impl Kernel {
         let mut go = |term, binders| {
             self.close_reduction_at(term, locals.clone(), binders, depth + 1, cache)
         };
-        let node = match node {
-            Node::App(a, b) => Node::App(go(a, binders)?, go(b, binders)?),
-            Node::Pi(a, b) => Node::Pi(go(a, binders)?, go(b, binders + 1)?),
-            Node::Lam(a, b) => Node::Lam(go(a, binders)?, go(b, binders + 1)?),
-            Node::Let(a, b, c) => Node::Let(go(a, binders)?, go(b, binders)?, go(c, binders + 1)?),
-            Node::Proj(name, index, value) => Node::Proj(name, index, go(value, binders)?),
-            _ => node,
+        let result = match node {
+            Node::App(a, b) => {
+                let (na, nb) = (go(a, binders)?, go(b, binders)?);
+                if na == a && nb == b { term } else { self.intern(Node::App(na, nb)) }
+            }
+            Node::Pi(a, b) => {
+                let (na, nb) = (go(a, binders)?, go(b, binders + 1)?);
+                if na == a && nb == b { term } else { self.intern(Node::Pi(na, nb)) }
+            }
+            Node::Lam(a, b) => {
+                let (na, nb) = (go(a, binders)?, go(b, binders + 1)?);
+                if na == a && nb == b { term } else { self.intern(Node::Lam(na, nb)) }
+            }
+            Node::Let(a, b, c) => {
+                let (na, nb, nc) = (go(a, binders)?, go(b, binders)?, go(c, binders + 1)?);
+                if na == a && nb == b && nc == c { term } else { self.intern(Node::Let(na, nb, nc)) }
+            }
+            Node::Proj(name, index, value) => {
+                let nv = go(value, binders)?;
+                if nv == value { term } else { self.intern(Node::Proj(name, index, nv)) }
+            }
+            _ => term,
         };
-        let result = self.intern(node);
         cache.insert((term, binders), result);
         Ok(result)
     }
@@ -265,38 +341,73 @@ impl Kernel {
         let node = self.arena.get(term).clone();
         let mut go =
             |term, binders| self.close_local_at(term, local, value, binders, depth + 1, cache);
-        let node = match node {
+        let result = match node {
             Node::Local(id) if id == local => {
                 if let Some(value) = value {
                     return self.lift(value, binders, depth + 1);
                 }
-                Node::Bvar(binders)
+                self.intern(Node::Bvar(binders))
             }
-            Node::Bvar(index) if value.is_none() && index >= binders => Node::Bvar(
-                index
+            Node::Bvar(index) if value.is_none() && index >= binders => {
+                let next = index
                     .checked_add(1)
-                    .ok_or_else(|| Error::new("bound variable index overflow".into()))?,
-            ),
-            Node::App(a, b) => Node::App(go(a, binders)?, go(b, binders)?),
-            Node::Pi(a, b) => Node::Pi(go(a, binders)?, go(b, binders + 1)?),
-            Node::Lam(a, b) => Node::Lam(go(a, binders)?, go(b, binders + 1)?),
-            Node::Let(a, b, c) => Node::Let(go(a, binders)?, go(b, binders)?, go(c, binders + 1)?),
-            Node::Proj(name, index, value) => Node::Proj(name, index, go(value, binders)?),
-            _ => node,
+                    .ok_or_else(|| Error::new("bound variable index overflow".into()))?;
+                self.intern(Node::Bvar(next))
+            }
+            Node::App(a, b) => {
+                let (na, nb) = (go(a, binders)?, go(b, binders)?);
+                if na == a && nb == b { term } else { self.intern(Node::App(na, nb)) }
+            }
+            Node::Pi(a, b) => {
+                let (na, nb) = (go(a, binders)?, go(b, binders + 1)?);
+                if na == a && nb == b { term } else { self.intern(Node::Pi(na, nb)) }
+            }
+            Node::Lam(a, b) => {
+                let (na, nb) = (go(a, binders)?, go(b, binders + 1)?);
+                if na == a && nb == b { term } else { self.intern(Node::Lam(na, nb)) }
+            }
+            Node::Let(a, b, c) => {
+                let (na, nb, nc) = (go(a, binders)?, go(b, binders)?, go(c, binders + 1)?);
+                if na == a && nb == b && nc == c { term } else { self.intern(Node::Let(na, nb, nc)) }
+            }
+            Node::Proj(name, index, value) => {
+                let nv = go(value, binders)?;
+                if nv == value { term } else { self.intern(Node::Proj(name, index, nv)) }
+            }
+            _ => term,
         };
-        let result = self.intern(node);
         cache.insert((term, binders), result);
         Ok(result)
     }
 
     pub(super) fn uses_binder(&mut self, id: ExprId, depth: usize) -> Result<bool> {
-        let mut pending = vec![(id, 0)];
+        let mask = self.arena.bvar_mask(id);
+        if (mask & 1) == 0 {
+            return Ok(false);
+        }
+        if (mask & crate::arena::interner::BVAR_MASK_OVERFLOW) == 0 {
+            return Ok(true);
+        }
+        let mut pending = vec![(id, 0usize)];
+        let mut visited = crate::hash::HashSet::default();
         while let Some((id, target)) = pending.pop() {
             if self
                 .arena
                 .highest_bvar(id)
                 .is_none_or(|index| index < target)
             {
+                continue;
+            }
+            if target < 23 {
+                let m = self.arena.bvar_mask(id);
+                if (m & (1u32 << target)) == 0 {
+                    continue;
+                }
+                if (m & crate::arena::interner::BVAR_MASK_OVERFLOW) == 0 {
+                    return Ok(true);
+                }
+            }
+            if !visited.insert((id, target)) {
                 continue;
             }
             self.tick(depth)?;
@@ -318,13 +429,33 @@ impl Kernel {
 
     /// Whether a term mentions a loose bound variable below `bound`.
     pub(super) fn has_loose_below(&mut self, id: ExprId, bound: usize) -> Result<bool> {
+        if bound == 0 {
+            return Ok(false);
+        }
+        let mask = self.arena.bvar_mask(id);
+        if mask == 0 {
+            return Ok(false);
+        }
+        if bound <= 23 {
+            let target_mask = (1u32 << bound) - 1;
+            if (mask & target_mask) == 0 {
+                return Ok(false);
+            }
+            if (mask & crate::arena::interner::BVAR_MASK_OVERFLOW) == 0 {
+                return Ok(true);
+            }
+        }
         let mut pending = vec![(id, 0usize)];
+        let mut visited = crate::hash::HashSet::default();
         while let Some((id, binders)) = pending.pop() {
             if self
                 .arena
                 .highest_bvar(id)
                 .is_none_or(|index| index < binders)
             {
+                continue;
+            }
+            if !visited.insert((id, binders)) {
                 continue;
             }
             self.tick(0)?;
@@ -545,7 +676,7 @@ impl Kernel {
                 ),
             ));
         }
-        if params.is_empty() {
+        if params.is_empty() || !self.arena.has_univ_param(id) {
             return Ok(id);
         }
         let key = (id, levels.to_vec(), params.to_vec());

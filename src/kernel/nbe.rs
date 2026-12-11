@@ -1712,9 +1712,19 @@ impl Kernel {
     }
 
     /// Bitmask of free de Bruijn variables `0..63` in `term` (bit 63 set if
-    /// any free variable has index >= 63). Cached in a small L2 front cache
-    /// backed by a per-session exact DAG `HashMap`.
+    /// any free variable has index >= 63). Fast-paths via the 24-bit `bvar_mask`
+    /// stored directly in `Arena::Entry` (O(1), 0 hash lookups for all terms
+    /// with free bvars `< 23`).
+    #[inline]
     fn v_free_bvars(&mut self, term: ExprId) -> u64 {
+        let m = self.arena.bvar_mask(term);
+        if (m & crate::arena::interner::BVAR_MASK_OVERFLOW) == 0 {
+            return u64::from(m);
+        }
+        self.v_free_bvars_slow(term)
+    }
+
+    fn v_free_bvars_slow(&mut self, term: ExprId) -> u64 {
         const OVERFLOW: u64 = 1u64 << 63;
         if let Some(mask) = self.nbe.free_bvars_fast.get(&term) {
             return mask;
@@ -2001,7 +2011,8 @@ impl Kernel {
     /// A term's value, evaluated only when needed.
     #[inline]
     fn v_delay(&mut self, term: ExprId, env: Env, sub: u32) -> R<VPtr> {
-        let (node, closed) = self.arena.node_and_closed(term);
+        let (node, closed, has_univ) = self.arena.node_closed_univ(term);
+        let sub = if has_univ { sub } else { 0 };
         match *node {
             Node::Bvar(index) => return self.v_lookup(env, index),
             Node::Sort(univ) => {
@@ -2031,12 +2042,24 @@ impl Kernel {
             return Ok(thunk);
         }
         let env = self.v_thin_env(term, env);
-        self.v_delay_thinned(term, env, sub)
+        if let Some(existing) = self.nbe.get_open_value(term, sub, env) {
+            pcount(PC::OpenValHit, 1);
+            if existing.tag() == ValTag::Thunk
+                && let Some(forced) = existing.as_thunk().force.get()
+            {
+                return Ok(forced);
+            }
+            return Ok(existing);
+        }
+        let thunk = self.nbe.alloc_thunk(env, sub, term);
+        self.nbe.insert_open_value(term, sub, env, thunk);
+        Ok(thunk)
     }
 
     #[inline]
     fn v_delay_thinned(&mut self, term: ExprId, env: Env, sub: u32) -> R<VPtr> {
-        let (node, closed) = self.arena.node_and_closed(term);
+        let (node, closed, has_univ) = self.arena.node_closed_univ(term);
+        let sub = if has_univ { sub } else { 0 };
         match *node {
             Node::Bvar(index) => return self.v_lookup(env, index),
             Node::Sort(univ) => {
@@ -2095,7 +2118,8 @@ impl Kernel {
     }
 
     fn v_eval(&mut self, term: ExprId, env: Env, sub: u32) -> R<VPtr> {
-        let (node, closed) = self.arena.node_and_closed(term);
+        let (node, closed, has_univ) = self.arena.node_closed_univ(term);
+        let sub = if has_univ { sub } else { 0 };
         // Fast-path trivial leaf nodes before probing any cache table.
         match *node {
             Node::Bvar(index) => return self.v_lookup(env, index),
@@ -2323,7 +2347,8 @@ impl Kernel {
 
     #[inline]
     fn v_eval_in_frame(&mut self, term: ExprId, base: Env, frame: &[VPtr], sub: u32) -> R<VPtr> {
-        let (node, closed) = self.arena.node_and_closed(term);
+        let (node, closed, has_univ) = self.arena.node_closed_univ(term);
+        let sub = if has_univ { sub } else { 0 };
         match *node {
             Node::Bvar(index) => return self.v_frame_lookup(base, frame, index),
             Node::Sort(univ) => {
@@ -3152,7 +3177,8 @@ impl Kernel {
     /// also checks it (arguments, binder domains, `let` values, universe
     /// parameters), as for terms of the declaration.
     fn v_infer(&mut self, term: ExprId, env: Env, sub: u32, check: bool) -> R<VPtr> {
-        let (node, closed) = self.arena.node_and_closed(term);
+        let (node, closed, has_univ) = self.arena.node_closed_univ(term);
+        let sub = if has_univ { sub } else { 0 };
         if let Node::Bvar(index) = *node {
             let value = self.v_lookup(env, index)?;
             return self.v_type(value);

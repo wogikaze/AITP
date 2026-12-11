@@ -80,6 +80,7 @@ pub(super) const FLAG_RECURSOR: u8 = 1 << 2;
 pub(super) const FLAG_QUOTIENT: u8 = 1 << 3;
 pub(super) const FLAG_NATIVE: u8 = 1 << 4;
 pub(super) const FLAG_HAS_VALUE: u8 = 1 << 5;
+pub(super) const FLAG_INDUCTIVE: u8 = 1 << 6;
 
 /// Dense per-`Name` metadata shared read-only across all worker threads,
 /// turning multiple `HashMap<Name, ...>` lookups into a single array load.
@@ -129,6 +130,7 @@ pub struct Seed {
     theorem_values: Arc<HashMap<Name, ExprId>>,
     structures: Arc<HashMap<Name, projection::Structure>>,
     recursors: Arc<HashMap<Name, recursor::Recursor>>,
+    inductives: Arc<HashSet<Name>>,
     quotients: Arc<HashSet<Name>>,
     proof_fields: Arc<HashMap<Name, Vec<bool>>>,
     unsafe_constants: Arc<HashSet<Name>>,
@@ -267,6 +269,7 @@ pub struct Kernel {
     pinned_nodes: usize,
     structures: Arc<HashMap<Name, projection::Structure>>,
     recursors: Arc<HashMap<Name, recursor::Recursor>>,
+    inductives: Arc<HashSet<Name>>,
 }
 
 impl Kernel {
@@ -501,6 +504,9 @@ impl Kernel {
         if self.recursors.contains_key(&name) {
             flags |= FLAG_RECURSOR;
         }
+        if self.inductives.contains(&name) {
+            flags |= FLAG_INDUCTIVE;
+        }
         if self.quotients.contains(&name) {
             flags |= FLAG_QUOTIENT;
         }
@@ -624,6 +630,15 @@ impl Kernel {
         }
     }
 
+    #[inline]
+    pub(super) fn is_inductive(&self, name: Name) -> bool {
+        if let Some(fc) = self.fast_const(name) {
+            (fc.flags & FLAG_INDUCTIVE) != 0 && (fc.flags & FLAG_HAS_VALUE) == 0
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn add_untrusted(
         &mut self,
         name: Name,
@@ -726,6 +741,7 @@ impl Kernel {
             theorem_values: self.theorem_values.clone(),
             structures: self.structures.clone(),
             recursors: self.recursors.clone(),
+            inductives: self.inductives.clone(),
             quotients: self.quotients.clone(),
             proof_fields: self.proof_fields.clone(),
             unsafe_constants: self.unsafe_constants.clone(),
@@ -764,6 +780,7 @@ impl Kernel {
             theorem_values: seed.theorem_values.clone(),
             structures: seed.structures.clone(),
             recursors: seed.recursors.clone(),
+            inductives: seed.inductives.clone(),
             quotients: seed.quotients.clone(),
             proof_fields: seed.proof_fields.clone(),
             unsafe_constants: seed.unsafe_constants.clone(),

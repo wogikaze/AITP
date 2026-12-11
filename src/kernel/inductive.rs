@@ -509,7 +509,9 @@ impl Kernel {
                 k_indices,
             },
         );
+        Arc::make_mut(&mut self.inductives).insert(decl.name);
         self.sync_fast_const(rec_name);
+        self.sync_fast_const(decl.name);
         if is_nat {
             self.refresh_nat();
         }
