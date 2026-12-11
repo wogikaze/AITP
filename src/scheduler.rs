@@ -58,6 +58,16 @@ fn force_workers() -> bool {
     *FORCE.get_or_init(|| std::env::var("AITP_FORCE_WORKERS").is_ok_and(|v| v == "1"))
 }
 
+fn chunk_override() -> Option<usize> {
+    static CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        std::env::var("AITP_CHUNK_SIZE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    })
+}
+
 /// The input's size in bytes, when known, to size tables before loading.
 pub fn set_size_hint(bytes: u64) {
     SIZE_HINT.store(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -398,7 +408,9 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
                         let mut since_renewal = 0;
                         // Each worker takes runs of consecutive declarations,
                         // which share the most work (`Kernel::session`).
-                        let chunk = if force {
+                        let chunk = if let Some(n) = chunk_override() {
+                            n
+                        } else if force {
                             1
                         } else {
                             (tasks.len() / (threads * 16)).clamp(1, 64)

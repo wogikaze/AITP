@@ -354,7 +354,8 @@ impl Kernel {
         } else {
             return Err(Error("invalid recursor universe parameters".into()));
         };
-        if rec.k && (!is_prop || m != 1 || !constructors[0].fields.is_empty()) {
+        let expected_k = is_prop && m == 1 && constructors[0].fields.is_empty();
+        if rec.k != expected_k {
             return Err(Error("invalid recursor K rule".into()));
         }
         let sort = self.intern(Node::Sort(crate::arena::level::Univ::from(motive_level)));

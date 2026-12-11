@@ -21,23 +21,25 @@ import json
 import os
 from pathlib import Path
 import random
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 
 
-def run_case(binary, path, env_overrides, timeout):
+def run_case(cmd, path, env_overrides, timeout):
     env = os.environ.copy()
     # Clear any inherited AITP_* knobs for deterministic runs.
     for k in list(env):
         if k.startswith("AITP_"):
             del env[k]
     env.update(env_overrides)
+    argv = list(cmd) + [str(path)] if isinstance(cmd, (list, tuple)) else [str(cmd), str(path)]
     start = time.monotonic()
     try:
         proc = subprocess.run(
-            [str(binary), str(path)],
+            argv,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -53,7 +55,8 @@ def run_case(binary, path, env_overrides, timeout):
             verdict = "decline"
         else:
             verdict = f"crash({proc.returncode})"
-        return verdict, elapsed, proc.stderr.strip().splitlines()[-1:] or [""]
+        tail_lines = proc.stderr.strip().splitlines()[-1:] or proc.stdout.strip().splitlines()[-1:] or [""]
+        return verdict, elapsed, tail_lines
     except subprocess.TimeoutExpired:
         return "timeout", timeout, ["timeout"]
 
@@ -194,9 +197,9 @@ def main():
     )
     ap.add_argument(
         "--reference",
-        type=Path,
+        type=str,
         default=None,
-        help="Optional external reference Lean kernel binary",
+        help="Optional external reference Lean kernel command (e.g. 'leanchecker --from-export')",
     )
     ap.add_argument("--quick", action="store_true", help="Fast CI subset (~10-20s)")
     ap.add_argument("--timeout", type=float, default=15.0, help="Per-run timeout in seconds")
@@ -220,12 +223,12 @@ def main():
     # Phase 1: 4-mode differential testing (Reference / Baseline / NbE / Optimized)
     # ------------------------------------------------------------------
     modes = {
-        "baseline": (args.binary, {"AITP_NBE": "0", "AITP_FAST_EVAL": "0"}),
-        "nbe": (args.binary, {"AITP_NBE": "1", "AITP_FAST_EVAL": "0"}),
-        "optimized": (args.binary, {"AITP_NBE": "1", "AITP_FAST_EVAL": "1"}),
+        "baseline": ([str(args.binary)], {"AITP_NBE": "0", "AITP_FAST_EVAL": "0"}),
+        "nbe": ([str(args.binary)], {"AITP_NBE": "1", "AITP_FAST_EVAL": "0"}),
+        "optimized": ([str(args.binary)], {"AITP_NBE": "1", "AITP_FAST_EVAL": "1"}),
     }
     if args.reference is not None:
-        modes["reference"] = (args.reference, {})
+        modes["reference"] = (shlex.split(args.reference), {})
 
     # In --quick mode, run all bugs/corner-cases/other/tutorial + fast perf cases.
     heavy_perf = {

@@ -535,6 +535,13 @@ impl Kernel {
         levels: &[Level],
         depth: usize,
     ) -> Result<ExprId> {
+        if params.len() != levels.len() {
+            return Err(crate::error::Error(format!(
+                "universe level count mismatch: expected {}, got {}",
+                params.len(),
+                levels.len()
+            )));
+        }
         if params.is_empty() {
             return Ok(id);
         }
