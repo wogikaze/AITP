@@ -1929,7 +1929,7 @@ impl Kernel {
     }
 
     fn v_subst_univ(&mut self, univ: Univ, sub: u32) -> Univ {
-        if sub == 0 {
+        if sub == 0 || !univ.has_param() {
             return univ;
         }
         if let Some(&result) = self.nbe.univ_cache.get(&(univ, sub)) {
@@ -1948,7 +1948,7 @@ impl Kernel {
     }
 
     fn v_subst_levels(&mut self, levels: Levels, sub: u32) -> Levels {
-        if sub == 0 || levels.is_empty() {
+        if sub == 0 || levels.is_empty() || !levels.has_param() {
             return levels;
         }
         if let Some(&result) = self.nbe.levels_cache.get(&(levels, sub)) {
@@ -3270,8 +3270,12 @@ impl Kernel {
                         loop {
                             i -= 1;
                             let arg = slice[i];
+                            let body_uses_arg = (self.arena.bvar_mask(body) & 1) != 0;
                             let (arg_node, arg_closed) = self.arena.node_and_closed(arg);
-                            let value = if let Node::Bvar(idx) = *arg_node {
+                            let value = if !body_uses_arg && !check {
+                                // Non-dependent binder in infer-only mode: skip arg entirely.
+                                domain
+                            } else if let Node::Bvar(idx) = *arg_node {
                                 let v = self.v_lookup(env, idx)?;
                                 if check {
                                     let actual = self.v_type(v)?;
@@ -3302,7 +3306,11 @@ impl Kernel {
                                         return Err(Bail(line!()));
                                     }
                                 }
-                                self.v_delay_thinned(arg, arg_env, sub)?
+                                if body_uses_arg {
+                                    self.v_delay_thinned(arg, arg_env, sub)?
+                                } else {
+                                    domain
+                                }
                             };
                             frame.push(value);
                             if i > 0

@@ -2,23 +2,24 @@ use super::Kernel;
 use crate::{
     arena::{level::Level, name::Name},
     error::{ErrKind, Error, Result},
+    hash::HashSet,
 };
-use std::collections::{HashMap, HashSet};
 
 #[derive(Default, PartialEq, Eq)]
 struct Maximum {
     constant: usize,
-    offsets: HashMap<Name, usize>,
+    /// Sorted by `Name::raw()` for fast linear merge and equality without hashing.
+    offsets: Vec<(Name, usize)>,
 }
 
 impl Maximum {
     fn merge(mut self, other: Self) -> Self {
         self.constant = self.constant.max(other.constant);
         for (name, offset) in other.offsets {
-            self.offsets
-                .entry(name)
-                .and_modify(|v| *v = (*v).max(offset))
-                .or_insert(offset);
+            match self.offsets.binary_search_by_key(&name.raw(), |(n, _)| n.raw()) {
+                Ok(i) => self.offsets[i].1 = self.offsets[i].1.max(offset),
+                Err(i) => self.offsets.insert(i, (name, offset)),
+            }
         }
         self
     }
@@ -71,12 +72,12 @@ impl Kernel {
         // `imax`; only those are split into the zero and positive cases (the
         // split is exponential in their number), the others range over all
         // levels.
-        let mut guards = HashSet::new();
+        let mut guards = HashSet::default();
         collect_imax_params(a, &mut guards);
         collect_imax_params(b, &mut guards);
         let mut guards: Vec<_> = guards.into_iter().collect();
         guards.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-        self.compare_levels(a, b, &guards, &guards, &mut HashSet::new(), 0)
+        self.compare_levels(a, b, &guards, &guards, &mut HashSet::default(), 0)
     }
 
     fn compare_levels(
@@ -111,12 +112,12 @@ impl Kernel {
             Level::Param(name) if zero.contains(name) => Maximum::default(),
             Level::Param(name) => Maximum {
                 constant: 0,
-                offsets: HashMap::from([(*name, 0)]),
+                offsets: vec![(*name, 0)],
             },
             Level::Succ(a) => {
                 let mut form = self.maximum(a, zero, next)?;
                 form.constant += 1;
-                for offset in form.offsets.values_mut() {
+                for (_, offset) in &mut form.offsets {
                     *offset += 1;
                 }
                 form
