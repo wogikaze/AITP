@@ -224,7 +224,7 @@ fn store_with_evictions_matches_reference() {
     let mut known: Vec<(NatId, BigUint)> = Vec::new();
     for _ in 0..40 {
         let value = rng.nat(400);
-        let term = arena.intern(Node::Nat(Box::new(value.clone())));
+        let term = arena.intern(Node::Nat(crate::arena::lit::NatLit::from_big(value.clone())));
         known.push((store.input(term, &arena), value));
     }
     for _ in 0..6_000 {

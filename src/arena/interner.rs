@@ -1,6 +1,4 @@
 use super::expr::{Expr, ExprId, Node};
-use crate::hash::FxBuild;
-use std::hash::BuildHasher;
 
 /// A growable array stored in fixed-size chunks: growing never copies, so a
 /// table of hundreds of millions of entries needs no transient second copy,
@@ -39,6 +37,26 @@ impl<T> Chunked<T> {
         value
     }
 
+    /// Truncate to `new_len` in O(1) (only adjusting the last surviving chunk
+    /// and dropping trailing chunks).
+    fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.len {
+            return;
+        }
+        let full_chunks = new_len >> CHUNK_BITS;
+        let rem = new_len & (CHUNK - 1);
+        let keep_chunks = if rem == 0 {
+            full_chunks
+        } else {
+            full_chunks + 1
+        };
+        self.chunks.truncate(keep_chunks);
+        if rem != 0 {
+            self.chunks[full_chunks].truncate(rem);
+        }
+        self.len = new_len;
+    }
+
     /// Give back the chunks past the end.
     fn shrink(&mut self) {
         self.chunks.truncate(self.len.div_ceil(CHUNK));
@@ -55,7 +73,6 @@ pub struct Arena {
     base_len: usize,
     /// Nodes with their metadata, together so that one cache line has both.
     nodes: Chunked<Entry>,
-    fingerprints: FxBuild,
     /// Open-addressing table (linear probing) of node IDs by hash, each with
     /// 32 bits of its hash so that most mismatches need not load the node
     /// (`slot`; 0 is empty). Nodes are only removed newest first, which
@@ -91,6 +108,7 @@ struct Entry {
 }
 
 const _: () = assert!(std::mem::size_of::<Entry>() == 24);
+const _: () = assert!(!std::mem::needs_drop::<Entry>());
 
 #[inline]
 fn slot(id: ExprId, hash: u64) -> u64 {
@@ -131,7 +149,9 @@ impl Arena {
                 (x ^ u64::from(s.raw())).wrapping_mul(K)
             }
             Node::Local(i) => (9u64 ^ (*i as u64).wrapping_mul(K)).wrapping_mul(K),
-            _ => self.fingerprints.hash_one(node),
+            Node::Nat(n) => (10u64 ^ n.raw().wrapping_mul(K)).wrapping_mul(K),
+            Node::String(s) => (11u64 ^ u64::from(s.raw()).wrapping_mul(K)).wrapping_mul(K),
+            Node::ErasedProof => (12u64).wrapping_mul(K),
         };
         (h ^ (h >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
     }
@@ -434,10 +454,7 @@ impl Arena {
     pub(crate) fn truncate(&mut self, size: usize) {
         let size = size.checked_sub(self.base_len).expect("cannot truncate a shared base");
         if self.unindexed || self.slots.is_empty() {
-            while self.nodes.len > size {
-                self.nodes.pop();
-            }
-            self.nodes.shrink();
+            self.nodes.truncate(size);
             return;
         }
         while self.nodes.len > size {

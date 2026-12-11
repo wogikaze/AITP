@@ -27,7 +27,6 @@ use crate::{
     hash::HashMap,
     profiler::{Counter as PC, count as pcount},
 };
-use num_traits::ToPrimitive;
 use std::{
     alloc::{Layout, alloc, dealloc},
     cell::Cell,

@@ -6185,8 +6185,8 @@ mod tests {
             Name::new("s4:Fakes21:instDecidableEqString"),
             Levels::empty(),
         ));
-        let s1 = kernel.intern(Node::String(Box::new("a".to_owned())));
-        let s2 = kernel.intern(Node::String(Box::new("a".to_owned())));
+        let s1 = kernel.intern(Node::String(crate::arena::lit::StrLit::new("a")));
+        let s2 = kernel.intern(Node::String(crate::arena::lit::StrLit::new("a")));
         let app1 = kernel.intern(Node::App(fake_inst, s1));
         let app2 = kernel.intern(Node::App(app1, s2));
         let d1 = kernel.intern(Node::App(decide, prop));
@@ -6196,12 +6196,11 @@ mod tests {
 
     #[test]
     fn fast_eval_disprove_closed_handles_open_and_unknown_safely() {
-        use num_bigint::BigUint;
         let mut kernel = Kernel::default();
         // Without canonical `Nat` registered, `fast_eval_disprove_closed` must
         // conservatively return `false` (inconclusive).
-        let n1 = kernel.intern(Node::Nat(Box::new(BigUint::from(1u32))));
-        let n2 = kernel.intern(Node::Nat(Box::new(BigUint::from(2u32))));
+        let n1 = kernel.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(1)));
+        let n2 = kernel.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(2)));
         assert!(!kernel.fast_eval_disprove_closed(n1, n2));
         // Open terms must never be disproved.
         let b0 = kernel.intern(Node::Bvar(0));

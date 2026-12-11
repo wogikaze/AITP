@@ -517,7 +517,7 @@ impl Export {
                         self.exprs.put(id, term).ok()?;
                         return Some(());
                     }
-                    Parsed::Str(text) => Node::String(Box::new(text.to_owned())),
+                    Parsed::Str(text) => Node::String(crate::arena::lit::StrLit::new(text)),
                     Parsed::NameStr(..) | Parsed::NameNum(..) | Parsed::Level(..) => {
                         unreachable!()
                     }
@@ -615,7 +615,7 @@ impl Export {
                 self.exprs.put(id, term).ok()?;
                 return Some(());
             }
-            ScannedExpr::Str(text) => Node::String(Box::new(text)),
+            ScannedExpr::Str(text) => Node::String(crate::arena::lit::StrLit::new(&text)),
         };
         let term = kernel.intern(node);
         self.exprs.put(id, term).ok()?;
@@ -685,10 +685,9 @@ impl Export {
                     insert(&mut self.exprs, id, term)?;
                     return Ok(false);
                 }
-                "strVal" => Node::String(Box::new(
+                "strVal" => Node::String(crate::arena::lit::StrLit::new(
                     data.as_str()
-                        .ok_or_else(|| invalid("expected string literal"))?
-                        .to_owned(),
+                        .ok_or_else(|| invalid("expected string literal"))?,
                 )),
                 "sort" => Node::Sort(crate::arena::level::Univ::from(level(data)?)),
                 "const" => Node::Const(

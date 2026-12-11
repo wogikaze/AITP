@@ -567,7 +567,7 @@ impl Kernel {
                     if !stack.is_empty() {
                         return stuck();
                     }
-                    return Ok(Value::Nat(Rc::new((**value).clone())));
+                    return Ok(Value::Nat(Rc::new(value.to_biguint())));
                 }
                 Node::String(value) => {
                     if !stack.is_empty() {

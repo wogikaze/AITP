@@ -6,7 +6,6 @@ use crate::{
     },
     error::Result,
 };
-use num_traits::Zero;
 
 impl Kernel {
     pub(super) fn defeq(
@@ -451,15 +450,15 @@ impl Kernel {
                 if n.is_zero() {
                     return Ok(false);
                 }
-                let pred = self.intern(Node::Nat(Box::new(&*n - 1u32)));
+                let pred = self.intern(Node::Nat(n.pred()));
                 return self.defeq(pred, x, ctx, next, proofs);
             }
             (Node::String(value), _) => {
-                let expanded = self.string_constructor(&value)?;
+                let expanded = self.string_constructor(value.as_str())?;
                 return self.defeq(expanded, b, ctx, next, proofs);
             }
             (_, Node::String(value)) => {
-                let expanded = self.string_constructor(&value)?;
+                let expanded = self.string_constructor(value.as_str())?;
                 return self.defeq(a, expanded, ctx, next, proofs);
             }
             _ => (),

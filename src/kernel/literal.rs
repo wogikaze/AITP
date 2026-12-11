@@ -9,7 +9,6 @@ use crate::{
 };
 use super::natural::{MAX_BITS, NatOp, NatResult, arithmetic};
 use num_bigint::BigUint;
-use num_traits::{One, Zero};
 
 pub(super) const NAT: &str = "s3:Nat";
 pub(super) const NAT_ZERO: &str = "s3:Nats4:zero";
@@ -19,7 +18,22 @@ pub(super) const STRING: &str = "s6:String";
 
 impl Kernel {
     pub(crate) fn lower_nat_literal(&mut self, decimal: &str) -> Result<ExprId> {
-        let value = BigUint::parse_bytes(decimal.as_bytes(), 10)
+        let bytes = decimal.as_bytes();
+        if !bytes.is_empty() && bytes.len() <= 18 {
+            let mut value = 0u64;
+            let mut ok = true;
+            for &b in bytes {
+                if !b.is_ascii_digit() {
+                    ok = false;
+                    break;
+                }
+                value = value * 10 + u64::from(b - b'0');
+            }
+            if ok {
+                return Ok(self.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(value))));
+            }
+        }
+        let value = BigUint::parse_bytes(bytes, 10)
             .ok_or_else(|| Error::new("invalid natural literal".into()))?;
         self.nat(value)
     }
@@ -28,7 +42,7 @@ impl Kernel {
         if value.bits() > MAX_BITS {
             return Err(Error::new("natural numeral exceeds Lean's size limit".into()));
         }
-        Ok(self.intern(Node::Nat(Box::new(value))))
+        Ok(self.intern(Node::Nat(crate::arena::lit::NatLit::from_big(value))))
     }
 
     pub(super) fn has_nat(&self) -> bool {
@@ -71,7 +85,7 @@ impl Kernel {
     }
 
     pub(super) fn nat_constructor(&mut self, term: ExprId) -> ExprId {
-        let Node::Nat(value) = self.arena.get(term) else {
+        let Node::Nat(value) = *self.arena.get(term) else {
             return term;
         };
         if value.is_zero() {
@@ -80,8 +94,7 @@ impl Kernel {
                 crate::arena::level::Levels::empty(),
             ))
         } else {
-            let pred = &**value - BigUint::one();
-            let pred = self.intern(Node::Nat(Box::new(pred)));
+            let pred = self.intern(Node::Nat(value.pred()));
             let succ = self.intern(Node::Const(
                 Name::new(NAT_SUCC),
                 crate::arena::level::Levels::empty(),
@@ -229,11 +242,15 @@ impl Kernel {
             } else {
                 term = self.whnf(term, depth)?;
             }
-            if let Node::Nat(n) = self.arena.get(term) {
+            if let Node::Nat(n) = *self.arena.get(term) {
                 return if offset == 0 {
                     Ok(term)
+                } else if let Some(v) = n.to_u64()
+                    && let Some(sum) = v.checked_add(offset as u64)
+                {
+                    Ok(self.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(sum))))
                 } else {
-                    self.nat(&**n + offset)
+                    self.nat(n.to_biguint() + offset)
                 };
             }
             let Node::App(fun, arg) = *self.arena.get(term) else {
@@ -419,11 +436,24 @@ impl Kernel {
                 Err(err) => return Err(err),
             }
         };
-        let (Node::Nat(a), Node::Nat(b)) = (self.arena.get(first), self.arena.get(last)) else {
+        let (Node::Nat(a), Node::Nat(b)) = (*self.arena.get(first), *self.arena.get(last)) else {
             return Ok(None);
         };
-        // Computed on the operands in place: they are not copied.
-        let result = arithmetic::compute(op, a, b);
+        let a_big;
+        let b_big;
+        let a_ref: &BigUint = if a.is_inline() {
+            a_big = a.to_biguint();
+            &a_big
+        } else {
+            a.as_big()
+        };
+        let b_ref: &BigUint = if b.is_inline() {
+            b_big = b.to_biguint();
+            &b_big
+        } else {
+            b.as_big()
+        };
+        let result = arithmetic::compute(op, a_ref, b_ref);
         self.native_result(result).map(Some)
     }
 

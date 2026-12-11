@@ -87,11 +87,10 @@ impl Kernel {
         delta: bool,
         depth: usize,
     ) -> Result<ExprId> {
-        let Node::String(value) = self.arena.get(term) else {
+        let Node::String(value) = *self.arena.get(term) else {
             return Ok(term);
         };
-        let value = value.to_string();
-        let expanded = self.string_constructor(&value)?;
+        let expanded = self.string_constructor(value.as_str())?;
         if delta {
             self.whnf(expanded, depth + 1)
         } else {
@@ -214,7 +213,7 @@ impl Kernel {
                         && levels.is_empty()
                         && self.has_nat()
                     {
-                        return Ok(self.intern(Node::Nat(Box::new(0u32.into()))));
+                        return Ok(self.intern(Node::Nat(crate::arena::lit::NatLit::ZERO)));
                     }
                     if !delta {
                         return Ok(id);

@@ -1,5 +1,6 @@
 use super::{
     level::{Level, Levels, Univ},
+    lit::{NatLit, StrLit},
     name::Name,
 };
 use serde::Deserialize;
@@ -30,15 +31,15 @@ impl ExprId {
     }
 }
 
-/// An expression node. Names and levels are interned and large literals are
-/// boxed so that every node takes 16 bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// An expression node. Names, levels, and large/string literals are interned
+/// so that every node is 16 bytes, `Copy`, and requires no drop glue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Node {
     Bvar(usize),
     Local(usize),
     ErasedProof,
-    Nat(Box<num_bigint::BigUint>),
-    String(Box<String>),
+    Nat(NatLit),
+    String(StrLit),
     Sort(Univ),
     Const(Name, Levels),
     App(ExprId, ExprId),
@@ -49,6 +50,7 @@ pub enum Node {
 }
 
 const _: () = assert!(std::mem::size_of::<Node>() == 16);
+const _: () = assert!(!std::mem::needs_drop::<Node>());
 
 #[derive(Deserialize)]
 #[serde(tag = "tag", rename_all = "snake_case", deny_unknown_fields)]

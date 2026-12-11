@@ -26,7 +26,6 @@ use crate::{
     hash::HashMap,
 };
 use num_bigint::BigUint;
-use num_traits::ToPrimitive;
 
 /// A natural number of a `NatStore`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -259,14 +258,15 @@ impl NatStore {
 
     /// A number of the input, given by its literal node.
     pub fn input(&mut self, term: ExprId, arena: &Arena) -> NatId {
-        let Node::Nat(value) = arena.get(term) else {
+        let Node::Nat(value) = *arena.get(term) else {
             panic!("not a natural number literal");
         };
         if let Some(small) = value.to_u64() {
             return self.small(small);
         }
-        let hash = hash_big(value);
-        if let Some(id) = self.find(hash, NatRef::Big(value), Some(arena)) {
+        let big = value.as_big();
+        let hash = hash_big(big);
+        if let Some(id) = self.find(hash, NatRef::Big(big), Some(arena)) {
             return id;
         }
         self.push(Lit::Input(term), hash, Pool::Kept)
@@ -292,7 +292,7 @@ impl NatStore {
             (Lit::Small(x), NatRef::Small(y)) => *x == y,
             (Lit::Small(_), NatRef::Big(_)) | (_, NatRef::Small(_)) => false,
             (Lit::Input(term), NatRef::Big(y)) => {
-                arena.is_some_and(|arena| matches!(arena.get(*term), Node::Nat(x) if **x == *y))
+                arena.is_some_and(|arena| matches!(*arena.get(*term), Node::Nat(x) if x.eq_big(y)))
             }
             (Lit::Computed { value, .. }, NatRef::Big(y)) => **value == *y,
             (Lit::Evicted(_), _) => false,
@@ -435,8 +435,8 @@ impl NatStore {
         }
         match &self.entries[id.0 as usize].lit {
             Lit::Small(value) => NatRef::Small(*value),
-            Lit::Input(term) => match arena.get(*term) {
-                Node::Nat(value) => NatRef::Big(value),
+            Lit::Input(term) => match *arena.get(*term) {
+                Node::Nat(value) => NatRef::Big(value.as_big()),
                 _ => unreachable!("an input number is a literal"),
             },
             Lit::Computed { value, .. } => NatRef::Big(value),
