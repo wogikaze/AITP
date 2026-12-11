@@ -90,3 +90,30 @@ Lean Kernel Arena での結果です（2026-12-11 時点）。✋ は拒否が�
 | cedar | 未生成 | — | — |
 
 mathlib と navier-stokes-euler は現在のコードで個別に実行した結果で、それ以外の大規模テストは 2026-12-10 の一括実行の結果です。
+
+## 他カーネルとの速度比較
+
+2026-12-11 に同一機械（Intel Core Ultra 7 155H、11 GiB RAM、WSL2）上で、AITP と Lean 4.35 ツールチェイン同梱の他カーネルバイナリを同一 NDJSON 入力で比較しました。計測は外部 wall-clock と最大 RSS で、小規模スイートは good/bad 全 238 件（1 回）、init-prelude と reachability は 3 回反復の中央値です。使用スレッドは AITP が既定（最大 12）、nanoda と con-leche / con-ron が 4、公式 leanchecker と lean4lean が 1 です。生データは `target/arena/bench-small.tsv`、`bench-med.tsv`、`bench-init.tsv` にあります。
+
+配布アーカイブ全件の合計（タイムアウトした実行を除く）:
+
+| カーネル | 正解（👍/✋） | 👍 合計 ⏱ | ✋ 合計 ⏱ | 👍 タイムアウト（>120 s） | 👍 最大 🧠 |
+| --- | --- | --- | --- | --- | --- |
+| AITP | 140/98 | 5.8 s | 13.1 s | 0 | 184 MB |
+| 公式 leanchecker | 138/98 | 483 s | 214 s | 2 | 4.3 GB |
+| nanoda | 129/92 | 325 s | 82 s | 2 | 4.4 GB |
+| lean4lean | 134/97 | 351 s | 55 s | 1 | 4.2 GB |
+| con-leche | 129/98 | 308 s | 131 s | 2 | 4.6 GB |
+| con-ron | 129/98 | 337 s | 93 s | 2 | 5.8 GB |
+
+`perf/` の 36 件では AITP の合計が 5.3 s であるのに対し、他カーネルは 306〜473 s（タイムアウト分を除く）でした。例えば `magma-list-deep-n36` は AITP が 0.37 s で完了する一方、他カーネルはすべて 120 s の上限に達し、`gf3-matrix-product` も AITP が 0.88 s に対し公式 8.0 s、nanoda 15.9 s、con-leche 31.9 s、con-ron は上限超過でした。通常の小ケースは起動時間律速で、AITP は nanoda と同程度（中央値 4 ms）です。
+
+大規模テストの比較（⏱ は中央値〈init は 1 回〉、🧠 は最大 RSS）: 計測中は別作業の影響で機械に負荷がかかっており絶対値は無負荷時の 2〜4 倍に膨らんでいるため、比率として読んでください（無負荷時の予備計測では init-prelude が AITP 0.15 s、公式 0.58 s、nanoda 0.14 s でした）。
+
+| テスト | AITP | 公式 | nanoda | lean4lean | con-leche | con-ron |
+| --- | --- | --- | --- | --- | --- | --- |
+| init-prelude | 0.54 s / 68 MB | 2.41 s / 106 MB | 0.49 s / 13 MB | 2.58 s / 31 MB | 1.93 s / 23 MB | 1.42 s / 57 MB |
+| reachability | 24.5 s / 403 MB | 130.8 s / 1.7 GB | 28.7 s / 2.3 GB | 誤って拒否（1.5 s） | 65.5 s / 4.9 GB | 42.0 s / 2.6 GB |
+| init | （下記参照） | 162 s / 604 MB | 34 s / 505 MB | 5 分超で打ち切り | 未計測 | 未計測 |
+
+計測時点の作業ツリー版 AITP は `init.ndjson` を拒否してしまうため、init の AITP 値は入っていません（上表の過去結果は修正前のコードによるものです）。修正後に再計測して更新します。なお nanoda と lean4lean の判定の差には、ツールチェイン同梱バイナリの設定依存の可能性もあるため、各プロジェクトの最新ビルドでの再計測が必要です。
