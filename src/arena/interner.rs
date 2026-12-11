@@ -372,13 +372,13 @@ impl Arena {
         }
     }
 
-    pub(crate) fn checkpoint(&self) -> usize {
+    pub fn checkpoint(&self) -> usize {
         self.base_len + self.nodes.len
     }
 
     /// Structural expression equality that works even when hash-consing is
     /// disabled (`disable_index()` / `drop_index()`). Fast-paths `a == b`.
-    pub(crate) fn expr_eq(&self, a: ExprId, b: ExprId) -> bool {
+    pub fn expr_eq(&self, a: ExprId, b: ExprId) -> bool {
         if a == b {
             return true;
         }
@@ -451,7 +451,7 @@ impl Arena {
         true
     }
 
-    pub(crate) fn truncate(&mut self, size: usize) {
+    pub fn truncate(&mut self, size: usize) {
         let size = size.checked_sub(self.base_len).expect("cannot truncate a shared base");
         if self.unindexed || self.slots.is_empty() {
             self.nodes.truncate(size);
@@ -522,7 +522,7 @@ impl Arena {
     }
 
     #[inline]
-    pub(crate) fn highest_bvar(&self, id: ExprId) -> Option<usize> {
+    pub fn highest_bvar(&self, id: ExprId) -> Option<usize> {
         let b = (self.entry(id).meta >> BVAR_SHIFT) & BVAR_FIELD_MASK;
         if b == 0 {
             None

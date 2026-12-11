@@ -164,6 +164,46 @@ pub struct Task {
     pub line: usize,
 }
 
+impl Task {
+    /// Prefix covering up to the first two encoded namespace components
+    /// (`s<len>:<part>` / `n<num>:`) for namespace-locality task grouping.
+    pub(crate) fn namespace_key(&self) -> &'static str {
+        let s = self.name.as_str();
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        let mut comps = 0usize;
+        while i < bytes.len() && comps < 2 {
+            match bytes[i] {
+                b's' => {
+                    i += 1;
+                    let mut len = 0usize;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        len = len * 10 + usize::from(bytes[i] - b'0');
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b':' {
+                        i += 1;
+                    }
+                    i = (i + len).min(bytes.len());
+                    comps += 1;
+                }
+                b'n' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b':' {
+                        i += 1;
+                    }
+                    comps += 1;
+                }
+                _ => break,
+            }
+        }
+        &s[..i]
+    }
+}
+
 #[derive(Default)]
 pub struct Kernel {
     unsafe_constants: Arc<HashSet<Name>>,

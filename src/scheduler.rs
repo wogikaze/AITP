@@ -429,14 +429,48 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
         crate::profile_span!("scheduler_seed");
         kernel.seed()
     };
+    // Group tasks by their first two namespace components (preserving first-seen
+    // group order and file order within each group) to maximize per-worker
+    // session/NbE cache locality; `first_fail_idx` still tracks the earliest
+    // original index so verdicts remain 100% deterministic.
+    let order: Vec<usize> = if tasks.len() >= 256
+        && std::env::var("AITP_ORDER").map_or(true, |v| v != "file")
+    {
+        let mut group_id: crate::hash::HashMap<&'static str, usize> =
+            crate::hash::HashMap::default();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (idx, task) in tasks.iter().enumerate() {
+            let key = task.namespace_key();
+            if let Some(&gid) = group_id.get(key) {
+                groups[gid].push(idx);
+            } else {
+                let gid = groups.len();
+                group_id.insert(key, gid);
+                groups.push(vec![idx]);
+            }
+        }
+        let mut flat = Vec::with_capacity(tasks.len());
+        for g in groups {
+            flat.extend(g);
+        }
+        flat
+    } else {
+        (0..tasks.len()).collect()
+    };
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
+    // Lock-free earliest failing original task index (`usize::MAX` = none).
+    let first_fail_idx = AtomicUsize::new(usize::MAX);
     // The earliest failure found: task index and message.
     let failure: Mutex<Option<(usize, Error)>> = Mutex::new(None);
     // Tasks that hit the lower recursion limit of worker threads.
     let retry: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-    let first_failure = || failure.lock().unwrap().as_ref().map(|(index, _)| *index);
+    let first_failure = || {
+        let v = first_fail_idx.load(Relaxed);
+        (v != usize::MAX).then_some(v)
+    };
     let fail = |index: usize, err: Error| {
+        first_fail_idx.fetch_min(index, Relaxed);
         let mut failure = failure.lock().unwrap();
         if failure.as_ref().is_none_or(|(first, _)| index < *first) {
             let line = tasks[index].line;
@@ -489,21 +523,27 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                         // shrinking dynamically near the tail to avoid stragglers.
                         let fixed_chunk = chunk_override().or_else(|| force.then_some(1));
                         let mut claimed = 0..0;
+                        let mut local_done = 0usize;
                         loop {
                             if panicked.load(Relaxed) {
                                 break;
                             }
                             if claimed.is_empty() {
+                                if local_done > 0 {
+                                    done.fetch_add(local_done, Relaxed);
+                                    local_done = 0;
+                                }
                                 let chunk = fixed_chunk.unwrap_or_else(|| {
-                                    let rem = tasks.len().saturating_sub(next.load(Relaxed));
+                                    let rem = order.len().saturating_sub(next.load(Relaxed));
                                     (rem / (worker_count * 16)).clamp(1, 32)
                                 });
                                 let start = next.fetch_add(chunk, Relaxed);
-                                claimed = start..(start + chunk).min(tasks.len());
+                                claimed = start..(start + chunk).min(order.len());
                             }
-                            let Some(index) = claimed.next() else {
+                            let Some(pos) = claimed.next() else {
                                 break;
                             };
+                            let index = order[pos];
                             // A fresh kernel now and then frees what the old
                             // one accumulated (caches, interned levels).
                             since_renewal += 1;
@@ -513,7 +553,7 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                                 kernel = Some(Kernel::from_seed(&seed, Some(WORKER_RECURSION)));
                             }
                             let kernel = kernel.as_mut().expect("worker kernel");
-                            if first_failure().is_none_or(|first| index < first) {
+                            if index < first_fail_idx.load(Relaxed) {
                                 match kernel.check_task(&tasks[index]) {
                                     Ok(()) => {}
                                     Err(err) if err.message == "kernel recursion limit exceeded" => {
@@ -522,7 +562,10 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                                     Err(err) => fail(index, err),
                                 }
                             }
-                            done.fetch_add(1, Relaxed);
+                            local_done += 1;
+                        }
+                        if local_done > 0 {
+                            done.fetch_add(local_done, Relaxed);
                         }
                         crate::profiler::flush_thread();
                     })
