@@ -2460,10 +2460,112 @@ impl Kernel {
         Ok(result)
     }
 
+    fn v_bool_const(v: VPtr) -> Option<bool> {
+        if v.tag() != ValTag::NeuConst {
+            return None;
+        }
+        let c = v.as_neu_const();
+        if c.len != 0 || !c.levels.is_empty() {
+            return None;
+        }
+        match c.name.as_str() {
+            "s4:Bools4:true" => Some(true),
+            "s4:Bools5:false" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn v_as_fast_arg(v: VPtr, depth: u32) -> Option<super::fast_eval::FastArg> {
+        use super::fast_eval::FastArg;
+        if depth == 0 {
+            return None;
+        }
+        match v.tag() {
+            ValTag::Thunk => {
+                let t = v.as_thunk();
+                if let Some(forced) = t.force.get() {
+                    return Self::v_as_fast_arg(forced, depth - 1);
+                }
+                if t.env.is_none() && t.sub == 0 {
+                    Some(FastArg::Expr(t.term))
+                } else {
+                    None
+                }
+            }
+            ValTag::NatSmall => Some(FastArg::Nat(v.as_nat_small().n)),
+            ValTag::NeuConst => {
+                let c = v.as_neu_const();
+                if !c.levels.is_empty() {
+                    return None;
+                }
+                if c.len == 0 {
+                    return Some(FastArg::Const0(c.name));
+                }
+                let mut args = Vec::with_capacity(c.len as usize);
+                for i in 0..c.len as usize {
+                    args.push(Self::v_as_fast_arg(v.neu_arg(i), depth - 1)?);
+                }
+                Some(FastArg::App(c.name, args))
+            }
+            _ => None,
+        }
+    }
+
+    /// Fast closed-Boolean evaluation shortcut for `decide ... = true/false`
+    /// comparisons, using the copying-GC IR evaluator (`fast_eval`).
+    fn v_try_fast_bool(&mut self, a: VPtr, b: VPtr) -> Option<bool> {
+        let (target, other) = match (Self::v_bool_const(a), Self::v_bool_const(b)) {
+            (Some(t), None) => (t, b),
+            (None, Some(t)) => (t, a),
+            _ => return None,
+        };
+        // Trigger immediately on `Decidable.decide` (closed reflection proofs)
+        // or once NbE has already spent significant steps on a closed Bool term.
+        match other.tag() {
+            ValTag::Thunk => {
+                let t = other.as_thunk();
+                if t.env.is_some() || t.sub != 0 {
+                    return None;
+                }
+                let is_decide = {
+                    let (head, _) = self.arena.application_shape(t.term);
+                    matches!(self.arena.get(head), Node::Const(name, _) if name.as_str() == "s9:Decidables6:decide")
+                };
+                if !is_decide && self.nbe.steps < 50_000 {
+                    return None;
+                }
+                let res = self.fast_eval_bool_expr(t.term)?;
+                Some(res == target)
+            }
+            ValTag::NeuConst => {
+                let c = other.as_neu_const();
+                if !c.levels.is_empty() {
+                    return None;
+                }
+                if c.name.as_str() != "s9:Decidables6:decide" && self.nbe.steps < 50_000 {
+                    return None;
+                }
+                let mut args = Vec::with_capacity(c.len as usize);
+                for i in 0..c.len as usize {
+                    args.push(Self::v_as_fast_arg(other.neu_arg(i), 8)?);
+                }
+                let res = self.fast_eval_bool_app(c.name, &args)?;
+                Some(res == target)
+            }
+            _ => None,
+        }
+    }
+
     fn v_conv_uncached(&mut self, a: VPtr, b: VPtr) -> R<bool> {
+        if let Some(equal) = self.v_try_fast_bool(a, b) {
+            return Ok(equal);
+        }
         let (a, b) = (self.v_force(a)?, self.v_force(b)?);
         if a == b {
             return Ok(true);
+        }
+        if let Some(equal) = self.v_try_fast_bool(a, b) {
+            return Ok(equal);
         }
         self.v_step()?;
         if a.tag() == ValTag::Sort && b.tag() == ValTag::Sort {

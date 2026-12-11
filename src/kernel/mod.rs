@@ -1,6 +1,7 @@
 mod defeq;
 mod diagnostics;
 mod eval;
+mod fast_eval;
 pub(crate) mod inductive;
 mod infer;
 mod literal;

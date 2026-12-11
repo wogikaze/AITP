@@ -143,7 +143,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
             }
             Ok(added)
         };
-        if threads > 1 {
+        if threads > 1 && (size == 0 || size >= 2 << 20) {
             // Lines are scanned on other threads, blocks of them ahead of
             // adding them here in order.
             let scanners = (threads - 1).min(3);
@@ -277,8 +277,9 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
             *failure = Some((index, Error(format!("line {line}: {}", err.0))));
         }
     };
+    let worker_count = threads.min(tasks.len().div_ceil(128).max(1));
+    let finished = (Mutex::new(0usize), std::sync::Condvar::new());
     std::thread::scope(|scope| {
-        let worker_count = threads.min(tasks.len().div_ceil(128).max(1));
         let workers: Vec<_> = (0..worker_count)
             .map(|_| {
                 std::thread::Builder::new()
@@ -320,17 +321,30 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
                             done.fetch_add(1, Relaxed);
                         }
                         crate::profiler::flush_thread();
+                        let (lock, cvar) = &finished;
+                        let mut count = lock.lock().unwrap();
+                        *count += 1;
+                        if *count == worker_count {
+                            cvar.notify_one();
+                        }
                     })
                     .expect("cannot start a checker thread")
             })
             .collect();
-        let mut last = std::time::Instant::now();
-        while !workers.iter().all(|worker| worker.is_finished()) {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            if last.elapsed().as_secs() >= 1 {
-                last = std::time::Instant::now();
+        let (lock, cvar) = &finished;
+        let mut count = lock.lock().unwrap();
+        while *count < worker_count {
+            let (guard, timeout) = cvar
+                .wait_timeout(count, std::time::Duration::from_secs(1))
+                .unwrap();
+            count = guard;
+            if timeout.timed_out() {
                 diag::parallel_progress(done.load(Relaxed), tasks.len(), first_failure().is_some());
             }
+        }
+        drop(count);
+        for worker in workers {
+            worker.join().unwrap();
         }
     });
     // Retry with the full recursion limit, on a thread with a full stack.

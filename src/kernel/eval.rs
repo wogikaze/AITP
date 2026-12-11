@@ -157,6 +157,13 @@ impl Kernel {
     }
 
     fn evaluate_decision_uncached(&mut self, id: ExprId, depth: usize) -> Result<Option<ExprId>> {
+        if let Some(yes) = self.fast_eval_bool_expr(id) {
+            let name = Name::new(if yes { BOOL_TRUE } else { BOOL_FALSE });
+            return Ok(Some(self.intern(Node::Const(
+                name,
+                crate::arena::level::Levels::empty(),
+            ))));
+        }
         match self.eval(id, None, Vec::new(), depth + 1) {
             Ok(Value::Spine(spine)) if spine.args.is_empty() => match &spine.head {
                 Head::Constructor(name)
@@ -351,7 +358,7 @@ impl Kernel {
     /// type has a sort that is never `Prop`; `None` for anything else.
     /// Parameter and field counts of a constructor, and whether its
     /// inductive type's sort is never `Prop`.
-    fn constructor_info(&mut self, ctor: &Name) -> Option<(usize, usize, bool)> {
+    pub(super) fn constructor_info(&mut self, ctor: &Name) -> Option<(usize, usize, bool)> {
         if let Some(info) = self.eval_constructors.get(ctor) {
             return *info;
         }
@@ -397,7 +404,7 @@ impl Kernel {
             if levels.is_empty() && matches!(name.as_str(), BOOL_TRUE | BOOL_FALSE))
     }
 
-    fn is_canonical_bool(&self) -> bool {
+    pub(super) fn is_canonical_bool(&self) -> bool {
         self.recursors
             .get(&Name::new("s4:Bools3:rec"))
             .is_some_and(|rec| {
