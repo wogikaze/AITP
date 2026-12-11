@@ -48,6 +48,16 @@ const fn load_only() -> bool {
     false
 }
 
+fn fast_scan_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AITP_FAST_SCAN").map_or(true, |v| v != "0"))
+}
+
+fn force_workers() -> bool {
+    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCE.get_or_init(|| std::env::var("AITP_FORCE_WORKERS").is_ok_and(|v| v == "1"))
+}
+
 /// The input's size in bytes, when known, to size tables before loading.
 pub fn set_size_hint(bytes: u64) {
     SIZE_HINT.store(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -163,7 +173,8 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
             }
             Ok(added)
         };
-        if threads > 1 && (size == 0 || size >= 2 << 20) {
+        let fast_scan = fast_scan_enabled();
+        if fast_scan && threads > 1 && (size == 0 || size >= 2 << 20) {
             // Lines are scanned on other threads, blocks of them ahead of
             // adding them here in order.
             let scanners = (threads - 1).min(6);
@@ -247,7 +258,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                 if avail.is_empty() {
                     if !scratch.is_empty() {
                         number += 1;
-                        if export.scan_and_apply(&mut kernel, &scratch).is_some() {
+                        if fast_scan && export.scan_and_apply(&mut kernel, &scratch).is_some() {
                             diag::read_bytes(scratch.len(), number as u64);
                         } else if handle(&mut kernel, &mut export, number, &scratch, None)? {
                             count += 1;
@@ -262,7 +273,8 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                         let line_bytes = &avail[pos..pos + rel];
                         number += 1;
                         if line_bytes.is_empty()
-                            || export.scan_and_apply(&mut kernel, line_bytes).is_some()
+                            || (fast_scan
+                                && export.scan_and_apply(&mut kernel, line_bytes).is_some())
                         {
                             diag::read_bytes(line_bytes.len() + 1, number as u64);
                         } else if handle(&mut kernel, &mut export, number, line_bytes, None)? {
@@ -279,7 +291,8 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                     scratch.extend_from_slice(&avail[..rel]);
                     input.consume(rel + 1);
                     number += 1;
-                    if scratch.is_empty() || export.scan_and_apply(&mut kernel, &scratch).is_some()
+                    if scratch.is_empty()
+                        || (fast_scan && export.scan_and_apply(&mut kernel, &scratch).is_some())
                     {
                         diag::read_bytes(scratch.len() + 1, number as u64);
                     } else if handle(&mut kernel, &mut export, number, &scratch, None)? {
@@ -342,7 +355,12 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
             *failure = Some((index, Error(format!("line {line}: {}", err.0))));
         }
     };
-    let worker_count = threads.min(tasks.len().div_ceil(128).max(1));
+    let force = force_workers();
+    let worker_count = if force {
+        threads.min(tasks.len().max(1))
+    } else {
+        threads.min(tasks.len().div_ceil(128).max(1))
+    };
     let finished = (Mutex::new(0usize), std::sync::Condvar::new());
     let panicked = std::sync::atomic::AtomicBool::new(false);
     struct FinishGuard<'a> {
@@ -380,7 +398,11 @@ fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Opti
                         let mut since_renewal = 0;
                         // Each worker takes runs of consecutive declarations,
                         // which share the most work (`Kernel::session`).
-                        let chunk = (tasks.len() / (threads * 16)).clamp(1, 64);
+                        let chunk = if force {
+                            1
+                        } else {
+                            (tasks.len() / (threads * 16)).clamp(1, 64)
+                        };
                         let mut claimed = 0..0;
                         loop {
                             if panicked.load(Relaxed) {

@@ -210,6 +210,9 @@ impl Kernel {
             return Ok(None);
         }
         let _frame = crate::diag::enter(crate::diag::Phase::Eval, a.raw(), b.raw());
+        if self.fast_eval_disprove_closed(a, b) {
+            return Ok(Some(false));
+        }
         // The comparison is a shortcut: keep enough fuel for ordinary
         // reduction if it is inconclusive.
         let budget = self.eval_fuel;

@@ -129,6 +129,24 @@ impl Kernel {
             // The same constant with universe levels written differently
             // (`max u v` and `max v u`) is the same head.
             let same_head = f == g || self.same_constant(f, g)?;
+            // An inductive type former (`Eq`, `List`, `Array`, ...) never reduces
+            // and never inhabits `Prop`, so comparing its arguments directly via
+            // `compare_heads` is exact and avoids re-evaluating arguments inside
+            // `closed_values_compare` after a mismatch has already been proven.
+            if same_head
+                && xs.len() == ys.len()
+                && !xs.is_empty()
+                && let Node::Const(name, _) = *self.arena.get(f)
+                && self
+                    .recursors
+                    .contains_key(&crate::arena::name::Name::from(format!(
+                        "{}s3:rec",
+                        name.as_str()
+                    )))
+                && !self.env.get(&name).is_some_and(|d| d.value.is_some())
+            {
+                return self.compare_heads(a, b, ctx, next, proofs);
+            }
             if xs.len() == ys.len() && !xs.is_empty() && (same_head || xs == ys) {
                 let mut pairs = xs
                     .iter()

@@ -36,7 +36,22 @@ const QUOT_IND: &str = "s4:Quots3:ind";
 
 /// Nursery GC trigger thresholds (~3.2 MiB nodes + ~1.6 MiB args per half-space).
 const GC_NODE_LIMIT: usize = 200_000;
-const GC_ARG_LIMIT: usize = 400_000;
+
+fn fast_eval_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AITP_FAST_EVAL").map_or(true, |v| v != "0"))
+}
+
+fn gc_node_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("AITP_GC_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(GC_NODE_LIMIT)
+    })
+}
 
 /// Step limit for a single closed-Boolean evaluation.
 const FAST_STEP_LIMIT: u64 = 100_000_000;
@@ -226,6 +241,7 @@ enum DefKind {
 
 struct Compiler {
     defs: Vec<DefKind>,
+    def_names: Vec<Name>,
     def_ids: HashMap<Name, u32>,
     ir: Vec<Ir>,
     ir_args: Vec<IrId>,
@@ -257,6 +273,7 @@ impl Compiler {
     fn new() -> Self {
         let mut c = Self {
             defs: Vec::new(),
+            def_names: Vec::new(),
             def_ids: HashMap::default(),
             ir: Vec::with_capacity(1024),
             ir_args: Vec::with_capacity(2048),
@@ -300,6 +317,7 @@ impl Compiler {
         }
         let id = self.defs.len() as u32;
         self.defs.push(DefKind::Unresolved(name));
+        self.def_names.push(name);
         self.def_ids.insert(name, id);
         id
     }
@@ -2575,7 +2593,9 @@ impl Heap {
 
     #[inline]
     fn needs_gc(&self) -> bool {
-        self.nodes.len() >= GC_NODE_LIMIT || self.args.len() >= GC_ARG_LIMIT
+        let node_lim = gc_node_limit();
+        let arg_lim = node_lim.saturating_mul(2);
+        self.nodes.len() >= node_lim || self.args.len() >= arg_lim
     }
 
     #[inline]
@@ -2629,11 +2649,15 @@ impl Heap {
         closed_cafs: &mut [Option<H>],
         rec_memo: &mut HashMap<RecMemoKey, H>,
         clo_memo: &mut HashMap<CloMemoKey, SmallVal>,
+        compare_roots: &mut [H],
     ) {
         self.to_nodes.clear();
         self.to_args.clear();
 
         for r in arg_stack.iter_mut() {
+            *r = self.copy_handle(*r);
+        }
+        for r in compare_roots.iter_mut() {
             *r = self.copy_handle(*r);
         }
         for r in cur_env.iter_mut() {
@@ -3049,6 +3073,8 @@ struct Machine<'a> {
     /// Shared thunks for closed compound IR subexpressions (`ir_capture == 0`)
     /// evaluated inside lambdas (full laziness / closed-subexpression sharing).
     closed_cafs: Vec<Option<H>>,
+    /// GC-rooted worklist for `disprove_equal`.
+    compare_roots: Vec<H>,
     steps: u64,
 }
 
@@ -3070,6 +3096,7 @@ impl<'a> Machine<'a> {
             tmp_args: Vec::with_capacity(64),
             cafs: Vec::new(),
             closed_cafs: Vec::new(),
+            compare_roots: Vec::new(),
             steps: 0,
         }
     }
@@ -3132,7 +3159,8 @@ impl<'a> Machine<'a> {
 
     #[inline]
     fn maybe_gc(&mut self) {
-        if (self.steps & 63) == 0 && self.heap.needs_gc() {
+        let mask = if gc_node_limit() <= 256 { 0 } else { 63 };
+        if (self.steps & mask) == 0 && self.heap.needs_gc() {
             self.heap.collect(
                 &mut self.arg_stack,
                 &mut self.frames,
@@ -3142,6 +3170,7 @@ impl<'a> Machine<'a> {
                 &mut self.closed_cafs,
                 &mut self.rec_memo,
                 &mut self.clo_memo,
+                &mut self.compare_roots,
             );
         }
     }
@@ -3879,6 +3908,249 @@ impl<'a> Machine<'a> {
             }
         }
         None
+    }
+
+    fn extract_nat_head(&self, h: H) -> Option<NatHead> {
+        if let Some(n) = h.as_small_nat() {
+            return Some(NatHead::Small(n));
+        }
+        if h.is_imm() {
+            return None;
+        }
+        match self.heap.nodes[h.0 as usize] {
+            Obj::Nat(id) => Some(NatHead::Big(id)),
+            Obj::App {
+                def_id,
+                args_len: 0,
+                ..
+            } if def_id == self.compiler.nat_zero_def => Some(NatHead::Small(0)),
+            Obj::App {
+                def_id,
+                args_start,
+                args_len: 1,
+            } if def_id == self.compiler.nat_succ_def => {
+                Some(NatHead::Succ(self.heap.args[args_start as usize]))
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_bool_head(&self, h: H) -> Option<bool> {
+        if let Some(b) = h.as_bool() {
+            return Some(b);
+        }
+        if !h.is_imm()
+            && let Obj::App {
+                def_id,
+                args_len: 0,
+                ..
+            } = self.heap.nodes[h.0 as usize]
+        {
+            if def_id == self.compiler.bool_true_def {
+                return Some(true);
+            }
+            if def_id == self.compiler.bool_false_def {
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    /// Return `true` only when `a` and `b` are provably not definitionally
+    /// equal because they evaluate to distinct literals or distinct saturated
+    /// constructors of a non-`Prop` inductive at the same non-proof data path.
+    /// Returns `false` whenever inconclusive (never produces a false accept).
+    fn disprove_equal(&mut self, a: H, b: H) -> bool {
+        let has_nat = self.kernel.has_nat();
+        let has_bool = self.kernel.is_canonical_bool();
+        self.compare_roots.clear();
+        self.compare_roots.push(b);
+        self.compare_roots.push(a);
+        while self.compare_roots.len() >= 2 {
+            let x = self.compare_roots.pop().unwrap();
+            let x = self.heap.deref(x);
+            let y_peek = self.heap.deref(*self.compare_roots.last().unwrap());
+            if x == y_peek {
+                self.compare_roots.pop();
+                continue;
+            }
+            self.cur_env.clear();
+            let Ok(vx) = self.run_whnf(x) else {
+                self.compare_roots.clear();
+                return false;
+            };
+            // `y` stayed rooted in `compare_roots` across `run_whnf(x)`.
+            let y = self.compare_roots.pop().unwrap();
+            self.compare_roots.push(vx);
+            self.cur_env.clear();
+            let Ok(vy) = self.run_whnf(y) else {
+                self.compare_roots.clear();
+                return false;
+            };
+            let vx = self.heap.deref(self.compare_roots.pop().unwrap());
+            let vy = self.heap.deref(vy);
+            if vx == vy {
+                continue;
+            }
+            if has_nat
+                && let (Some(nx), Some(ny)) =
+                    (self.extract_nat_head(vx), self.extract_nat_head(vy))
+            {
+                match (nx, ny) {
+                    (NatHead::Small(m), NatHead::Small(n)) => {
+                        if m != n {
+                            self.compare_roots.clear();
+                            return true;
+                        }
+                    }
+                    (NatHead::Small(m), NatHead::Big(id))
+                    | (NatHead::Big(id), NatHead::Small(m)) => {
+                        let m_id = self.nats.small(u64::from(m));
+                        match self.nats.equal(m_id, id, &self.kernel.arena) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                self.compare_roots.clear();
+                                return true;
+                            }
+                            Err(_) => {
+                                self.compare_roots.clear();
+                                return false;
+                            }
+                        }
+                    }
+                    (NatHead::Big(ia), NatHead::Big(ib)) => {
+                        match self.nats.equal(ia, ib, &self.kernel.arena) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                self.compare_roots.clear();
+                                return true;
+                            }
+                            Err(_) => {
+                                self.compare_roots.clear();
+                                return false;
+                            }
+                        }
+                    }
+                    (NatHead::Succ(_), NatHead::Small(0))
+                    | (NatHead::Small(0), NatHead::Succ(_)) => {
+                        self.compare_roots.clear();
+                        return true;
+                    }
+                    (NatHead::Succ(p), NatHead::Small(n)) => {
+                        self.compare_roots.push(H::small_nat(n - 1));
+                        self.compare_roots.push(p);
+                    }
+                    (NatHead::Small(n), NatHead::Succ(q)) => {
+                        self.compare_roots.push(q);
+                        self.compare_roots.push(H::small_nat(n - 1));
+                    }
+                    (NatHead::Succ(p), NatHead::Big(id)) => {
+                        if self.nats.is_zero(id) {
+                            self.compare_roots.clear();
+                            return true;
+                        }
+                        let Ok(pred) = self.nats.pred(id, &self.kernel.arena) else {
+                            self.compare_roots.clear();
+                            return false;
+                        };
+                        let pred_h = if let Some(s) = self.nats.as_small(pred)
+                            && s < SMALL_NAT_LIMIT as u64
+                        {
+                            H::small_nat(s as u32)
+                        } else {
+                            self.heap.alloc(Obj::Nat(pred))
+                        };
+                        self.compare_roots.push(pred_h);
+                        self.compare_roots.push(p);
+                    }
+                    (NatHead::Big(id), NatHead::Succ(q)) => {
+                        if self.nats.is_zero(id) {
+                            self.compare_roots.clear();
+                            return true;
+                        }
+                        let Ok(pred) = self.nats.pred(id, &self.kernel.arena) else {
+                            self.compare_roots.clear();
+                            return false;
+                        };
+                        let pred_h = if let Some(s) = self.nats.as_small(pred)
+                            && s < SMALL_NAT_LIMIT as u64
+                        {
+                            H::small_nat(s as u32)
+                        } else {
+                            self.heap.alloc(Obj::Nat(pred))
+                        };
+                        self.compare_roots.push(q);
+                        self.compare_roots.push(pred_h);
+                    }
+                    (NatHead::Succ(p), NatHead::Succ(q)) => {
+                        self.compare_roots.push(q);
+                        self.compare_roots.push(p);
+                    }
+                }
+                continue;
+            }
+            if has_bool
+                && let (Some(bx), Some(by)) =
+                    (self.extract_bool_head(vx), self.extract_bool_head(vy))
+            {
+                if bx != by {
+                    self.compare_roots.clear();
+                    return true;
+                }
+                continue;
+            }
+            if !vx.is_imm()
+                && !vy.is_imm()
+                && let (
+                    Obj::App {
+                        def_id: dx,
+                        args_start: sx,
+                        args_len: lx,
+                    },
+                    Obj::App {
+                        def_id: dy,
+                        args_start: sy,
+                        args_len: ly,
+                    },
+                ) = (self.heap.nodes[vx.0 as usize], self.heap.nodes[vy.0 as usize])
+            {
+                let cx = self.compiler.def_names[dx as usize];
+                let cy = self.compiler.def_names[dy as usize];
+                if let (
+                    Some((cx_params, cx_fields, cx_data)),
+                    Some((cy_params, cy_fields, cy_data)),
+                ) = (
+                    self.kernel.constructor_info(&cx),
+                    self.kernel.constructor_info(&cy),
+                ) && lx as usize == cx_params + cx_fields
+                    && ly as usize == cy_params + cy_fields
+                    && cx_data
+                    && cy_data
+                {
+                    if cx != cy {
+                        self.compare_roots.clear();
+                        return true;
+                    }
+                    let proofs = self.kernel.proof_fields.get(&cx).cloned();
+                    for i in (0..cx_fields).rev() {
+                        if !proofs
+                            .as_ref()
+                            .is_some_and(|p| p.get(i).copied().unwrap_or(false))
+                        {
+                            let px = self.heap.args[sx as usize + cx_params + i];
+                            let py = self.heap.args[sy as usize + cy_params + i];
+                            self.compare_roots.push(py);
+                            self.compare_roots.push(px);
+                        }
+                    }
+                    continue;
+                }
+            }
+            self.compare_roots.clear();
+            return false;
+        }
+        self.compare_roots.clear();
+        false
     }
 
     fn run_whnf(&mut self, start: H) -> R<H> {
@@ -5432,6 +5704,12 @@ impl<'a> Machine<'a> {
     }
 }
 
+enum NatHead {
+    Small(u32),
+    Big(NatId),
+    Succ(H),
+}
+
 enum EvalMode {
     Force(H),
     Eval(IrId),
@@ -5491,7 +5769,8 @@ impl Kernel {
     /// Evaluate a closed `ExprId` of Boolean type to `Some(true)` (`Bool.true`)
     /// or `Some(false)` (`Bool.false`), returning `None` if stuck/unsupported.
     pub(super) fn fast_eval_bool_expr(&mut self, expr: ExprId) -> Option<bool> {
-        if !self.is_canonical_bool()
+        if !fast_eval_enabled()
+            || !self.is_canonical_bool()
             || self.arena.highest_bvar(expr).is_some()
             || self.arena.highest_local(expr).is_some()
         {
@@ -5517,7 +5796,7 @@ impl Kernel {
     /// `Some(true)` or `Some(false)` (used by NbE when `v_conv` compares a
     /// closed value against `Bool.true` / `Bool.false`).
     pub(super) fn fast_eval_bool_app(&mut self, head: Name, args: &[FastArg]) -> Option<bool> {
-        if !self.is_canonical_bool() {
+        if !fast_eval_enabled() || !self.is_canonical_bool() {
             return None;
         }
         crate::profile_span!("fast_eval_bool");
@@ -5532,6 +5811,45 @@ impl Kernel {
         }
         let root = machine.make_app(head_def, &arg_handles);
         machine.eval_bool(root)
+    }
+
+    /// Return `true` only when two closed expressions provably reduce to
+    /// distinct literals or distinct constructors of a non-`Prop` inductive at
+    /// the same non-proof data path.
+    pub(super) fn fast_eval_disprove_closed(&mut self, a: ExprId, b: ExprId) -> bool {
+        if !fast_eval_enabled()
+            || self.arena.highest_bvar(a).is_some()
+            || self.arena.highest_bvar(b).is_some()
+            || self.arena.highest_local(a).is_some()
+            || self.arena.highest_local(b).is_some()
+        {
+            return false;
+        }
+        crate::profile_span!("fast_eval_disprove");
+        let mut machine = Machine::new(self);
+        let raw_a = machine
+            .compiler
+            .compile_expr(machine.kernel, &mut machine.nats, a);
+        let ir_a = machine
+            .compiler
+            .opt_ir(machine.kernel, &mut machine.nats, raw_a, 0);
+        let raw_b = machine
+            .compiler
+            .compile_expr(machine.kernel, &mut machine.nats, b);
+        let ir_b = machine
+            .compiler
+            .opt_ir(machine.kernel, &mut machine.nats, raw_b, 0);
+        let ha = machine.heap.alloc(Obj::Thunk {
+            ir: ir_a,
+            env_start: 0,
+            env_len: 0,
+        });
+        let hb = machine.heap.alloc(Obj::Thunk {
+            ir: ir_b,
+            env_start: 0,
+            env_len: 0,
+        });
+        machine.disprove_equal(ha, hb)
     }
 }
 
@@ -5659,5 +5977,19 @@ mod tests {
         let d1 = kernel.intern(Node::App(decide, prop));
         let expr = kernel.intern(Node::App(d1, app2));
         assert_eq!(kernel.fast_eval_bool_expr(expr), None);
+    }
+
+    #[test]
+    fn fast_eval_disprove_closed_handles_open_and_unknown_safely() {
+        use num_bigint::BigUint;
+        let mut kernel = Kernel::default();
+        // Without canonical `Nat` registered, `fast_eval_disprove_closed` must
+        // conservatively return `false` (inconclusive).
+        let n1 = kernel.intern(Node::Nat(Box::new(BigUint::from(1u32))));
+        let n2 = kernel.intern(Node::Nat(Box::new(BigUint::from(2u32))));
+        assert!(!kernel.fast_eval_disprove_closed(n1, n2));
+        // Open terms must never be disproved.
+        let b0 = kernel.intern(Node::Bvar(0));
+        assert!(!kernel.fast_eval_disprove_closed(b0, n1));
     }
 }

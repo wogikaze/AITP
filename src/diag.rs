@@ -583,7 +583,7 @@ unsafe extern "C" {
     fn signal(signum: i32, handler: usize) -> usize;
 }
 
-fn memory() -> Memory {
+fn memory(include_malloc: bool) -> Memory {
     let mut memory = Memory {
         rss: 0,
         peak: 0,
@@ -606,10 +606,15 @@ fn memory() -> Memory {
             }
         }
     }
-    // SAFETY: mallinfo2 has no preconditions; it reads allocator statistics.
-    let info = unsafe { mallinfo2() };
-    memory.heap = info.uordblks as u64;
-    memory.mapped = info.hblkhd as u64;
+    // `mallinfo2()` acquires glibc's malloc arena locks and walks every heap
+    // chunk, which can stall worker threads for seconds on fragmented heaps.
+    // Only sample it when detailed diagnostics or a final summary asks for it.
+    if include_malloc {
+        // SAFETY: mallinfo2 has no preconditions; it reads allocator statistics.
+        let info = unsafe { mallinfo2() };
+        memory.heap = info.uordblks as u64;
+        memory.mapped = info.hblkhd as u64;
+    }
     memory
 }
 
@@ -706,7 +711,7 @@ fn monitor() {
             sample();
         }
         if SIGNALLED.swap(false, Relaxed) {
-            let memory = memory();
+            let memory = memory(detailed());
             report_stall("snapshot", &previous, &memory);
             SNAPSHOT_REQUEST.store(true, Relaxed);
             POLL.store(true, Relaxed);
@@ -716,7 +721,7 @@ fn monitor() {
             continue;
         }
         last_report = Instant::now();
-        let memory = memory();
+        let memory = memory(detailed());
         report_progress(&previous, &memory);
         if detailed() {
             let started = DECL_STARTED.load(Relaxed);
@@ -909,7 +914,7 @@ pub fn finish(monitor: Option<std::thread::JoinHandle<()>>, error: Option<&str>)
     STOP.store(true, Relaxed);
     let _ = monitor.join();
     let t = now();
-    let memory = memory();
+    let memory = memory(detailed());
     if let Some(error) = error {
         let (name, kind, line, _) = current_declaration();
         log(
@@ -983,7 +988,7 @@ pub fn parallel_progress(done: usize, total: usize, failed: bool) {
         return;
     }
     let seconds = STARTED.get().map_or(0, |start| start.elapsed().as_secs());
-    let memory = memory();
+    let memory = memory(false);
     eprintln!(
         "[aitp {seconds}s] parallel check {done}/{total} declarations{} | rss {} MB peak {} MB",
         if failed { " (a failure was found)" } else { "" },
