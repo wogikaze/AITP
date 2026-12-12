@@ -64,7 +64,7 @@ impl Kernel {
         let was = self.canonical_nat;
         self.canonical_nat = self.check_nat_signature();
         if !was && self.canonical_nat {
-            let names: Vec<Name> = self.env.keys().copied().collect();
+            let names: Vec<Name> = self.env.keys().collect();
             for name in names {
                 self.sync_fast_const(name);
             }

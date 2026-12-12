@@ -297,10 +297,16 @@ impl Kernel {
         if p > 32 || n > 32 {
             return Ok(Some(decl));
         }
-        let rec_name = Name::from(format!("{}s3:rec", decl.name.as_str()));
-        if decl.recursors.len() != 1 || decl.recursors[0].name != rec_name {
+        if decl.recursors.len() != 1
+            || decl.recursors[0]
+                .name
+                .as_str()
+                .strip_prefix(decl.name.as_str())
+                != Some("s3:rec")
+        {
             return Ok(Some(decl));
         }
+        let rec_name = decl.recursors[0].name;
         let Ok((_, sort)) = self.telescope(decl.ty, p + n) else {
             return Ok(Some(decl));
         };
@@ -430,6 +436,87 @@ impl Kernel {
             kind: super::TaskKind::SimpleInductive(Box::new(decl)),
         });
         Ok(None)
+    }
+
+    /// Register a simple inductive whose read-only arena checks (`telescope`,
+    /// `mentions`, `rec_name`) were already precomputed in parallel during loading.
+    pub(crate) fn register_prechecked_simple_inductive(
+        &mut self,
+        decl: SimpleInductive,
+        level: Univ,
+        any_recursive: bool,
+        k_empty: bool,
+    ) -> Result<()> {
+        let p = decl.num_params;
+        let n = decl.num_indices;
+        let m = decl.constructors.len();
+        let rec = &decl.recursors[0];
+        let rec_name = rec.name;
+        let rec_params = rec.params.clone();
+        let rec_ty = rec.ty;
+        let reductions = rec.rules.clone();
+
+        self.add_declaration(decl.name, decl.params.clone(), decl.ty, None, false, false)?;
+        let decl_order = self.next_order - 1;
+        for &(cname, cty, _) in &decl.constructors {
+            self.add_declaration(cname, decl.params.clone(), cty, None, false, false)?;
+        }
+        self.add_declaration(rec_name, rec_params.clone(), rec_ty, None, false, false)?;
+
+        let mut structure = None;
+        let mut structure_sort = None;
+        if let [(cname, _, cfields)] = decl.constructors.as_slice()
+            && n == 0
+        {
+            Arc::make_mut(&mut self.structures).insert(
+                decl.name,
+                super::projection::Structure {
+                    ctor: *cname,
+                    num_params: p,
+                    fields: *cfields,
+                    eta: true,
+                },
+            );
+            Arc::make_mut(&mut self.ctor_structures)
+                .insert(*cname, (decl.name, p, *cfields));
+            structure = Some(decl.name);
+            if !positive(level) {
+                structure_sort = Some(level);
+            }
+        }
+        let is_nat = rec_name.as_str() == super::literal::NAT_REC;
+        let k_indices = k_empty.then(Vec::new);
+        Arc::make_mut(&mut self.recursors).insert(
+            rec_name,
+            Recursor {
+                rules: reductions,
+                structure,
+                structure_sort,
+                major_sort_check: false,
+                params: rec_params,
+                num_params: p,
+                constructor_params: p,
+                num_motives: 1,
+                num_minors: m,
+                num_indices: n,
+                is_recursive: any_recursive,
+                k_indices,
+            },
+        );
+        Arc::make_mut(&mut self.inductives).insert(decl.name);
+        self.sync_fast_const(rec_name);
+        self.sync_fast_const(decl.name);
+        if is_nat {
+            self.refresh_nat();
+        }
+        let ind_name = decl.name;
+        self.tasks.push(super::Task {
+            name: ind_name,
+            order: decl_order + 1,
+            line: self.line,
+            kind: super::TaskKind::SimpleInductive(Box::new(decl)),
+        });
+        Ok(())
     }
 
     /// Verify a deferred `SimpleInductive` declaration completely on a worker

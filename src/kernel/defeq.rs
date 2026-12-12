@@ -267,7 +267,7 @@ impl Kernel {
                         {
                             u64::MAX
                         }
-                        Node::Const(name, _) => self.heights.get(name).copied().unwrap_or(0),
+                        Node::Const(name, _) => self.heights.get(name).unwrap_or(0),
                         _ => 0,
                     };
                     let l = height(f);

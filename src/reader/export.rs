@@ -72,20 +72,23 @@ impl<T: Clone> Table<T> {
     }
 }
 
-/// Expression table with a zero-allocation identity fast path: when the base
-/// arena is unindexed and `lean4export` emits consecutive `ie = 0, 1, 2, ...`,
-/// `export_id -> ExprId::from_raw(export_id + 1)` requires 0 bytes of RAM and
-/// 0 memory loads. Falls back transparently to `Table<ExprId>` if any record
-/// breaks identity order.
+/// Expression table with a zero-allocation piecewise-offset fast path: when
+/// the base arena is unindexed and `lean4export` emits consecutive
+/// `ie = 0, 1, 2, ...`, each run `(start_ie, delta)` maps `ie -> ExprId(ie + delta)`
+/// in O(1) using only a few bytes of RAM even when inline inductives pin extra
+/// nodes in the arena (e.g., K-eliminators like `Eq`). Falls back transparently
+/// to `Table<ExprId>` if any record breaks sequential order.
 struct ExprTable {
-    identity_len: Option<usize>,
+    runs: Option<Vec<(u32, u32)>>,
+    runs_len: usize,
     table: Table<ExprId>,
 }
 
 impl ExprTable {
     fn new(identity: bool) -> Self {
         Self {
-            identity_len: identity.then_some(0),
+            runs: identity.then(|| Vec::with_capacity(16)),
+            runs_len: 0,
             table: Table {
                 dense: Vec::new(),
                 sparse: HashMap::new(),
@@ -94,33 +97,64 @@ impl ExprTable {
     }
 
     fn reserve(&mut self, cap: usize) {
-        if self.identity_len.is_none() {
+        if self.runs.is_none() {
             self.table.reserve(cap);
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn get(&self, index: usize) -> Option<ExprId> {
-        if let Some(len) = self.identity_len {
-            if index < len {
-                return ExprId::from_raw((index + 1) as u32);
+        if let Some(runs) = &self.runs {
+            if index >= self.runs_len {
+                return None;
             }
-            return None;
+            let idx = index as u32;
+            // SAFETY: `runs` is non-empty whenever `runs_len > 0`.
+            let last = unsafe { *runs.get_unchecked(runs.len() - 1) };
+            if idx >= last.0 {
+                return ExprId::from_raw(idx + last.1);
+            }
+            let pos = runs.partition_point(|&(start, _)| start <= idx) - 1;
+            // SAFETY: `runs[0].0 == 0 <= idx`, so `partition_point >= 1`.
+            let delta = unsafe { runs.get_unchecked(pos).1 };
+            return ExprId::from_raw(idx + delta);
         }
         self.table.get(index).copied()
     }
 
-    #[inline]
+    #[inline(always)]
     fn put(&mut self, index: usize, value: ExprId) -> Result<()> {
-        if let Some(len) = self.identity_len {
-            if index == len && value.raw() as usize == len + 1 {
-                self.identity_len = Some(len + 1);
-                return Ok(());
+        if let Some(runs) = &mut self.runs {
+            let raw = value.raw();
+            if index == self.runs_len && raw as usize > index && index < u32::MAX as usize {
+                let idx = index as u32;
+                let delta = raw - idx;
+                if let Some(&(_, last_delta)) = runs.last()
+                    && delta == last_delta
+                {
+                    self.runs_len += 1;
+                    return Ok(());
+                }
+                if runs.len() < 4096 {
+                    runs.push((idx, delta));
+                    self.runs_len += 1;
+                    return Ok(());
+                }
             }
-            self.table.dense = (0..len)
-                .map(|i| ExprId::from_raw((i + 1) as u32))
-                .collect();
-            self.identity_len = None;
+            let mut dense = Vec::with_capacity(self.runs_len + 1);
+            for w in 0..runs.len() {
+                let (start, delta) = runs[w];
+                let end = if w + 1 < runs.len() {
+                    runs[w + 1].0 as usize
+                } else {
+                    self.runs_len
+                };
+                for i in start as usize..end {
+                    dense.push(ExprId::from_raw(i as u32 + delta));
+                }
+            }
+            self.table.dense = dense;
+            self.runs = None;
         }
         self.table.put(index, value)
     }
@@ -798,7 +832,20 @@ impl Export {
                     return Ok(true);
                 }
                 "inductive" => {
-                    self.simple_inductive(kernel, data)?;
+                    apply_inductive_value(
+                        kernel,
+                        data,
+                        &mut |id| {
+                            self.names
+                                .resolve(id)
+                                .ok_or_else(|| invalid(format!("unknown export index {id}")))
+                        },
+                        &|id| {
+                            self.exprs
+                                .get(id)
+                                .ok_or_else(|| invalid(format!("unknown export index {id}")))
+                        },
+                    )?;
                     return Ok(true);
                 }
                 "axiom" | "def" | "thm" | "opaque" => {
@@ -848,198 +895,230 @@ impl Export {
         }
         Ok(false)
     }
-    fn simple_inductive(&mut self, kernel: &mut Kernel, data: &Value) -> Result<()> {
-        fn array<'a>(data: &'a Value, key: &str) -> Result<&'a [Value]> {
-            data[key]
-                .as_array()
-                .map(Vec::as_slice)
-                .ok_or_else(|| invalid(format!("expected inductive {key} array")))
-        }
-        let types = array(data, "types")?;
-        if types.len() != 1 || index(&types[0]["numNested"])? != 0 {
-            return self.grouped_inductive(kernel, data);
-        }
-        let ty = &types[0];
-        let ctors = array(data, "ctors")?;
-        let num_params = index(&ty["numParams"])?;
-        let num_indices = index(&ty["numIndices"])?;
-        let type_name = lookup_name(&mut self.names, &ty["name"])?;
-        let type_params = name_indices(&mut self.names, &ty["levelParams"])?;
-        if ty["isUnsafe"].as_bool() != Some(false)
-            || name_indices(&mut self.names, &ty["all"])? != [type_name]
+}
+
+fn resolve_name_val(
+    v: &Value,
+    resolve_name: &mut impl FnMut(usize) -> Result<Name>,
+) -> Result<Name> {
+    resolve_name(index(v)?)
+}
+
+fn resolve_names_val(
+    v: &Value,
+    resolve_name: &mut impl FnMut(usize) -> Result<Name>,
+) -> Result<Vec<Name>> {
+    v.as_array()
+        .ok_or_else(|| invalid("expected an array of export indices"))?
+        .iter()
+        .map(|k| resolve_name(index(k)?))
+        .collect()
+}
+
+pub(crate) fn apply_inductive_value(
+    kernel: &mut Kernel,
+    data: &Value,
+    resolve_name: &mut impl FnMut(usize) -> Result<Name>,
+    resolve_expr: &impl Fn(usize) -> Result<ExprId>,
+) -> Result<()> {
+    fn array<'a>(data: &'a Value, key: &str) -> Result<&'a [Value]> {
+        data[key]
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| invalid(format!("expected inductive {key} array")))
+    }
+    let get_expr = |v: &Value| -> Result<ExprId> { resolve_expr(index(v)?) };
+    let types = array(data, "types")?;
+    if types.len() != 1 || index(&types[0]["numNested"])? != 0 {
+        return apply_grouped_inductive_value(kernel, data, resolve_name, resolve_expr);
+    }
+    let ty = &types[0];
+    let ctors = array(data, "ctors")?;
+    let num_params = index(&ty["numParams"])?;
+    let num_indices = index(&ty["numIndices"])?;
+    let type_name = resolve_name_val(&ty["name"], resolve_name)?;
+    let type_params = resolve_names_val(&ty["levelParams"], resolve_name)?;
+    if ty["isUnsafe"].as_bool() != Some(false)
+        || resolve_names_val(&ty["all"], resolve_name)? != [type_name]
+    {
+        return Err(invalid("invalid enumeration metadata"));
+    }
+    let mut constructors = Vec::new();
+    for (i, ctor) in ctors.iter().enumerate() {
+        if ctor["isUnsafe"].as_bool() != Some(false)
+            || index(&ctor["numParams"])? != num_params
+            || index(&ctor["cidx"])? != i
+            || resolve_name_val(&ctor["induct"], resolve_name)? != type_name
+            || resolve_names_val(&ctor["levelParams"], resolve_name)? != type_params
         {
-            return Err(invalid("invalid enumeration metadata"));
+            return Err(invalid("invalid enumeration constructor metadata"));
         }
-        let mut constructors = Vec::new();
-        for (i, ctor) in ctors.iter().enumerate() {
-            if ctor["isUnsafe"].as_bool() != Some(false)
-                || index(&ctor["numParams"])? != num_params
-                || index(&ctor["cidx"])? != i
-                || lookup_name(&mut self.names, &ctor["induct"])? != type_name
-                || name_indices(&mut self.names, &ctor["levelParams"])? != type_params
-            {
-                return Err(invalid("invalid enumeration constructor metadata"));
-            }
-            let fields = index(&ctor["numFields"])?;
-            if fields > 512 {
-                return Err(invalid("unsupported: more than 512 constructor fields"));
-            }
-            constructors.push((
-                lookup_name(&mut self.names, &ctor["name"])?,
-                lookup_expr(&self.exprs, &ctor["type"])?,
-                fields,
+        let fields = index(&ctor["numFields"])?;
+        if fields > 512 {
+            return Err(invalid("unsupported: more than 512 constructor fields"));
+        }
+        constructors.push((
+            resolve_name_val(&ctor["name"], resolve_name)?,
+            get_expr(&ctor["type"])?,
+            fields,
+        ));
+    }
+    if resolve_names_val(&ty["ctors"], resolve_name)?
+        .iter()
+        .ne(constructors.iter().map(|(name, _, _)| name))
+    {
+        return Err(invalid("invalid enumeration constructor list"));
+    }
+    let mut recursors = Vec::new();
+    for rec in array(data, "recs")? {
+        if rec["isUnsafe"].as_bool() != Some(false)
+            || index(&rec["numParams"])? != num_params
+            || index(&rec["numIndices"])? != num_indices
+            || rec["numMotives"].as_u64() != Some(1)
+            || index(&rec["numMinors"])? != ctors.len()
+            || resolve_names_val(&rec["all"], resolve_name)? != [type_name]
+        {
+            return Err(invalid("invalid enumeration recursor metadata"));
+        }
+        let mut rules = Vec::new();
+        for rule in array(rec, "rules")? {
+            rules.push((
+                resolve_name_val(&rule["ctor"], resolve_name)?,
+                get_expr(&rule["rhs"])?,
+                index(&rule["nfields"])?,
             ));
         }
-        if name_indices(&mut self.names, &ty["ctors"])?
+        recursors.push(SimpleRecursor {
+            name: resolve_name_val(&rec["name"], resolve_name)?,
+            params: resolve_names_val(&rec["levelParams"], resolve_name)?,
+            ty: get_expr(&rec["type"])?,
+            k: rec["k"]
+                .as_bool()
+                .ok_or_else(|| invalid("invalid enumeration recursor K flag"))?,
+            rules,
+        });
+    }
+    kernel.add_simple_inductive(SimpleInductive {
+        name: type_name,
+        num_params,
+        num_indices,
+        params: type_params,
+        ty: get_expr(&ty["type"])?,
+        constructors,
+        recursors,
+    })
+}
+
+fn apply_grouped_inductive_value(
+    kernel: &mut Kernel,
+    data: &Value,
+    resolve_name: &mut impl FnMut(usize) -> Result<Name>,
+    resolve_expr: &impl Fn(usize) -> Result<ExprId>,
+) -> Result<()> {
+    let array = |key: &str| {
+        data[key]
+            .as_array()
+            .ok_or_else(|| invalid(format!("expected {key} array")))
+    };
+    let get_expr = |v: &Value| -> Result<ExprId> { resolve_expr(index(v)?) };
+    let types = array("types")?;
+    let ctors = array("ctors")?;
+    let recs = array("recs")?;
+    let mut members = Vec::with_capacity(types.len());
+    for ty in types {
+        members.push(resolve_name_val(&ty["name"], resolve_name)?);
+    }
+    let mut block = Vec::new();
+    let mut total = 0;
+    for ty in types {
+        let type_name = resolve_name_val(&ty["name"], resolve_name)?;
+        if ty["isUnsafe"].as_bool() != Some(false)
+            || resolve_names_val(&ty["all"], resolve_name)? != members
+        {
+            return Err(invalid("invalid inductive block membership"));
+        }
+        let type_params = resolve_names_val(&ty["levelParams"], resolve_name)?;
+        let num_params = index(&ty["numParams"])?;
+        let mut constructors = Vec::new();
+        for ctor in ctors {
+            if resolve_name_val(&ctor["induct"], resolve_name)? != type_name {
+                continue;
+            }
+            if ctor["isUnsafe"].as_bool() != Some(false)
+                || index(&ctor["numParams"])? != num_params
+                || index(&ctor["cidx"])? != constructors.len()
+                || resolve_names_val(&ctor["levelParams"], resolve_name)? != type_params
+            {
+                return Err(invalid("invalid grouped constructor metadata"));
+            }
+            constructors.push((
+                resolve_name_val(&ctor["name"], resolve_name)?,
+                get_expr(&ctor["type"])?,
+                index(&ctor["numFields"])?,
+            ));
+        }
+        let names = resolve_names_val(&ty["ctors"], resolve_name)?;
+        if names
             .iter()
             .ne(constructors.iter().map(|(name, _, _)| name))
         {
-            return Err(invalid("invalid enumeration constructor list"));
+            return Err(invalid("invalid grouped constructor membership"));
         }
-        let mut recursors = Vec::new();
-        for rec in array(data, "recs")? {
-            if rec["isUnsafe"].as_bool() != Some(false)
-                || index(&rec["numParams"])? != num_params
-                || index(&rec["numIndices"])? != num_indices
-                || rec["numMotives"].as_u64() != Some(1)
-                || index(&rec["numMinors"])? != ctors.len()
-                || name_indices(&mut self.names, &rec["all"])? != [type_name]
-            {
-                return Err(invalid("invalid enumeration recursor metadata"));
-            }
-            let mut rules = Vec::new();
-            for rule in array(rec, "rules")? {
-                rules.push((
-                    lookup_name(&mut self.names, &rule["ctor"])?,
-                    lookup_expr(&self.exprs, &rule["rhs"])?,
-                    index(&rule["nfields"])?,
-                ));
-            }
-            recursors.push(SimpleRecursor {
-                name: lookup_name(&mut self.names, &rec["name"])?,
-                params: name_indices(&mut self.names, &rec["levelParams"])?,
-                ty: lookup_expr(&self.exprs, &rec["type"])?,
-                k: rec["k"]
-                    .as_bool()
-                    .ok_or_else(|| invalid("invalid enumeration recursor K flag"))?,
-                rules,
-            });
-        }
-        kernel.add_simple_inductive(SimpleInductive {
-            name: type_name,
-            num_params,
-            num_indices,
-            params: type_params,
-            ty: lookup_expr(&self.exprs, &ty["type"])?,
-            constructors,
-            recursors,
-        })
+        total += constructors.len();
+        block.push((
+            SimpleInductive {
+                name: type_name,
+                params: type_params,
+                ty: get_expr(&ty["type"])?,
+                num_params,
+                num_indices: index(&ty["numIndices"])?,
+                constructors,
+                recursors: Vec::new(),
+            },
+            index(&ty["numNested"])?,
+        ));
     }
-    fn grouped_inductive(&mut self, kernel: &mut Kernel, data: &Value) -> Result<()> {
-        let array = |key: &str| {
-            data[key]
-                .as_array()
-                .ok_or_else(|| invalid(format!("expected {key} array")))
-        };
-        let types = array("types")?;
-        let ctors = array("ctors")?;
-        let recs = array("recs")?;
-        let mut members = Vec::with_capacity(types.len());
-        for ty in types {
-            members.push(lookup_name(&mut self.names, &ty["name"])?);
+    if total != ctors.len() {
+        return Err(invalid("orphan constructor in inductive block"));
+    }
+    let mut recursors = Vec::new();
+    for rec in recs {
+        if rec["isUnsafe"].as_bool() != Some(false)
+            || resolve_names_val(&rec["all"], resolve_name)? != members
+            || index(&rec["numMotives"])? != recs.len()
+            || index(&rec["numParams"])? != block[0].0.num_params
+        {
+            return Err(invalid("invalid grouped recursor metadata"));
         }
-        let mut block = Vec::new();
-        let mut total = 0;
-        for ty in types {
-            let type_name = lookup_name(&mut self.names, &ty["name"])?;
-            if ty["isUnsafe"].as_bool() != Some(false)
-                || name_indices(&mut self.names, &ty["all"])? != members
-            {
-                return Err(invalid("invalid inductive block membership"));
-            }
-            let type_params = name_indices(&mut self.names, &ty["levelParams"])?;
-            let num_params = index(&ty["numParams"])?;
-            let mut constructors = Vec::new();
-            for ctor in ctors {
-                if lookup_name(&mut self.names, &ctor["induct"])? != type_name {
-                    continue;
-                }
-                if ctor["isUnsafe"].as_bool() != Some(false)
-                    || index(&ctor["numParams"])? != num_params
-                    || index(&ctor["cidx"])? != constructors.len()
-                    || name_indices(&mut self.names, &ctor["levelParams"])? != type_params
-                {
-                    return Err(invalid("invalid grouped constructor metadata"));
-                }
-                constructors.push((
-                    lookup_name(&mut self.names, &ctor["name"])?,
-                    lookup_expr(&self.exprs, &ctor["type"])?,
-                    index(&ctor["numFields"])?,
-                ));
-            }
-            let names = name_indices(&mut self.names, &ty["ctors"])?;
-            if names
-                .iter()
-                .ne(constructors.iter().map(|(name, _, _)| name))
-            {
-                return Err(invalid("invalid grouped constructor membership"));
-            }
-            total += constructors.len();
-            block.push((
-                SimpleInductive {
-                    name: type_name,
-                    params: type_params,
-                    ty: lookup_expr(&self.exprs, &ty["type"])?,
-                    num_params,
-                    num_indices: index(&ty["numIndices"])?,
-                    constructors,
-                    recursors: Vec::new(),
-                },
-                index(&ty["numNested"])?,
+        let mut rules = Vec::new();
+        for r in rec["rules"]
+            .as_array()
+            .ok_or_else(|| invalid("invalid grouped recursor rules"))?
+        {
+            rules.push((
+                resolve_name_val(&r["ctor"], resolve_name)?,
+                get_expr(&r["rhs"])?,
+                index(&r["nfields"])?,
             ));
         }
-        if total != ctors.len() {
-            return Err(invalid("orphan constructor in inductive block"));
-        }
-        let mut recursors = Vec::new();
-        for rec in recs {
-            if rec["isUnsafe"].as_bool() != Some(false)
-                || name_indices(&mut self.names, &rec["all"])? != members
-                || index(&rec["numMotives"])? != recs.len()
-                || index(&rec["numParams"])? != block[0].0.num_params
-            {
-                return Err(invalid("invalid grouped recursor metadata"));
-            }
-            let mut rules = Vec::new();
-            for r in rec["rules"]
-                .as_array()
-                .ok_or_else(|| invalid("invalid grouped recursor rules"))?
-            {
-                rules.push((
-                    lookup_name(&mut self.names, &r["ctor"])?,
-                    lookup_expr(&self.exprs, &r["rhs"])?,
-                    index(&r["nfields"])?,
-                ));
-            }
-            recursors.push(SimpleRecursor {
-                name: lookup_name(&mut self.names, &rec["name"])?,
-                params: name_indices(&mut self.names, &rec["levelParams"])?,
-                ty: lookup_expr(&self.exprs, &rec["type"])?,
-                k: rec["k"]
-                    .as_bool()
-                    .ok_or_else(|| invalid("invalid grouped recursor K flag"))?,
-                rules,
-            });
-        }
-        let total_rules = recursors.iter().map(|rec| rec.rules.len()).sum::<usize>();
-        if recs
-            .iter()
-            .any(|rec| rec["numMinors"].as_u64() != Some(total_rules as u64))
-        {
-            return Err(invalid("invalid grouped recursor minor count"));
-        }
-        kernel.check_inductive_block(block, recursors)
+        recursors.push(SimpleRecursor {
+            name: resolve_name_val(&rec["name"], resolve_name)?,
+            params: resolve_names_val(&rec["levelParams"], resolve_name)?,
+            ty: get_expr(&rec["type"])?,
+            k: rec["k"]
+                .as_bool()
+                .ok_or_else(|| invalid("invalid grouped recursor K flag"))?,
+            rules,
+        });
     }
+    let total_rules = recursors.iter().map(|rec| rec.rules.len()).sum::<usize>();
+    if recs
+        .iter()
+        .any(|rec| rec["numMinors"].as_u64() != Some(total_rules as u64))
+    {
+        return Err(invalid("invalid grouped recursor minor count"));
+    }
+    kernel.check_inductive_block(block, recursors)
 }
 
 /// A zero-allocation, `Copy` name, level, expression, or declaration record,

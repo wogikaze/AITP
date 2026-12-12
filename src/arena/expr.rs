@@ -29,6 +29,12 @@ impl ExprId {
     pub fn from_raw(raw: u32) -> Option<Self> {
         std::num::NonZeroU32::new(raw).map(Self)
     }
+
+    /// Construct from a raw value already guaranteed non-zero by the caller.
+    #[inline(always)]
+    pub(crate) unsafe fn from_raw_unchecked(raw: u32) -> Self {
+        Self(unsafe { std::num::NonZeroU32::new_unchecked(raw) })
+    }
 }
 
 /// An expression node. Names, levels, and large/string literals are interned

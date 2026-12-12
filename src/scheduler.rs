@@ -103,6 +103,62 @@ pub fn check(input: impl BufRead + Send) -> Result<usize> {
     result
 }
 
+/// Fast path for regular files on Unix: attempts the two-phase parallel
+/// `pread` NDJSON loader when `fast_scan` and multi-threading are enabled,
+/// falling back transparently to [`check`] on any non-standard input.
+#[cfg(unix)]
+pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
+    use std::io::{BufReader, Seek, SeekFrom};
+
+    crate::sampler::start();
+    crate::profiler::start();
+    let result = (|| -> Result<usize> {
+        let threads = std::env::var("AITP_THREADS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(24))
+            })
+            .max(1);
+        let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
+        let use_unindexed = match unindexed_override.as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => unindexed_by_default(threads, file_len >= (16 << 20), load_only()),
+        };
+        if fast_scan_enabled() && threads > 1 && use_unindexed {
+            let mut kernel = Kernel::default();
+            kernel.disable_arena_index();
+            kernel.defer_checks();
+            match crate::reader::parallel_ndjson::load_parallel_file(
+                &file,
+                file_len,
+                &mut kernel,
+                threads,
+            )? {
+                Some(count) => {
+                    if load_only() {
+                        return Ok(count);
+                    }
+                    let tasks = kernel.take_tasks();
+                    if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
+                        return Err(failure);
+                    }
+                    return Ok(count);
+                }
+                None => {
+                    file.seek(SeekFrom::Start(0))
+                        .map_err(|err| Error::new(err.to_string()))?;
+                }
+            }
+        }
+        check_inner(BufReader::with_capacity(64 * 1024, file))
+    })();
+    crate::profiler::finish();
+    crate::sampler::finish();
+    result
+}
+
 fn check_inner(mut input: impl BufRead + Send) -> Result<usize> {
     {
         let head = input.fill_buf().map_err(|err| Error::new(err.to_string()))?;
@@ -376,20 +432,38 @@ fn check_inner(mut input: impl BufRead + Send) -> Result<usize> {
                             crate::profile_span!("arena_apply");
                             const PREFETCH_DIST: usize = 16;
                             let lines = &block.lines;
-                            for (idx, &(start, end, scanned)) in lines.iter().enumerate() {
-                                if let Some(&(_, _, Some(ahead))) = lines.get(idx + PREFETCH_DIST) {
-                                    export.prefetch_scanned(&kernel, ahead);
+                            if use_unindexed {
+                                for &(start, end, scanned) in lines.iter() {
+                                    number += 1;
+                                    if handle(
+                                        &mut kernel,
+                                        &mut export,
+                                        number,
+                                        &block.bytes[start as usize..end as usize],
+                                        scanned,
+                                        &block.u64_pool,
+                                    )? {
+                                        count += 1;
+                                    }
                                 }
-                                number += 1;
-                                if handle(
-                                    &mut kernel,
-                                    &mut export,
-                                    number,
-                                    &block.bytes[start as usize..end as usize],
-                                    scanned,
-                                    &block.u64_pool,
-                                )? {
-                                    count += 1;
+                            } else {
+                                for (idx, &(start, end, scanned)) in lines.iter().enumerate() {
+                                    if let Some(&(_, _, Some(ahead))) =
+                                        lines.get(idx + PREFETCH_DIST)
+                                    {
+                                        export.prefetch_scanned(&kernel, ahead);
+                                    }
+                                    number += 1;
+                                    if handle(
+                                        &mut kernel,
+                                        &mut export,
+                                        number,
+                                        &block.bytes[start as usize..end as usize],
+                                        scanned,
+                                        &block.u64_pool,
+                                    )? {
+                                        count += 1;
+                                    }
                                 }
                             }
                             diag::read_bytes(block.bytes.len(), number as u64);

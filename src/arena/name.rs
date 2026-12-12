@@ -18,6 +18,18 @@ impl Name {
         update_str(&NAMES, |table| table.reserve(extra));
     }
 
+    pub(crate) fn interner_is_fresh() -> bool {
+        update_str(&NAMES, |table| table.is_fresh())
+    }
+
+    pub(crate) fn install_parallel_shards(
+        shards: Box<[crate::hash::HashMap<&'static str, u32>; super::intern::STR_SHARDS]>,
+        values: Vec<&'static str>,
+        slabs: Vec<super::intern::StrSlabOwner>,
+    ) {
+        update_str(&NAMES, |table| table.install_parallel_shards(shards, values, slabs));
+    }
+
     #[inline]
     pub fn as_str(&self) -> &'static str {
         lookup_str(&NAMES, self.0)
@@ -26,6 +38,11 @@ impl Name {
     #[inline]
     pub(crate) fn raw(self) -> u32 {
         self.0
+    }
+
+    #[inline]
+    pub(crate) fn from_raw(raw: u32) -> Self {
+        Self(raw)
     }
 }
 

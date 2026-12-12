@@ -23,7 +23,7 @@ use crate::{
         interner::Arena,
         name::{Name, Params},
     },
-    environment::{Constant, Environment},
+    environment::{Constant, DenseExprMap, DenseHeightMap, Environment},
     error::{ErrKind, Error, Result},
     reader::schema::Declaration,
 };
@@ -126,8 +126,8 @@ pub struct Seed {
     tables: crate::arena::SharedTables,
     env: Arc<Environment>,
     fast_consts: Arc<[FastConst]>,
-    heights: Arc<HashMap<Name, u64>>,
-    theorem_values: Arc<HashMap<Name, ExprId>>,
+    heights: Arc<DenseHeightMap>,
+    theorem_values: Arc<DenseExprMap>,
     structures: Arc<HashMap<Name, projection::Structure>>,
     ctor_structures: Arc<HashMap<Name, (Name, usize, usize)>>,
     recursors: Arc<HashMap<Name, recursor::Recursor>>,
@@ -240,7 +240,7 @@ pub struct Kernel {
     /// are too (see `locals_let_bound`).
     let_bound_cache: HashMap<ExprId, bool>,
     failed_probes: HashSet<ExprId>,
-    heights: Arc<HashMap<Name, u64>>,
+    heights: Arc<DenseHeightMap>,
     cheap_whnf_cache: HashMap<ExprId, ExprId>,
     defeq_cache: HashMap<(ExprId, ExprId, u32, bool), bool>,
     /// Pairs whose argument-wise comparison already failed (Lean's
@@ -292,6 +292,9 @@ pub struct Kernel {
     /// deferred to `tasks`.
     defer: bool,
     tasks: Vec<Task>,
+    /// Unfoldable definitions registered via `add_deferred_def` whose
+    /// `proj_arg`/`branch_arg` hints are computed in declaration order in `seed()`.
+    deferred_fast_defs: Vec<Name>,
     /// The input line of the record being read, for deferred tasks.
     line: usize,
     next_order: u32,
@@ -303,7 +306,7 @@ pub struct Kernel {
     core_whnf_cache: HashMap<ExprId, ExprId>,
     /// Proofs of theorems. The kernel does not unfold them, but the evaluator
     /// may, as computations by well-founded recursion reduce through proofs.
-    theorem_values: Arc<HashMap<Name, ExprId>>,
+    theorem_values: Arc<DenseExprMap>,
     /// Lazily decoded Susz proof blocks cached for the current session / decl.
     local_theorem_values: HashMap<Name, ExprId>,
     /// Shared Susz proof-block context for parallel lazy decoding on workers.
@@ -370,6 +373,9 @@ impl Kernel {
     }
 
     pub(crate) fn set_height(&mut self, name: Name, height: u64) {
+        if height == 0 {
+            return;
+        }
         Arc::make_mut(&mut self.heights).insert(name, height);
         if let Some(slot) = self.local_fast.get_mut(name.raw() as usize)
             && slot.ty.is_some()
@@ -382,6 +388,39 @@ impl Kernel {
 
     pub(crate) fn intern(&mut self, node: Node) -> ExprId {
         self.arena.intern(node)
+    }
+
+    pub(crate) fn prepare_unindexed_batch(
+        &mut self,
+        add: usize,
+    ) -> (usize, crate::arena::interner::ArenaNodeWriter) {
+        self.arena.prepare_unindexed_batch(add)
+    }
+
+    pub(crate) unsafe fn commit_unindexed_batch(&mut self, add: usize) {
+        unsafe {
+            self.arena.commit_unindexed_batch(add);
+        }
+    }
+
+    pub(crate) fn patch_unindexed_writer(&mut self) -> crate::arena::interner::ArenaNodeWriter {
+        self.arena.patch_unindexed_writer()
+    }
+
+    pub(crate) fn arena(&self) -> &Arena {
+        &self.arena
+    }
+
+    pub(crate) fn reserve_local_fast(&mut self, max_name_id: usize) {
+        if max_name_id > self.local_fast.len() {
+            if self.local_fast.is_empty() {
+                self.local_fast = vec![FastConst::EMPTY; max_name_id];
+            } else {
+                self.local_fast.resize(max_name_id, FastConst::EMPTY);
+            }
+        }
+        Arc::make_mut(&mut self.env).ensure_len(max_name_id);
+        Arc::make_mut(&mut self.theorem_values).ensure_len(max_name_id);
     }
 
     #[inline(always)]
@@ -413,6 +452,200 @@ impl Kernel {
     /// Add a definition, theorem, axiom or opaque from the input: checked now,
     /// or, when checks are deferred (`defer`), registered now and checked
     /// later, possibly in parallel (`check_task`).
+    /// Deferred fast-path registration of a theorem with pre-sized dense tables.
+    #[inline]
+    pub(crate) fn add_deferred_thm(
+        &mut self,
+        name: Name,
+        params: Params,
+        ty: ExprId,
+        val: ExprId,
+    ) -> Result<()> {
+        debug_assert!(self.defer);
+        let idx = name.raw() as usize;
+        if self.env.contains_key(&name) {
+            return Err(Error::kinded(
+                ErrKind::DuplicateDeclaration,
+                format!("duplicate declaration {}", name.as_str()),
+            ));
+        }
+        if params.len() >= 2 {
+            self.check_dup_params(&params)?;
+        }
+        let order = self.next_order;
+        self.next_order += 1;
+        Arc::make_mut(&mut self.theorem_values).insert(name, val);
+        Arc::make_mut(&mut self.env).insert(
+            name,
+            Constant {
+                params,
+                ty,
+                value: None,
+                order,
+            },
+        );
+        if idx >= self.local_fast.len() {
+            self.local_fast.resize(idx + 1, FastConst::EMPTY);
+        }
+        self.local_fast[idx] = FastConst {
+            height: 0,
+            ty: Some(ty),
+            value: None,
+            order,
+            params,
+            flags: 0,
+            native_op: None,
+            proj_arg: 0,
+            proj_ctor: None,
+            branch_arg: 0,
+            branch_arity: 0,
+        };
+        self.tasks.push(Task {
+            name,
+            order,
+            line: self.line,
+            kind: TaskKind::Constant {
+                params,
+                ty,
+                value: Some(val),
+                susz_block: None,
+                theorem: true,
+                allow_unsafe: false,
+                allow_partial: false,
+            },
+        });
+        Ok(())
+    }
+
+    fn check_dup_params(&self, params: &[Name]) -> Result<()> {
+        if params.len() <= 16 {
+            for i in 0..params.len() {
+                if params[i + 1..].contains(&params[i]) {
+                    return Err(Error::kinded(
+                        ErrKind::DuplicateUniverseParameter,
+                        "duplicate universe parameter",
+                    ));
+                }
+            }
+        } else if params.iter().collect::<HashSet<_>>().len() != params.len() {
+            return Err(Error::kinded(
+                ErrKind::DuplicateUniverseParameter,
+                "duplicate universe parameter",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Deferred fast-path registration of a safe/unsafe/partial definition with
+    /// known unfold `height`. Defers the `proj_arg`/`branch_arg` body scan to
+    /// [`Self::seed`] so loading 200K+ defs avoids random arena DRAM reads.
+    /// `check_native` is only true for names starting with `"s3:Nat"`.
+    pub(crate) fn add_deferred_def(
+        &mut self,
+        name: Name,
+        params: Params,
+        ty: ExprId,
+        val: ExprId,
+        safety: u8,
+        height: u64,
+        check_native: bool,
+    ) -> Result<()> {
+        debug_assert!(self.defer);
+        self.check_new_name(name, &params)?;
+        let (unfold, allow_unsafe, allow_partial) = match safety {
+            0 => (true, false, false),
+            1 => (false, true, true),
+            2 => (false, false, true),
+            _ => return Err(Error::new("invalid declaration safety".to_string())),
+        };
+        if allow_unsafe {
+            Arc::make_mut(&mut self.unsafe_constants).insert(name);
+        } else if allow_partial {
+            Arc::make_mut(&mut self.partial_constants).insert(name);
+        }
+        if height != 0 {
+            Arc::make_mut(&mut self.heights).insert(name, height);
+        }
+        let order = self.next_order;
+        self.next_order += 1;
+        let const_val = unfold.then_some(val);
+        Arc::make_mut(&mut self.env).insert(
+            name,
+            Constant {
+                params,
+                ty,
+                value: const_val,
+                order,
+            },
+        );
+        let mut flags = 0u8;
+        if allow_unsafe {
+            flags |= FLAG_UNSAFE;
+        }
+        if allow_partial {
+            flags |= FLAG_PARTIAL;
+        }
+        if const_val.is_some() {
+            flags |= FLAG_HAS_VALUE;
+        }
+        let native_op = if check_native {
+            self.native_operation(&name)
+        } else {
+            None
+        };
+        if native_op.is_some() {
+            flags |= FLAG_NATIVE;
+        }
+        let idx = name.raw() as usize;
+        if idx >= self.local_fast.len() {
+            self.local_fast.resize(idx + 1, FastConst::EMPTY);
+        }
+        self.local_fast[idx] = FastConst {
+            height,
+            ty: Some(ty),
+            value: const_val,
+            order,
+            params,
+            flags,
+            native_op,
+            proj_arg: 0,
+            proj_ctor: None,
+            branch_arg: 0,
+            branch_arity: 0,
+        };
+        if unfold {
+            self.deferred_fast_defs.push(name);
+        }
+        self.tasks.push(Task {
+            name,
+            order,
+            line: self.line,
+            kind: TaskKind::Constant {
+                params,
+                ty,
+                value: Some(val),
+                susz_block: None,
+                theorem: false,
+                allow_unsafe,
+                allow_partial,
+            },
+        });
+        Ok(())
+    }
+
+    /// Recompute `proj_arg`/`branch_arg` hints on `local_fast` entries whose
+    /// body scan was deferred during parallel loading (in declaration order so
+    /// multi-hop `branch_arg`/`proj_arg` propagation stays exact).
+    fn finalize_fast_const_hints(&mut self) {
+        if self.deferred_fast_defs.is_empty() {
+            return;
+        }
+        let defs = std::mem::take(&mut self.deferred_fast_defs);
+        for name in defs {
+            self.sync_fast_const(name);
+        }
+    }
+
     pub(crate) fn add_declaration(
         &mut self,
         name: Name,
@@ -538,16 +771,39 @@ impl Kernel {
         }
         let order = self.next_order;
         self.next_order += 1;
+        let const_val = value.filter(|_| unfold);
         Arc::make_mut(&mut self.env).insert(
             name,
             Constant {
                 params,
                 ty,
-                value: value.filter(|_| unfold),
+                value: const_val,
                 order,
             },
         );
-        self.sync_fast_const(name);
+        if theorem {
+            // Fresh theorems are never unfoldable, unsafe, partial, recursors,
+            // inductives, quotients, or native ops.
+            let idx = name.raw() as usize;
+            if idx >= self.local_fast.len() {
+                self.local_fast.resize(idx + 1, FastConst::EMPTY);
+            }
+            self.local_fast[idx] = FastConst {
+                height: 0,
+                ty: Some(ty),
+                value: None,
+                order,
+                params,
+                flags: 0,
+                native_op: None,
+                proj_arg: 0,
+                proj_ctor: None,
+                branch_arg: 0,
+                branch_arity: 0,
+            };
+        } else {
+            self.sync_fast_const(name);
+        }
         order
     }
 
@@ -750,7 +1006,7 @@ impl Kernel {
             self.local_fast.resize(idx + 1, FastConst::EMPTY);
         }
         self.local_fast[idx] = FastConst {
-            height: self.heights.get(&name).copied().unwrap_or(0),
+            height: self.heights.get(&name).unwrap_or(0),
             ty: Some(constant.ty),
             value: constant.value,
             order: constant.order,
@@ -942,6 +1198,7 @@ impl Kernel {
     /// other threads: the arena and the name and level tables become shared
     /// bases (this kernel continues on layers over them).
     pub fn seed(&mut self) -> Seed {
+        self.finalize_fast_const_hints();
         let mut arena = std::mem::take(&mut self.arena);
         if arena.checkpoint() > 1 << 22 {
             arena.drop_index();

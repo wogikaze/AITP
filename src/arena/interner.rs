@@ -1,26 +1,110 @@
 use super::expr::{Expr, ExprId, Node};
+use std::{
+    cell::RefCell,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mmap(
+        addr: *mut std::ffi::c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+    fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+}
+
+/// A single large anonymous `mmap` slab advised with `MADV_HUGEPAGE` so multi-GB
+/// base arenas fault in 2 MiB Transparent Huge Pages instead of 400K+ 4 KiB pages.
+struct BulkSlab {
+    ptr: *mut u8,
+    bytes: usize,
+}
+
+unsafe impl Send for BulkSlab {}
+unsafe impl Sync for BulkSlab {}
+
+impl BulkSlab {
+    #[cfg(target_os = "linux")]
+    fn alloc(bytes: usize) -> Option<Self> {
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const MAP_PRIVATE: i32 = 2;
+        const MAP_ANONYMOUS: i32 = 0x20;
+        const MADV_HUGEPAGE: i32 = 14;
+        if bytes < (4 << 20) {
+            return None;
+        }
+        // Round up to 2 MiB multiple for clean THP backing.
+        let aligned_bytes = (bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                aligned_bytes,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr.is_null() || ptr as isize == -1 {
+            return None;
+        }
+        unsafe {
+            let _ = madvise(ptr, aligned_bytes, MADV_HUGEPAGE);
+        }
+        Some(Self {
+            ptr: ptr as *mut u8,
+            bytes: aligned_bytes,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn alloc(_bytes: usize) -> Option<Self> {
+        None
+    }
+}
+
+impl Drop for BulkSlab {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = munmap(self.ptr as *mut std::ffi::c_void, self.bytes);
+        }
+    }
+}
 
 /// A growable array stored in fixed-size chunks: growing never copies, so a
 /// table of hundreds of millions of entries needs no transient second copy,
 /// and truncating gives whole chunks back.
 struct Chunked<T> {
     chunks: Vec<Vec<T>>,
+    /// Optional single-VMA THP-backed bulk slabs for initial parallel loads.
+    bulk_slabs: Vec<BulkSlab>,
+    /// Number of leading chunk slots backed by `bulk_slabs` (immutable until drop).
+    bulk_chunks: usize,
     /// Flat L1-friendly base pointers for every allocated chunk (never reallocate).
     ptrs: Vec<*const T>,
     len: usize,
 }
 
-// SAFETY: `ptrs` holds pointers into `chunks` whose buffers never reallocate.
+// SAFETY: `ptrs` holds pointers into `chunks`/`bulk_slabs` whose buffers never reallocate.
 unsafe impl<T: Send> Send for Chunked<T> {}
 unsafe impl<T: Sync> Sync for Chunked<T> {}
 
-const CHUNK_BITS: u32 = 16;
+const CHUNK_BITS: u32 = 18;
 const CHUNK: usize = 1 << CHUNK_BITS;
 
 impl<T> Default for Chunked<T> {
     fn default() -> Self {
         Self {
             chunks: Vec::new(),
+            bulk_slabs: Vec::new(),
+            bulk_chunks: 0,
             ptrs: Vec::new(),
             len: 0,
         }
@@ -49,21 +133,35 @@ impl<T> Chunked<T> {
     fn push(&mut self, value: T) {
         let off = self.len & (CHUNK - 1);
         let chunk_idx = self.len >> CHUNK_BITS;
-        if off == 0 && chunk_idx == self.chunks.len() {
+        if off == 0 && chunk_idx == self.ptrs.len() {
             self.alloc_chunk();
         }
         unsafe {
-            let chunk = self.chunks.get_unchecked_mut(chunk_idx);
-            chunk.as_mut_ptr().add(off).write(value);
-            chunk.set_len(off + 1);
+            let dst = (*self.ptrs.get_unchecked(chunk_idx) as *mut T).add(off);
+            dst.write(value);
+            if chunk_idx >= self.bulk_chunks {
+                self.chunks
+                    .get_unchecked_mut(chunk_idx - self.bulk_chunks)
+                    .set_len(off + 1);
+            }
         }
         self.len += 1;
     }
 
     fn pop(&mut self) -> Option<T> {
-        let value = self.chunks.get_mut((self.len.checked_sub(1)?) >> CHUNK_BITS)?.pop();
-        self.len -= 1;
-        value
+        let new_len = self.len.checked_sub(1)?;
+        let chunk_idx = new_len >> CHUNK_BITS;
+        let value = if chunk_idx >= self.bulk_chunks {
+            self.chunks[chunk_idx - self.bulk_chunks].pop()?
+        } else {
+            unsafe {
+                let ptr = (*self.ptrs.get_unchecked(chunk_idx) as *const T)
+                    .add(new_len & (CHUNK - 1));
+                ptr.read()
+            }
+        };
+        self.len = new_len;
+        Some(value)
     }
 
     /// Truncate to `new_len` in O(1) (only adjusting the last surviving chunk
@@ -79,33 +177,322 @@ impl<T> Chunked<T> {
         } else {
             full_chunks + 1
         };
-        self.chunks.truncate(keep_chunks);
-        self.ptrs.truncate(keep_chunks);
-        if rem != 0 {
-            self.chunks[full_chunks].truncate(rem);
+        if keep_chunks >= self.bulk_chunks {
+            let keep_vec = keep_chunks - self.bulk_chunks;
+            self.chunks.truncate(keep_vec);
+            self.ptrs.truncate(keep_chunks);
+            if rem != 0 && full_chunks >= self.bulk_chunks {
+                self.chunks[full_chunks - self.bulk_chunks].truncate(rem);
+            }
+        } else {
+            self.chunks.clear();
+            self.ptrs.truncate(self.bulk_chunks);
         }
         self.len = new_len;
     }
 
     /// Give back the chunks past the end.
     fn shrink(&mut self) {
-        let keep = self.len.div_ceil(CHUNK);
-        self.chunks.truncate(keep);
+        let keep = self.len.div_ceil(CHUNK).max(self.bulk_chunks);
+        self.chunks.truncate(keep - self.bulk_chunks);
         self.ptrs.truncate(keep);
+    }
+
+    /// Ensure capacity for `self.len + add` elements without advancing `len`.
+    /// When empty and `add` is large, allocates a single THP-advised `mmap` VMA
+    /// so parallel initialization incurs ~500x fewer page faults.
+    fn prepare_extend(&mut self, add: usize) {
+        let needed_chunks = (self.len + add).div_ceil(CHUNK);
+        if self.ptrs.is_empty() && needed_chunks >= 4 {
+            let total_bytes = needed_chunks * CHUNK * std::mem::size_of::<T>();
+            if let Some(slab) = BulkSlab::alloc(total_bytes) {
+                let base = slab.ptr as *const T;
+                self.ptrs.reserve(needed_chunks);
+                for c in 0..needed_chunks {
+                    self.ptrs.push(unsafe { base.add(c * CHUNK) });
+                }
+                self.bulk_chunks = needed_chunks;
+                self.bulk_slabs.push(slab);
+                return;
+            }
+        }
+        while self.ptrs.len() < needed_chunks {
+            self.alloc_chunk();
+        }
+    }
+
+    /// Commit `add` elements previously initialized via raw chunk pointers.
+    unsafe fn commit_extend(&mut self, add: usize) {
+        let new_len = self.len + add;
+        let full_chunks = new_len >> CHUNK_BITS;
+        let rem = new_len & (CHUNK - 1);
+        let start_chunk = (self.len >> CHUNK_BITS).max(self.bulk_chunks);
+        for c in start_chunk..full_chunks {
+            unsafe {
+                self.chunks[c - self.bulk_chunks].set_len(CHUNK);
+            }
+        }
+        if rem != 0 && full_chunks >= self.bulk_chunks {
+            unsafe {
+                self.chunks[full_chunks - self.bulk_chunks].set_len(rem);
+            }
+        }
+        self.len = new_len;
     }
 }
 
-/// Hash-consed expression nodes with per-node metadata.
+/// Thread-safe handle for parallel disjoint writes into `Arena`'s chunked node
+/// slabs. Callers MUST guarantee that concurrent writes target disjoint indices.
+#[derive(Clone, Copy)]
+pub(crate) struct ArenaNodeWriter {
+    ptrs: *const *const Node,
+    total_cap: usize,
+}
+
+// SAFETY: `ptrs` points to chunk base pointers whose backing `Vec<Node>` buffers
+// do not reallocate while the writer is alive, and callers write disjoint ranges.
+unsafe impl Send for ArenaNodeWriter {}
+unsafe impl Sync for ArenaNodeWriter {}
+
+impl ArenaNodeWriter {
+    /// Overwrite a single initialized node at `index`.
+    #[inline(always)]
+    pub(crate) unsafe fn write_one(&self, index: usize, node: Node) {
+        debug_assert!(index < self.total_cap);
+        unsafe {
+            let chunk = *self.ptrs.add(index >> CHUNK_BITS) as *mut Node;
+            chunk.add(index & (CHUNK - 1)).write(node);
+        }
+    }
+
+    /// Create a sequential cursor writing consecutive indices starting at `start`.
+    /// Caches the current chunk pointer so each write is a single store + increment.
+    #[inline]
+    pub(crate) fn seq_cursor(&self, start: usize, end: usize) -> ArenaSeqCursor {
+        debug_assert!(end <= self.total_cap && start <= end);
+        let (cur, chunk_end) = if start < end {
+            let chunk_idx = start >> CHUNK_BITS;
+            let off = start & (CHUNK - 1);
+            let base = unsafe { *self.ptrs.add(chunk_idx) as *mut Node };
+            unsafe { (base.add(off), base.add(CHUNK)) }
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        ArenaSeqCursor {
+            ptrs: self.ptrs,
+            cur,
+            chunk_end,
+            index: start,
+            end,
+        }
+    }
+}
+
+/// Fast sequential cursor over a disjoint `[start..end)` range of `Arena::nodes`.
+pub(crate) struct ArenaSeqCursor {
+    ptrs: *const *const Node,
+    cur: *mut Node,
+    chunk_end: *mut Node,
+    index: usize,
+    end: usize,
+}
+
+impl ArenaSeqCursor {
+    #[inline(always)]
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+
+    #[inline(always)]
+    pub(crate) fn end(&self) -> usize {
+        self.end
+    }
+
+    #[cold]
+    fn advance_chunk(&mut self) {
+        let chunk_idx = self.index >> CHUNK_BITS;
+        let base = unsafe { *self.ptrs.add(chunk_idx) as *mut Node };
+        self.cur = base;
+        self.chunk_end = unsafe { base.add(CHUNK) };
+    }
+
+    /// Write `node` at the current sequential `index` and advance by 1.
+    #[inline(always)]
+    pub(crate) unsafe fn push(&mut self, node: Node) {
+        debug_assert!(self.index < self.end);
+        if self.cur == self.chunk_end {
+            self.advance_chunk();
+        }
+        unsafe {
+            self.cur.write(node);
+            self.cur = self.cur.add(1);
+        }
+        self.index += 1;
+    }
+}
+
+/// Zero-initialized chunked `AtomicU64` table for per-node metadata.
+///
+/// Chunks are allocated via `vec![0u64; CHUNK]` (which uses `alloc_zeroed` /
+/// OS demand-zeroed pages on large slabs), so unindexed export loading never
+/// even faults in metadata pages; worker threads compute and memoize entries
+/// lazily on first read via lock-free relaxed atomics.
+struct ChunkedMeta {
+    chunks: Vec<Vec<u64>>,
+    bulk_slabs: Vec<BulkSlab>,
+    bulk_chunks: usize,
+    /// Flat L1-friendly base pointers to each chunk's `AtomicU64` array.
+    ptrs: Vec<*const AtomicU64>,
+    len: usize,
+}
+
+// SAFETY: `ptrs` holds pointers into `chunks`/`bulk_slabs` whose buffers never
+// reallocate, and `AtomicU64` has the exact same size and alignment as `u64`.
+unsafe impl Send for ChunkedMeta {}
+unsafe impl Sync for ChunkedMeta {}
+
+impl Default for ChunkedMeta {
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            bulk_slabs: Vec::new(),
+            bulk_chunks: 0,
+            ptrs: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl ChunkedMeta {
+    #[cold]
+    fn alloc_chunk(&mut self) {
+        let chunk = vec![0u64; CHUNK];
+        let ptr = chunk.as_ptr() as *const AtomicU64;
+        self.chunks.push(chunk);
+        self.ptrs.push(ptr);
+    }
+
+    #[inline(always)]
+    fn slot(&self, index: usize) -> &AtomicU64 {
+        debug_assert!(index < self.len);
+        unsafe {
+            let chunk = *self.ptrs.get_unchecked(index >> CHUNK_BITS);
+            &*chunk.add(index & (CHUNK - 1))
+        }
+    }
+
+    #[inline(always)]
+    fn push_uncomputed(&mut self) {
+        let off = self.len & (CHUNK - 1);
+        let chunk_idx = self.len >> CHUNK_BITS;
+        if off == 0 && chunk_idx == self.ptrs.len() {
+            self.alloc_chunk();
+        }
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn push_ready(&mut self, value: u64) {
+        let off = self.len & (CHUNK - 1);
+        let chunk_idx = self.len >> CHUNK_BITS;
+        if off == 0 && chunk_idx == self.ptrs.len() {
+            self.alloc_chunk();
+        }
+        unsafe {
+            let chunk = *self.ptrs.get_unchecked(chunk_idx);
+            (*chunk.add(off)).store(value, Ordering::Relaxed);
+        }
+        self.len += 1;
+    }
+
+    fn pop(&mut self) {
+        if let Some(new_len) = self.len.checked_sub(1) {
+            self.slot(new_len).store(0, Ordering::Relaxed);
+            self.len = new_len;
+        }
+    }
+
+    fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.len {
+            return;
+        }
+        let full_chunks = new_len >> CHUNK_BITS;
+        let rem = new_len & (CHUNK - 1);
+        let keep_chunks = if rem == 0 {
+            full_chunks
+        } else {
+            full_chunks + 1
+        };
+        if rem != 0 && full_chunks < self.ptrs.len() {
+            let end_in_chunk = if (self.len >> CHUNK_BITS) == full_chunks {
+                self.len & (CHUNK - 1)
+            } else {
+                CHUNK
+            };
+            unsafe {
+                let ptr = *self.ptrs.get_unchecked(full_chunks);
+                for i in rem..end_in_chunk {
+                    (*ptr.add(i)).store(0, Ordering::Relaxed);
+                }
+            }
+        }
+        if keep_chunks >= self.bulk_chunks {
+            self.chunks.truncate(keep_chunks - self.bulk_chunks);
+            self.ptrs.truncate(keep_chunks);
+        } else {
+            self.chunks.clear();
+            self.ptrs.truncate(self.bulk_chunks);
+        }
+        self.len = new_len;
+    }
+
+    fn shrink(&mut self) {
+        let keep = self.len.div_ceil(CHUNK).max(self.bulk_chunks);
+        self.chunks.truncate(keep - self.bulk_chunks);
+        self.ptrs.truncate(keep);
+    }
+
+    fn extend_uncomputed(&mut self, add: usize) {
+        let new_len = self.len + add;
+        let needed_chunks = new_len.div_ceil(CHUNK);
+        if self.ptrs.is_empty() && needed_chunks >= 4 {
+            // Anonymous `mmap` pages are kernel-zeroed on demand (0 faults during load!).
+            let total_bytes = needed_chunks * CHUNK * std::mem::size_of::<u64>();
+            if let Some(slab) = BulkSlab::alloc(total_bytes) {
+                let base = slab.ptr as *const AtomicU64;
+                self.ptrs.reserve(needed_chunks);
+                for c in 0..needed_chunks {
+                    self.ptrs.push(unsafe { base.add(c * CHUNK) });
+                }
+                self.bulk_chunks = needed_chunks;
+                self.bulk_slabs.push(slab);
+                self.len = new_len;
+                return;
+            }
+        }
+        while self.ptrs.len() < needed_chunks {
+            self.alloc_chunk();
+        }
+        self.len = new_len;
+    }
+}
+
+/// Hash-consed expression nodes with per-node metadata (SoA: 16B `Node` array +
+/// 8B `AtomicU64` metadata array, computed lazily on unindexed base arenas).
 pub struct Arena {
     /// A frozen arena shared with other threads, holding the IDs below
     /// `base_len`; this one only holds newer nodes. Interning looks in the
     /// base first, so equal terms still get equal IDs.
     base: Option<std::sync::Arc<Arena>>,
     /// Cached pointer to `base.nodes.ptrs.as_ptr()` for 1-load base lookups.
-    base_ptrs: *const *const Entry,
+    base_ptrs: *const *const Node,
+    /// Cached pointer to `base.metas.ptrs.as_ptr()` for 1-load base meta lookups.
+    base_meta_ptrs: *const *const AtomicU64,
     base_len: usize,
-    /// Nodes with their metadata, together so that one cache line has both.
-    nodes: Chunked<Entry>,
+    /// Expression nodes (16 bytes each).
+    nodes: Chunked<Node>,
+    /// Packed per-node metadata (8 bytes each, bit 62 = `META_READY_BIT`).
+    metas: ChunkedMeta,
     /// Open-addressing table (linear probing) of node IDs by hash, each with
     /// 32 bits of its hash so that most mismatches need not load the node
     /// (`slot`; 0 is empty). Nodes are only removed newest first, which
@@ -113,9 +500,9 @@ pub struct Arena {
     slots: Vec<u64>,
     /// The table never shrinks below this (`reserve`).
     reserved: usize,
-    /// When true on a base arena, `intern` appends without hash-consing (used
-    /// when loading large already-hash-consed exports whose base index would
-    /// be dropped before parallel checking anyway).
+    /// When true on a base arena, `intern` appends without hash-consing or
+    /// eager metadata computation (used when loading large already-hash-consed
+    /// exports whose base index would be dropped before parallel checking anyway).
     unindexed: bool,
     /// Start index in `nodes` for a temporary hash-consing window enabled over
     /// an otherwise unindexed base arena (e.g. during inline nested inductive
@@ -123,7 +510,8 @@ pub struct Arena {
     temp_start: usize,
 }
 
-// SAFETY: `base_ptrs` only points into the immutable `Arc<Arena>` stored in `base`.
+// SAFETY: `base_ptrs`/`base_meta_ptrs` only point into the immutable `Arc<Arena>`
+// stored in `base`.
 unsafe impl Send for Arena {}
 unsafe impl Sync for Arena {}
 
@@ -132,8 +520,10 @@ impl Default for Arena {
         Self {
             base: None,
             base_ptrs: std::ptr::null(),
+            base_meta_ptrs: std::ptr::null(),
             base_len: 0,
             nodes: Chunked::default(),
+            metas: ChunkedMeta::default(),
             slots: Vec::new(),
             reserved: 0,
             unindexed: false,
@@ -142,11 +532,12 @@ impl Default for Arena {
     }
 }
 
-/// Packed per-node metadata in 8 bytes so `Entry` stays 24 bytes:
+/// Packed per-node metadata in 8 bytes:
 /// - bits `0..23`: exact loose-bvar bitmask for indices `0..23`
 /// - bit `23`: overflow flag (any loose bvar `>= 23`)
 /// - bits `24..44`: `min(highest_bvar + 1, BVAR_SAT)` (0 if closed)
-/// - bits `44..63`: `min(highest_local + 1, LOCAL_SAT)` (0 if none)
+/// - bits `44..62`: `min(highest_local + 1, LOCAL_SAT)` (0 if none)
+/// - bit `62`: `META_READY_BIT` (1 once computed; 0 = uncomputed on lazy base)
 /// - bit `63`: `has_univ_param` (1 if any `Level::Param` occurs)
 const BVAR_MASK_ALL: u64 = 0xFF_FFFF;
 pub(crate) const BVAR_MASK_OVERFLOW: u32 = 1 << 23;
@@ -154,17 +545,15 @@ const BVAR_SHIFT: u32 = 24;
 const BVAR_FIELD_MASK: u64 = 0xF_FFFF;
 const BVAR_SAT: u64 = BVAR_FIELD_MASK;
 const LOCAL_SHIFT: u32 = 44;
-const LOCAL_FIELD_MASK: u64 = 0x7_FFFF;
+const LOCAL_FIELD_MASK: u64 = 0x3_FFFF;
 const LOCAL_SAT: u64 = LOCAL_FIELD_MASK;
+const META_READY_BIT: u64 = 1u64 << 62;
 const UNIV_PARAM_BIT: u64 = 1u64 << 63;
 
-struct Entry {
-    node: Node,
-    meta: u64,
+thread_local! {
+    /// Reusable DFS stack for iterative lazy metadata computation (no recursion).
+    static META_STACK: RefCell<Vec<(ExprId, bool)>> = const { RefCell::new(Vec::new()) };
 }
-
-const _: () = assert!(std::mem::size_of::<Entry>() == 24);
-const _: () = assert!(!std::mem::needs_drop::<Entry>());
 
 #[inline]
 fn slot(id: ExprId, hash: u64) -> u64 {
@@ -227,9 +616,11 @@ impl Arena {
     pub fn overlay(base: std::sync::Arc<Arena>) -> Self {
         debug_assert!(base.base.is_none());
         let base_ptrs = base.nodes.ptrs.as_ptr();
+        let base_meta_ptrs = base.metas.ptrs.as_ptr();
         let base_len = base.checkpoint();
         Self {
             base_ptrs,
+            base_meta_ptrs,
             base_len,
             base: Some(base),
             ..Self::default()
@@ -256,6 +647,37 @@ impl Arena {
         self.temp_start = 0;
         self.slots = Vec::new();
         self.reserved = 0;
+    }
+
+    /// Prepare space for `add` additional nodes in an unindexed base arena and
+    /// return `(start_index, writer)` for parallel disjoint initialization.
+    pub(crate) fn prepare_unindexed_batch(&mut self, add: usize) -> (usize, ArenaNodeWriter) {
+        assert!(self.unindexed && self.base.is_none());
+        let start = self.nodes.len;
+        self.nodes.prepare_extend(add);
+        let writer = ArenaNodeWriter {
+            ptrs: self.nodes.ptrs.as_ptr(),
+            total_cap: self.nodes.ptrs.len() * CHUNK,
+        };
+        (start, writer)
+    }
+
+    /// Commit `add` nodes previously written via [`Self::prepare_unindexed_batch`].
+    pub(crate) unsafe fn commit_unindexed_batch(&mut self, add: usize) {
+        assert!(self.unindexed && self.base.is_none());
+        unsafe {
+            self.nodes.commit_extend(add);
+        }
+        self.metas.extend_uncomputed(add);
+    }
+
+    /// Return a writer over already-committed nodes for parallel disjoint patching.
+    pub(crate) fn patch_unindexed_writer(&mut self) -> ArenaNodeWriter {
+        assert!(self.unindexed && self.base.is_none());
+        ArenaNodeWriter {
+            ptrs: self.nodes.ptrs.as_ptr(),
+            total_cap: self.nodes.len,
+        }
     }
 
     /// Temporarily enable hash-consing for nodes interned from the current end
@@ -342,7 +764,7 @@ impl Arena {
             let hash = if known {
                 u64::from(hashes[index - start])
             } else {
-                self.hash(&self.nodes.get(index).node)
+                self.hash(self.nodes.get(index))
             };
             let mut at = hash as usize & mask;
             while self.slots[at] != 0 {
@@ -355,9 +777,9 @@ impl Arena {
     pub fn intern(&mut self, node: Node) -> ExprId {
         if self.unindexed && self.base.is_none() {
             crate::diag::count(crate::diag::Counter::InternMiss);
-            let id = ExprId::from_index(self.base_len + self.nodes.len);
-            let meta = self.compute_meta(&node);
-            self.nodes.push(Entry { node, meta });
+            let id = ExprId::from_index(self.nodes.len);
+            self.nodes.push(node);
+            self.metas.push_uncomputed();
             return id;
         }
         let hash = self.hash(&node);
@@ -381,21 +803,22 @@ impl Arena {
         crate::diag::count(crate::diag::Counter::InternMiss);
         let id = ExprId::from_index(self.base_len + self.nodes.len);
         let meta = self.compute_meta(&node);
-        self.nodes.push(Entry { node, meta });
+        self.nodes.push(node);
+        self.metas.push_ready(meta);
         self.slots[at] = slot(id, hash);
         id
     }
 
-    #[inline]
+    #[inline(always)]
     fn combine_meta(a: u64, b: u64) -> u64 {
         let mask = (a | b) & BVAR_MASK_ALL;
         let bv = ((a >> BVAR_SHIFT) & BVAR_FIELD_MASK).max((b >> BVAR_SHIFT) & BVAR_FIELD_MASK);
         let loc = ((a >> LOCAL_SHIFT) & LOCAL_FIELD_MASK).max((b >> LOCAL_SHIFT) & LOCAL_FIELD_MASK);
         let univ = (a | b) & UNIV_PARAM_BIT;
-        mask | (bv << BVAR_SHIFT) | (loc << LOCAL_SHIFT) | univ
+        mask | (bv << BVAR_SHIFT) | (loc << LOCAL_SHIFT) | univ | META_READY_BIT
     }
 
-    #[inline]
+    #[inline(always)]
     fn under_binder_meta(m: u64) -> u64 {
         let mask_in = m & BVAR_MASK_ALL;
         let mask = (mask_in >> 1) | (mask_in & u64::from(BVAR_MASK_OVERFLOW));
@@ -405,12 +828,14 @@ impl Arena {
         } else {
             bv_in.saturating_sub(1)
         };
-        mask | (bv << BVAR_SHIFT) | (m & ((LOCAL_FIELD_MASK << LOCAL_SHIFT) | UNIV_PARAM_BIT))
+        mask | (bv << BVAR_SHIFT)
+            | (m & ((LOCAL_FIELD_MASK << LOCAL_SHIFT) | UNIV_PARAM_BIT))
+            | META_READY_BIT
     }
 
-    #[inline]
-    fn compute_meta(&self, node: &Node) -> u64 {
-        match node {
+    #[inline(always)]
+    fn leaf_meta(node: &Node) -> Option<u64> {
+        let m = match node {
             Node::Bvar(index) => {
                 let idx = *index;
                 let mask = if idx < 23 {
@@ -439,32 +864,193 @@ impl Arena {
                     0
                 }
             }
-            Node::App(a, b) => Self::combine_meta(self.entry(*a).meta, self.entry(*b).meta),
+            Node::Nat(_) | Node::String(_) | Node::ErasedProof => 0,
+            _ => return None,
+        };
+        Some(m | META_READY_BIT)
+    }
+
+    #[inline]
+    fn compute_meta(&self, node: &Node) -> u64 {
+        if let Some(m) = Self::leaf_meta(node) {
+            return m;
+        }
+        match node {
+            Node::App(a, b) => Self::combine_meta(self.meta_of(*a), self.meta_of(*b)),
             Node::Lam(a, b) | Node::Pi(a, b) => {
-                Self::combine_meta(self.entry(*a).meta, Self::under_binder_meta(self.entry(*b).meta))
+                Self::combine_meta(self.meta_of(*a), Self::under_binder_meta(self.meta_of(*b)))
             }
             Node::Let(a, b, c) => Self::combine_meta(
-                Self::combine_meta(self.entry(*a).meta, self.entry(*b).meta),
-                Self::under_binder_meta(self.entry(*c).meta),
+                Self::combine_meta(self.meta_of(*a), self.meta_of(*b)),
+                Self::under_binder_meta(self.meta_of(*c)),
             ),
-            Node::Proj(_, _, a) => self.entry(*a).meta,
-            _ => 0,
+            Node::Proj(_, _, a) => self.meta_of(*a) | META_READY_BIT,
+            _ => unreachable!(),
         }
     }
 
+    /// Lazily compute and memoize metadata for `root` inside a base arena
+    /// (`self.base.is_none()`). Thread-safe under concurrent readers: every
+    /// thread computes the exact same deterministic `u64` and stores it with
+    /// `Relaxed` ordering.
+    #[cold]
+    #[inline(never)]
+    fn ensure_base_meta(&self, root: ExprId) -> u64 {
+        debug_assert!(self.base.is_none());
+        let root_idx = root.index();
+        let node = self.nodes.get(root_idx);
+        if let Some(m) = Self::leaf_meta(node) {
+            self.metas.slot(root_idx).store(m, Ordering::Relaxed);
+            return m;
+        }
+        // Fast path when immediate children are already computed (no stack push).
+        match *node {
+            Node::App(a, b) => {
+                let ma = self.metas.slot(a.index()).load(Ordering::Relaxed);
+                let mb = self.metas.slot(b.index()).load(Ordering::Relaxed);
+                if ((ma & mb) & META_READY_BIT) != 0 {
+                    let m = Self::combine_meta(ma, mb);
+                    self.metas.slot(root_idx).store(m, Ordering::Relaxed);
+                    return m;
+                }
+            }
+            Node::Lam(a, b) | Node::Pi(a, b) => {
+                let ma = self.metas.slot(a.index()).load(Ordering::Relaxed);
+                let mb = self.metas.slot(b.index()).load(Ordering::Relaxed);
+                if ((ma & mb) & META_READY_BIT) != 0 {
+                    let m = Self::combine_meta(ma, Self::under_binder_meta(mb));
+                    self.metas.slot(root_idx).store(m, Ordering::Relaxed);
+                    return m;
+                }
+            }
+            Node::Let(a, b, c) => {
+                let ma = self.metas.slot(a.index()).load(Ordering::Relaxed);
+                let mb = self.metas.slot(b.index()).load(Ordering::Relaxed);
+                let mc = self.metas.slot(c.index()).load(Ordering::Relaxed);
+                if ((ma & mb & mc) & META_READY_BIT) != 0 {
+                    let m = Self::combine_meta(
+                        Self::combine_meta(ma, mb),
+                        Self::under_binder_meta(mc),
+                    );
+                    self.metas.slot(root_idx).store(m, Ordering::Relaxed);
+                    return m;
+                }
+            }
+            Node::Proj(_, _, a) => {
+                let ma = self.metas.slot(a.index()).load(Ordering::Relaxed);
+                if (ma & META_READY_BIT) != 0 {
+                    self.metas.slot(root_idx).store(ma, Ordering::Relaxed);
+                    return ma;
+                }
+            }
+            _ => unreachable!(),
+        }
+        META_STACK.with(|cell| {
+            let mut stack = cell.borrow_mut();
+            stack.clear();
+            stack.push((root, false));
+            while let Some((id, expanded)) = stack.pop() {
+                let idx = id.index();
+                if expanded {
+                    let m = match *self.nodes.get(idx) {
+                        Node::App(a, b) => Self::combine_meta(
+                            self.metas.slot(a.index()).load(Ordering::Relaxed),
+                            self.metas.slot(b.index()).load(Ordering::Relaxed),
+                        ),
+                        Node::Lam(a, b) | Node::Pi(a, b) => Self::combine_meta(
+                            self.metas.slot(a.index()).load(Ordering::Relaxed),
+                            Self::under_binder_meta(
+                                self.metas.slot(b.index()).load(Ordering::Relaxed),
+                            ),
+                        ),
+                        Node::Let(a, b, c) => Self::combine_meta(
+                            Self::combine_meta(
+                                self.metas.slot(a.index()).load(Ordering::Relaxed),
+                                self.metas.slot(b.index()).load(Ordering::Relaxed),
+                            ),
+                            Self::under_binder_meta(
+                                self.metas.slot(c.index()).load(Ordering::Relaxed),
+                            ),
+                        ),
+                        Node::Proj(_, _, a) => {
+                            self.metas.slot(a.index()).load(Ordering::Relaxed) | META_READY_BIT
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.metas.slot(idx).store(m, Ordering::Relaxed);
+                    continue;
+                }
+                if (self.metas.slot(idx).load(Ordering::Relaxed) & META_READY_BIT) != 0 {
+                    continue;
+                }
+                let node = self.nodes.get(idx);
+                if let Some(m) = Self::leaf_meta(node) {
+                    self.metas.slot(idx).store(m, Ordering::Relaxed);
+                    continue;
+                }
+                stack.push((id, true));
+                match *node {
+                    Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
+                        if (self.metas.slot(b.index()).load(Ordering::Relaxed) & META_READY_BIT)
+                            == 0
+                        {
+                            stack.push((b, false));
+                        }
+                        if (self.metas.slot(a.index()).load(Ordering::Relaxed) & META_READY_BIT)
+                            == 0
+                        {
+                            stack.push((a, false));
+                        }
+                    }
+                    Node::Let(a, b, c) => {
+                        if (self.metas.slot(c.index()).load(Ordering::Relaxed) & META_READY_BIT)
+                            == 0
+                        {
+                            stack.push((c, false));
+                        }
+                        if (self.metas.slot(b.index()).load(Ordering::Relaxed) & META_READY_BIT)
+                            == 0
+                        {
+                            stack.push((b, false));
+                        }
+                        if (self.metas.slot(a.index()).load(Ordering::Relaxed) & META_READY_BIT)
+                            == 0
+                        {
+                            stack.push((a, false));
+                        }
+                    }
+                    Node::Proj(_, _, a) => {
+                        if (self.metas.slot(a.index()).load(Ordering::Relaxed) & META_READY_BIT)
+                            == 0
+                        {
+                            stack.push((a, false));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+        self.metas.slot(root_idx).load(Ordering::Relaxed)
+    }
+
     #[inline(always)]
-    fn entry(&self, id: ExprId) -> &Entry {
+    fn meta_of(&self, id: ExprId) -> u64 {
         let index = id.index();
         if index < self.base_len {
-            // SAFETY: `index < self.base_len` guarantees `base` is `Some` and
-            // `base.nodes.ptrs[index >> CHUNK_BITS][index & (CHUNK - 1)]` is initialized.
-            unsafe {
-                let chunk = *self.base_ptrs.add(index >> CHUNK_BITS);
-                &*chunk.add(index & (CHUNK - 1))
+            let m = unsafe {
+                let chunk = *self.base_meta_ptrs.add(index >> CHUNK_BITS);
+                (*chunk.add(index & (CHUNK - 1))).load(Ordering::Relaxed)
+            };
+            if (m & META_READY_BIT) != 0 {
+                return m;
             }
-        } else {
-            self.nodes.get(index - self.base_len)
+            return self.base.as_deref().unwrap().ensure_base_meta(id);
         }
+        let m = self.metas.slot(index - self.base_len).load(Ordering::Relaxed);
+        if (m & META_READY_BIT) != 0 {
+            return m;
+        }
+        self.ensure_base_meta(id)
     }
 
     pub fn checkpoint(&self) -> usize {
@@ -550,6 +1136,7 @@ impl Arena {
         let size = size.checked_sub(self.base_len).expect("cannot truncate a shared base");
         if self.unindexed || self.slots.is_empty() {
             self.nodes.truncate(size);
+            self.metas.truncate(size);
             self.temp_start = self.temp_start.min(size);
             return;
         }
@@ -559,12 +1146,15 @@ impl Arena {
             debug_assert_eq!(found, Some(newest));
             self.slots[at] = 0;
             self.nodes.pop();
+            self.metas.pop();
         }
         if self.nodes.len > size {
             self.nodes.truncate(size);
+            self.metas.truncate(size);
             self.temp_start = size;
         }
         self.nodes.shrink();
+        self.metas.shrink();
         // A declaration that built many temporary nodes leaves the table
         // sized for all of them; shrink it once it is mostly empty.
         let indexed = self.nodes.len.saturating_sub(self.temp_start);
@@ -574,13 +1164,22 @@ impl Arena {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, id: ExprId) -> &Node {
-        &self.entry(id).node
+        let index = id.index();
+        if index < self.base_len {
+            // SAFETY: `index < self.base_len` guarantees `base` is `Some` and
+            // `base.nodes.ptrs[index >> CHUNK_BITS][index & (CHUNK - 1)]` is initialized.
+            unsafe {
+                let chunk = *self.base_ptrs.add(index >> CHUNK_BITS);
+                &*chunk.add(index & (CHUNK - 1))
+            }
+        } else {
+            self.nodes.get(index - self.base_len)
+        }
     }
 
-    /// Issue a hardware prefetch for `id`'s `Entry` cache line (used to hide
-    /// DRAM latency during `compute_meta` on multi-GB base arenas).
+    /// Issue a hardware prefetch for `id`'s `Node` cache line.
     #[inline(always)]
     pub(crate) fn prefetch_id(&self, id: ExprId) {
         let index = id.index();
@@ -594,23 +1193,21 @@ impl Arena {
         }
     }
 
-    /// Return the node and whether it is closed (no loose bound variables) in a
-    /// single arena lookup.
+    /// Return the node and whether it is closed (no loose bound variables).
     #[inline]
     pub(crate) fn node_and_closed(&self, id: ExprId) -> (&Node, bool) {
-        let entry = self.entry(id);
-        (&entry.node, (entry.meta & BVAR_MASK_ALL) == 0)
+        (self.get(id), (self.meta_of(id) & BVAR_MASK_ALL) == 0)
     }
 
     /// Return the node, whether it is closed, and whether it contains any
-    /// universe parameters, in a single arena lookup.
+    /// universe parameters.
     #[inline]
     pub(crate) fn node_closed_univ(&self, id: ExprId) -> (&Node, bool, bool) {
-        let entry = self.entry(id);
+        let m = self.meta_of(id);
         (
-            &entry.node,
-            (entry.meta & BVAR_MASK_ALL) == 0,
-            (entry.meta & UNIV_PARAM_BIT) != 0,
+            self.get(id),
+            (m & BVAR_MASK_ALL) == 0,
+            (m & UNIV_PARAM_BIT) != 0,
         )
     }
 
@@ -618,13 +1215,13 @@ impl Arena {
     /// (bit 23) set if any loose bvar `>= 23` may occur.
     #[inline]
     pub(crate) fn bvar_mask(&self, id: ExprId) -> u32 {
-        (self.entry(id).meta & BVAR_MASK_ALL) as u32
+        (self.meta_of(id) & BVAR_MASK_ALL) as u32
     }
 
     /// Whether `id` contains any universe parameter (`Level::Param`).
     #[inline]
     pub(crate) fn has_univ_param(&self, id: ExprId) -> bool {
-        (self.entry(id).meta & UNIV_PARAM_BIT) != 0
+        (self.meta_of(id) & UNIV_PARAM_BIT) != 0
     }
 
     /// The head of an application spine and its number of arguments.
@@ -639,7 +1236,7 @@ impl Arena {
 
     #[inline]
     pub fn highest_bvar(&self, id: ExprId) -> Option<usize> {
-        let b = (self.entry(id).meta >> BVAR_SHIFT) & BVAR_FIELD_MASK;
+        let b = (self.meta_of(id) >> BVAR_SHIFT) & BVAR_FIELD_MASK;
         if b == 0 {
             None
         } else if b == BVAR_SAT {
@@ -651,7 +1248,7 @@ impl Arena {
 
     #[inline]
     pub(crate) fn highest_local(&self, id: ExprId) -> Option<usize> {
-        let l = (self.entry(id).meta >> LOCAL_SHIFT) & LOCAL_FIELD_MASK;
+        let l = (self.meta_of(id) >> LOCAL_SHIFT) & LOCAL_FIELD_MASK;
         if l == 0 {
             None
         } else if l == LOCAL_SAT {

@@ -12,18 +12,51 @@ use crate::hash::HashMap;
 use std::{cell::RefCell, hash::Hash, sync::Arc};
 
 const STR_SLAB_CHUNK: usize = 1 << 20;
+pub(crate) const STR_SHARDS: usize = 32;
+
+/// Deterministic fast shard selector in `0..STR_SHARDS`. Mixes the tail of the
+/// string (Lean hierarchical names share long prefixes like `s7:Mathlib...`)
+/// with its length so shards stay uniformly balanced.
+#[inline(always)]
+pub(crate) fn str_shard(s: &str) -> usize {
+    let b = s.as_bytes();
+    let len = b.len();
+    if len == 0 {
+        return 0;
+    }
+    let tail = if len >= 8 {
+        u64::from_le_bytes(b[len - 8..].try_into().unwrap())
+    } else {
+        let mut h = len as u64;
+        for &c in b {
+            h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(c);
+        }
+        h
+    };
+    let mixed = (tail ^ (len as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    ((mixed >> 59) as usize) & (STR_SHARDS - 1)
+}
+
+/// Owned immutable byte slabs backing `&'static str` slices built in parallel
+/// on worker threads before being adopted into [`StrInterner`].
+pub(crate) struct StrSlabOwner {
+    pub(crate) chunks: Vec<Vec<u8>>,
+}
+
+// SAFETY: `chunks` are plain owned `Vec<u8>` buffers.
+unsafe impl Send for StrSlabOwner {}
 
 pub(crate) struct StrInterner {
     base: Option<Arc<StrInterner>>,
     base_len: u32,
-    ids: HashMap<&'static str, u32>,
+    shards: Box<[HashMap<&'static str, u32>; STR_SHARDS]>,
     values: Vec<&'static str>,
     /// Owned immutable byte chunks backing every `&'static str` in `values`.
     chunks: Vec<Vec<u8>>,
     cur: Vec<u8>,
 }
 
-// SAFETY: Every `&'static str` in `ids`/`values` points into immutable bytes
+// SAFETY: Every `&'static str` in `shards`/`values` points into immutable bytes
 // owned by `chunks`/`cur` (or `base`), which are never mutated or reallocated
 // once stored, and `StrInterner` is only shared across threads behind `Arc`.
 unsafe impl Send for StrInterner {}
@@ -34,7 +67,7 @@ impl StrInterner {
         Self {
             base: None,
             base_len: 0,
-            ids: HashMap::default(),
+            shards: Box::new(std::array::from_fn(|_| HashMap::default())),
             values: Vec::new(),
             chunks: Vec::new(),
             cur: Vec::new(),
@@ -45,7 +78,7 @@ impl StrInterner {
         Self {
             base_len: base.len(),
             base: Some(base),
-            ids: HashMap::default(),
+            shards: Box::new(std::array::from_fn(|_| HashMap::default())),
             values: Vec::new(),
             chunks: Vec::new(),
             cur: Vec::new(),
@@ -53,23 +86,41 @@ impl StrInterner {
     }
 
     #[inline]
-    fn len(&self) -> u32 {
+    pub(crate) fn len(&self) -> u32 {
         self.base_len + self.values.len() as u32
     }
 
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.base.is_none() && self.values.is_empty()
+    }
+
     pub(crate) fn reserve(&mut self, extra: usize) {
-        self.ids.reserve(extra);
+        let per = (extra / STR_SHARDS).max(16);
+        for s in self.shards.iter_mut() {
+            s.reserve(per);
+        }
         self.values.reserve(extra);
     }
 
     #[inline]
-    fn find(&self, value: &str) -> Option<u32> {
+    fn find_in_shard(&self, value: &str, shard: usize) -> Option<u32> {
         if let Some(base) = &self.base
-            && let Some(id) = base.find(value)
+            && let Some(id) = base.find_in_shard(value, shard)
         {
             return Some(id);
         }
-        self.ids.get(value).copied()
+        self.shards[shard].get(value).copied()
+    }
+
+    #[cold]
+    fn grow_cur(&mut self) {
+        if !self.cur.is_empty() {
+            let full = std::mem::replace(&mut self.cur, Vec::with_capacity(STR_SLAB_CHUNK));
+            // Keep as `Vec<u8>` (never shrink/reallocate!) so pointers stay valid.
+            self.chunks.push(full);
+        } else {
+            self.cur = Vec::with_capacity(STR_SLAB_CHUNK);
+        }
     }
 
     #[inline]
@@ -86,13 +137,7 @@ impl StrInterner {
             return unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) };
         }
         if self.cur.len() + bytes.len() > self.cur.capacity() {
-            if !self.cur.is_empty() {
-                let full = std::mem::replace(&mut self.cur, Vec::with_capacity(STR_SLAB_CHUNK));
-                // Keep as `Vec<u8>` (never shrink/reallocate!) so pointers stay valid.
-                self.chunks.push(full);
-            } else {
-                self.cur = Vec::with_capacity(STR_SLAB_CHUNK);
-            }
+            self.grow_cur();
         }
         let start = self.cur.len();
         self.cur.extend_from_slice(bytes);
@@ -102,15 +147,65 @@ impl StrInterner {
 
     #[inline]
     pub(crate) fn intern(&mut self, value: &str) -> u32 {
-        if let Some(id) = self.find(value) {
+        let shard = str_shard(value);
+        if let Some(base) = &self.base
+            && let Some(id) = base.find_in_shard(value, shard)
+        {
+            return id;
+        }
+        let bytes = value.as_bytes();
+        if !bytes.is_empty() && bytes.len() <= STR_SLAB_CHUNK / 2 {
+            if self.cur.len() + bytes.len() > self.cur.capacity() {
+                self.grow_cur();
+            }
+            let start = self.cur.len();
+            self.cur.extend_from_slice(bytes);
+            let ptr = unsafe { self.cur.as_ptr().add(start) };
+            // SAFETY: `bytes` came from `&str` and `self.cur` never reallocates
+            // once `candidate` is committed (on `Occupied` we immediately drop
+            // `candidate` and rewind `self.cur`).
+            let candidate = unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, bytes.len()))
+            };
+            let next_id = self.len();
+            match self.shards[shard].entry(candidate) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    self.cur.truncate(start);
+                    return *e.get();
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    crate::diag::count(crate::diag::Counter::LevelsCreated);
+                    self.values.push(candidate);
+                    e.insert(next_id);
+                    return next_id;
+                }
+            }
+        }
+        if let Some(id) = self.shards[shard].get(value).copied() {
             return id;
         }
         crate::diag::count(crate::diag::Counter::LevelsCreated);
         let id = self.len();
         let leaked = self.alloc_str(value);
         self.values.push(leaked);
-        self.ids.insert(leaked, id);
+        self.shards[shard].insert(leaked, id);
         id
+    }
+
+    /// Install pre-built sharded tables constructed in parallel on worker
+    /// threads into a fresh base interner (`self.is_fresh()`).
+    pub(crate) fn install_parallel_shards(
+        &mut self,
+        shards: Box<[HashMap<&'static str, u32>; STR_SHARDS]>,
+        values: Vec<&'static str>,
+        slabs: Vec<StrSlabOwner>,
+    ) {
+        assert!(self.is_fresh());
+        self.shards = shards;
+        self.values = values;
+        for owner in slabs {
+            self.chunks.extend(owner.chunks);
+        }
     }
 
     #[inline]
