@@ -57,7 +57,7 @@ impl Name {
     }
 
     #[inline]
-    pub(crate) fn from_raw(raw: u32) -> Self {
+    pub(crate) const fn from_raw(raw: u32) -> Self {
         Self(raw)
     }
 }
@@ -110,6 +110,8 @@ pub(crate) fn adopt_names(base: std::sync::Arc<super::intern::StrInterner>) {
 // Interned universe parameter lists (`Params`, 4 bytes, Copy, zero-alloc)
 
 const PARAM_SLAB_CAP: usize = 4096;
+const PARAM_LEN_SHIFT: u32 = 28;
+const PARAM_INDEX_MASK: u32 = (1u32 << PARAM_LEN_SHIFT) - 1;
 
 pub(crate) struct ParamListTable {
     base: Option<std::sync::Arc<ParamListTable>>,
@@ -185,6 +187,7 @@ impl ParamListTable {
             return id;
         }
         let id = self.len();
+        debug_assert!(id <= PARAM_INDEX_MASK, "param list table overflow");
         let stored = self.alloc_slice(slice);
         self.lists.push(stored);
         self.ids.insert(stored, id);
@@ -223,7 +226,9 @@ impl Params {
         if names.is_empty() {
             return Self::EMPTY;
         }
-        Self(PARAM_LISTS.with(|t| t.borrow_mut().intern(names)))
+        let id = PARAM_LISTS.with(|t| t.borrow_mut().intern(names));
+        let len_bits = (names.len().min(7) as u32) << PARAM_LEN_SHIFT;
+        Self(id | len_bits)
     }
 
     #[inline(always)]
@@ -231,11 +236,12 @@ impl Params {
         if self.0 == 0 {
             return &[];
         }
+        let id = self.0 & PARAM_INDEX_MASK;
         let (ptr, len) = BASE_PARAM_LISTS.get();
-        if self.0 < len {
-            return unsafe { *ptr.add(self.0 as usize) };
+        if id < len {
+            return unsafe { *ptr.add(id as usize) };
         }
-        Self::as_slice_slow(self.0)
+        Self::as_slice_slow(id)
     }
 
     #[cold]
@@ -243,14 +249,19 @@ impl Params {
         PARAM_LISTS.with(|t| t.borrow().get(id))
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn len(self) -> usize {
-        self.as_slice().len()
+        let tag = ((self.0 >> PARAM_LEN_SHIFT) & 7) as usize;
+        if tag < 7 {
+            tag
+        } else {
+            self.as_slice().len()
+        }
     }
 
     #[inline]

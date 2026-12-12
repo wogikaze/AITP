@@ -3580,7 +3580,7 @@ fn check_susz_fast_inner(
     let total_proof_usize = usize::try_from(total_proof_exprs)
         .map_err(|_| invalid("proof expression count overflow"))?;
     let lazy_proofs = !skip_checks
-        && total_proof_usize >= 10_000_000
+        && total_proof_usize >= 500_000
         && std::env::var("AITP_SUSZ_EAGER_BLOCKS").map_or(true, |v| v != "1");
     if !lazy_proofs
         && main_exprs

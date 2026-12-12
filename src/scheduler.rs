@@ -11,7 +11,7 @@ use std::io::{BufRead, Cursor, Read};
 /// Declarations a worker checks before starting over with a fresh kernel.
 const RENEWAL: usize = 8_192;
 /// Tighter renewal interval on huge inputs (e.g. Mathlib) to bound multi-worker RSS.
-const LARGE_RENEWAL: usize = 4_096;
+const LARGE_RENEWAL: usize = 8_192;
 
 /// Bytes read at a time for scanning on other threads.
 const BLOCK: usize = 4 << 20;
@@ -57,6 +57,22 @@ fn load_only() -> bool {
 #[inline(always)]
 const fn load_only() -> bool {
     false
+}
+
+/// Default worker count for an input of `size` bytes. Each worker carries
+/// several MB of private NbE/kernel caches, so on small inputs extra
+/// workers buy almost no wall time (loading dominates) but multiply peak
+/// RSS; only large inputs earn the full thread count. Unknown size (0,
+/// e.g. stdin) keeps every core.
+fn default_threads(size: usize, skip: bool) -> usize {
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get().min(24));
+    if skip || size >= (16 << 20) || size == 0 {
+        all
+    } else if size >= (1 << 20) {
+        2
+    } else {
+        1
+    }
 }
 
 /// Whether to disable the base arena index (hash-consing) by default for a
@@ -137,13 +153,7 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
             let threads = std::env::var("AITP_THREADS")
                 .ok()
                 .and_then(|value| value.parse().ok())
-                .unwrap_or_else(|| {
-                    if bytes.len() < (1 << 20) && !skip {
-                        1
-                    } else {
-                        std::thread::available_parallelism().map_or(1, |n| n.get().min(24))
-                    }
-                })
+                .unwrap_or_else(|| default_threads(bytes.len(), skip))
                 .max(1);
             return crate::reader::susz::check_susz(
                 bytes,
@@ -217,13 +227,7 @@ fn check_inner(mut input: impl BufRead + Send) -> Result<usize> {
             let threads = std::env::var("AITP_THREADS")
                 .ok()
                 .and_then(|value| value.parse().ok())
-                .unwrap_or_else(|| {
-                    if bytes.len() < (1 << 20) && !skip {
-                        1
-                    } else {
-                        std::thread::available_parallelism().map_or(1, |n| n.get().min(24))
-                    }
-                })
+                .unwrap_or_else(|| default_threads(bytes.len(), skip))
                 .max(1);
             return crate::reader::susz::check_susz(bytes, None, &mut kernel, threads, skip);
         }
@@ -250,13 +254,7 @@ fn check_inner(mut input: impl BufRead + Send) -> Result<usize> {
     let threads = std::env::var("AITP_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or_else(|| {
-            if size > 0 && size < (1 << 20) && !load_only() {
-                1
-            } else {
-                std::thread::available_parallelism().map_or(1, |n| n.get().min(24))
-            }
-        })
+        .unwrap_or_else(|| default_threads(size as usize, load_only()))
         .max(1);
     let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
     let use_unindexed = match unindexed_override.as_deref() {
@@ -686,6 +684,15 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
     } else {
         threads.min(tasks.len().div_ceil(128).max(1))
     };
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        unsafe {
+            malloc_trim(0);
+        }
+    }
     let finished = (Mutex::new(0usize), std::sync::Condvar::new());
     let panicked = std::sync::atomic::AtomicBool::new(false);
     struct FinishGuard<'a> {

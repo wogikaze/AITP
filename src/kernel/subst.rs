@@ -398,7 +398,7 @@ impl Kernel {
             {
                 continue;
             }
-            if target < 23 {
+            if target < crate::arena::interner::BVAR_MASK_BITS {
                 let m = self.arena.bvar_mask(id);
                 if (m & (1u32 << target)) == 0 {
                     continue;
@@ -436,7 +436,7 @@ impl Kernel {
         if mask == 0 {
             return Ok(false);
         }
-        if bound <= 23 {
+        if bound <= crate::arena::interner::BVAR_MASK_BITS {
             let target_mask = (1u32 << bound) - 1;
             if (mask & target_mask) == 0 {
                 return Ok(false);

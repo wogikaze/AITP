@@ -5,6 +5,8 @@ use std::{cell::RefCell, sync::Arc};
 
 const PARAM_BIT: u32 = 1u32 << 31;
 const INDEX_MASK: u32 = !PARAM_BIT;
+const LIST_LEN_SHIFT: u32 = 28;
+const LIST_INDEX_MASK: u32 = (1u32 << LIST_LEN_SHIFT) - 1;
 
 /// Deserializable universe level syntax (used only for the custom NDJSON format).
 /// All kernel, NbE, and export hot paths use the 4-byte `Copy` handle [`Univ`].
@@ -207,7 +209,7 @@ impl LevelListTable {
         }
         crate::diag::count(crate::diag::Counter::LevelsCreated);
         let id = self.len();
-        debug_assert!(id < PARAM_BIT, "universe level list table overflow");
+        debug_assert!(id <= LIST_INDEX_MASK, "universe level list table overflow");
         let stored = self.alloc_slice(slice);
         self.lists.push(stored);
         self.ids.insert(stored, id);
@@ -388,6 +390,7 @@ impl std::fmt::Debug for Univ {
 
 /// An interned slice of universe levels (`&[Univ]`), 4 bytes, `Copy`, `!needs_drop`.
 /// Bit 31 is set iff any element has `has_param()`.
+/// Bits 28..31 store `len.min(7)` so `len()` is O(1) without touching TLS or memory.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Levels(u32);
 
@@ -402,12 +405,22 @@ impl Levels {
         Self::EMPTY
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
 
-    #[inline]
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        let tag = ((self.0 >> LIST_LEN_SHIFT) & 7) as usize;
+        if tag < 7 {
+            tag
+        } else {
+            self.as_slice().len()
+        }
+    }
+
+    #[inline(always)]
     pub fn has_param(self) -> bool {
         (self.0 & PARAM_BIT) != 0
     }
@@ -422,7 +435,7 @@ impl Levels {
         if self.0 == 0 {
             return &[];
         }
-        let id = self.0 & INDEX_MASK;
+        let id = self.0 & LIST_INDEX_MASK;
         let (ptr, len) = BASE_LEVEL_LISTS.get();
         if id < len {
             return unsafe { *ptr.add(id as usize) };
@@ -445,7 +458,8 @@ impl Levels {
             param_bit |= u.0 & PARAM_BIT;
         }
         let id = LEVEL_LISTS.with(|t| t.borrow_mut().intern(levels));
-        Self(id | param_bit)
+        let len_bits = (levels.len().min(7) as u32) << LIST_LEN_SHIFT;
+        Self(id | len_bits | param_bit)
     }
 }
 

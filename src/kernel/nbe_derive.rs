@@ -30,10 +30,10 @@ pub(super) const HOT_THRESHOLD: u16 = 8;
 const MAX_ARITY: usize = 24;
 pub(super) const MAX_SLOTS: usize = 32;
 const MAX_SPLITS: u8 = 2;
-const MAX_STEPS: usize = 64;
+const MAX_STEPS: usize = 96;
 const MAX_UNFOLD_DEPTH: u8 = 1;
 const MAX_CASES: usize = 8;
-const MAX_OUT_NODES: usize = 12;
+const MAX_OUT_NODES: usize = 16;
 
 /// Compiled decision tree for a hot definition.
 pub(super) struct DRule {
@@ -75,6 +75,7 @@ pub(super) struct DCase {
 pub(super) enum DOut {
     Var(u8),
     Const(Name, Levels),
+    Sort(Univ),
     Nat(u64),
     ConstApp(Name, Levels, Box<[DOut]>),
     Apply(Box<DOut>, Box<[DOut]>),
@@ -84,7 +85,7 @@ pub(super) enum DOut {
 /// Per-constant derivation state stored in `Nbe` (survives routine resets).
 pub(super) enum DeriveSlot {
     Counting(u16),
-    Compiled(std::rc::Rc<DRule>),
+    Compiled(std::sync::Arc<DRule>),
     Rejected,
 }
 
@@ -92,6 +93,7 @@ pub(super) enum DeriveSlot {
 enum SVal {
     Var(u8),
     Const(Name, Levels),
+    Sort(Univ),
     Nat(u64),
     App(Box<SVal>, Vec<SVal>),
     Proj(Name, u32, Box<SVal>),
@@ -100,12 +102,26 @@ enum SVal {
         env: Vec<SVal>,
         sub: Option<(Params, Levels)>,
     },
+    /// Unsupported subexpression (e.g. `Pi`, `String`, huge `Nat`); allowed in
+    /// discarded positions like recursor motives, rejected if it reaches `DOut`.
+    Opaque,
 }
 
 impl SVal {
+    /// Values that can be substituted into multiple binder uses without
+    /// duplicating compound evaluation work (a `Lam` closure is a value;
+    /// compound `App`/`Proj` remain guarded against duplication).
     #[inline]
-    fn is_atomic(&self) -> bool {
-        matches!(self, SVal::Var(_) | SVal::Const(..) | SVal::Nat(_))
+    fn is_cheap_to_copy(&self) -> bool {
+        matches!(
+            self,
+            SVal::Var(_)
+                | SVal::Const(..)
+                | SVal::Sort(_)
+                | SVal::Nat(_)
+                | SVal::Lam { .. }
+                | SVal::Opaque
+        )
     }
 }
 
@@ -134,6 +150,33 @@ impl<'a> DeriveCtx<'a> {
             .unwrap_or(&self.kernel.local_fast);
         let fc = table.get(name.raw() as usize)?;
         (fc.ty.is_some() && fc.order < self.root_order).then_some(fc)
+    }
+
+    fn subst_univ(&self, univ: Univ, sub: Option<(Params, Levels)>) -> Univ {
+        let Some((params, repl)) = sub else {
+            return univ;
+        };
+        if !univ.has_param() {
+            return univ;
+        }
+        let pslice = params.as_slice();
+        let lslice = repl.as_slice();
+        if pslice.len() != lslice.len() {
+            return univ;
+        }
+        if let LevelNode::Param(name) = univ.node() {
+            pslice
+                .iter()
+                .position(|&p| p == name)
+                .map_or(univ, |i| lslice[i])
+        } else {
+            univ.substitute(&|name| {
+                pslice
+                    .iter()
+                    .position(|&p| p == name)
+                    .map_or_else(|| Univ::param(name), |i| lslice[i])
+            })
+        }
     }
 
     fn subst_levels(&self, levels: Levels, sub: Option<(Params, Levels)>) -> Levels {
@@ -229,11 +272,14 @@ impl<'a> DeriveCtx<'a> {
                 }
             }
             Node::Const(name, levels) => {
-                self.const_before(name)?;
+                if self.const_before(name).is_none() {
+                    return Some(SVal::Opaque);
+                }
                 let levels = self.subst_levels(levels, sub);
                 Some(SVal::Const(name, levels))
             }
-            Node::Nat(lit) => Some(SVal::Nat(lit.to_u64()?)),
+            Node::Sort(u) => Some(SVal::Sort(self.subst_univ(u, sub))),
+            Node::Nat(lit) => Some(lit.to_u64().map_or(SVal::Opaque, SVal::Nat)),
             Node::Lam(_, body) => Some(SVal::Lam {
                 body,
                 env: env.to_vec(),
@@ -241,7 +287,7 @@ impl<'a> DeriveCtx<'a> {
             }),
             Node::Let(_, val, body) => {
                 let v = self.eval(val, env, sub, unfold_depth)?;
-                if !v.is_atomic() {
+                if !v.is_cheap_to_copy() {
                     let mut budget = 64;
                     if self.count_bvar(body, 0, &mut budget) > 1 {
                         return None;
@@ -252,8 +298,13 @@ impl<'a> DeriveCtx<'a> {
                 self.eval(body, &next_env, sub, unfold_depth)
             }
             Node::Proj(name, index, s) => {
-                self.const_before(name)?;
+                if self.const_before(name).is_none() {
+                    return Some(SVal::Opaque);
+                }
                 let sv = self.eval(s, env, sub, unfold_depth)?;
+                if matches!(sv, SVal::Opaque) {
+                    return Some(SVal::Opaque);
+                }
                 self.reduce_proj(name, index, sv)
             }
             Node::App(..) => {
@@ -264,14 +315,17 @@ impl<'a> DeriveCtx<'a> {
                     head = f;
                 }
                 let head_val = self.eval(head, env, sub, unfold_depth)?;
+                if matches!(head_val, SVal::Opaque) {
+                    return Some(SVal::Opaque);
+                }
                 let mut arg_vals = Vec::with_capacity(args_rev.len());
                 for &a in args_rev.iter().rev() {
                     arg_vals.push(self.eval(a, env, sub, unfold_depth)?);
                 }
                 self.apply(head_val, arg_vals, unfold_depth)
             }
-            Node::Sort(_) | Node::Pi(..) | Node::String(_) | Node::Local(_) | Node::ErasedProof => {
-                None
+            Node::Pi(..) | Node::String(_) | Node::Local(_) | Node::ErasedProof => {
+                Some(SVal::Opaque)
             }
         }
     }
@@ -309,7 +363,7 @@ impl<'a> DeriveCtx<'a> {
         {
             let mut idx = 0usize;
             while idx < args.len() {
-                if !args[idx].is_atomic() {
+                if !args[idx].is_cheap_to_copy() {
                     let mut budget = 64;
                     if self.count_bvar(body, 0, &mut budget) > 1 {
                         return None;
@@ -415,7 +469,10 @@ impl<'a> DeriveCtx<'a> {
                     break;
                 }
             }
-            if peeled > 0 && peeled <= args.len() && self.is_direct_recursor_wrapper(inner) {
+            if peeled > 0
+                && peeled <= args.len()
+                && self.is_eliminator_wrapper(gname, inner)
+            {
                 let gsub = if glevels.is_empty() {
                     None
                 } else {
@@ -437,7 +494,7 @@ impl<'a> DeriveCtx<'a> {
     /// True ONLY when `expr` directly applies a kernel recursor (like
     /// `T.casesOn` / `T.recOn` wrapping `T.rec`), so inlining it never skips a
     /// user definition's unfolding height.
-    fn is_direct_recursor_wrapper(&self, expr: ExprId) -> bool {
+    fn is_eliminator_wrapper(&self, _gname: Name, expr: ExprId) -> bool {
         if !matches!(*self.kernel.arena.get(expr), Node::App(..)) {
             return false;
         }
@@ -622,6 +679,12 @@ impl<'a> DeriveCtx<'a> {
                 }
                 Some(DOut::Const(name, levels))
             }
+            SVal::Sort(u) => {
+                if u.has_param() {
+                    self.needs_sub = true;
+                }
+                Some(DOut::Sort(u))
+            }
             SVal::Nat(n) => Some(DOut::Nat(n)),
             SVal::Proj(name, idx, inner) => {
                 let inner = self.lower_out(*inner, nodes)?;
@@ -645,7 +708,7 @@ impl<'a> DeriveCtx<'a> {
                     }
                 }
             }
-            SVal::Lam { .. } => None,
+            SVal::Lam { .. } | SVal::Opaque => None,
         }
     }
 }

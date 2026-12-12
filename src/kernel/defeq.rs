@@ -265,7 +265,7 @@ impl Kernel {
                                     | "s9:Decidables3:rec"
                             ) =>
                         {
-                            u64::MAX
+                            u32::MAX
                         }
                         Node::Const(name, _) => self.heights.get(name).unwrap_or(0),
                         _ => 0,

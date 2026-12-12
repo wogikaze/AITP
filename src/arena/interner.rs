@@ -1,7 +1,7 @@
 use super::expr::{Expr, ExprId, Node};
 use std::{
     cell::RefCell,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 #[cfg(target_os = "linux")]
@@ -335,23 +335,23 @@ impl ArenaSeqCursor {
     }
 }
 
-/// Zero-initialized chunked `AtomicU64` table for per-node metadata.
+/// Zero-initialized chunked `AtomicU32` table for per-node metadata.
 ///
-/// Chunks are allocated via `vec![0u64; CHUNK]` (which uses `alloc_zeroed` /
+/// Chunks are allocated via `vec![0u32; CHUNK]` (which uses `alloc_zeroed` /
 /// OS demand-zeroed pages on large slabs), so unindexed export loading never
 /// even faults in metadata pages; worker threads compute and memoize entries
 /// lazily on first read via lock-free relaxed atomics.
 struct ChunkedMeta {
-    chunks: Vec<Vec<u64>>,
+    chunks: Vec<Vec<u32>>,
     bulk_slabs: Vec<BulkSlab>,
     bulk_chunks: usize,
-    /// Flat L1-friendly base pointers to each chunk's `AtomicU64` array.
-    ptrs: Vec<*const AtomicU64>,
+    /// Flat L1-friendly base pointers to each chunk's `AtomicU32` array.
+    ptrs: Vec<*const AtomicU32>,
     len: usize,
 }
 
 // SAFETY: `ptrs` holds pointers into `chunks`/`bulk_slabs` whose buffers never
-// reallocate, and `AtomicU64` has the exact same size and alignment as `u64`.
+// reallocate, and `AtomicU32` has the exact same size and alignment as `u32`.
 unsafe impl Send for ChunkedMeta {}
 unsafe impl Sync for ChunkedMeta {}
 
@@ -370,14 +370,14 @@ impl Default for ChunkedMeta {
 impl ChunkedMeta {
     #[cold]
     fn alloc_chunk(&mut self) {
-        let chunk = vec![0u64; CHUNK];
-        let ptr = chunk.as_ptr() as *const AtomicU64;
+        let chunk = vec![0u32; CHUNK];
+        let ptr = chunk.as_ptr() as *const AtomicU32;
         self.chunks.push(chunk);
         self.ptrs.push(ptr);
     }
 
     #[inline(always)]
-    fn slot(&self, index: usize) -> &AtomicU64 {
+    fn slot(&self, index: usize) -> &AtomicU32 {
         debug_assert!(index < self.len);
         unsafe {
             let chunk = *self.ptrs.get_unchecked(index >> CHUNK_BITS);
@@ -396,7 +396,7 @@ impl ChunkedMeta {
     }
 
     #[inline(always)]
-    fn push_ready(&mut self, value: u64) {
+    fn push_ready(&mut self, value: u32) {
         let off = self.len & (CHUNK - 1);
         let chunk_idx = self.len >> CHUNK_BITS;
         if off == 0 && chunk_idx == self.ptrs.len() {
@@ -463,9 +463,9 @@ impl ChunkedMeta {
             let add_chunks = needed_chunks - self.ptrs.len();
             if self.chunks.is_empty() && add_chunks >= 4 {
                 // Anonymous `mmap` pages are kernel-zeroed on demand (0 faults during load!).
-                let total_bytes = add_chunks * CHUNK * std::mem::size_of::<u64>();
+                let total_bytes = add_chunks * CHUNK * std::mem::size_of::<u32>();
                 if let Some(slab) = BulkSlab::alloc(total_bytes) {
-                    let base = slab.ptr as *const AtomicU64;
+                    let base = slab.ptr as *const AtomicU32;
                     self.ptrs.reserve(add_chunks);
                     for c in 0..add_chunks {
                         self.ptrs.push(unsafe { base.add(c * CHUNK) });
@@ -485,7 +485,7 @@ impl ChunkedMeta {
 }
 
 /// Hash-consed expression nodes with per-node metadata (SoA: 16B `Node` array +
-/// 8B `AtomicU64` metadata array, computed lazily on unindexed base arenas).
+/// 4B `AtomicU32` metadata array, computed lazily on unindexed base arenas).
 pub struct Arena {
     /// A frozen arena shared with other threads, holding the IDs below
     /// `base_len`; this one only holds newer nodes. Interning looks in the
@@ -494,12 +494,16 @@ pub struct Arena {
     /// Cached pointer to `base.nodes.ptrs.as_ptr()` for 1-load base lookups.
     base_ptrs: *const *const Node,
     /// Cached pointer to `base.metas.ptrs.as_ptr()` for 1-load base meta lookups.
-    base_meta_ptrs: *const *const AtomicU64,
+    base_meta_ptrs: *const *const AtomicU32,
     base_len: usize,
-    /// Expression nodes (16 bytes each).
+    /// Expression nodes (16 bytes each) for base arenas (`base.is_none()`).
     nodes: Chunked<Node>,
-    /// Packed per-node metadata (8 bytes each, bit 62 = `META_READY_BIT`).
+    /// Packed per-node metadata (4 bytes each, bit 30 = `META_READY_BIT`).
     metas: ChunkedMeta,
+    /// Compact grow-on-demand local node/meta storage for worker overlays
+    /// (`base.is_some()`), avoiding 6 MiB chunk allocation on first push.
+    overlay_nodes: Vec<Node>,
+    overlay_metas: Vec<u32>,
     /// Open-addressing table (linear probing) of node IDs by hash, each with
     /// 32 bits of its hash so that most mismatches need not load the node
     /// (`slot`; 0 is empty). Nodes are only removed newest first, which
@@ -531,6 +535,8 @@ impl Default for Arena {
             base_len: 0,
             nodes: Chunked::default(),
             metas: ChunkedMeta::default(),
+            overlay_nodes: Vec::new(),
+            overlay_metas: Vec::new(),
             slots: Vec::new(),
             reserved: 0,
             unindexed: false,
@@ -539,23 +545,22 @@ impl Default for Arena {
     }
 }
 
-/// Packed per-node metadata in 8 bytes:
-/// - bits `0..23`: exact loose-bvar bitmask for indices `0..23`
-/// - bit `23`: overflow flag (any loose bvar `>= 23`)
-/// - bits `24..44`: `min(highest_bvar + 1, BVAR_SAT)` (0 if closed)
-/// - bits `44..62`: `min(highest_local + 1, LOCAL_SAT)` (0 if none)
-/// - bit `62`: `META_READY_BIT` (1 once computed; 0 = uncomputed on lazy base)
-/// - bit `63`: `has_univ_param` (1 if any `Level::Param` occurs)
-const BVAR_MASK_ALL: u64 = 0xFF_FFFF;
-pub(crate) const BVAR_MASK_OVERFLOW: u32 = 1 << 23;
-const BVAR_SHIFT: u32 = 24;
-const BVAR_FIELD_MASK: u64 = 0xF_FFFF;
-const BVAR_SAT: u64 = BVAR_FIELD_MASK;
-const LOCAL_SHIFT: u32 = 44;
-const LOCAL_FIELD_MASK: u64 = 0x3_FFFF;
-const LOCAL_SAT: u64 = LOCAL_FIELD_MASK;
-const META_READY_BIT: u64 = 1u64 << 62;
-const UNIV_PARAM_BIT: u64 = 1u64 << 63;
+/// Packed per-node metadata in 4 bytes (`AtomicU32`):
+/// - bits `0..21`: exact loose-bvar bitmask for indices `0..21`
+/// - bit `21`: overflow flag (any loose bvar `>= 21`)
+/// - bits `22..29`: `min(highest_bvar + 1, BVAR_SAT)` (0 if closed; exact up to 125)
+/// - bit `29`: `HAS_LOCAL_BIT` (1 if any `Node::Local` occurs)
+/// - bit `30`: `META_READY_BIT` (1 once computed; 0 = uncomputed on lazy base)
+/// - bit `31`: `UNIV_PARAM_BIT` (1 if any `Level::Param` occurs)
+pub(crate) const BVAR_MASK_BITS: usize = 21;
+const BVAR_MASK_ALL: u32 = (1u32 << (BVAR_MASK_BITS + 1)) - 1;
+pub(crate) const BVAR_MASK_OVERFLOW: u32 = 1u32 << BVAR_MASK_BITS;
+const BVAR_SHIFT: u32 = 22;
+const BVAR_FIELD_MASK: u32 = 0x7F;
+const BVAR_SAT: u32 = BVAR_FIELD_MASK;
+const HAS_LOCAL_BIT: u32 = 1u32 << 29;
+const META_READY_BIT: u32 = 1u32 << 30;
+const UNIV_PARAM_BIT: u32 = 1u32 << 31;
 
 thread_local! {
     /// Reusable DFS stack for iterative lazy metadata computation (no recursion).
@@ -750,13 +755,32 @@ impl Arena {
         }
     }
 
+    #[inline(always)]
+    fn local_len(&self) -> usize {
+        if self.base.is_some() {
+            self.overlay_nodes.len()
+        } else {
+            self.nodes.len
+        }
+    }
+
+    #[inline(always)]
+    fn local_node(&self, index: usize) -> &Node {
+        if self.base.is_some() {
+            &self.overlay_nodes[index]
+        } else {
+            self.nodes.get(index)
+        }
+    }
+
     /// Rebuild the table with `capacity` slots, inserting in ID order so that
     /// removing newest first stays exact.
     fn rebuild(&mut self, capacity: usize) {
         // The slots keep each node's hash: collect them in ID order rather
         // than hashing every node again.
         let start = self.temp_start;
-        let indexed = self.nodes.len.saturating_sub(start);
+        let local_len = self.local_len();
+        let indexed = local_len.saturating_sub(start);
         let mut hashes = vec![0u32; indexed];
         let mut known = self.slots.iter().filter(|&&entry| entry != 0).count() == indexed;
         if known {
@@ -772,12 +796,12 @@ impl Arena {
         }
         self.slots = vec![0; capacity];
         let mask = capacity - 1;
-        for index in start..self.nodes.len {
+        for index in start..local_len {
             let id = ExprId::from_index(self.base_len + index);
             let hash = if known {
                 u64::from(hashes[index - start])
             } else {
-                self.hash(self.nodes.get(index))
+                self.hash(self.local_node(index))
             };
             let mut at = hash as usize & mask;
             while self.slots[at] != 0 {
@@ -793,12 +817,20 @@ impl Arena {
     #[inline]
     pub fn push_unindexed(&mut self, node: Node) -> ExprId {
         if self.unindexed || self.slots.is_empty() {
-            let id = ExprId::from_index(self.base_len + self.nodes.len);
             let meta = self.compute_meta(&node);
-            self.nodes.push(node);
-            self.metas.push_ready(meta);
-            self.temp_start = self.nodes.len;
-            id
+            if self.base.is_some() {
+                let id = ExprId::from_index(self.base_len + self.overlay_nodes.len());
+                self.overlay_nodes.push(node);
+                self.overlay_metas.push(meta);
+                self.temp_start = self.overlay_nodes.len();
+                id
+            } else {
+                let id = ExprId::from_index(self.base_len + self.nodes.len);
+                self.nodes.push(node);
+                self.metas.push_ready(meta);
+                self.temp_start = self.nodes.len;
+                id
+            }
         } else {
             self.intern(node)
         }
@@ -821,7 +853,8 @@ impl Arena {
             crate::diag::count(crate::diag::Counter::InternHit);
             return id;
         }
-        let indexed = self.nodes.len.saturating_sub(self.temp_start);
+        let local_len = self.local_len();
+        let indexed = local_len.saturating_sub(self.temp_start);
         if (indexed + 1) * 4 > self.slots.len() * 3 {
             self.rebuild((self.slots.len() * 2).max(1 << 12));
         }
@@ -831,55 +864,58 @@ impl Arena {
             return id;
         }
         crate::diag::count(crate::diag::Counter::InternMiss);
-        let id = ExprId::from_index(self.base_len + self.nodes.len);
+        let id = ExprId::from_index(self.base_len + local_len);
         let meta = self.compute_meta(&node);
-        self.nodes.push(node);
-        self.metas.push_ready(meta);
+        if self.base.is_some() {
+            self.overlay_nodes.push(node);
+            self.overlay_metas.push(meta);
+        } else {
+            self.nodes.push(node);
+            self.metas.push_ready(meta);
+        }
         self.slots[at] = slot(id, hash);
         id
     }
 
     #[inline(always)]
-    fn combine_meta(a: u64, b: u64) -> u64 {
+    fn combine_meta(a: u32, b: u32) -> u32 {
         let mask = (a | b) & BVAR_MASK_ALL;
         let bv = ((a >> BVAR_SHIFT) & BVAR_FIELD_MASK).max((b >> BVAR_SHIFT) & BVAR_FIELD_MASK);
-        let loc = ((a >> LOCAL_SHIFT) & LOCAL_FIELD_MASK).max((b >> LOCAL_SHIFT) & LOCAL_FIELD_MASK);
-        let univ = (a | b) & UNIV_PARAM_BIT;
-        mask | (bv << BVAR_SHIFT) | (loc << LOCAL_SHIFT) | univ | META_READY_BIT
+        let flags = (a | b) & (HAS_LOCAL_BIT | UNIV_PARAM_BIT);
+        mask | (bv << BVAR_SHIFT) | flags | META_READY_BIT
     }
 
     #[inline(always)]
-    fn under_binder_meta(m: u64) -> u64 {
-        let mask_in = m & BVAR_MASK_ALL;
-        let mask = (mask_in >> 1) | (mask_in & u64::from(BVAR_MASK_OVERFLOW));
+    fn under_binder_meta(m: u32) -> u32 {
         let bv_in = (m >> BVAR_SHIFT) & BVAR_FIELD_MASK;
         let bv = if bv_in == BVAR_SAT {
             BVAR_SAT
         } else {
             bv_in.saturating_sub(1)
         };
-        mask | (bv << BVAR_SHIFT)
-            | (m & ((LOCAL_FIELD_MASK << LOCAL_SHIFT) | UNIV_PARAM_BIT))
-            | META_READY_BIT
+        let mask = if bv == 0 {
+            0
+        } else {
+            let mask_in = m & BVAR_MASK_ALL;
+            (mask_in >> 1) | (mask_in & BVAR_MASK_OVERFLOW)
+        };
+        mask | (bv << BVAR_SHIFT) | (m & (HAS_LOCAL_BIT | UNIV_PARAM_BIT)) | META_READY_BIT
     }
 
     #[inline(always)]
-    fn leaf_meta(node: &Node) -> Option<u64> {
+    fn leaf_meta(node: &Node) -> Option<u32> {
         let m = match node {
             Node::Bvar(index) => {
                 let idx = *index;
-                let mask = if idx < 23 {
-                    1u64 << idx
+                let mask = if idx < BVAR_MASK_BITS {
+                    1u32 << idx
                 } else {
-                    u64::from(BVAR_MASK_OVERFLOW)
+                    BVAR_MASK_OVERFLOW
                 };
-                let bv = ((idx as u64).saturating_add(1)).min(BVAR_SAT);
+                let bv = ((idx as u32).saturating_add(1)).min(BVAR_SAT);
                 mask | (bv << BVAR_SHIFT)
             }
-            Node::Local(index) => {
-                let loc = ((*index as u64).saturating_add(1)).min(LOCAL_SAT);
-                loc << LOCAL_SHIFT
-            }
+            Node::Local(_) => HAS_LOCAL_BIT,
             Node::Sort(u) => {
                 if u.has_param() {
                     UNIV_PARAM_BIT
@@ -901,7 +937,7 @@ impl Arena {
     }
 
     #[inline]
-    fn compute_meta(&self, node: &Node) -> u64 {
+    fn compute_meta(&self, node: &Node) -> u32 {
         if let Some(m) = Self::leaf_meta(node) {
             return m;
         }
@@ -921,11 +957,11 @@ impl Arena {
 
     /// Lazily compute and memoize metadata for `root` inside a base arena
     /// (`self.base.is_none()`). Thread-safe under concurrent readers: every
-    /// thread computes the exact same deterministic `u64` and stores it with
+    /// thread computes the exact same deterministic `u32` and stores it with
     /// `Relaxed` ordering.
     #[cold]
     #[inline(never)]
-    fn ensure_base_meta(&self, root: ExprId) -> u64 {
+    fn ensure_base_meta(&self, root: ExprId) -> u32 {
         debug_assert!(self.base.is_none());
         let root_idx = root.index();
         let node = self.nodes.get(root_idx);
@@ -1064,7 +1100,7 @@ impl Arena {
     }
 
     #[inline(always)]
-    fn meta_of(&self, id: ExprId) -> u64 {
+    fn meta_of(&self, id: ExprId) -> u32 {
         let index = id.index();
         if index < self.base_len {
             let m = unsafe {
@@ -1076,6 +1112,10 @@ impl Arena {
             }
             return self.base.as_deref().unwrap().ensure_base_meta(id);
         }
+        if self.base.is_some() {
+            debug_assert!(index - self.base_len < self.overlay_metas.len());
+            return unsafe { *self.overlay_metas.get_unchecked(index - self.base_len) };
+        }
         let m = self.metas.slot(index - self.base_len).load(Ordering::Relaxed);
         if (m & META_READY_BIT) != 0 {
             return m;
@@ -1084,7 +1124,7 @@ impl Arena {
     }
 
     pub fn checkpoint(&self) -> usize {
-        self.base_len + self.nodes.len
+        self.base_len + self.local_len()
     }
 
     /// Structural expression equality that works even when hash-consing is
@@ -1164,6 +1204,41 @@ impl Arena {
 
     pub fn truncate(&mut self, size: usize) {
         let size = size.checked_sub(self.base_len).expect("cannot truncate a shared base");
+        if self.base.is_some() {
+            if self.unindexed || self.slots.is_empty() {
+                self.overlay_nodes.truncate(size);
+                self.overlay_metas.truncate(size);
+                self.temp_start = self.temp_start.min(size);
+            } else {
+                while self.overlay_nodes.len() > size && self.overlay_nodes.len() > self.temp_start {
+                    let newest = ExprId::from_index(self.base_len + self.overlay_nodes.len() - 1);
+                    let (at, found) = self.find(self.get(newest));
+                    debug_assert_eq!(found, Some(newest));
+                    self.slots[at] = 0;
+                    self.overlay_nodes.pop();
+                    self.overlay_metas.pop();
+                }
+                if self.overlay_nodes.len() > size {
+                    self.overlay_nodes.truncate(size);
+                    self.overlay_metas.truncate(size);
+                    self.temp_start = size;
+                }
+            }
+            if self.overlay_nodes.is_empty() && self.overlay_nodes.capacity() > 32_768 {
+                self.overlay_nodes = Vec::new();
+                self.overlay_metas = Vec::new();
+            }
+            let indexed = self.overlay_nodes.len().saturating_sub(self.temp_start);
+            if indexed == 0 && self.reserved == 0 {
+                self.slots = Vec::new();
+                return;
+            }
+            let wanted = ((indexed + 1) * 2).next_power_of_two().max(1 << 12).max(self.reserved);
+            if self.slots.len() > 4 * wanted {
+                self.rebuild(wanted);
+            }
+            return;
+        }
         if self.unindexed || self.slots.is_empty() {
             self.nodes.truncate(size);
             self.metas.truncate(size);
@@ -1190,10 +1265,6 @@ impl Arena {
         // A declaration that built many temporary nodes leaves the table
         // sized for all of them; shrink it once it is mostly empty.
         let indexed = self.nodes.len.saturating_sub(self.temp_start);
-        if indexed == 0 && self.reserved == 0 && self.base.is_some() {
-            self.slots = Vec::new();
-            return;
-        }
         let wanted = ((indexed + 1) * 2).next_power_of_two().max(1 << 12).max(self.reserved);
         if self.slots.len() > 4 * wanted {
             self.rebuild(wanted);
@@ -1210,6 +1281,9 @@ impl Arena {
                 let chunk = *self.base_ptrs.add(index >> CHUNK_BITS);
                 &*chunk.add(index & (CHUNK - 1))
             }
+        } else if self.base.is_some() {
+            debug_assert!(index - self.base_len < self.overlay_nodes.len());
+            unsafe { self.overlay_nodes.get_unchecked(index - self.base_len) }
         } else {
             self.nodes.get(index - self.base_len)
         }
@@ -1247,11 +1321,11 @@ impl Arena {
         )
     }
 
-    /// Exact loose-bvar bitmask for indices `0..23`, with `BVAR_MASK_OVERFLOW`
-    /// (bit 23) set if any loose bvar `>= 23` may occur.
+    /// Exact loose-bvar bitmask for indices `0..BVAR_MASK_BITS`, with
+    /// `BVAR_MASK_OVERFLOW` set if any loose bvar `>= BVAR_MASK_BITS` may occur.
     #[inline]
     pub(crate) fn bvar_mask(&self, id: ExprId) -> u32 {
-        (self.meta_of(id) & BVAR_MASK_ALL) as u32
+        self.meta_of(id) & BVAR_MASK_ALL
     }
 
     /// Whether `id` contains any universe parameter (`Level::Param`).
@@ -1284,13 +1358,10 @@ impl Arena {
 
     #[inline]
     pub(crate) fn highest_local(&self, id: ExprId) -> Option<usize> {
-        let l = (self.meta_of(id) >> LOCAL_SHIFT) & LOCAL_FIELD_MASK;
-        if l == 0 {
+        if (self.meta_of(id) & HAS_LOCAL_BIT) == 0 {
             None
-        } else if l == LOCAL_SAT {
-            Some(usize::MAX)
         } else {
-            Some((l - 1) as usize)
+            Some(usize::MAX)
         }
     }
 

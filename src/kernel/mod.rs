@@ -87,35 +87,37 @@ pub(super) const FLAG_INDUCTIVE: u8 = 1 << 6;
 /// turning multiple `HashMap<Name, ...>` lookups into a single array load.
 #[derive(Clone, Copy)]
 pub(super) struct FastConst {
-    pub height: u64,
+    pub height: u32,
+    pub order: u32,
     pub ty: Option<ExprId>,
     pub value: Option<ExprId>,
-    pub order: u32,
     pub params: Params,
+    /// Constructor of the projected structure (valid iff `proj_arg != 0`).
+    pub proj_ctor: Name,
     pub flags: u8,
     pub native_op: Option<natural::NatOp>,
     /// If non-zero: `value` is a structure projection wrapper
     /// `λ p_0..p_{k-1} => Proj(S, _, #0)` with `proj_arg = k` (1-based).
     pub proj_arg: u8,
-    /// Constructor of the projected structure when `proj_arg != 0`.
-    pub proj_ctor: Option<Name>,
     /// If non-zero: `value` is a non-recursive >=2-branch eliminator wrapper
     /// scrutinizing argument `branch_arg - 1` (requires `argc >= branch_arity`).
     pub branch_arg: u8,
     pub branch_arity: u8,
 }
 
+const _: () = assert!(std::mem::size_of::<FastConst>() == 32);
+
 impl FastConst {
     const EMPTY: Self = Self {
         height: 0,
+        order: u32::MAX,
         ty: None,
         value: None,
-        order: u32::MAX,
         params: Params::EMPTY,
+        proj_ctor: Name::from_raw(0),
         flags: 0,
         native_op: None,
         proj_arg: 0,
-        proj_ctor: None,
         branch_arg: 0,
         branch_arity: 0,
     };
@@ -139,21 +141,29 @@ pub(super) struct SharedNbeMeta {
     /// `ExprId`s already verified well-typed: `(term_raw << 32) | valid_from`
     /// where `valid_from = max_const_order + 1` (0 = empty).
     pub checked_closed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Shared compiled `nbe_derive` rule state per `Name`:
+    /// `0` = unknown, `1` = rejected, `id >= 2` = `derive_pool[id - 2]`.
+    pub(self) derive_state: Box<[std::sync::atomic::AtomicU32]>,
+    pub(self) derive_pool: std::sync::RwLock<Vec<Arc<nbe_derive::DRule>>>,
 }
 
 impl SharedNbeMeta {
     fn new(len: usize) -> Self {
-        use std::sync::atomic::{AtomicU8, AtomicU64};
+        use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
         const _: () = assert!(
             std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>()
                 && std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>()
         );
         const _: () = assert!(
+            std::mem::size_of::<AtomicU32>() == std::mem::size_of::<u32>()
+                && std::mem::align_of::<AtomicU32>() == std::mem::align_of::<u32>()
+        );
+        const _: () = assert!(
             std::mem::size_of::<AtomicU8>() == std::mem::size_of::<u8>()
                 && std::mem::align_of::<AtomicU8>() == std::mem::align_of::<u8>()
         );
-        // SAFETY: zero-initialized `u64`/`u8` slices have identical representation
-        // and alignment to `AtomicU64`/`AtomicU8`; `vec![0; len]` uses OS `calloc`.
+        // SAFETY: zero-initialized `u64`/`u32`/`u8` slices have identical representation
+        // and alignment to `AtomicU64`/`AtomicU32`/`AtomicU8`; `vec![0; len]` uses OS `calloc`.
         let proof_args_63 = unsafe {
             let raw = Box::into_raw(vec![0u64; len].into_boxed_slice()) as *mut [AtomicU64];
             Box::from_raw(raw)
@@ -171,11 +181,17 @@ impl SharedNbeMeta {
                 as *mut [AtomicU64];
             Box::from_raw(raw)
         };
+        let derive_state = unsafe {
+            let raw = Box::into_raw(vec![0u32; len].into_boxed_slice()) as *mut [AtomicU32];
+            Box::from_raw(raw)
+        };
         Self {
             proof_args_63,
             not_proof_arity,
             pos_sort_arity,
             checked_closed,
+            derive_state,
+            derive_pool: std::sync::RwLock::new(Vec::new()),
         }
     }
 
@@ -472,11 +488,12 @@ impl Kernel {
         if height == 0 {
             return;
         }
-        Arc::make_mut(&mut self.heights).insert(name, height);
+        let h = height.min(u64::from(u32::MAX)) as u32;
+        Arc::make_mut(&mut self.heights).insert(name, h);
         if let Some(slot) = self.local_fast.get_mut(name.raw() as usize)
             && slot.ty.is_some()
         {
-            slot.height = height;
+            slot.height = h;
         } else {
             self.sync_fast_const(name);
         }
@@ -599,7 +616,7 @@ impl Kernel {
             flags: 0,
             native_op: None,
             proj_arg: 0,
-            proj_ctor: None,
+            proj_ctor: Name::from_raw(0),
             branch_arg: 0,
             branch_arity: 0,
         };
@@ -666,6 +683,7 @@ impl Kernel {
         } else if allow_partial {
             Arc::make_mut(&mut self.partial_constants).insert(name);
         }
+        let height = height.min(u64::from(u32::MAX)) as u32;
         if height != 0 {
             Arc::make_mut(&mut self.heights).insert(name, height);
         }
@@ -712,7 +730,7 @@ impl Kernel {
             flags,
             native_op,
             proj_arg: 0,
-            proj_ctor: None,
+            proj_ctor: Name::from_raw(0),
             branch_arg: 0,
             branch_arity: 0,
         };
@@ -900,7 +918,7 @@ impl Kernel {
                 flags: 0,
                 native_op: None,
                 proj_arg: 0,
-                proj_ctor: None,
+                proj_ctor: Name::from_raw(0),
                 branch_arg: 0,
                 branch_arity: 0,
             };
@@ -1021,7 +1039,7 @@ impl Kernel {
             flags |= FLAG_NATIVE;
         }
         let mut proj_arg = 0u8;
-        let mut proj_ctor = None;
+        let mut proj_ctor = Name::from_raw(0);
         let mut branch_arg = 0u8;
         let mut branch_arity = 0u8;
         if let Some(val) = constant.value {
@@ -1039,7 +1057,7 @@ impl Kernel {
                     {
                         if let Some(info) = self.structures.get(&struct_name) {
                             proj_arg = lam_count as u8;
-                            proj_ctor = Some(info.ctor);
+                            proj_ctor = info.ctor;
                         }
                     }
                     Node::App(..) => {
@@ -1312,6 +1330,29 @@ impl Kernel {
         let shared_nbe_meta = Arc::new(SharedNbeMeta::new(fast_consts.len()));
         self.fast_consts = Some(fast_consts.clone());
         self.shared_nbe_meta = Some(shared_nbe_meta.clone());
+        if std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1") {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let vm = |k: &str| {
+                status
+                    .lines()
+                    .find(|l| l.starts_with(k))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            eprintln!(
+                "[aitp seed_mem] arena_nodes={} fast_consts={} env_len={} structs={} recs={} | {} | {} | {} | {}",
+                arena.checkpoint(),
+                fast_consts.len(),
+                self.env.len(),
+                self.structures.len(),
+                self.recursors.len(),
+                vm("VmRSS:"),
+                vm("VmHWM:"),
+                vm("RssAnon:"),
+                vm("RssFile:"),
+            );
+        }
         Seed {
             arena,
             tables: crate::arena::SharedTables::freeze(),
@@ -1614,7 +1655,7 @@ fn session_nodes() -> usize {
         std::env::var("AITP_SESSION_NODES")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(131_072)
+            .unwrap_or(32_768)
     })
 }
 

@@ -46,16 +46,16 @@ type R<T> = Result<T, Bail>;
 // ---------------------------------------------------------------------------
 // Bump arena for values, environments, and inline argument slices
 
-/// Fixed chunk size (512 KiB = 65,536 8-byte words) so every 8-byte-aligned
+/// Fixed chunk size (256 KiB = 32,768 8-byte words) so every 8-byte-aligned
 /// allocation in `Bump` is addressed by a compact 32-bit `NonZeroU32` handle
-/// `(chunk << 16 | word_off) + 1` (up to 32 GiB per worker).
-const CHUNK_SHIFT: u32 = 19;
+/// `(chunk << 15 | word_off) + 1` (up to 32 GiB per worker).
+const CHUNK_SHIFT: u32 = 18;
 const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 const WORDS_PER_CHUNK_SHIFT: u32 = CHUNK_SHIFT - 3;
 const WORDS_PER_CHUNK_MASK: usize = (1 << WORDS_PER_CHUNK_SHIFT) - 1;
-/// Maximum retained chunks kept warm across session resets (8 × 512 KiB = 4 MiB,
+/// Maximum retained chunks kept warm across session resets (3 × 256 KiB = 768 KiB,
 /// bounding multi-worker RSS while keeping routine resets allocation-free).
-const RETAIN_CHUNKS: usize = 8;
+const RETAIN_CHUNKS: usize = 3;
 
 /// Monotonic 8-byte-aligned bump allocator for `Copy` / non-`Drop` NbE objects.
 ///
@@ -249,13 +249,21 @@ struct EnvCons {
     next_lvl: u16,
 }
 
+/// Bit 63 of `EnvSparseHeader::mask` distinguishes a wide sparse environment
+/// (storing `len` inline `VPtr`s followed by `len` sorted `u16` bvar indices for
+/// terms referencing `bvar >= 63`) from a 63-bit bitmask `EnvSparseHeader`.
+const ENV_WIDE_BIT: u64 = 1u64 << 63;
+
 #[repr(C)]
 struct EnvSparseHeader {
-    /// Non-zero bitmask of live de Bruijn indices `0..63` (bit 63 is always `0`).
+    /// Non-zero bitmask of live de Bruijn indices `0..63` when bit 63 is `0`,
+    /// or `ENV_WIDE_BIT | (len as u64)` for a wide sparse environment.
     mask: u64,
     /// Strict upper bound on local variable levels reachable from this environment.
     next_lvl: u16,
-    // Followed immediately (after 6 bytes padding, at offset 16) by `mask.count_ones()` `VPtr`s.
+    // Followed immediately (after 6 bytes padding, at offset 16) by:
+    // - Narrow (`mask & ENV_WIDE_BIT == 0`): `mask.count_ones()` `VPtr`s.
+    // - Wide (`mask & ENV_WIDE_BIT != 0`): `len` `VPtr`s, then `len` sorted `u16` indices.
 }
 
 const _: () = assert!(std::mem::size_of::<EnvCons>() == 24);
@@ -310,6 +318,32 @@ impl EnvPtr {
         unsafe {
             *(self.raw_ptr(b).add(std::mem::size_of::<EnvSparseHeader>()) as *const VPtr).add(slot)
         }
+    }
+
+    #[inline]
+    fn wide_len(self, b: &Bump) -> usize {
+        (self.mask(b) & !ENV_WIDE_BIT) as usize
+    }
+
+    #[inline]
+    fn wide_slices(self, b: &Bump) -> (&'static [VPtr], &'static [u16]) {
+        let len = self.wide_len(b);
+        unsafe {
+            let base = self.raw_ptr(b).add(std::mem::size_of::<EnvSparseHeader>());
+            let vals = std::slice::from_raw_parts(base as *const VPtr, len);
+            let idxs = std::slice::from_raw_parts(
+                base.add(len * std::mem::size_of::<VPtr>()) as *const u16,
+                len,
+            );
+            (vals, idxs)
+        }
+    }
+
+    #[inline]
+    fn wide_lookup(self, b: &Bump, index: usize) -> Option<VPtr> {
+        let idx_u16 = u16::try_from(index).ok()?;
+        let (vals, idxs) = self.wide_slices(b);
+        idxs.binary_search(&idx_u16).ok().map(|pos| vals[pos])
     }
 }
 
@@ -437,7 +471,7 @@ impl SparseEnvIntern {
 
     fn clear_or_shrink(&mut self) {
         self.len = 0;
-        if self.slots.len() > 65_536 {
+        if self.slots.len() > 16_384 {
             self.slots = Vec::new();
             self.epoch = 1;
             return;
@@ -452,6 +486,107 @@ impl SparseEnvIntern {
     #[inline]
     fn len(&self) -> usize {
         self.len
+    }
+}
+
+/// Epoch-cleared hash-consing table for wide sparse environments (`bvar >= 63`).
+struct WideSparseEnvIntern {
+    slots: Vec<SparseEnvSlot>,
+    len: usize,
+    epoch: u8,
+}
+
+impl Default for WideSparseEnvIntern {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+            epoch: 1,
+        }
+    }
+}
+
+impl WideSparseEnvIntern {
+    #[inline(always)]
+    fn hash_key(idxs: &[u16], vals: &[VPtr]) -> u32 {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = (idxs.len() as u64).wrapping_mul(K);
+        for (&idx, &v) in idxs.iter().zip(vals.iter()) {
+            let pair = (u64::from(idx) << 32) | u64::from(v.0.get());
+            h = (h.rotate_left(5) ^ pair).wrapping_mul(K);
+        }
+        (h ^ (h >> 32)) as u32
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        b: &mut Bump,
+        idxs: &[u16],
+        vals: &[VPtr],
+        make: impl FnOnce(&mut Bump) -> EnvPtr,
+    ) -> EnvPtr {
+        if self.slots.is_empty() || (self.len + 1) * 10 >= self.slots.len() * 7 {
+            self.grow();
+        }
+        let hash = Self::hash_key(idxs, vals);
+        let epoch_u32 = u32::from(self.epoch);
+        let tag = (epoch_u32 << 24) | (hash & 0x00FF_FFFF);
+        let bitmask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & bitmask;
+        loop {
+            let slot = unsafe { *self.slots.get_unchecked(idx) };
+            if (slot.tag >> 24) != epoch_u32 {
+                let ep = make(b);
+                unsafe {
+                    *self.slots.get_unchecked_mut(idx) = SparseEnvSlot { tag, ep };
+                }
+                self.len += 1;
+                return ep;
+            }
+            if slot.tag == tag {
+                let (s_vals, s_idxs) = slot.ep.wide_slices(b);
+                if s_idxs == idxs && s_vals == vals {
+                    return slot.ep;
+                }
+            }
+            idx = (idx + 1) & bitmask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            1024
+        } else {
+            self.slots.len() * 2
+        };
+        let mut new_slots = vec![SparseEnvSlot::EMPTY; new_cap];
+        let bitmask = new_cap - 1;
+        let epoch_u32 = u32::from(self.epoch);
+        for &slot in &self.slots {
+            if (slot.tag >> 24) == epoch_u32 {
+                let mut idx = (slot.tag as usize) & bitmask;
+                while (new_slots[idx].tag >> 24) == epoch_u32 {
+                    idx = (idx + 1) & bitmask;
+                }
+                new_slots[idx] = slot;
+            }
+        }
+        self.slots = new_slots;
+    }
+
+    fn clear_or_shrink(&mut self) {
+        self.len = 0;
+        if self.slots.len() > 16_384 {
+            self.slots = Vec::new();
+            self.epoch = 1;
+            return;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.slots.fill(SparseEnvSlot::EMPTY);
+        }
     }
 }
 
@@ -623,7 +758,7 @@ impl OpenValTable {
 
     fn clear_or_shrink(&mut self) {
         self.len = 0;
-        if self.slots.len() > 65_536 {
+        if self.slots.len() > 16_384 {
             self.slots = Vec::new();
             self.epoch = 1;
             return;
@@ -759,7 +894,7 @@ impl OpenTyTable {
 
     fn clear_or_shrink(&mut self) {
         self.len = 0;
-        if self.slots.len() > 65_536 {
+        if self.slots.len() > 16_384 {
             self.slots = Vec::new();
             self.epoch = 1;
             return;
@@ -915,7 +1050,8 @@ struct BinderVal {
 #[repr(C)]
 struct ThunkVal {
     tag: ValTag,
-    _pad: u8,
+    /// `0` = `env` is already thinned; `1` = unthinned proof thunk (thin lazily on force).
+    unthinned: u8,
     next_lvl: u16,
     sub: u32,
     term: ExprId,
@@ -1835,6 +1971,8 @@ pub(super) struct Nbe {
     const_atom_fast: Vec<AtomFastSlot>,
     /// Atom interning for zero-arg constants (shares inline whnf/ty memos) and sorts.
     const_atoms: HashMap<(Name, Levels), VPtr>,
+    bool_true_val: Option<VPtr>,
+    bool_false_val: Option<VPtr>,
     sort_atoms: HashMap<Univ, VPtr>,
     /// Fast direct-indexed cache for small `Nat` literals `0..256` (1 KiB).
     small_nats: Vec<Option<VPtr>>,
@@ -1861,20 +1999,24 @@ pub(super) struct Nbe {
     local_intern: HashMap<(u16, VPtr), VPtr>,
     /// Hash-consed canonical sparse environments `(mask, values) -> EnvPtr`.
     sparse_envs: SparseEnvIntern,
+    /// Hash-consed canonical wide sparse environments (`bvar >= 63`).
+    wide_sparse_envs: WideSparseEnvIntern,
     /// L1/L2 direct-mapped fast cache for 1-variable sparse environments
     /// `(mask, val) -> EnvPtr` (avoids `Bump` pointer chasing in `SparseEnvIntern`).
-    single_var_envs: SingleVarCache<13>,
+    single_var_envs: SingleVarCache<12>,
     /// L2 direct-mapped fast cache for 2-variable sparse environments
     /// `(mask, v0, v1) -> EnvPtr`.
-    pair_var_envs: PairVarCache<13>,
+    pair_var_envs: PairVarCache<12>,
     /// Direct-mapped cache for `v_thin_env`: `(env, mask32) -> thinned_env`.
-    thin_cache: ThinCache<14>,
+    thin_cache: ThinCache<13>,
     /// Direct-mapped front cache for `v_free_bvars` (32 KiB, L1/L2 resident).
     free_bvars_fast: Lossy<ExprId, u64, 11>,
     /// Exact per-session DAG cache of free de Bruijn variable bitmasks
     /// (bit 63 = overflow >= 63). Bounded and cleared on `reset()` instead of
     /// allocating a full `arena_nodes * 8 B` dense array per worker thread.
     free_bvars: HashMap<ExprId, u64>,
+    /// Exact sorted free de Bruijn variable lists for terms referencing `bvar >= 63`.
+    wide_free_bvars: HashMap<ExprId, std::rc::Rc<[u16]>>,
     /// Monotonically incremented whenever the declaration's universe parameter
     /// scope changes so `open_types` checked entries stay valid across
     /// consecutive declarations sharing the same universe parameters.
@@ -1894,9 +2036,9 @@ pub(super) struct Nbe {
     dense_open_types: Vec<DenseTySlot>,
     /// L1/L2-friendly direct-mapped caches for closed evaluations/types and
     /// conversions, plus exact DAG caches for open terms.
-    closed_values: Lossy<(ExprId, u32), VPtr, 14>,
+    closed_values: Lossy<(ExprId, u32), VPtr, 13>,
     closed_types: Lossy<(ExprId, u32), VPtr, 11>,
-    checked_types: CheckedTyCache<14>,
+    checked_types: CheckedTyCache<13>,
     /// Unified open value & thunk cache (overflow when dense is active).
     open_values: OpenValTable,
     /// Unified open type cache (overflow when dense is active).
@@ -1919,7 +2061,7 @@ pub(super) struct Nbe {
     /// L1-resident direct-mapped cache for hot-definition rule IDs:
     /// `0` = rejected, `id >= 1` = `derive_pool[id - 1]`.
     derive_fast: Lossy<Name, u32, 10>,
-    derive_pool: Vec<std::rc::Rc<DRule>>,
+    derive_pool: Vec<std::sync::Arc<DRule>>,
     /// Per-constant hot-definition decision trees (VPtr-free; survive routine resets).
     derive_rules: HashMap<Name, DeriveSlot>,
     steps: u64,
@@ -1976,7 +2118,7 @@ impl Nbe {
         let bump_limit = if want_dense {
             1536 * 1024
         } else {
-            8 * 1024 * 1024
+            2 * 1024 * 1024
         };
         let order_regressed = match order_limit {
             Some(cur) => {
@@ -1988,8 +2130,8 @@ impl Nbe {
         if order_regressed
             || self.val_count > session_values()
             || self.bump.total_bytes + self.nats.bytes() > bump_limit
-            || self.open_values.len > 42_000
-            || self.sparse_envs.len() > 42_000
+            || self.open_values.len > 10_500
+            || self.sparse_envs.len() > 10_500
             || self.subs.is_empty()
             || (self.dense_active && !want_dense)
         {
@@ -2031,6 +2173,11 @@ impl Nbe {
         } else {
             self.free_bvars.clear();
         }
+        if self.wide_free_bvars.capacity() > 16_384 {
+            self.wide_free_bvars = HashMap::default();
+        } else {
+            self.wide_free_bvars.clear();
+        }
     }
 
     fn reset(&mut self, want_dense: bool, full_invalidate: bool) {
@@ -2040,12 +2187,14 @@ impl Nbe {
         for slot in &mut self.const_atom_fast {
             slot.val = None;
         }
-        if self.const_atoms.capacity() > 16_384 {
+        if self.const_atoms.capacity() > 4_096 {
             self.const_atoms = HashMap::default();
         } else {
             self.const_atoms.clear();
         }
-        if self.sort_atoms.capacity() > 4_096 {
+        self.bool_true_val = None;
+        self.bool_false_val = None;
+        if self.sort_atoms.capacity() > 1_024 {
             self.sort_atoms = HashMap::default();
         } else {
             self.sort_atoms.clear();
@@ -2054,26 +2203,26 @@ impl Nbe {
         self.nats.clear();
         // Universe algebra caches hold only permanent `Univ`/`Levels` handles
         // and never depend on bump pointers, `Arena`, or `order_limit`.
-        if self.succ_cache.len() > 16_384 || self.succ_cache.capacity() > 32_768 {
+        if self.succ_cache.len() > 4_096 || self.succ_cache.capacity() > 8_192 {
             self.succ_cache = HashMap::default();
         }
-        if self.imax_cache.len() > 16_384 || self.imax_cache.capacity() > 32_768 {
+        if self.imax_cache.len() > 4_096 || self.imax_cache.capacity() > 8_192 {
             self.imax_cache = HashMap::default();
         }
-        if self.univ_eq_cache.len() > 16_384 || self.univ_eq_cache.capacity() > 32_768 {
+        if self.univ_eq_cache.len() > 4_096 || self.univ_eq_cache.capacity() > 8_192 {
             self.univ_eq_cache = HashMap::default();
         }
-        if self.levels_eq_cache.len() > 16_384 || self.levels_eq_cache.capacity() > 32_768 {
+        if self.levels_eq_cache.len() > 4_096 || self.levels_eq_cache.capacity() > 8_192 {
             self.levels_eq_cache = HashMap::default();
         }
-        if self.zero_univ_cache.len() > 16_384 || self.zero_univ_cache.capacity() > 32_768 {
+        if self.zero_univ_cache.len() > 4_096 || self.zero_univ_cache.capacity() > 8_192 {
             self.zero_univ_cache = HashMap::default();
         }
         // Universe substitutions depend only on `(Params, Levels)` and never on
         // bump pointers; preserve across routine resets (capped below 16_384 so
         // `sub` fits in 14 bits of `OpenTySlot::meta`).
-        if full_invalidate || self.subs.is_empty() || self.subs.len() > 8_000 {
-            if self.subs.capacity() > 16_384 {
+        if full_invalidate || self.subs.is_empty() || self.subs.len() > 4_000 {
+            if self.subs.capacity() > 8_192 {
                 self.subs = Vec::new();
             } else {
                 self.subs.clear();
@@ -2089,35 +2238,43 @@ impl Nbe {
             self.levels_fast.clear();
             self.levels_cache = HashMap::default();
         } else {
-            if self.univ_cache.len() > 16_384 || self.univ_cache.capacity() > 32_768 {
+            if self.univ_cache.len() > 4_096 || self.univ_cache.capacity() > 8_192 {
                 self.univ_fast.clear();
                 self.univ_cache = HashMap::default();
             }
-            if self.levels_cache.len() > 16_384 || self.levels_cache.capacity() > 32_768 {
+            if self.levels_cache.len() > 4_096 || self.levels_cache.capacity() > 8_192 {
                 self.levels_fast.clear();
                 self.levels_cache = HashMap::default();
             }
         }
-        if self.local_types.capacity() > 16_384 {
+        if self.local_types.capacity() > 4_096 {
             self.local_types = Vec::new();
         } else {
             self.local_types.clear();
         }
-        if self.local_intern.capacity() > 16_384 {
+        if self.local_intern.capacity() > 4_096 {
             self.local_intern = HashMap::default();
         } else {
             self.local_intern.clear();
         }
         self.sparse_envs.clear_or_shrink();
+        self.wide_sparse_envs.clear_or_shrink();
         self.single_var_envs.clear();
         self.pair_var_envs.clear();
         self.thin_cache.clear();
-        if full_invalidate || self.free_bvars.len() > 65_536 {
+        if full_invalidate || self.free_bvars.len() > 16_384 {
             self.free_bvars_fast.clear();
-            if self.free_bvars.capacity() > 65_536 {
+            if self.free_bvars.capacity() > 16_384 {
                 self.free_bvars = HashMap::default();
             } else {
                 self.free_bvars.clear();
+            }
+        }
+        if full_invalidate || self.wide_free_bvars.len() > 16_384 {
+            if self.wide_free_bvars.capacity() > 16_384 {
+                self.wide_free_bvars = HashMap::default();
+            } else {
+                self.wide_free_bvars.clear();
             }
         }
         if self.not_proof.capacity() > 32_768 {
@@ -2231,7 +2388,7 @@ impl Nbe {
             let next_lvl = env_next_lvl(bump, env);
             let id = bump.alloc_val(ThunkVal {
                 tag: ValTag::Thunk,
-                _pad: 0,
+                unthinned: 0,
                 next_lvl,
                 env,
                 sub,
@@ -2399,7 +2556,24 @@ impl Nbe {
         let next_lvl = env_next_lvl(&self.bump, env);
         VPtr(self.bump.alloc_val(ThunkVal {
             tag: ValTag::Thunk,
-            _pad: 0,
+            unthinned: 0,
+            next_lvl,
+            sub,
+            term,
+            env,
+            force: Cell::new(None),
+            ty: Cell::new(None),
+        }))
+    }
+
+    #[inline]
+    fn alloc_thunk_unthinned(&mut self, env: Env, sub: u32, term: ExprId) -> VPtr {
+        pcount(PC::ValsAlloc, 1);
+        self.val_count += 1;
+        let next_lvl = env_next_lvl(&self.bump, env);
+        VPtr(self.bump.alloc_val(ThunkVal {
+            tag: ValTag::Thunk,
+            unthinned: u8::from(env.is_some()),
             next_lvl,
             sub,
             term,
@@ -2441,6 +2615,13 @@ impl Nbe {
             });
             let v = VPtr(id);
             self.const_atoms.insert((name, levels), v);
+            if levels.is_empty() {
+                if name == self.known_names.bool_true() {
+                    self.bool_true_val = Some(v);
+                } else if name == self.known_names.bool_false() {
+                    self.bool_false_val = Some(v);
+                }
+            }
             v
         };
         if self.const_atom_fast.is_empty() {
@@ -2688,6 +2869,33 @@ impl Nbe {
                         .write(EnvSparseHeader { mask, next_lvl });
                     let dst = raw.as_ptr().add(header_size) as *mut VPtr;
                     std::ptr::copy_nonoverlapping(vals.as_ptr(), dst, vals.len());
+                }
+                EnvPtr(id)
+            })
+    }
+
+    fn intern_wide_sparse_env(&mut self, idxs: &[u16], vals: &[VPtr]) -> EnvPtr {
+        debug_assert!(!idxs.is_empty() && idxs.len() == vals.len());
+        self.wide_sparse_envs
+            .get_or_insert_with(&mut self.bump, idxs, vals, |bump| {
+                let mut next_lvl = 0u16;
+                for &v in vals {
+                    next_lvl = next_lvl.max(v.next_lvl(bump));
+                }
+                pcount(PC::EnvsAlloc, 1);
+                let header_size = std::mem::size_of::<EnvSparseHeader>();
+                let vals_bytes = vals.len() * std::mem::size_of::<VPtr>();
+                let idxs_bytes = idxs.len() * std::mem::size_of::<u16>();
+                let (id, raw) = bump.alloc_raw(header_size + vals_bytes + idxs_bytes);
+                unsafe {
+                    raw.cast::<EnvSparseHeader>().as_ptr().write(EnvSparseHeader {
+                        mask: ENV_WIDE_BIT | (idxs.len() as u64),
+                        next_lvl,
+                    });
+                    let vdst = raw.as_ptr().add(header_size) as *mut VPtr;
+                    std::ptr::copy_nonoverlapping(vals.as_ptr(), vdst, vals.len());
+                    let idst = raw.as_ptr().add(header_size + vals_bytes) as *mut u16;
+                    std::ptr::copy_nonoverlapping(idxs.as_ptr(), idst, idxs.len());
                 }
                 EnvPtr(id)
             })
@@ -3166,6 +3374,9 @@ impl Kernel {
         loop {
             let mask = cur.mask(&self.nbe.bump);
             if mask != 0 {
+                if (mask & ENV_WIDE_BIT) != 0 {
+                    return cur.wide_lookup(&self.nbe.bump, index).ok_or(Bail(line!()));
+                }
                 if index >= 63 {
                     return Err(Bail(line!()));
                 }
@@ -3259,6 +3470,143 @@ impl Kernel {
         mask
     }
 
+    /// Exact sorted free de Bruijn variable indices for terms referencing
+    /// `bvar >= 63` (returns `None` only if an index exceeds `u16::MAX`).
+    fn v_free_bvars_wide(&mut self, term: ExprId) -> Option<std::rc::Rc<[u16]>> {
+        if let Some(cached) = self.nbe.wide_free_bvars.get(&term) {
+            return Some(std::rc::Rc::clone(cached));
+        }
+        let m = self.v_free_bvars(term);
+        if (m & ENV_WIDE_BIT) == 0 {
+            let mut v = Vec::with_capacity(m.count_ones() as usize);
+            let mut rem = m;
+            while rem != 0 {
+                v.push(rem.trailing_zeros() as u16);
+                rem &= rem - 1;
+            }
+            let rc: std::rc::Rc<[u16]> = v.into();
+            return Some(rc);
+        }
+        let merge_sorted = |a: &[u16], b: &[u16], shift_b: u16| -> Vec<u16> {
+            let mut out = Vec::with_capacity(a.len() + b.len());
+            let (mut i, mut j) = (0usize, 0usize);
+            while j < b.len() && b[j] < shift_b {
+                j += 1;
+            }
+            while i < a.len() && j < b.len() {
+                let bv = b[j] - shift_b;
+                if a[i] < bv {
+                    out.push(a[i]);
+                    i += 1;
+                } else if bv < a[i] {
+                    out.push(bv);
+                    j += 1;
+                } else {
+                    out.push(a[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+            out.extend_from_slice(&a[i..]);
+            while j < b.len() {
+                out.push(b[j] - shift_b);
+                j += 1;
+            }
+            out
+        };
+        let list: Vec<u16> = match *self.arena.get(term) {
+            Node::Bvar(bidx) => vec![u16::try_from(bidx).ok()?],
+            Node::App(f, a) => {
+                let fa = self.v_free_bvars_wide(f)?;
+                let aa = self.v_free_bvars_wide(a)?;
+                merge_sorted(&fa, &aa, 0)
+            }
+            Node::Lam(d, b) | Node::Pi(d, b) => {
+                let da = self.v_free_bvars_wide(d)?;
+                let ba = self.v_free_bvars_wide(b)?;
+                merge_sorted(&da, &ba, 1)
+            }
+            Node::Let(t, v, b) => {
+                let ta = self.v_free_bvars_wide(t)?;
+                let va = self.v_free_bvars_wide(v)?;
+                let tv = merge_sorted(&ta, &va, 0);
+                let ba = self.v_free_bvars_wide(b)?;
+                merge_sorted(&tv, &ba, 1)
+            }
+            Node::Proj(_, _, s) => return self.v_free_bvars_wide(s),
+            Node::Sort(_)
+            | Node::Const(..)
+            | Node::Nat(_)
+            | Node::String(_)
+            | Node::Local(_)
+            | Node::ErasedProof => Vec::new(),
+        };
+        let rc: std::rc::Rc<[u16]> = list.into();
+        self.nbe
+            .wide_free_bvars
+            .insert(term, std::rc::Rc::clone(&rc));
+        Some(rc)
+    }
+
+    fn v_thin_env_wide(&mut self, term: ExprId, ep: EnvPtr) -> Env {
+        let Some(idxs) = self.v_free_bvars_wide(term) else {
+            return Some(ep);
+        };
+        if idxs.is_empty() {
+            return None;
+        }
+        let cmask = ep.mask(&self.nbe.bump);
+        if (cmask & ENV_WIDE_BIT) != 0 && ep.wide_slices(&self.nbe.bump).1 == &*idxs {
+            return Some(ep);
+        }
+        let mut vals = SmallBuf::<VPtr, 32>::new();
+        let mut cur = ep;
+        let mut cur_offset = 0usize;
+        for &w in idxs.iter() {
+            let want = w as usize;
+            loop {
+                let m = cur.mask(&self.nbe.bump);
+                if m != 0 {
+                    let k = want - cur_offset;
+                    if (m & ENV_WIDE_BIT) != 0 {
+                        let Some(v) = cur.wide_lookup(&self.nbe.bump, k) else {
+                            return Some(ep);
+                        };
+                        vals.push(v);
+                        break;
+                    }
+                    if k >= 63 {
+                        return Some(ep);
+                    }
+                    let bit = 1u64 << k;
+                    if (m & bit) == 0 {
+                        return Some(ep);
+                    }
+                    let slot = (m & (bit - 1)).count_ones() as usize;
+                    vals.push(cur.sparse_val(&self.nbe.bump, slot));
+                    break;
+                }
+                let node = cur.as_cons(&self.nbe.bump);
+                if cur_offset == want {
+                    vals.push(node.value);
+                    break;
+                }
+                if want - cur_offset >= SKIP as usize
+                    && let Some(jump) = node.jump
+                {
+                    cur = jump;
+                    cur_offset += SKIP as usize;
+                } else if let Some(rest) = node.rest {
+                    cur = rest;
+                    cur_offset += 1;
+                } else {
+                    return Some(ep);
+                }
+            }
+        }
+        Some(self.nbe.intern_wide_sparse_env(&idxs, vals.as_slice()))
+    }
+
     /// Restrict `env` to a canonical hash-consed sparse environment containing
     /// only the free de Bruijn variables of `term`.
     #[inline]
@@ -3272,7 +3620,7 @@ impl Kernel {
             return None;
         }
         if (mask & OVERFLOW) != 0 {
-            return env;
+            return self.v_thin_env_wide(term, ep);
         }
         let cmask = ep.mask(&self.nbe.bump);
         if cmask == mask {
@@ -3302,6 +3650,12 @@ impl Kernel {
                 loop {
                     let m = cur.mask(&self.nbe.bump);
                     if m != 0 {
+                        if (m & ENV_WIDE_BIT) != 0 {
+                            if let Some(v) = cur.wide_lookup(&self.nbe.bump, k) {
+                                return Some(self.nbe.intern_single_var_env(mask, v));
+                            }
+                            return Some(ep);
+                        }
                         let bit = 1u64 << k;
                         if (m & bit) != 0 {
                             let slot = (m & (bit - 1)).count_ones() as usize;
@@ -3327,7 +3681,7 @@ impl Kernel {
                     }
                 }
             }
-        } else if (cmask & mask) == mask {
+        } else if (cmask & ENV_WIDE_BIT) == 0 && (cmask & mask) == mask {
             let pop = mask.count_ones();
             if pop == 1 {
                 let slot = (cmask & (mask - 1)).count_ones() as usize;
@@ -3369,6 +3723,18 @@ impl Kernel {
             let raw = cur.raw_ptr(&self.nbe.bump);
             let cmask = unsafe { *(raw as *const u64) };
             if cmask != 0 {
+                if (cmask & ENV_WIDE_BIT) != 0 {
+                    while rem != 0 {
+                        let k = rem.trailing_zeros() as usize;
+                        let Some(v) = cur.wide_lookup(&self.nbe.bump, k) else {
+                            return Some(ep);
+                        };
+                        vals[count].write(v);
+                        count += 1;
+                        rem &= rem - 1;
+                    }
+                    break;
+                }
                 if (cmask & rem) != rem {
                     return Some(ep);
                 }
@@ -3575,7 +3941,7 @@ impl Kernel {
         self.v_sub_for_params(params, levels)
     }
 
-    #[inline]
+    #[inline(always)]
     fn v_subst_univ(&mut self, univ: Univ, sub: u32) -> Univ {
         if sub == 0 || !univ.has_param() {
             return univ;
@@ -3586,6 +3952,7 @@ impl Kernel {
         self.v_subst_univ_slow(univ, sub)
     }
 
+    #[cold]
     fn v_subst_univ_slow(&mut self, univ: Univ, sub: u32) -> Univ {
         if let Some(&result) = self.nbe.univ_cache.get(&(univ, sub)) {
             self.nbe.univ_fast.insert((univ, sub), result);
@@ -3605,7 +3972,7 @@ impl Kernel {
         result
     }
 
-    #[inline]
+    #[inline(always)]
     fn v_subst_levels(&mut self, levels: Levels, sub: u32) -> Levels {
         if sub == 0 || !levels.has_param() {
             return levels;
@@ -3616,6 +3983,7 @@ impl Kernel {
         self.v_subst_levels_slow(levels, sub)
     }
 
+    #[cold]
     fn v_subst_levels_slow(&mut self, levels: Levels, sub: u32) -> Levels {
         if let Some(&result) = self.nbe.levels_cache.get(&(levels, sub)) {
             self.nbe.levels_fast.insert((levels, sub), result);
@@ -3698,11 +4066,23 @@ impl Kernel {
     fn v_force_slow(&mut self, value: VPtr) -> R<VPtr> {
         pcount(PC::ForceMiss, 1);
         let thunk = value.as_thunk(&self.nbe.bump);
-        let (term, env, sub) = (thunk.term, thunk.env, thunk.sub);
+        let (term, raw_env, sub, unthinned) = (thunk.term, thunk.env, thunk.sub, thunk.unthinned);
+        let env = if unthinned != 0 {
+            self.v_thin_env(term, raw_env)
+        } else {
+            raw_env
+        };
         let mut forced = if env.is_none()
             && let Some(cached) = self.nbe.closed_values.get(&(term, sub))
         {
             pcount(PC::ClosedValHit, 1);
+            cached
+        } else if unthinned != 0
+            && env.is_some()
+            && let Some(cached) = self.nbe.get_open_value(term, sub, env)
+            && cached.tag(&self.nbe.bump) != ValTag::Thunk
+        {
+            pcount(PC::OpenValHit, 1);
             cached
         } else {
             self.v_enter()?;
@@ -3726,8 +4106,22 @@ impl Kernel {
         Ok(forced)
     }
 
+    /// Delay a proof argument of a `Const` application without thinning or
+    /// hashing into `open_values`: proof arguments are skipped by `v_same` and
+    /// `v_args_eq`, and if ever forced, `v_force_slow` thins lazily.
+    #[inline(always)]
+    fn v_delay_proof(&mut self, term: ExprId, env: Env, sub: u32) -> R<VPtr> {
+        let (node, closed, has_univ) = self.arena.node_closed_univ(term);
+        let sub = if has_univ { sub } else { 0 };
+        if let Node::Bvar(index) = *node {
+            return self.v_lookup(env, index);
+        }
+        let env = if closed { None } else { env };
+        Ok(self.nbe.alloc_thunk_unthinned(env, sub, term))
+    }
+
     /// A term's value, evaluated only when needed.
-    #[inline]
+    #[inline(always)]
     fn v_delay(&mut self, term: ExprId, env: Env, sub: u32) -> R<VPtr> {
         let (node, closed, has_univ) = self.arena.node_closed_univ(term);
         let sub = if has_univ { sub } else { 0 };
@@ -3887,12 +4281,23 @@ impl Kernel {
                     head = fun;
                 }
                 let head_node = *self.arena.get(head);
-                let mut values = SmallBuf::<VPtr, 16>::new();
-                for &arg in args.as_slice().iter().rev() {
-                    values.push(self.v_delay(arg, env, sub)?);
-                }
                 if let Node::Const(name, levels) = head_node {
                     let levels = self.v_subst_levels(levels, sub);
+                    let n = args.as_slice().len();
+                    let proof_mask = if n <= 63 {
+                        self.v_proof_args_63_readonly(name)
+                    } else {
+                        0
+                    };
+                    let mut values = SmallBuf::<VPtr, 16>::new();
+                    for (i, &arg) in args.as_slice().iter().rev().enumerate() {
+                        let v = if proof_mask != 0 && (proof_mask & (1u64 << i)) != 0 {
+                            self.v_delay_proof(arg, env, sub)?
+                        } else {
+                            self.v_delay(arg, env, sub)?
+                        };
+                        values.push(v);
+                    }
                     return Ok(self.nbe.alloc_neu_const(
                         name,
                         levels,
@@ -3900,6 +4305,10 @@ impl Kernel {
                         (std::ptr::null(), 0),
                         values.as_slice(),
                     ));
+                }
+                let mut values = SmallBuf::<VPtr, 16>::new();
+                for &arg in args.as_slice().iter().rev() {
+                    values.push(self.v_delay(arg, env, sub)?);
                 }
                 let head = match head_node {
                     Node::Bvar(idx) => self.v_lookup(env, idx)?,
@@ -3953,6 +4362,78 @@ impl Kernel {
         }
     }
 
+    fn v_materialize_frame_wide(&mut self, term: ExprId, base: Env, frame: &[VPtr]) -> Env {
+        let push_all = |this: &mut Self| {
+            let mut env = base;
+            for &v in frame {
+                env = this.v_push(env, v);
+            }
+            env
+        };
+        let Some(idxs) = self.v_free_bvars_wide(term) else {
+            return push_all(self);
+        };
+        if idxs.is_empty() {
+            return None;
+        }
+        let flen = frame.len();
+        let mut vals = SmallBuf::<VPtr, 32>::new();
+        let mut pos = 0usize;
+        while pos < idxs.len() && (idxs[pos] as usize) < flen {
+            vals.push(frame[flen - 1 - (idxs[pos] as usize)]);
+            pos += 1;
+        }
+        if pos < idxs.len() {
+            let Some(mut cur) = base else {
+                return push_all(self);
+            };
+            let mut cur_offset = flen;
+            for &w in &idxs[pos..] {
+                let want = w as usize;
+                loop {
+                    let m = cur.mask(&self.nbe.bump);
+                    if m != 0 {
+                        let k = want - cur_offset;
+                        if (m & ENV_WIDE_BIT) != 0 {
+                            let Some(v) = cur.wide_lookup(&self.nbe.bump, k) else {
+                                return push_all(self);
+                            };
+                            vals.push(v);
+                            break;
+                        }
+                        if k >= 63 {
+                            return push_all(self);
+                        }
+                        let bit = 1u64 << k;
+                        if (m & bit) == 0 {
+                            return push_all(self);
+                        }
+                        let slot = (m & (bit - 1)).count_ones() as usize;
+                        vals.push(cur.sparse_val(&self.nbe.bump, slot));
+                        break;
+                    }
+                    let node = cur.as_cons(&self.nbe.bump);
+                    if cur_offset == want {
+                        vals.push(node.value);
+                        break;
+                    }
+                    if want - cur_offset >= SKIP as usize
+                        && let Some(jump) = node.jump
+                    {
+                        cur = jump;
+                        cur_offset += SKIP as usize;
+                    } else if let Some(rest) = node.rest {
+                        cur = rest;
+                        cur_offset += 1;
+                    } else {
+                        return push_all(self);
+                    }
+                }
+            }
+        }
+        Some(self.nbe.intern_wide_sparse_env(&idxs, vals.as_slice()))
+    }
+
     /// Materialize the live bindings of `(base, frame)` referenced by `term`
     /// directly into a canonical `EnvSparse`, avoiding intermediate `EnvCons`.
     fn v_materialize_frame(&mut self, term: ExprId, base: Env, frame: &[VPtr]) -> Env {
@@ -3965,11 +4446,7 @@ impl Kernel {
             return None;
         }
         if (mask & OVERFLOW) != 0 {
-            let mut env = base;
-            for &v in frame {
-                env = self.v_push(env, v);
-            }
-            return env;
+            return self.v_materialize_frame_wide(term, base, frame);
         }
         let flen = frame.len();
         let frame_mask = if flen >= 64 { !0u64 } else { (1u64 << flen) - 1 };
@@ -4011,6 +4488,22 @@ impl Kernel {
                 let raw = cur.raw_ptr(&self.nbe.bump);
                 let cmask = unsafe { *(raw as *const u64) };
                 if cmask != 0 {
+                    if (cmask & ENV_WIDE_BIT) != 0 {
+                        while rem != 0 {
+                            let k = rem.trailing_zeros() as usize;
+                            let Some(v) = cur.wide_lookup(&self.nbe.bump, k) else {
+                                let mut env = base;
+                                for &v in frame {
+                                    env = self.v_push(env, v);
+                                }
+                                return env;
+                            };
+                            vals[count].write(v);
+                            count += 1;
+                            rem &= rem - 1;
+                        }
+                        break;
+                    }
                     if (cmask & rem) != rem {
                         let mut env = base;
                         for &v in frame {
@@ -4587,7 +5080,7 @@ impl Kernel {
                 if clen > 0 && (flags & (FLAG_UNSAFE | FLAG_PARTIAL | FLAG_NATIVE)) == 0 {
                     if let Some(id) = self.nbe.derive_fast.get(&cname) {
                         if id != 0 {
-                            let rule = std::rc::Rc::clone(&self.nbe.derive_pool[(id - 1) as usize]);
+                            let rule = std::sync::Arc::clone(&self.nbe.derive_pool[(id - 1) as usize]);
                             if clen >= rule.arity as usize
                                 && let Some(res) =
                                     self.v_fire_rule(&rule, clevels, params, value, clen)?
@@ -4596,45 +5089,88 @@ impl Kernel {
                             }
                         }
                     } else {
-                        let mut rule_opt: Option<std::rc::Rc<DRule>> = None;
-                        let mut should_derive = false;
-                        match self.nbe.derive_rules.get_mut(&cname) {
-                            Some(DeriveSlot::Compiled(r)) => {
-                                rule_opt = Some(std::rc::Rc::clone(r));
-                            }
-                            Some(DeriveSlot::Rejected) => {
+                        let mut rule_opt: Option<std::sync::Arc<DRule>> = None;
+                        let mut shared_hit = false;
+                        if let Some(shared) = self.shared_nbe_meta.as_deref()
+                            && let Some(slot) = shared.derive_state.get(cname.raw() as usize)
+                        {
+                            let st = slot.load(std::sync::atomic::Ordering::Acquire);
+                            if st == 1 {
                                 self.nbe.derive_fast.insert(cname, 0);
-                            }
-                            Some(DeriveSlot::Counting(cnt)) => {
-                                *cnt = cnt.saturating_add(1);
-                                if *cnt >= HOT_THRESHOLD {
-                                    should_derive = true;
-                                }
-                            }
-                            None => {
-                                self.nbe
-                                    .derive_rules
-                                    .insert(cname, DeriveSlot::Counting(1));
-                            }
-                        }
-                        if should_derive {
-                            let nat_rec = self.nbe.known_names.nat_rec();
-                            let nat_zero = self.nbe.known_names.nat_zero();
-                            let nat_succ = self.nbe.known_names.nat_succ();
-                            if let Some(rule) =
-                                derive_rule(self, body, order, nat_rec, nat_zero, nat_succ)
-                            {
-                                let rc = std::rc::Rc::new(rule);
-                                self.nbe.derive_pool.push(std::rc::Rc::clone(&rc));
+                                shared_hit = true;
+                            } else if st >= 2 {
+                                let arc = std::sync::Arc::clone(
+                                    &shared.derive_pool.read().unwrap()[(st - 2) as usize],
+                                );
+                                self.nbe.derive_pool.push(std::sync::Arc::clone(&arc));
                                 let id = self.nbe.derive_pool.len() as u32;
                                 self.nbe.derive_fast.insert(cname, id);
-                                self.nbe
-                                    .derive_rules
-                                    .insert(cname, DeriveSlot::Compiled(std::rc::Rc::clone(&rc)));
-                                rule_opt = Some(rc);
-                            } else {
-                                self.nbe.derive_fast.insert(cname, 0);
-                                self.nbe.derive_rules.insert(cname, DeriveSlot::Rejected);
+                                rule_opt = Some(arc);
+                                shared_hit = true;
+                            }
+                        }
+                        if !shared_hit {
+                            let mut should_derive = false;
+                            match self.nbe.derive_rules.get_mut(&cname) {
+                                Some(DeriveSlot::Compiled(r)) => {
+                                    rule_opt = Some(std::sync::Arc::clone(r));
+                                }
+                                Some(DeriveSlot::Rejected) => {
+                                    self.nbe.derive_fast.insert(cname, 0);
+                                }
+                                Some(DeriveSlot::Counting(cnt)) => {
+                                    *cnt = cnt.saturating_add(1);
+                                    if *cnt >= HOT_THRESHOLD {
+                                        should_derive = true;
+                                    }
+                                }
+                                None => {
+                                    self.nbe
+                                        .derive_rules
+                                        .insert(cname, DeriveSlot::Counting(1));
+                                }
+                            }
+                            if should_derive {
+                                let nat_rec = self.nbe.known_names.nat_rec();
+                                let nat_zero = self.nbe.known_names.nat_zero();
+                                let nat_succ = self.nbe.known_names.nat_succ();
+                                if let Some(rule) =
+                                    derive_rule(self, body, order, nat_rec, nat_zero, nat_succ)
+                                {
+                                    let arc = std::sync::Arc::new(rule);
+                                    if let Some(shared) = self.shared_nbe_meta.as_deref()
+                                        && let Some(slot) =
+                                            shared.derive_state.get(cname.raw() as usize)
+                                    {
+                                        let mut pool = shared.derive_pool.write().unwrap();
+                                        let cur = slot.load(std::sync::atomic::Ordering::Relaxed);
+                                        if cur == 0 {
+                                            pool.push(std::sync::Arc::clone(&arc));
+                                            let shared_id = (pool.len() as u32) + 1;
+                                            slot.store(
+                                                shared_id,
+                                                std::sync::atomic::Ordering::Release,
+                                            );
+                                        }
+                                    }
+                                    self.nbe.derive_pool.push(std::sync::Arc::clone(&arc));
+                                    let id = self.nbe.derive_pool.len() as u32;
+                                    self.nbe.derive_fast.insert(cname, id);
+                                    self.nbe.derive_rules.insert(
+                                        cname,
+                                        DeriveSlot::Compiled(std::sync::Arc::clone(&arc)),
+                                    );
+                                    rule_opt = Some(arc);
+                                } else {
+                                    if let Some(shared) = self.shared_nbe_meta.as_deref()
+                                        && let Some(slot) =
+                                            shared.derive_state.get(cname.raw() as usize)
+                                    {
+                                        slot.store(1, std::sync::atomic::Ordering::Release);
+                                    }
+                                    self.nbe.derive_fast.insert(cname, 0);
+                                    self.nbe.derive_rules.insert(cname, DeriveSlot::Rejected);
+                                }
                             }
                         }
                         if let Some(rule) = rule_opt
@@ -4647,6 +5183,29 @@ impl Kernel {
                     }
                 }
                 let sub = self.v_sub_for_params(params, clevels)?;
+                if clen > 0
+                    && let Node::Lam(_, mut inner) = *self.arena.get(body)
+                {
+                    let mut peeled = 1usize;
+                    while peeled < clen
+                        && let Node::Lam(_, next) = *self.arena.get(inner)
+                    {
+                        inner = next;
+                        peeled += 1;
+                    }
+                    let mut frame = SmallBuf::<VPtr, 16>::new();
+                    let (ptr, _) = value.neu_args_ptr_len(&self.nbe.bump);
+                    // SAFETY: `peeled <= clen`, bump args stay pinned.
+                    for i in 0..peeled {
+                        frame.push(unsafe { *ptr.add(i) });
+                    }
+                    let res = self.v_eval_in_frame(inner, None, frame.as_slice(), sub)?;
+                    return if peeled < clen {
+                        Ok(Some(self.v_apply_neu_range(res, value, peeled, clen)?))
+                    } else {
+                        Ok(Some(res))
+                    };
+                }
                 let body = self.v_eval(body, None, sub)?;
                 Ok(Some(self.v_apply_neu_range(body, value, 0, clen)?))
             }
@@ -4850,6 +5409,10 @@ impl Kernel {
                 let levels = self.v_subst_levels(*levels, sub);
                 Ok(self.nbe.alloc_const_atom(*name, levels))
             }
+            DOut::Sort(u) => {
+                let u = self.v_subst_univ(*u, sub);
+                Ok(self.nbe.alloc_sort(u))
+            }
             DOut::Nat(n) => Ok(self.nbe.alloc_nat_small(*n)),
             DOut::ConstApp(name, levels, args) => {
                 let levels = self.v_subst_levels(*levels, sub);
@@ -4882,7 +5445,7 @@ impl Kernel {
 
     /// The height of an unfoldable head, for lazy unfolding.
     #[inline]
-    fn v_height(&self, value: VPtr) -> Option<u64> {
+    fn v_height(&self, value: VPtr) -> Option<u32> {
         match value.tag(&self.nbe.bump) {
             ValTag::NeuConst => {
                 let name = value.as_neu_const(&self.nbe.bump).name;
@@ -4892,7 +5455,7 @@ impl Kernel {
             ValTag::NeuProj => {
                 let s = self.v_unwrap_forced(value.as_neu_proj(&self.nbe.bump).structure);
                 match s.tag(&self.nbe.bump) {
-                    ValTag::Thunk => Some(u64::MAX),
+                    ValTag::Thunk => Some(u32::MAX),
                     ValTag::NeuConst => {
                         let name = s.as_neu_const(&self.nbe.bump).name;
                         let fc = self.nbe_fast_const(name)?;
@@ -4913,18 +5476,30 @@ impl Kernel {
         }
     }
 
-    /// Whether `value` is a fully-applied native `Nat` operation (2 args, no levels).
+    /// Combined unfoldability metadata in a single `fast_const` lookup:
+    /// `Some((height, is_native_app, has_closed_branch_scrutinee))`.
     #[inline]
-    fn v_is_native_app(&self, value: VPtr) -> bool {
-        if value.tag(&self.nbe.bump) != ValTag::NeuConst {
-            return false;
+    fn v_unfold_info(&self, value: VPtr) -> Option<(u32, bool, bool)> {
+        match value.tag(&self.nbe.bump) {
+            ValTag::NeuConst => {
+                let c = value.as_neu_const(&self.nbe.bump);
+                let fc = self.nbe_fast_const(c.name)?;
+                if (fc.flags & FLAG_HAS_VALUE) == 0 {
+                    return None;
+                }
+                let is_native = c.len == 2 && c.levels.is_empty() && fc.native_op.is_some();
+                let has_branch = fc.branch_arg != 0
+                    && (c.len as usize) >= (fc.branch_arity as usize)
+                    && {
+                        let idx = (fc.branch_arg - 1) as usize;
+                        idx < c.len as usize
+                            && self.v_scrutinee_reduces(value.neu_arg(&self.nbe.bump, idx), 4)
+                    };
+                Some((fc.height, is_native, has_branch))
+            }
+            ValTag::NeuProj => self.v_height(value).map(|h| (h, false, false)),
+            _ => None,
         }
-        let c = value.as_neu_const(&self.nbe.bump);
-        c.len == 2
-            && c.levels.is_empty()
-            && self
-                .nbe_fast_const(c.name)
-                .is_some_and(|fc| fc.native_op.is_some())
     }
 
     /// A native `Nat` operation on literals (zero-allocation `u64` fast path).
@@ -5605,11 +6180,8 @@ impl Kernel {
                         self.v_validate_levels(levels)?;
                     }
                     let clo_sub = self.v_sub_for_params(params, levels)?;
-                    let mut domain = if check {
-                        self.v_eval(dom0, None, clo_sub)?
-                    } else {
-                        self.nbe.alloc_sort(Univ::ZERO)
-                    };
+                    let mut dom_expr = dom0;
+                    let mut dummy_val: Option<VPtr> = None;
                     let mut frame = SmallBuf::<VPtr, 16>::new();
                     let mut body = body0;
                     loop {
@@ -5620,12 +6192,18 @@ impl Kernel {
                             != 0;
                         let (arg_node, arg_closed) = self.arena.node_and_closed(arg);
                         let value = if !body_uses_arg && !check {
-                            domain
+                            *dummy_val.get_or_insert_with(|| self.nbe.alloc_sort(Univ::ZERO))
                         } else if let Node::Bvar(idx) = *arg_node {
                             let v = self.v_lookup(env, idx)?;
                             if check {
                                 let actual = self.v_type(v)?;
-                                if !self.v_conv(actual, domain)? {
+                                if !self.v_conv_expr(
+                                    actual,
+                                    dom_expr,
+                                    None,
+                                    frame.as_slice(),
+                                    clo_sub,
+                                )? {
                                     return Err(Bail(line!()));
                                 }
                             }
@@ -5639,11 +6217,23 @@ impl Kernel {
                             };
                             if check {
                                 let ok = if arg_is_lam {
+                                    let domain = self.v_eval_in_frame(
+                                        dom_expr,
+                                        None,
+                                        frame.as_slice(),
+                                        clo_sub,
+                                    )?;
                                     self.v_check_lam(arg, arg_env, arg_closed, sub, domain)?
                                 } else {
                                     let actual =
                                         self.v_infer_thinned(arg, arg_env, arg_closed, sub, true)?;
-                                    self.v_conv(actual, domain)?
+                                    self.v_conv_expr(
+                                        actual,
+                                        dom_expr,
+                                        None,
+                                        frame.as_slice(),
+                                        clo_sub,
+                                    )?
                                 };
                                 if !ok {
                                     return Err(Bail(line!()));
@@ -5652,21 +6242,14 @@ impl Kernel {
                             if body_uses_arg {
                                 self.v_delay_thinned(arg, arg_env, sub)?
                             } else {
-                                domain
+                                *dummy_val.get_or_insert_with(|| self.nbe.alloc_sort(Univ::ZERO))
                             }
                         };
                         frame.push(value);
                         if i > 0
                             && let Node::Pi(next_dom, next_body) = *self.arena.get(body)
                         {
-                            if check {
-                                domain = self.v_eval_in_frame(
-                                    next_dom,
-                                    None,
-                                    frame.as_slice(),
-                                    clo_sub,
-                                )?;
-                            }
+                            dom_expr = next_dom;
                             body = next_body;
                             continue;
                         }
@@ -5676,8 +6259,9 @@ impl Kernel {
                     self.v_infer(head, env, sub, check)?
                 };
                 while i > 0 {
-                    let (mut domain, clo) = self.v_ensure_pi(ty)?;
+                    let (first_domain, clo) = self.v_ensure_pi(ty)?;
                     if !clo.typed() {
+                        let mut dom_expr: Option<ExprId> = None;
                         let mut frame = SmallBuf::<VPtr, 16>::new();
                         let mut body = clo.body;
                         let clo_sub = clo.sub();
@@ -5690,12 +6274,25 @@ impl Kernel {
                             let (arg_node, arg_closed) = self.arena.node_and_closed(arg);
                             let value = if !body_uses_arg && !check {
                                 // Non-dependent binder in infer-only mode: skip arg entirely.
-                                domain
+                                first_domain
                             } else if let Node::Bvar(idx) = *arg_node {
                                 let v = self.v_lookup(env, idx)?;
                                 if check {
                                     let actual = self.v_type(v)?;
-                                    if !self.v_conv(actual, domain)? {
+                                    let ok = match dom_expr {
+                                        Some(de) => self.v_conv_expr(
+                                            actual,
+                                            de,
+                                            clo.env,
+                                            frame.as_slice(),
+                                            clo_sub,
+                                        )?,
+                                        None => {
+                                            actual == first_domain
+                                                || self.v_conv(actual, first_domain)?
+                                        }
+                                    };
+                                    if !ok {
                                         return Err(Bail(line!()));
                                     }
                                 }
@@ -5709,11 +6306,32 @@ impl Kernel {
                                 };
                                 if check {
                                     let ok = if arg_is_lam {
+                                        let domain = match dom_expr {
+                                            Some(de) => self.v_eval_in_frame(
+                                                de,
+                                                clo.env,
+                                                frame.as_slice(),
+                                                clo_sub,
+                                            )?,
+                                            None => first_domain,
+                                        };
                                         self.v_check_lam(arg, arg_env, arg_closed, sub, domain)?
                                     } else {
                                         let actual =
                                             self.v_infer_thinned(arg, arg_env, arg_closed, sub, true)?;
-                                        self.v_conv(actual, domain)?
+                                        match dom_expr {
+                                            Some(de) => self.v_conv_expr(
+                                                actual,
+                                                de,
+                                                clo.env,
+                                                frame.as_slice(),
+                                                clo_sub,
+                                            )?,
+                                            None => {
+                                                actual == first_domain
+                                                    || self.v_conv(actual, first_domain)?
+                                            }
+                                        }
                                     };
                                     if !ok {
                                         return Err(Bail(line!()));
@@ -5722,21 +6340,14 @@ impl Kernel {
                                 if body_uses_arg {
                                     self.v_delay_thinned(arg, arg_env, sub)?
                                 } else {
-                                    domain
+                                    first_domain
                                 }
                             };
                             frame.push(value);
                             if i > 0
                                 && let Node::Pi(next_dom, next_body) = *self.arena.get(body)
                             {
-                                if check {
-                                    domain = self.v_eval_in_frame(
-                                        next_dom,
-                                        clo.env,
-                                        frame.as_slice(),
-                                        clo_sub,
-                                    )?;
-                                }
+                                dom_expr = Some(next_dom);
                                 body = next_body;
                                 continue;
                             }
@@ -5748,10 +6359,10 @@ impl Kernel {
                         let arg = slice[i];
                         if check {
                             let actual = self.v_infer(arg, env, sub, true)?;
-                            if !self.v_conv(actual, domain)? {
+                            if actual != first_domain && !self.v_conv(actual, first_domain)? {
                                 if nbe_debug() {
                                     let a = self.v_whnf(actual)?;
-                                    let d = self.v_whnf(domain)?;
+                                    let d = self.v_whnf(first_domain)?;
                                     eprintln!(
                                         "MISMATCH\n  actual {}\n  domain {}",
                                         self.v_show(a, 4),
@@ -5881,7 +6492,167 @@ impl Kernel {
         v
     }
 
+    /// Compare `actual` against `eval(expr, base + frame, sub)` without
+    /// allocating NbE `VPtr`s for `expr` whenever `expr`'s syntax matches
+    /// `actual` directly (falls back to `v_eval_in_frame` + `v_conv` on miss).
+    #[inline]
+    fn v_conv_expr(
+        &mut self,
+        actual: VPtr,
+        expr: ExprId,
+        base: Env,
+        frame: &[VPtr],
+        sub: u32,
+    ) -> R<bool> {
+        if let Some(eq) = self.v_match_expr(actual, expr, base, frame, sub, 0)? {
+            return Ok(eq);
+        }
+        let dom = self.v_eval_in_frame(expr, base, frame, sub)?;
+        if actual == dom {
+            pcount(PC::ConvSameFast, 1);
+            return Ok(true);
+        }
+        self.v_conv(actual, dom)
+    }
+
+    fn v_match_expr(
+        &mut self,
+        actual: VPtr,
+        expr: ExprId,
+        base: Env,
+        frame: &[VPtr],
+        sub: u32,
+        depth: u8,
+    ) -> R<Option<bool>> {
+        if depth > 32 {
+            return Ok(None);
+        }
+        let (node, _, has_univ) = self.arena.node_closed_univ(expr);
+        let sub = if has_univ { sub } else { 0 };
+        match *node {
+            Node::Bvar(idx) => {
+                let dom = self.v_frame_lookup(base, frame, idx)?;
+                if actual == dom {
+                    pcount(PC::ConvSameFast, 1);
+                    return Ok(Some(true));
+                }
+                Ok(Some(self.v_conv(actual, dom)?))
+            }
+            Node::Sort(u) => {
+                let a = self.v_unwrap_forced(actual);
+                if a.tag(&self.nbe.bump) == ValTag::Sort {
+                    let u = self.v_subst_univ(u, sub);
+                    let au = a.as_sort(&self.nbe.bump).univ;
+                    if au == u || self.v_level_eq(au, u)? {
+                        pcount(PC::ConvSameFast, 1);
+                        return Ok(Some(true));
+                    }
+                    return Ok(Some(false));
+                }
+                Ok(None)
+            }
+            Node::Const(name, levels) => {
+                let a = self.v_unwrap_forced(actual);
+                if a.tag(&self.nbe.bump) == ValTag::NeuConst {
+                    let ca = a.as_neu_const(&self.nbe.bump);
+                    if ca.len == 0 && ca.name == name {
+                        let levels = self.v_subst_levels(levels, sub);
+                        if ca.levels == levels || self.v_levels_eq(ca.levels, levels)? {
+                            pcount(PC::ConvSameFast, 1);
+                            return Ok(Some(true));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Node::Nat(lit) => {
+                let a = self.v_unwrap_forced(actual);
+                if a.tag(&self.nbe.bump) == ValTag::NatSmall
+                    && lit.to_u64() == Some(a.as_nat_small(&self.nbe.bump).n)
+                {
+                    pcount(PC::ConvSameFast, 1);
+                    return Ok(Some(true));
+                }
+                Ok(None)
+            }
+            Node::App(..) => {
+                let mut a = self.v_unwrap_forced(actual);
+                if depth == 0 && a.tag(&self.nbe.bump) == ValTag::Thunk {
+                    a = self.v_force(a)?;
+                }
+                if a.tag(&self.nbe.bump) != ValTag::NeuConst {
+                    return Ok(None);
+                }
+                let mut args_rev = SmallBuf::<ExprId, 16>::new();
+                let mut head = expr;
+                while let Node::App(fun, arg) = *self.arena.get(head) {
+                    args_rev.push(arg);
+                    head = fun;
+                }
+                let Node::Const(name, levels) = *self.arena.get(head) else {
+                    return Ok(None);
+                };
+                let n = args_rev.as_slice().len();
+                let (ca_name, ca_levels, ca_len) = {
+                    let ca = a.as_neu_const(&self.nbe.bump);
+                    (ca.name, ca.levels, ca.len as usize)
+                };
+                if ca_name != name || ca_len != n {
+                    return Ok(None);
+                }
+                let levels = self.v_subst_levels(levels, sub);
+                if ca_levels != levels && !self.v_levels_eq(ca_levels, levels)? {
+                    return Ok(None);
+                }
+                let Some((flags, proj_arg, branch_arg)) = self
+                    .nbe_fast_const(name)
+                    .map(|fc| (fc.flags, fc.proj_arg, fc.branch_arg))
+                else {
+                    return Ok(None);
+                };
+                if (flags & (FLAG_RECURSOR | FLAG_QUOTIENT)) != 0
+                    || proj_arg != 0
+                    || branch_arg != 0
+                {
+                    return Ok(None);
+                }
+                let is_inductive = (flags & super::FLAG_INDUCTIVE) != 0;
+                let proof_mask = if n <= 63 {
+                    self.v_proof_args_63_readonly(name)
+                } else {
+                    0
+                };
+                let args_slice = args_rev.as_slice();
+                for i in 0..n {
+                    if proof_mask != 0 && (proof_mask & (1u64 << i)) != 0 {
+                        continue;
+                    }
+                    let ai = a.neu_arg(&self.nbe.bump, i);
+                    let ei = args_slice[n - 1 - i];
+                    match self.v_match_expr(ai, ei, base, frame, sub, depth + 1)? {
+                        Some(true) => continue,
+                        Some(false) => {
+                            return Ok(if is_inductive { Some(false) } else { None });
+                        }
+                        None => {
+                            let di = self.v_eval_in_frame(ei, base, frame, sub)?;
+                            if ai != di && !self.v_conv(ai, di)? {
+                                return Ok(if is_inductive { Some(false) } else { None });
+                            }
+                        }
+                    }
+                }
+                Ok(Some(true))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn v_conv(&mut self, a: VPtr, b: VPtr) -> R<bool> {
+        if a == b {
+            pcount(PC::ConvSameFast, 1);
+            return Ok(true);
+        }
         let soft_before = self.nbe.soft_bails;
         let fb_before = self.nbe.fast_bool_uses;
         let a = self.v_unwrap_forced(a);
@@ -5899,7 +6670,7 @@ impl Kernel {
             pcount(PC::ConvHit, 1);
             return Ok(result);
         }
-        if fuel == 0 && self.v_same(a, b, &mut 16) {
+        if fuel == 0 && self.v_same(a, b, &mut 64) {
             pcount(PC::ConvSameFast, 1);
             return Ok(true);
         }
@@ -5927,21 +6698,23 @@ impl Kernel {
         Ok(result)
     }
 
+    #[inline(always)]
     fn v_bool_const(&self, v: VPtr) -> Option<bool> {
-        if v.tag(&self.nbe.bump) != ValTag::NeuConst {
-            return None;
-        }
-        let c = v.as_neu_const(&self.nbe.bump);
-        if c.len != 0 || !c.levels.is_empty() {
-            return None;
-        }
-        if c.name == self.nbe.known_names.bool_true() {
+        if Some(v) == self.nbe.bool_true_val {
             Some(true)
-        } else if c.name == self.nbe.known_names.bool_false() {
+        } else if Some(v) == self.nbe.bool_false_val {
             Some(false)
         } else {
             None
         }
+    }
+
+    #[inline(always)]
+    fn v_has_bool_atom(&self, a: VPtr, b: VPtr) -> bool {
+        let t = self.nbe.bool_true_val;
+        let f = self.nbe.bool_false_val;
+        (t.is_some() && (Some(a) == t || Some(b) == t))
+            || (f.is_some() && (Some(a) == f || Some(b) == f))
     }
 
     fn v_as_fast_arg(&self, v: VPtr, depth: u32) -> Option<super::fast_eval::FastArg> {
@@ -6128,23 +6901,6 @@ impl Kernel {
         }
     }
 
-    /// Whether `v` is a fully-applied non-recursive `>= 2`-branch eliminator
-    /// wrapper whose scrutinee argument reduces via a closed condition.
-    fn v_has_closed_branch_scrutinee(&self, v: VPtr) -> bool {
-        if v.tag(&self.nbe.bump) != ValTag::NeuConst {
-            return false;
-        }
-        let c = v.as_neu_const(&self.nbe.bump);
-        let Some(fc) = self.fast_const(c.name) else {
-            return false;
-        };
-        if fc.branch_arg == 0 || (c.len as usize) < (fc.branch_arity as usize) {
-            return false;
-        }
-        let idx = (fc.branch_arg - 1) as usize;
-        idx < c.len as usize && self.v_scrutinee_reduces(v.neu_arg(&self.nbe.bump, idx), 4)
-    }
-
     /// Whether `(a, b)` compares a closed `Bool` value against `Bool.true` /
     /// `Bool.false` and is eligible for the `fast_eval` shortcut on budget hit.
     fn v_is_fast_bool_candidate(&self, a: VPtr, b: VPtr) -> bool {
@@ -6186,22 +6942,25 @@ impl Kernel {
     }
 
     fn v_conv_uncached_inner(&mut self, a: VPtr, b: VPtr) -> R<bool> {
-        if let Some(equal) = self.v_try_fast_bool(a, b, false) {
-            return Ok(equal);
-        }
-        if self.nbe.step_cap == self.nbe.hard_step_limit && self.v_is_fast_bool_candidate(a, b) {
-            let old_cap = self.nbe.step_cap;
-            self.nbe.step_cap = old_cap.min(self.nbe.steps.saturating_add(2_000));
-            let res = self.v_conv_uncached_body(a, b);
-            self.nbe.step_cap = old_cap;
-            match res {
-                Err(Bail(SOFT_BAIL_LINE)) => {
-                    if let Some(equal) = self.v_try_fast_bool(a, b, true) {
-                        return Ok(equal);
+        if self.v_has_bool_atom(a, b) {
+            if let Some(equal) = self.v_try_fast_bool(a, b, false) {
+                return Ok(equal);
+            }
+            if self.nbe.step_cap == self.nbe.hard_step_limit && self.v_is_fast_bool_candidate(a, b)
+            {
+                let old_cap = self.nbe.step_cap;
+                self.nbe.step_cap = old_cap.min(self.nbe.steps.saturating_add(2_000));
+                let res = self.v_conv_uncached_body(a, b);
+                self.nbe.step_cap = old_cap;
+                match res {
+                    Err(Bail(SOFT_BAIL_LINE)) => {
+                        if let Some(equal) = self.v_try_fast_bool(a, b, true) {
+                            return Ok(equal);
+                        }
+                        return self.v_conv_uncached_body(a, b);
                     }
-                    return self.v_conv_uncached_body(a, b);
+                    other => return other,
                 }
-                other => return other,
             }
         }
         self.v_conv_uncached_body(a, b)
@@ -6216,16 +6975,52 @@ impl Kernel {
             return Ok(true);
         }
         let (a, b) = (fa, fb);
-        if let Some(result) = self.nbe.conv_cache.get(a, b) {
-            pcount(PC::ConvHit, 1);
-            return Ok(result);
-        }
-        if let Some(equal) = self.v_try_fast_bool(a, b, false) {
-            return Ok(equal);
+        if a != orig_a || b != orig_b {
+            if let Some(result) = self.nbe.conv_cache.get(a, b) {
+                pcount(PC::ConvHit, 1);
+                return Ok(result);
+            }
+            if self.v_same(a, b, &mut 64) {
+                pcount(PC::ConvSameFast, 1);
+                return Ok(true);
+            }
+            if self.v_has_bool_atom(a, b)
+                && let Some(equal) = self.v_try_fast_bool(a, b, false)
+            {
+                return Ok(equal);
+            }
         }
         self.v_step()?;
-        if a.tag(&self.nbe.bump) == ValTag::Sort && b.tag(&self.nbe.bump) == ValTag::Sort {
+        let (ta, tb) = (a.tag(&self.nbe.bump), b.tag(&self.nbe.bump));
+        if ta == ValTag::Sort && tb == ValTag::Sort {
             return self.v_level_eq(a.as_sort(&self.nbe.bump).univ, b.as_sort(&self.nbe.bump).univ);
+        }
+        // Ultra-fast path for same-head non-recursor `NeuConst` pairs (covers
+        // ~90% of post-force `v_conv_uncached` calls): skips redundant
+        // `v_whnf_core`, `v_proof_irrelevance`, `v_same_head`, and 5 extra
+        // `fast_const` lookups when the head is known not-a-proof and has no
+        // special projection/branch dispatch.
+        if ta == ValTag::NeuConst && tb == ValTag::NeuConst {
+            let (ca, cb) = (a.as_neu_const(&self.nbe.bump), b.as_neu_const(&self.nbe.bump));
+            if ca.name == cb.name && ca.len == cb.len && ca.levels == cb.levels {
+                let (cname, clen) = (ca.name, ca.len);
+                if let Some((flags, proj_arg, branch_arg)) = self
+                    .nbe_fast_const(cname)
+                    .map(|fc| (fc.flags, fc.proj_arg, fc.branch_arg))
+                    && (flags & (FLAG_RECURSOR | FLAG_QUOTIENT)) == 0
+                    && proj_arg == 0
+                    && branch_arg == 0
+                    && self.v_not_proof_const_fast(cname, clen)
+                {
+                    let unfoldable = (flags & FLAG_HAS_VALUE) != 0;
+                    if self.v_args_eq_const(a, b, cname, clen as usize, unfoldable)? {
+                        return Ok(true);
+                    }
+                    if (flags & super::FLAG_INDUCTIVE) != 0 {
+                        return Ok(false);
+                    }
+                }
+            }
         }
         let mut a = self.v_whnf_core(a)?;
         let mut b = self.v_whnf_core(b)?;
@@ -6268,18 +7063,14 @@ impl Kernel {
             if let Some(result) = self.v_conv_structural(a, b)? {
                 return Ok(result);
             }
-            let ha = if a_stuck { None } else { self.v_height(a) };
-            let hb = if b_stuck { None } else { self.v_height(b) };
-            match (ha, hb) {
+            let ua = if a_stuck { None } else { self.v_unfold_info(a) };
+            let ub = if b_stuck { None } else { self.v_unfold_info(b) };
+            match (ua, ub) {
                 (None, None) => return self.v_conv_stuck(a, b),
-                (Some(x), Some(y)) => {
+                (Some((x, a_nat, ba)), Some((y, b_nat, bb))) => {
                     // When a symbolic native `Nat` op cannot evaluate natively,
                     // prefer unfolding the other side first rather than expanding
                     // `Nat.add`/`Nat.sub`/`Nat.ble` in unary.
-                    let a_nat = self.v_is_native_app(a);
-                    let b_nat = self.v_is_native_app(b);
-                    let ba = self.v_has_closed_branch_scrutinee(a);
-                    let bb = self.v_has_closed_branch_scrutinee(b);
                     if a_nat && !b_nat {
                         match self.v_try_unfold_core(b)? {
                             Some(next) => {
@@ -6466,6 +7257,81 @@ impl Kernel {
         }
     }
 
+    #[inline]
+    fn v_not_proof_const_fast(&self, name: Name, len: u32) -> bool {
+        if let Some(shared) = &self.shared_nbe_meta
+            && let Some(slot) = shared.not_proof_arity.get(name.raw() as usize)
+        {
+            let tag = slot.load(std::sync::atomic::Ordering::Relaxed);
+            return tag >= 2 && len <= (tag - 2) as u32;
+        }
+        false
+    }
+
+    fn v_args_eq_const(
+        &mut self,
+        a: VPtr,
+        b: VPtr,
+        name: Name,
+        n: usize,
+        unfoldable: bool,
+    ) -> R<bool> {
+        let (a_ptr, _) = a.neu_args_ptr_len(&self.nbe.bump);
+        let (b_ptr, _) = b.neu_args_ptr_len(&self.nbe.bump);
+        let proofs = self.proof_args(name, n as u32);
+        let mut checked_from = n;
+        if n >= 2 && unfoldable {
+            let saved_cap = self.nbe.step_cap;
+            let saved_soft = self.nbe.soft_bails;
+            let probe_cap = self.nbe.steps.saturating_add(128).min(saved_cap);
+            self.nbe.step_cap = probe_cap;
+            let mut refuted = false;
+            for i in (0..n).rev() {
+                if proofs.is_proof(i) {
+                    checked_from = i;
+                    continue;
+                }
+                let (ai, bi) = unsafe { (*a_ptr.add(i), *b_ptr.add(i)) };
+                if ai == bi {
+                    checked_from = i;
+                    continue;
+                }
+                match self.v_conv(ai, bi) {
+                    Ok(false) if self.nbe.soft_bails == saved_soft => {
+                        refuted = true;
+                        break;
+                    }
+                    Ok(true) => {
+                        checked_from = i;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            self.nbe.step_cap = saved_cap;
+            self.nbe.soft_bails = saved_soft;
+            if refuted {
+                return Ok(false);
+            }
+            if checked_from == 0 {
+                return Ok(true);
+            }
+        }
+        for i in 0..checked_from {
+            if proofs.is_proof(i) {
+                continue;
+            }
+            let (ai, bi) = unsafe { (*a_ptr.add(i), *b_ptr.add(i)) };
+            if ai == bi {
+                continue;
+            }
+            if !self.v_conv(ai, bi)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn v_args_eq(&mut self, a: VPtr, b: VPtr) -> R<bool> {
         let (Some((ha, a_ptr, n)), Some((_, b_ptr, m))) =
             (a.neu_parts(&self.nbe.bump), b.neu_parts(&self.nbe.bump))
@@ -6482,8 +7348,9 @@ impl Kernel {
         // For unfoldable heads with multiple args, quickly test later
         // non-proof value arguments first with a tiny soft budget so obvious
         // value mismatches fail before comparing large leading typeclass
-        // instances; swallow any bail because earlier dependent type arguments
-        // haven't been checked equal yet.
+        // instances; track `checked_from` so arguments already proved equal
+        // in reverse are never re-checked in the forward pass.
+        let mut checked_from = n;
         if n >= 2 && self.v_height(a).is_some() {
             let saved_cap = self.nbe.step_cap;
             let saved_soft = self.nbe.soft_bails;
@@ -6492,16 +7359,24 @@ impl Kernel {
             let mut refuted = false;
             for i in (0..n).rev() {
                 if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) {
+                    checked_from = i;
                     continue;
                 }
                 // SAFETY: bump chunks stay pinned for the entire declaration.
                 let (ai, bi) = unsafe { (*a_ptr.add(i), *b_ptr.add(i)) };
+                if ai == bi {
+                    checked_from = i;
+                    continue;
+                }
                 match self.v_conv(ai, bi) {
                     Ok(false) if self.nbe.soft_bails == saved_soft => {
                         refuted = true;
                         break;
                     }
-                    Ok(true) => continue,
+                    Ok(true) => {
+                        checked_from = i;
+                        continue;
+                    }
                     _ => break,
                 }
             }
@@ -6510,13 +7385,19 @@ impl Kernel {
             if refuted {
                 return Ok(false);
             }
+            if checked_from == 0 {
+                return Ok(true);
+            }
         }
-        for i in 0..n {
+        for i in 0..checked_from {
             if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) {
                 continue;
             }
             // SAFETY: bump chunks stay pinned for the entire declaration.
             let (ai, bi) = unsafe { (*a_ptr.add(i), *b_ptr.add(i)) };
+            if ai == bi {
+                continue;
+            }
             if !self.v_conv(ai, bi)? {
                 return Ok(false);
             }
@@ -6582,6 +7463,11 @@ impl Kernel {
                     return false;
                 }
                 let n = x.len as usize;
+                let proof_mask = if n > 0 && n <= 63 {
+                    self.v_proof_args_63_readonly(x.name)
+                } else {
+                    0
+                };
                 let a_args = unsafe {
                     (x as *const NeuConstVal as *const u8).add(std::mem::size_of::<NeuConstVal>())
                         as *const VPtr
@@ -6591,6 +7477,9 @@ impl Kernel {
                         as *const VPtr
                 };
                 for i in (0..n).rev() {
+                    if proof_mask != 0 && (proof_mask & (1u64 << i)) != 0 {
+                        continue;
+                    }
                     if !self.v_same(unsafe { *a_args.add(i) }, unsafe { *b_args.add(i) }, fuel) {
                         return false;
                     }
@@ -6744,7 +7633,7 @@ impl Kernel {
                 {
                     let tag = slot.load(std::sync::atomic::Ordering::Relaxed);
                     if tag != 0 {
-                        return tag >= 2 && (tag - 2) as u32 == len;
+                        return tag >= 2 && len <= (tag - 2) as u32;
                     }
                     let c_order = fc.order;
                     let Some(mut ty) = fc.ty else {
@@ -6814,6 +7703,46 @@ impl Kernel {
             }
             _ => false,
         }
+    }
+
+    #[inline(always)]
+    fn v_proof_args_63_readonly(&self, name: Name) -> u64 {
+        const READY_BIT: u64 = 1u64 << 63;
+        if let Some(shared) = &self.shared_nbe_meta
+            && let Some(slot) = shared.proof_args_63.get(name.raw() as usize)
+        {
+            let cached = slot.load(std::sync::atomic::Ordering::Relaxed);
+            if (cached & READY_BIT) != 0 {
+                return cached & !READY_BIT;
+            }
+            return self.v_proof_args_63_compute(name, slot);
+        }
+        0
+    }
+
+    #[cold]
+    fn v_proof_args_63_compute(&self, name: Name, slot: &std::sync::atomic::AtomicU64) -> u64 {
+        const READY_BIT: u64 = 1u64 << 63;
+        if let Some(fc) = self.nbe_fast_const(name) {
+            let c_order = fc.order;
+            let mut domains = SmallBuf::<ExprId, 64>::new();
+            let mut bits = 0u64;
+            if let Some(mut ty) = fc.ty {
+                for i in 0..63u32 {
+                    let Node::Pi(domain, body) = *self.arena.get(ty) else {
+                        break;
+                    };
+                    if self.is_prop_in_telescope_before(domain, domains.as_slice(), c_order) {
+                        bits |= 1u64 << i;
+                    }
+                    domains.push(domain);
+                    ty = body;
+                }
+            }
+            slot.store(bits | READY_BIT, std::sync::atomic::Ordering::Relaxed);
+            return bits;
+        }
+        0
     }
 
     /// Which of the first `count` arguments of `name` are proofs: those
@@ -6985,9 +7914,51 @@ impl Kernel {
                 Ok(Some(self.v_level_eq(a.as_sort(&self.nbe.bump).univ, b.as_sort(&self.nbe.bump).univ)?))
             }
             (ValTag::Pi, ValTag::Pi) | (ValTag::Lam, ValTag::Lam) => {
-                let ((da, ca), (db, cb)) = (a.binder_clo(&self.nbe.bump), b.binder_clo(&self.nbe.bump));
-                if !self.v_conv(da, db)? {
+                let is_pi = a.tag(&self.nbe.bump) == ValTag::Pi;
+                let ((mut da, ca), (mut db, cb)) =
+                    (a.binder_clo(&self.nbe.bump), b.binder_clo(&self.nbe.bump));
+                if da != db && !self.v_conv(da, db)? {
                     return Ok(Some(false));
+                }
+                if !ca.typed() && !cb.typed() {
+                    let mut frame = SmallBuf::<VPtr, 16>::new();
+                    let mut ba = ca.body;
+                    let mut bb = cb.body;
+                    let (sub_a, sub_b) = (ca.sub(), cb.sub());
+                    let mut min_level = a.next_lvl(&self.nbe.bump).max(b.next_lvl(&self.nbe.bump));
+                    loop {
+                        let da_f = self.v_unwrap_forced(da);
+                        let level = min_level.max(da_f.next_lvl(&self.nbe.bump));
+                        if level == u16::MAX {
+                            return Err(Bail(line!()));
+                        }
+                        let local = self.intern_local(level, da_f);
+                        min_level = level + 1;
+                        frame.push(local);
+                        let next_pair = match (*self.arena.get(ba), *self.arena.get(bb)) {
+                            (Node::Pi(nda, nba), Node::Pi(ndb, nbb)) if is_pi => {
+                                Some((nda, nba, ndb, nbb))
+                            }
+                            (Node::Lam(nda, nba), Node::Lam(ndb, nbb)) if !is_pi => {
+                                Some((nda, nba, ndb, nbb))
+                            }
+                            _ => None,
+                        };
+                        if let Some((nda, nba, ndb, nbb)) = next_pair {
+                            self.v_step()?;
+                            da = self.v_eval_in_frame(nda, ca.env, frame.as_slice(), sub_a)?;
+                            db = self.v_eval_in_frame(ndb, cb.env, frame.as_slice(), sub_b)?;
+                            if da != db && !self.v_conv(da, db)? {
+                                return Ok(Some(false));
+                            }
+                            ba = nba;
+                            bb = nbb;
+                            continue;
+                        }
+                        let x = self.v_eval_in_frame(ba, ca.env, frame.as_slice(), sub_a)?;
+                        let y = self.v_eval_in_frame(bb, cb.env, frame.as_slice(), sub_b)?;
+                        return Ok(Some(if x == y { true } else { self.v_conv(x, y)? }));
+                    }
                 }
                 let level = a.next_lvl(&self.nbe.bump).max(b.next_lvl(&self.nbe.bump));
                 let eq = self.v_with_local(level, da, |this, local| {
@@ -7071,23 +8042,48 @@ impl Kernel {
                                 }
                             }
                         }
-                        if let Some(fc) = self.nbe_fast_const(c.name) {
-                            if fc.proj_arg != 0 && (c.len as usize) >= (fc.proj_arg as usize) {
-                                let idx = (fc.proj_arg - 1) as usize;
+                        let mut is_inductive = false;
+                        if let Some((flags, proj_arg, proj_ctor, branch_arg, branch_arity)) =
+                            self.nbe_fast_const(c.name).map(|fc| {
+                                (
+                                    fc.flags,
+                                    fc.proj_arg,
+                                    fc.proj_ctor,
+                                    fc.branch_arg,
+                                    fc.branch_arity,
+                                )
+                            })
+                        {
+                            let clen = c.len as usize;
+                            is_inductive = (flags & super::FLAG_INDUCTIVE) != 0;
+                            if proj_arg != 0 && clen >= (proj_arg as usize) {
+                                let idx = (proj_arg - 1) as usize;
                                 if !self.v_same_non_ctor_head(
                                     a.neu_arg(&self.nbe.bump, idx),
                                     b.neu_arg(&self.nbe.bump, idx),
-                                    fc.proj_ctor,
+                                    Some(proj_ctor),
                                 )? {
                                     return Ok(None);
                                 }
                             }
-                            if self.v_has_closed_branch_scrutinee(a)
-                                || self.v_has_closed_branch_scrutinee(b)
-                            {
-                                return Ok(None);
+                            if branch_arg != 0 && clen >= (branch_arity as usize) {
+                                let idx = (branch_arg - 1) as usize;
+                                if idx < clen
+                                    && (self.v_scrutinee_reduces(a.neu_arg(&self.nbe.bump, idx), 4)
+                                        || self
+                                            .v_scrutinee_reduces(b.neu_arg(&self.nbe.bump, idx), 4))
+                                {
+                                    return Ok(None);
+                                }
                             }
                         }
+                        if self.v_args_eq(a, b)? {
+                            return Ok(Some(true));
+                        }
+                        if is_inductive {
+                            return Ok(Some(false));
+                        }
+                        return Ok(None);
                     }
                     if self.v_args_eq(a, b)? {
                         return Ok(Some(true));

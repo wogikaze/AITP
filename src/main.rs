@@ -31,6 +31,21 @@ fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // Fix glibc's mmap threshold at 64 KiB (disabling dynamic escalation up
+        // to 32 MiB) so temporary load tables, bump chunks, and resized worker
+        // hash tables are returned directly to the OS via `munmap` on drop.
+        const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+        const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+        unsafe extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        unsafe {
+            mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+            mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+        }
+    }
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
     if args.next().is_some() {

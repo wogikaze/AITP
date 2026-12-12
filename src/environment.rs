@@ -132,7 +132,7 @@ impl DenseExprMap {
 /// Dense `Name`-indexed table of definition unfold heights (default 0).
 #[derive(Clone, Default)]
 pub(crate) struct DenseHeightMap {
-    slots: Vec<u64>,
+    slots: Vec<u32>,
 }
 
 impl DenseHeightMap {
@@ -141,13 +141,13 @@ impl DenseHeightMap {
     }
 
     #[inline(always)]
-    pub(crate) fn get(&self, name: &Name) -> Option<u64> {
+    pub(crate) fn get(&self, name: &Name) -> Option<u32> {
         let v = *self.slots.get(name.raw() as usize)?;
         (v != 0).then_some(v)
     }
 
     #[inline(always)]
-    pub(crate) fn insert(&mut self, name: Name, value: u64) {
+    pub(crate) fn insert(&mut self, name: Name, value: u32) {
         if value == 0 {
             if let Some(slot) = self.slots.get_mut(name.raw() as usize) {
                 *slot = 0;

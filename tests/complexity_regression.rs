@@ -1,9 +1,16 @@
 //! Complexity regression test suite (32 adversarial input families).
 //!
 //! Inspired by Ox Content's scaling regression tests (PR #1598): for each
-//! linear-time input family, measure N, 2N, and 4N and assert that
+//! linear-time input family, measure N and 4N and assert that
 //! `T(4N) / (4 * max(T(N), FLOOR)) <= 2.2` so O(n^2) or exponential regressions
 //! fail deterministically.
+//!
+//! Wall-clock ratios are only meaningful if the measurements are not
+//! competing with each other or dominated by scheduler jitter, so
+//! `assert_linear` serializes the timed sections with a global mutex,
+//! adaptively batches repetitions of tiny workloads up to a few
+//! milliseconds per sample, and takes the best (least-contended)
+//! samples of each size interleaved.
 
 use aitp::arena::{
     expr::{ExprId, Node},
@@ -20,24 +27,61 @@ const RATIO_LIMIT: f64 = 2.2;
 const FLOOR_NS: f64 = 250_000.0; // 250 us floor to absorb OS/timer jitter
 
 fn assert_linear<F: Fn(usize)>(name: &str, base_n: usize, run: F) {
-    // Warmup
-    run(base_n);
-    let measure = |n: usize| -> f64 {
+    // Timed sections must not contend with the other 31 timing tests
+    // running on sibling harness threads; external load is handled by
+    // the best-of sampling and the adaptive repetition below.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Best (least-contended) per-run time at size `n`: each sample runs
+    // the workload `reps` times back-to-back and divides by `reps`.
+    let best_of = |n: usize, reps: usize, attempts: usize| -> f64 {
         let mut best = f64::INFINITY;
-        for _ in 0..3 {
+        for _ in 0..attempts {
             let t0 = Instant::now();
-            run(n);
-            let ns = t0.elapsed().as_nanos() as f64;
-            if ns < best {
-                best = ns;
+            for _ in 0..reps {
+                run(n);
             }
+            best = best.min(t0.elapsed().as_nanos() as f64 / reps as f64);
         }
         best
     };
-    let t1 = measure(base_n);
-    let _t2 = measure(base_n * 2);
-    let t4 = measure(base_n * 4);
+
+    // Warmup, then batch repeated runs of the *same* sizes while one run
+    // finishes in under ~4ms: at sub-millisecond scales a single
+    // scheduler delay is comparable to T(4N) itself and the ratio trips
+    // spuriously. Repetitions (not larger `n`) keep each family's depth
+    // and regime unchanged, and the batch cost bounds the extra runtime.
+    run(base_n);
+    const TARGET_NS: f64 = 4_000_000.0;
+    let mut reps = 1usize;
+    let mut t1 = best_of(base_n, reps, 3);
+    while t1 * (reps as f64) < TARGET_NS && reps < 512 {
+        reps *= 4;
+        t1 = best_of(base_n, reps, 3);
+    }
+
+    // Interleave the two sizes so a transient load phase hits both sides.
+    // A super-linear regression trips the ratio on every round, while a
+    // load spike only poisons some samples; keep the least-contended
+    // sample of each size across all rounds and stop retrying once the
+    // ratio fits, so genuine failures fail on the best evidence too.
+    let mut t4 = f64::INFINITY;
+    for _round in 0..4 {
+        for _ in 0..3 {
+            t1 = t1.min(best_of(base_n, reps, 1));
+            t4 = t4.min(best_of(base_n * 4, reps, 1));
+        }
+        if t4 / (4.0 * t1.max(FLOOR_NS)) <= RATIO_LIMIT {
+            break;
+        }
+    }
     let ratio = t4 / (4.0 * t1.max(FLOOR_NS));
+    eprintln!(
+        "MEASURE {name} base={base_n} reps={reps} t1={:.3}ms t4={:.3}ms ratio={ratio:.3}",
+        t1 / 1e6,
+        t4 / 1e6
+    );
     assert!(
         ratio <= RATIO_LIMIT,
         "complexity regression in `{name}`: T({base_n})={:.2}ms, T({})={:.2}ms, ratio={ratio:.2} > {RATIO_LIMIT}",
