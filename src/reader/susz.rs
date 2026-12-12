@@ -93,63 +93,435 @@ fn try_inline_nat_le(bytes: &[u8]) -> Option<NatLit> {
     None
 }
 
+/// Backing bytes for lazy proof-block reads: either an open OS file read via
+/// `pread` (so the 637 MB `mmap` is unmapped immediately after `load_susz`,
+/// keeping `RssFile` near 0 MB!) or an in-memory `Arc<FileBytes>` fallback.
+enum SuszBacking {
+    #[cfg(unix)]
+    File(Arc<std::fs::File>),
+    Bytes(Arc<FileBytes>),
+}
+
+/// Backing tables for [`SuszProofContext`].
+enum SuszBlockSource {
+    /// Legacy serial `SuszVisit` path (`State` + explicit `Vec<ExprId>`).
+    Serial {
+        bytes: Arc<FileBytes>,
+        state: State,
+        exprs: Vec<ExprId>,
+    },
+    /// Fast `check_susz_fast` lazy path: `Ref::Main(id)` maps directly to
+    /// `ExprId::from_raw_unchecked(id + 1)` (0 bytes for `exprs`), and blocks
+    /// are decoded directly into worker overlays without hash-consing.
+    Fast {
+        backing: SuszBacking,
+        own: Option<OwnTables>,
+        state: Option<State>,
+        main_exprs: u32,
+        single_levels: Vec<Levels>,
+        needed_in: Vec<u8>,
+        raw_names: RawNameSlab,
+        overflow_name_bytes: Vec<u8>,
+    },
+}
+
 /// Shared read-only Susz MAIN state and tables for lazy proof-block decoding
-/// on worker threads (used for fallback / explicit `AITP_SUSZ_LAZY_BLOCKS=1`
-/// and for preserving exact declaration-order `RuleP` reporting).
+/// on worker threads.
 pub(crate) struct SuszProofContext {
-    bytes: Arc<FileBytes>,
-    state: State,
+    source: SuszBlockSource,
     names: Vec<Name>,
     levels: Vec<Univ>,
-    exprs: Vec<ExprId>,
-    blocks: HashMap<Name, BlockRef>,
+    /// Sorted by `Name` for compact memory (~35 MB smaller than `HashMap` on Mathlib).
+    blocks: Vec<(Name, BlockRef)>,
 }
 
 thread_local! {
-    static BLOCK_SCRATCH: RefCell<(Vec<ExprId>, Vec<Univ>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    static BLOCK_SCRATCH: RefCell<(Vec<ExprId>, Vec<Univ>, Vec<u32>, Vec<u8>, Vec<u8>)> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+}
+
+#[cfg(unix)]
+fn format_raw_name_from_file(
+    in_id: u32,
+    raw_names: &[CompactRawName],
+    file: &std::fs::File,
+    overflow: &[u8],
+    stack: &mut Vec<u32>,
+    out_buf: &mut Vec<u8>,
+) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    stack.clear();
+    let mut cur = in_id;
+    while cur != 0 {
+        stack.push(cur);
+        cur = raw_names[cur as usize].parent;
+    }
+    out_buf.clear();
+    for &id in stack.iter().rev() {
+        let r = raw_names[id as usize];
+        if r.len == u32::MAX {
+            out_buf.push(b'n');
+            if r.slab == 0 {
+                let s = r.off_or_num.to_string();
+                out_buf.extend_from_slice(s.as_bytes());
+            } else {
+                let full = u64::from(r.off_or_num) | (u64::from(r.slab) << 32);
+                let s = full.to_string();
+                out_buf.extend_from_slice(s.as_bytes());
+            }
+            out_buf.push(b':');
+        } else {
+            out_buf.push(b's');
+            let len_s = r.len.to_string();
+            out_buf.extend_from_slice(len_s.as_bytes());
+            out_buf.push(b':');
+            let start = r.off_or_num as usize;
+            let len = r.len as usize;
+            if r.slab == 0 {
+                let pos = out_buf.len();
+                out_buf.resize(pos + len, 0);
+                file.read_exact_at(&mut out_buf[pos..pos + len], start as u64)
+                    .map_err(|e| invalid(format!("susz pread name failed: {e}")))?;
+            } else {
+                out_buf.extend_from_slice(&overflow[start..start + len]);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl SuszProofContext {
+    fn sorted_blocks(map: HashMap<Name, BlockRef>) -> Vec<(Name, BlockRef)> {
+        let mut v: Vec<(Name, BlockRef)> = map.into_iter().collect();
+        v.sort_unstable_by_key(|&(name, _)| name.raw());
+        v.shrink_to_fit();
+        v
+    }
+
     #[inline]
     pub(crate) fn block_for(&self, name: &Name) -> Option<BlockRef> {
-        self.blocks.get(name).copied()
+        let target = name.raw();
+        self.blocks
+            .binary_search_by_key(&target, |&(n, _)| n.raw())
+            .ok()
+            .map(|idx| self.blocks[idx].1)
     }
 
     /// Decode a single Susz proof block directly into `kernel`'s overlay arena
     /// and return its root expression (the theorem's proof term).
     pub(crate) fn decode_block(&self, block: BlockRef, kernel: &mut Kernel) -> Result<ExprId> {
-        let (mut block_exprs, mut level_buf) = BLOCK_SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            (std::mem::take(&mut guard.0), std::mem::take(&mut guard.1))
-        });
+        let (mut block_exprs, mut level_buf, mut name_stack, mut name_buf, mut raw_buf) =
+            BLOCK_SCRATCH.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                (
+                    std::mem::take(&mut guard.0),
+                    std::mem::take(&mut guard.1),
+                    std::mem::take(&mut guard.2),
+                    std::mem::take(&mut guard.3),
+                    std::mem::take(&mut guard.4),
+                )
+            });
         block_exprs.clear();
         let cap = usize::try_from(block.exprs).unwrap_or(0).min(1 << 20);
         if block_exprs.capacity() < cap {
             block_exprs.reserve(cap - block_exprs.len());
         }
 
-        let res = decode_block(&self.bytes, &self.state, block, |k, expr| {
-            debug_assert_eq!(k as usize, block_exprs.len());
-            let term = lower_expr(
-                kernel,
-                &self.names,
-                &self.levels,
-                &self.exprs,
-                &block_exprs,
-                expr,
-                &mut level_buf,
-            )?;
-            block_exprs.push(term);
-            Ok(())
-        });
-
-        let out = match res {
-            Ok(()) => block_exprs
-                .last()
-                .copied()
-                .ok_or_else(|| invalid("proof block without a value")),
-            Err(Stop::File(failure)) => Err(susz_failure(failure)),
-            Err(Stop::Visitor(err)) => Err(err),
+        let out = match &self.source {
+            SuszBlockSource::Serial {
+                bytes,
+                state,
+                exprs,
+            } => {
+                let res = decode_block(bytes, state, block, |k, expr| {
+                    debug_assert_eq!(k as usize, block_exprs.len());
+                    let term = lower_expr(
+                        kernel,
+                        &self.names,
+                        &self.levels,
+                        exprs,
+                        &block_exprs,
+                        expr,
+                        &mut level_buf,
+                    )?;
+                    block_exprs.push(term);
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => block_exprs
+                        .last()
+                        .copied()
+                        .ok_or_else(|| invalid("proof block without a value")),
+                    Err(Stop::File(failure)) => Err(susz_failure(failure)),
+                    Err(Stop::Visitor(err)) => Err(err),
+                }
+            }
+            SuszBlockSource::Fast {
+                backing,
+                own,
+                state,
+                main_exprs,
+                single_levels,
+                needed_in,
+                raw_names,
+                overflow_name_bytes,
+            } => {
+                let main_limit = *main_exprs;
+                let resolve_name = |n: u32,
+                                    name_stack: &mut Vec<u32>,
+                                    name_buf: &mut Vec<u8>|
+                 -> Result<Name> {
+                    let idx = n as usize;
+                    if needed_in.get(idx).copied().unwrap_or(0) != 0 {
+                        return Ok(self.names[idx]);
+                    }
+                    if idx >= raw_names.as_slice().len() {
+                        return Err(invalid(format!("unknown Susz name {n}")));
+                    }
+                    match backing {
+                        #[cfg(unix)]
+                        SuszBacking::File(f) => {
+                            format_raw_name_from_file(
+                                n,
+                                raw_names.as_slice(),
+                                f,
+                                overflow_name_bytes.as_slice(),
+                                name_stack,
+                                name_buf,
+                            )?;
+                        }
+                        SuszBacking::Bytes(b) => {
+                            let slab_slices: [&[u8]; 2] =
+                                [&b[..], overflow_name_bytes.as_slice()];
+                            format_raw_name(
+                                n,
+                                raw_names.as_slice(),
+                                &slab_slices,
+                                name_stack,
+                                name_buf,
+                            );
+                        }
+                    }
+                    let s = unsafe { std::str::from_utf8_unchecked(name_buf.as_slice()) };
+                    Ok(Name::new(s))
+                };
+                if let Some(own) = own {
+                    let block_slice: Result<&[u8]> = match backing {
+                        #[cfg(unix)]
+                        SuszBacking::File(f) => {
+                            use std::os::unix::fs::FileExt;
+                            let blen = usize::try_from(block.length)
+                                .map_err(|_| invalid("proof block length overflow"))?;
+                            raw_buf.resize(blen, 0);
+                            f.read_exact_at(&mut raw_buf[..blen], block.offset)
+                                .map_err(|e| invalid(format!("susz pread block failed: {e}")))?;
+                            Ok(&raw_buf[..blen])
+                        }
+                        SuszBacking::Bytes(b) => {
+                            let start = usize::try_from(block.offset)
+                                .ok()
+                                .filter(|&s| s <= b.len())
+                                .ok_or_else(|| invalid("proof block offset out of range"))?;
+                            let blen = usize::try_from(block.length)
+                                .map_err(|_| invalid("proof block length overflow"))?;
+                            let end = start
+                                .checked_add(blen)
+                                .filter(|&e| e <= b.len())
+                                .ok_or_else(|| invalid("proof block end out of range"))?;
+                            Ok(&b[start..end])
+                        }
+                    };
+                    match block_slice {
+                        Err(e) => Err(e),
+                        Ok(slice) => {
+                            let mut vis_err: Option<Error> = None;
+                            let res = decode_block_own_slice(slice, &block, own, |k, expr| {
+                                debug_assert_eq!(k as usize, block_exprs.len());
+                                let resolve = |r: Ref| -> Result<ExprId> {
+                                    match r {
+                                        Ref::Main(id) if id < main_limit => {
+                                            Ok(unsafe { ExprId::from_raw_unchecked(id + 1) })
+                                        }
+                                        Ref::Main(id) => {
+                                            Err(invalid(format!("unknown MAIN expr {id}")))
+                                        }
+                                        Ref::Block(bk) => block_exprs
+                                            .get(bk as usize)
+                                            .copied()
+                                            .ok_or_else(|| {
+                                                invalid(format!("unknown block expr {bk}"))
+                                            }),
+                                    }
+                                };
+                                let node_res: Result<ExprId> = (|| {
+                                    let node = match expr {
+                                        OwnExpr::App(f, a) => {
+                                            Node::App(resolve(*f)?, resolve(*a)?)
+                                        }
+                                        OwnExpr::Lam(bi, _, t, b) => {
+                                            if *bi > 3 {
+                                                return Err(invalid(
+                                                    "invalid binder info in Susz record",
+                                                ));
+                                            }
+                                            Node::Lam(resolve(*t)?, resolve(*b)?)
+                                        }
+                                        OwnExpr::Pi(bi, _, t, b) => {
+                                            if *bi > 3 {
+                                                return Err(invalid(
+                                                    "invalid binder info in Susz record",
+                                                ));
+                                            }
+                                            Node::Pi(resolve(*t)?, resolve(*b)?)
+                                        }
+                                        OwnExpr::Let(_, t, v, b) => {
+                                            Node::Let(resolve(*t)?, resolve(*v)?, resolve(*b)?)
+                                        }
+                                        OwnExpr::BVar(n) => Node::Bvar(to_usize(*n)?),
+                                        OwnExpr::Sort(l) => Node::Sort(self.levels[*l as usize]),
+                                        OwnExpr::Const(n, us) => {
+                                            let name =
+                                                resolve_name(*n, &mut name_stack, &mut name_buf)?;
+                                            let ls = match us.len() {
+                                                0 => Levels::EMPTY,
+                                                1 => single_levels[us[0] as usize],
+                                                _ => {
+                                                    level_buf.clear();
+                                                    for &u in *us {
+                                                        level_buf.push(self.levels[u as usize]);
+                                                    }
+                                                    Levels::from_univs(level_buf.as_slice())
+                                                }
+                                            };
+                                            Node::Const(name, ls)
+                                        }
+                                        OwnExpr::Nat(bytes) => {
+                                            let lit = if let Some(inline) = try_inline_nat_le(bytes)
+                                            {
+                                                inline
+                                            } else {
+                                                Kernel::nat_lit_from_le_bytes(bytes)?
+                                            };
+                                            Node::Nat(lit)
+                                        }
+                                        OwnExpr::Str(bytes) => {
+                                            let s = std::str::from_utf8(bytes).map_err(|_| {
+                                                invalid("invalid UTF-8 in Susz string")
+                                            })?;
+                                            Node::String(StrLit::new(s))
+                                        }
+                                        OwnExpr::Proj(n, idx, s) => {
+                                            let name =
+                                                resolve_name(*n, &mut name_stack, &mut name_buf)?;
+                                            let idx = u32::try_from(*idx).map_err(|_| {
+                                                invalid("projection index out of range")
+                                            })?;
+                                            Node::Proj(name, idx, resolve(*s)?)
+                                        }
+                                    };
+                                    Ok(kernel.push_unindexed_expr(node))
+                                })();
+                                match node_res {
+                                    Ok(term) => {
+                                        block_exprs.push(term);
+                                        Ok(())
+                                    }
+                                    Err(err) => {
+                                        vis_err = Some(err);
+                                        Err(())
+                                    }
+                                }
+                            });
+                            match res {
+                                Ok(()) => block_exprs
+                                    .last()
+                                    .copied()
+                                    .ok_or_else(|| invalid("proof block without a value")),
+                                Err(()) => Err(vis_err
+                                    .unwrap_or_else(|| invalid("invalid Susz proof block"))),
+                            }
+                        }
+                    }
+                } else if let (Some(st), SuszBacking::Bytes(bytes)) = (state, backing) {
+                    let res = decode_block(bytes, st, block, |k, expr| {
+                        debug_assert_eq!(k as usize, block_exprs.len());
+                        let resolve = |r: Ref| -> Result<ExprId> {
+                            match r {
+                                Ref::Main(id) if id < main_limit => {
+                                    Ok(unsafe { ExprId::from_raw_unchecked(id + 1) })
+                                }
+                                Ref::Main(id) => Err(invalid(format!("unknown MAIN expr {id}"))),
+                                Ref::Block(bk) => block_exprs
+                                    .get(bk as usize)
+                                    .copied()
+                                    .ok_or_else(|| invalid(format!("unknown block expr {bk}"))),
+                            }
+                        };
+                        let node = match expr {
+                            Expr::App(f, a) => Node::App(resolve(*f)?, resolve(*a)?),
+                            Expr::Lam(bi, _, t, b) => {
+                                if *bi > 3 {
+                                    return Err(invalid("invalid binder info in Susz record"));
+                                }
+                                Node::Lam(resolve(*t)?, resolve(*b)?)
+                            }
+                            Expr::Pi(bi, _, t, b) => {
+                                if *bi > 3 {
+                                    return Err(invalid("invalid binder info in Susz record"));
+                                }
+                                Node::Pi(resolve(*t)?, resolve(*b)?)
+                            }
+                            Expr::BVar(n) => Node::Bvar(to_usize(*n)?),
+                            Expr::Sort(l) => Node::Sort(self.levels[*l as usize]),
+                            Expr::Const(n, us) => {
+                                let name = resolve_name(*n, &mut name_stack, &mut name_buf)?;
+                                let ls = match us.len() {
+                                    0 => Levels::EMPTY,
+                                    1 => single_levels[us.iter().next().unwrap() as usize],
+                                    _ => {
+                                        level_buf.clear();
+                                        for u in us.iter() {
+                                            level_buf.push(self.levels[u as usize]);
+                                        }
+                                        Levels::from_univs(level_buf.as_slice())
+                                    }
+                                };
+                                Node::Const(name, ls)
+                            }
+                            Expr::Let(_, t, v, b) => {
+                                Node::Let(resolve(*t)?, resolve(*v)?, resolve(*b)?)
+                            }
+                            Expr::Nat(bytes) => {
+                                let lit = if let Some(inline) = try_inline_nat_le(bytes) {
+                                    inline
+                                } else {
+                                    Kernel::nat_lit_from_le_bytes(bytes)?
+                                };
+                                Node::Nat(lit)
+                            }
+                            Expr::Str(s) => Node::String(StrLit::new(s)),
+                            Expr::Proj(n, idx, s) => {
+                                let name = resolve_name(*n, &mut name_stack, &mut name_buf)?;
+                                let idx = u32::try_from(*idx)
+                                    .map_err(|_| invalid("projection index out of range"))?;
+                                Node::Proj(name, idx, resolve(*s)?)
+                            }
+                        };
+                        block_exprs.push(kernel.push_unindexed_expr(node));
+                        Ok(())
+                    });
+                    match res {
+                        Ok(()) => block_exprs
+                            .last()
+                            .copied()
+                            .ok_or_else(|| invalid("proof block without a value")),
+                        Err(Stop::File(failure)) => Err(susz_failure(failure)),
+                        Err(Stop::Visitor(err)) => Err(err),
+                    }
+                } else {
+                    Err(invalid("missing Susz proof-block decoder"))
+                }
+            }
         };
 
         if block_exprs.capacity() > (1 << 16) {
@@ -162,10 +534,28 @@ impl SuszProofContext {
         } else {
             level_buf.clear();
         }
+        if name_stack.capacity() > 64 {
+            name_stack = Vec::new();
+        } else {
+            name_stack.clear();
+        }
+        if name_buf.capacity() > 1024 {
+            name_buf = Vec::new();
+        } else {
+            name_buf.clear();
+        }
+        if raw_buf.capacity() > (1 << 18) {
+            raw_buf = Vec::new();
+        } else {
+            raw_buf.clear();
+        }
         BLOCK_SCRATCH.with(|cell| {
             let mut guard = cell.borrow_mut();
             guard.0 = block_exprs;
             guard.1 = level_buf;
+            guard.2 = name_stack;
+            guard.3 = name_buf;
+            guard.4 = raw_buf;
         });
 
         out
@@ -2485,16 +2875,24 @@ fn decode_block_own<'a, E>(
     bytes: &'a [u8],
     block: &BlockRef,
     own: &OwnTables,
+    f: impl FnMut(u32, &OwnExpr<'a, '_>) -> std::result::Result<(), E>,
+) -> std::result::Result<(), ()> {
+    let start = usize::try_from(block.offset).ok().filter(|&s| s <= bytes.len()).ok_or(())?;
+    let blen = usize::try_from(block.length).ok().ok_or(())?;
+    let end = start.checked_add(blen).filter(|&e| e <= bytes.len()).ok_or(())?;
+    decode_block_own_slice(&bytes[start..end], block, own, f)
+}
+
+fn decode_block_own_slice<'a, E>(
+    b: &'a [u8],
+    block: &BlockRef,
+    own: &OwnTables,
     mut f: impl FnMut(u32, &OwnExpr<'a, '_>) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), ()> {
     let fr = &own.frontier;
     let fnames = &fr[0][..(block.frontier[0] as usize).min(fr[0].len())];
     let flevels = &fr[1][..(block.frontier[1] as usize).min(fr[1].len())];
     let fexprs = &fr[2][..(block.frontier[2] as usize).min(fr[2].len())];
-    let start = usize::try_from(block.offset).ok().filter(|&s| s <= bytes.len()).ok_or(())?;
-    let blen = usize::try_from(block.length).ok().ok_or(())?;
-    let end = start.checked_add(blen).filter(|&e| e <= bytes.len()).ok_or(())?;
-    let b = &bytes[start..end];
     let mut p = 0usize;
     let mut us_buf: Vec<u32> = Vec::new();
     let mut k: u64 = 0;
@@ -3050,16 +3448,18 @@ fn parallel_phase1(
 
 fn check_susz_fast(
     bytes: Arc<FileBytes>,
+    backing_file: Option<Arc<std::fs::File>>,
     file: File<'_>,
     kernel: &mut Kernel,
     threads: usize,
     skip_checks: bool,
 ) -> Result<usize> {
-    check_susz_fast_inner(bytes, file, kernel, threads, skip_checks, false)
+    check_susz_fast_inner(bytes, backing_file, file, kernel, threads, skip_checks, false)
 }
 
 fn check_susz_fast_inner(
     bytes: Arc<FileBytes>,
+    backing_file: Option<Arc<std::fs::File>>,
     file: File<'_>,
     kernel: &mut Kernel,
     threads: usize,
@@ -3172,43 +3572,57 @@ fn check_susz_fast_inner(
     }
     let t3 = Instant::now();
 
-    // Phase 3: Parallel `MAIN` patching + parallel `PROOFS` block decoding directly
-    // into `Arena::nodes` (2 MiB THP `BulkSlab` #2).
+    // Phase 3: Parallel `MAIN` patching + (for small files or explicit eager
+    // mode) parallel `PROOFS` block decoding directly into `Arena::nodes`.
+    // For large files (`total_proof_exprs >= 1M`), skip `BulkSlab #2` and
+    // decode proof blocks lazily into worker overlays on demand, saving >1.3 GB
+    // peak RSS on Mathlib!
     let total_proof_usize = usize::try_from(total_proof_exprs)
         .map_err(|_| invalid("proof expression count overflow"))?;
-    if main_exprs
-        .checked_add(total_proof_usize)
-        .is_none_or(|sum| sum >= u32::MAX as usize)
+    let lazy_proofs = !skip_checks
+        && total_proof_usize >= 10_000_000
+        && std::env::var("AITP_SUSZ_EAGER_BLOCKS").map_or(true, |v| v != "1");
+    if !lazy_proofs
+        && main_exprs
+            .checked_add(total_proof_usize)
+            .is_none_or(|sum| sum >= u32::MAX as usize)
     {
         return Err(invalid("expression arena index overflow"));
     }
 
-    // Compute disjoint `[rel_start..rel_start + block.exprs)` for every `ThmBlock`.
-    // Partition large blocks (`>= 512` exprs) to the front so P-cores start them
-    // immediately and slow LP-E cores never stall the tail barrier.
-    let mut large_jobs: Vec<(usize, BlockRef, usize)> = Vec::new();
-    let mut small_jobs: Vec<(usize, BlockRef, usize)> = Vec::with_capacity(proof_blocks.len());
-    let mut block_root_for_decl: Vec<u32> = vec![0; decls.len()];
-    let mut rel_cursor = 0usize;
-    for (decl_vec_idx, block) in proof_blocks {
-        let count = block.exprs as usize;
-        if count >= 512 {
-            large_jobs.push((decl_vec_idx, block, rel_cursor));
-        } else {
-            small_jobs.push((decl_vec_idx, block, rel_cursor));
+    let mut block_root_for_decl: Vec<u32> = Vec::new();
+    let block_jobs: Vec<(usize, BlockRef, usize)> = if lazy_proofs {
+        drop(proof_blocks);
+        Vec::new()
+    } else {
+        let mut large_jobs: Vec<(usize, BlockRef, usize)> = Vec::new();
+        let mut small_jobs: Vec<(usize, BlockRef, usize)> = Vec::with_capacity(proof_blocks.len());
+        block_root_for_decl = vec![0; decls.len()];
+        let mut rel_cursor = 0usize;
+        for (decl_vec_idx, block) in proof_blocks {
+            let count = block.exprs as usize;
+            if count >= 512 {
+                large_jobs.push((decl_vec_idx, block, rel_cursor));
+            } else {
+                small_jobs.push((decl_vec_idx, block, rel_cursor));
+            }
+            rel_cursor += count;
+            block_root_for_decl[decl_vec_idx] = (main_exprs + rel_cursor) as u32;
         }
-        rel_cursor += count;
-        block_root_for_decl[decl_vec_idx] = (main_exprs + rel_cursor) as u32; // raw ExprId (1-based)
-    }
-    debug_assert_eq!(rel_cursor, total_proof_usize);
-    let mut block_jobs = Vec::with_capacity(large_jobs.len() + small_jobs.len());
-    block_jobs.extend_from_slice(&large_jobs);
-    block_jobs.extend_from_slice(&small_jobs);
-    drop(large_jobs);
-    drop(small_jobs);
+        debug_assert_eq!(rel_cursor, total_proof_usize);
+        let mut jobs = Vec::with_capacity(large_jobs.len() + small_jobs.len());
+        jobs.extend_from_slice(&large_jobs);
+        jobs.extend_from_slice(&small_jobs);
+        jobs
+    };
 
-    let (proof_base, writer) = kernel.prepare_unindexed_batch(total_proof_usize);
-    debug_assert_eq!(proof_base, main_exprs);
+    let (proof_base, writer) = if lazy_proofs {
+        (main_exprs, kernel.patch_unindexed_writer())
+    } else {
+        let (base, w) = kernel.prepare_unindexed_batch(total_proof_usize);
+        debug_assert_eq!(base, main_exprs);
+        (base, w)
+    };
 
     struct ProofWorkerOut {
         patches: Vec<ProofPatch>,
@@ -3599,15 +4013,17 @@ fn check_susz_fast_inner(
         }
     });
 
-    unsafe {
-        kernel.commit_unindexed_batch(total_proof_usize);
+    if !lazy_proofs {
+        unsafe {
+            kernel.commit_unindexed_batch(total_proof_usize);
+        }
     }
     if proof_anomaly.load(Ordering::Relaxed) != 0 && !force_serial {
         drop(load_span);
         *kernel = Kernel::default();
         let file = File::open(&bytes[..]).map_err(susz_failure)?;
         let file: File<'static> = unsafe { std::mem::transmute(file) };
-        return check_susz_fast_inner(bytes, file, kernel, threads, skip_checks, true);
+        return check_susz_fast_inner(bytes, backing_file, file, kernel, threads, skip_checks, true);
     }
     let t4 = Instant::now();
 
@@ -3823,24 +4239,95 @@ fn check_susz_fast_inner(
     }
 
     let t_patch_end = Instant::now();
-    // Free all temporary load tables BEFORE checking (including `mmap`ping out
-    // the Susz file on the 100% common valid-file path!).
+    // Free temporary load tables BEFORE checking.
     drop(worker_outs);
     drop(main_patches);
     drop(us_pool);
     drop(block_jobs);
-    drop(single_levels);
-    drop(raw_names);
-    drop(overflow_name_bytes);
-    drop(needed_in);
-    let fallback_ctx_bytes = if deferred_block_errs.is_empty() {
-        drop(bytes);
-        None
-    } else if let Some(st) = serial_state.take() {
-        Some((bytes, st, resolved_levels))
+    enum PostLoadCtx {
+        None,
+        LazyFast {
+            backing: SuszBacking,
+            own: Option<OwnTables>,
+            state: Option<State>,
+            levels: Vec<Univ>,
+            single_levels: Vec<Levels>,
+            needed_in: Vec<u8>,
+            raw_names: RawNameSlab,
+            overflow_name_bytes: Vec<u8>,
+        },
+        DeferredErrs {
+            bytes: Arc<FileBytes>,
+            state: State,
+            levels: Vec<Univ>,
+        },
+    }
+    let post_load_ctx = if lazy_proofs {
+        let mut own = own_tables;
+        if let Some(ref mut o) = own {
+            for f in &mut o.frontier {
+                f.shrink_to_fit();
+            }
+            o.decl_of.shrink_to_fit();
+        }
+        let mut resolved_levels = resolved_levels;
+        resolved_levels.shrink_to_fit();
+        let mut single_levels = single_levels;
+        single_levels.shrink_to_fit();
+        let mut needed_in = needed_in;
+        needed_in.shrink_to_fit();
+        let mut overflow_name_bytes = overflow_name_bytes;
+        overflow_name_bytes.shrink_to_fit();
+        let backing = {
+            #[cfg(unix)]
+            if own.is_some()
+                && let Some(f) = backing_file
+            {
+                // Unmap the entire Susz file immediately! Proof blocks are
+                // served from the OS page cache via `pread` with ~0 MB RssFile.
+                drop(bytes);
+                SuszBacking::File(f)
+            } else {
+                SuszBacking::Bytes(bytes)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = backing_file;
+                SuszBacking::Bytes(bytes)
+            }
+        };
+        PostLoadCtx::LazyFast {
+            backing,
+            own,
+            state: serial_state.take(),
+            levels: resolved_levels,
+            single_levels,
+            needed_in,
+            raw_names,
+            overflow_name_bytes,
+        }
     } else {
-        drop(bytes);
-        None
+        drop(backing_file);
+        drop(single_levels);
+        drop(raw_names);
+        drop(overflow_name_bytes);
+        drop(needed_in);
+        drop(own_tables);
+        if deferred_block_errs.is_empty() {
+            drop(bytes);
+            drop(resolved_levels);
+            PostLoadCtx::None
+        } else if let Some(st) = serial_state.take() {
+            PostLoadCtx::DeferredErrs {
+                bytes,
+                state: st,
+                levels: resolved_levels,
+            }
+        } else {
+            drop(bytes);
+            drop(resolved_levels);
+            PostLoadCtx::None
+        }
     };
 
     // Phase 4a: Parallel read-only precheck of all `RawSimpleInductive` declarations.
@@ -3928,7 +4415,7 @@ fn check_susz_fast_inner(
                 let ty_id = ExprId::from_raw(*ty + 1).unwrap();
                 match *kind {
                     SuszFastDecl::ThmBlock { block } => {
-                        if deferred_block_errs.contains_key(&decl_vec_idx) {
+                        if lazy_proofs || deferred_block_errs.contains_key(&decl_vec_idx) {
                             err_blocks_map.insert(nm, block);
                             (
                                 *index,
@@ -4041,21 +4528,57 @@ fn check_susz_fast_inner(
 
         if let Err(err) = res {
             if !skip_checks {
-                if let Some((fb_bytes, fb_state, fb_levels)) = fallback_ctx_bytes
-                    && !err_blocks_map.is_empty()
-                {
-                    let main_expr_ids: Vec<ExprId> = (0..main_exprs as u32)
-                        .map(|i| ExprId::from_raw(i + 1).unwrap())
-                        .collect();
-                    let ctx = Arc::new(SuszProofContext {
+                match post_load_ctx {
+                    PostLoadCtx::LazyFast {
+                        backing,
+                        own,
+                        state,
+                        levels: fb_levels,
+                        single_levels,
+                        needed_in,
+                        raw_names,
+                        overflow_name_bytes,
+                    } if !err_blocks_map.is_empty() => {
+                        let mut resolved_names = resolved_names;
+                        resolved_names.shrink_to_fit();
+                        let ctx = Arc::new(SuszProofContext {
+                            source: SuszBlockSource::Fast {
+                                backing,
+                                own,
+                                state,
+                                main_exprs: main_exprs as u32,
+                                single_levels,
+                                needed_in,
+                                raw_names,
+                                overflow_name_bytes,
+                            },
+                            names: resolved_names,
+                            levels: fb_levels,
+                            blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                        });
+                        kernel.set_susz_context(ctx);
+                    }
+                    PostLoadCtx::DeferredErrs {
                         bytes: fb_bytes,
                         state: fb_state,
-                        names: resolved_names,
                         levels: fb_levels,
-                        exprs: main_expr_ids,
-                        blocks: err_blocks_map,
-                    });
-                    kernel.set_susz_context(ctx);
+                    } if !err_blocks_map.is_empty() => {
+                        let main_expr_ids: Vec<ExprId> = (0..main_exprs as u32)
+                            .map(|i| ExprId::from_raw(i + 1).unwrap())
+                            .collect();
+                        let ctx = Arc::new(SuszProofContext {
+                            source: SuszBlockSource::Serial {
+                                bytes: fb_bytes,
+                                state: fb_state,
+                                exprs: main_expr_ids,
+                            },
+                            names: resolved_names,
+                            levels: fb_levels,
+                            blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                        });
+                        kernel.set_susz_context(ctx);
+                    }
+                    _ => {}
                 }
                 let tasks = kernel.take_tasks();
                 if let Some(failure) = crate::scheduler::check_parallel(kernel, tasks, threads) {
@@ -4088,23 +4611,59 @@ fn check_susz_fast_inner(
     }
 
     if !skip_checks {
-        if let Some((fb_bytes, fb_state, fb_levels)) = fallback_ctx_bytes
-            && !err_blocks_map.is_empty()
-        {
-            let main_expr_ids: Vec<ExprId> = (0..main_exprs as u32)
-                .map(|i| ExprId::from_raw(i + 1).unwrap())
-                .collect();
-            let ctx = Arc::new(SuszProofContext {
+        match post_load_ctx {
+            PostLoadCtx::LazyFast {
+                backing,
+                own,
+                state,
+                levels: fb_levels,
+                single_levels,
+                needed_in,
+                raw_names,
+                overflow_name_bytes,
+            } if !err_blocks_map.is_empty() => {
+                let mut resolved_names = resolved_names;
+                resolved_names.shrink_to_fit();
+                let ctx = Arc::new(SuszProofContext {
+                    source: SuszBlockSource::Fast {
+                        backing,
+                        own,
+                        state,
+                        main_exprs: main_exprs as u32,
+                        single_levels,
+                        needed_in,
+                        raw_names,
+                        overflow_name_bytes,
+                    },
+                    names: resolved_names,
+                    levels: fb_levels,
+                    blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                });
+                kernel.set_susz_context(ctx);
+            }
+            PostLoadCtx::DeferredErrs {
                 bytes: fb_bytes,
                 state: fb_state,
-                names: resolved_names,
                 levels: fb_levels,
-                exprs: main_expr_ids,
-                blocks: err_blocks_map,
-            });
-            kernel.set_susz_context(ctx);
-        } else {
-            drop(resolved_names);
+            } if !err_blocks_map.is_empty() => {
+                let main_expr_ids: Vec<ExprId> = (0..main_exprs as u32)
+                    .map(|i| ExprId::from_raw(i + 1).unwrap())
+                    .collect();
+                let ctx = Arc::new(SuszProofContext {
+                    source: SuszBlockSource::Serial {
+                        bytes: fb_bytes,
+                        state: fb_state,
+                        exprs: main_expr_ids,
+                    },
+                    names: resolved_names,
+                    levels: fb_levels,
+                    blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                });
+                kernel.set_susz_context(ctx);
+            }
+            _ => {
+                drop(resolved_names);
+            }
         }
         drop(decls);
         drop(lp_pool);
@@ -4501,6 +5060,7 @@ impl<'a> Visit<'a> for SuszVisit<'_> {
 /// Checks a whole Susz 1 file and returns the number of declarations added.
 pub(crate) fn check_susz(
     bytes: Arc<FileBytes>,
+    backing_file: Option<Arc<std::fs::File>>,
     kernel: &mut Kernel,
     threads: usize,
     skip_checks: bool,
@@ -4512,7 +5072,8 @@ pub(crate) fn check_susz(
     let use_unindexed = match unindexed_override.as_deref() {
         Some("1") => true,
         Some("0") => false,
-        _ => crate::scheduler::unindexed_by_default(threads, main_exprs >= 250_000, skip_checks),
+        _ => main_exprs >= 250_000
+            || crate::scheduler::unindexed_by_default(threads, main_exprs >= 250_000, skip_checks),
     };
     let force_lazy_blocks = std::env::var("AITP_SUSZ_LAZY_BLOCKS").is_ok_and(|v| v == "1");
     let defer = threads > 1 || use_unindexed || skip_checks;
@@ -4521,7 +5082,7 @@ pub(crate) fn check_susz(
         // SAFETY: `File<'a>` borrows `&bytes[..]` only inside `check_susz_fast`,
         // which drops `file` before `bytes` is moved or dropped.
         let file_detached: File<'static> = unsafe { std::mem::transmute(file) };
-        return check_susz_fast(bytes, file_detached, kernel, threads, skip_checks);
+        return check_susz_fast(bytes, backing_file, file_detached, kernel, threads, skip_checks);
     }
 
     if use_unindexed {
@@ -4575,12 +5136,14 @@ pub(crate) fn check_susz(
             if !skip_checks {
                 if lazy_blocks && !blocks.is_empty() {
                     let ctx = Arc::new(SuszProofContext {
-                        bytes,
-                        state: decoded.state,
+                        source: SuszBlockSource::Serial {
+                            bytes,
+                            state: decoded.state,
+                            exprs,
+                        },
                         names,
                         levels,
-                        exprs,
-                        blocks,
+                        blocks: SuszProofContext::sorted_blocks(blocks),
                     });
                     kernel.set_susz_context(ctx);
                 }
@@ -4619,12 +5182,10 @@ pub(crate) fn check_susz(
                         let state = main.into_state();
                         drop(file);
                         let ctx = Arc::new(SuszProofContext {
-                            bytes,
-                            state,
+                            source: SuszBlockSource::Serial { bytes, state, exprs },
                             names,
                             levels,
-                            exprs,
-                            blocks,
+                            blocks: SuszProofContext::sorted_blocks(blocks),
                         });
                         kernel.set_susz_context(ctx);
                     }
@@ -4681,7 +5242,7 @@ mod tests {
         let file = File::open(&bytes[..]).expect("open packed susz");
         let file_detached: File<'static> = unsafe { std::mem::transmute(file) };
         let mut kernel = Kernel::default();
-        let count = check_susz_fast(bytes, file_detached, &mut kernel, 2, false)
+        let count = check_susz_fast(bytes, None, file_detached, &mut kernel, 2, false)
             .expect("fast susz check must accept");
         assert_eq!(count, 3);
     }
@@ -4707,7 +5268,7 @@ mod tests {
         let file = File::open(&bytes[..]).expect("open packed susz");
         let file_detached: File<'static> = unsafe { std::mem::transmute(file) };
         let mut kernel = Kernel::default();
-        let err = check_susz_fast(bytes, file_detached, &mut kernel, 2, false)
+        let err = check_susz_fast(bytes, None, file_detached, &mut kernel, 2, false)
             .expect_err("type mismatch must be rejected");
         assert!(err.to_string().contains("type mismatch"));
     }

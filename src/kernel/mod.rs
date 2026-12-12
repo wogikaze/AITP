@@ -11,6 +11,7 @@ mod projection;
 mod quotient;
 mod recursor;
 pub mod nbe;
+mod nbe_derive;
 mod subst;
 mod universe;
 mod whnf;
@@ -123,6 +124,8 @@ impl FastConst {
 /// Lock-free static syntactic NbE metadata shared across all worker threads
 /// (lazily computed on first touch via relaxed atomics, OS demand-zeroed via
 /// `calloc` at `Seed` creation so load/`seed()` cost is ~0 ms).
+const SHARED_CHECKED_BITS: usize = 19; // 524,288 slots × 8 B = 4 MiB shared across all workers.
+
 pub(super) struct SharedNbeMeta {
     /// Bit 63 = ready; bits 0..63 = proof-argument mask for the first 63 args.
     pub proof_args_63: Box<[std::sync::atomic::AtomicU64]>,
@@ -132,6 +135,10 @@ pub(super) struct SharedNbeMeta {
     /// `0` = uncomputed, `1` = never positive sort (or >= 254 args),
     /// `2 + arity` = `family_not_prop(name, count)` is true iff `count == arity`.
     pub pos_sort_arity: Box<[std::sync::atomic::AtomicU8]>,
+    /// Lock-free direct-mapped cache of closed, universe-parameter-free base
+    /// `ExprId`s already verified well-typed: `(term_raw << 32) | valid_from`
+    /// where `valid_from = max_const_order + 1` (0 = empty).
+    pub checked_closed: Box<[std::sync::atomic::AtomicU64]>,
 }
 
 impl SharedNbeMeta {
@@ -159,11 +166,51 @@ impl SharedNbeMeta {
             let raw = Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut [AtomicU8];
             Box::from_raw(raw)
         };
+        let checked_closed = unsafe {
+            let raw = Box::into_raw(vec![0u64; 1usize << SHARED_CHECKED_BITS].into_boxed_slice())
+                as *mut [AtomicU64];
+            Box::from_raw(raw)
+        };
         Self {
             proof_args_63,
             not_proof_arity,
             pos_sort_arity,
+            checked_closed,
         }
+    }
+
+    #[inline]
+    pub fn is_checked_closed(&self, term: ExprId, order_limit: Option<u32>) -> Option<u32> {
+        let raw = term.raw();
+        let idx = (u64::from(raw).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            >> (64 - SHARED_CHECKED_BITS)) as usize;
+        let entry = self.checked_closed[idx].load(std::sync::atomic::Ordering::Relaxed);
+        if (entry >> 32) as u32 != raw {
+            return None;
+        }
+        let valid_from = entry as u32;
+        if valid_from == 0 {
+            return None;
+        }
+        order_limit
+            .is_none_or(|limit| limit >= valid_from)
+            .then_some(valid_from)
+    }
+
+    #[inline]
+    pub fn mark_checked_closed(&self, term: ExprId, valid_from: u32) {
+        if valid_from == 0 || valid_from == u32::MAX {
+            return;
+        }
+        let raw = term.raw();
+        let idx = (u64::from(raw).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            >> (64 - SHARED_CHECKED_BITS)) as usize;
+        let prev = self.checked_closed[idx].load(std::sync::atomic::Ordering::Relaxed);
+        if (prev >> 32) as u32 == raw && (prev as u32) <= valid_from {
+            return;
+        }
+        let packed = (u64::from(raw) << 32) | u64::from(valid_from);
+        self.checked_closed[idx].store(packed, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -433,6 +480,13 @@ impl Kernel {
         } else {
             self.sync_fast_const(name);
         }
+    }
+
+    /// Append a node directly into the worker's overlay arena without
+    /// hash-consing (used for already-deduplicated Susz proof blocks).
+    #[inline]
+    pub(crate) fn push_unindexed_expr(&mut self, node: Node) -> ExprId {
+        self.arena.push_unindexed(node)
     }
 
     pub(crate) fn intern(&mut self, node: Node) -> ExprId {
@@ -884,7 +938,7 @@ impl Kernel {
         if nbe::enabled()
             && !self.allow_unsafe
             && !self.allow_partial
-            && self.nbe_check(ty, value, theorem)
+            && self.nbe_check(params, ty, value, theorem)
         {
             #[cfg(feature = "profile")]
             if let Some(start) = decl_start {
@@ -1291,7 +1345,7 @@ impl Kernel {
         reset(&mut self.loose_mask_cache);
         if self.arena.checkpoint() > self.session_start {
             self.arena.truncate(self.session_start);
-            self.nbe.invalidate();
+            self.nbe.invalidate_arena_only();
         }
     }
 
@@ -1560,7 +1614,7 @@ fn session_nodes() -> usize {
         std::env::var("AITP_SESSION_NODES")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(4_000_000)
+            .unwrap_or(131_072)
     })
 }
 

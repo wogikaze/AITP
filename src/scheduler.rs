@@ -9,7 +9,9 @@ use crate::reader::export::Scanned;
 use std::io::{BufRead, Cursor, Read};
 
 /// Declarations a worker checks before starting over with a fresh kernel.
-const RENEWAL: usize = 32_768;
+const RENEWAL: usize = 8_192;
+/// Tighter renewal interval on huge inputs (e.g. Mathlib) to bound multi-worker RSS.
+const LARGE_RENEWAL: usize = 4_096;
 
 /// Bytes read at a time for scanning on other threads.
 const BLOCK: usize = 4 << 20;
@@ -143,7 +145,13 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
                     }
                 })
                 .max(1);
-            return crate::reader::susz::check_susz(bytes, &mut kernel, threads, skip);
+            return crate::reader::susz::check_susz(
+                bytes,
+                Some(std::sync::Arc::new(file)),
+                &mut kernel,
+                threads,
+                skip,
+            );
         }
         if file_len >= (16 << 20) {
             let threads = std::env::var("AITP_THREADS")
@@ -217,7 +225,7 @@ fn check_inner(mut input: impl BufRead + Send) -> Result<usize> {
                     }
                 })
                 .max(1);
-            return crate::reader::susz::check_susz(bytes, &mut kernel, threads, skip);
+            return crate::reader::susz::check_susz(bytes, None, &mut kernel, threads, skip);
         }
     }
     let mut line = 0;
@@ -742,9 +750,27 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                             // A fresh kernel now and then frees what the old
                             // one accumulated (caches, interned levels).
                             since_renewal += 1;
-                            if since_renewal > RENEWAL {
+                            let renewal = if tasks.len() > 200_000 {
+                                LARGE_RENEWAL
+                            } else {
+                                RENEWAL
+                            };
+                            if since_renewal > renewal {
                                 since_renewal = 0;
                                 drop(kernel.take());
+                                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                                {
+                                    static TRIM_TICK: std::sync::atomic::AtomicUsize =
+                                        std::sync::atomic::AtomicUsize::new(0);
+                                    if TRIM_TICK.fetch_add(1, Relaxed) % 4 == 0 {
+                                        unsafe extern "C" {
+                                            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+                                        }
+                                        unsafe {
+                                            malloc_trim(0);
+                                        }
+                                    }
+                                }
                                 kernel = Some(Kernel::from_seed(&seed, Some(WORKER_RECURSION)));
                             }
                             let kernel = kernel.as_mut().expect("worker kernel");

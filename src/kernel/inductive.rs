@@ -572,7 +572,8 @@ impl Kernel {
                     ));
                 }
             }
-            let nbe_sorts = self.nbe_ctor_field_sorts(parameters, &domains[p..]);
+            let nbe_sorts =
+                self.nbe_ctor_field_sorts(&decl.params, parameters, &domains[p..]);
             let mut recursive = Vec::new();
             let mut ctx = if nbe_sorts.is_none() {
                 parameters.to_vec()
@@ -834,7 +835,8 @@ impl Kernel {
                     ));
                 }
             }
-            let nbe_sorts = self.nbe_ctor_field_sorts(parameters, &domains[p..]);
+            let nbe_sorts =
+                self.nbe_ctor_field_sorts(&decl.params, parameters, &domains[p..]);
             let mut recursive = Vec::new();
             let mut ctx = if nbe_sorts.is_none() {
                 parameters.to_vec()

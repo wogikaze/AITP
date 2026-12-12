@@ -634,6 +634,12 @@ impl Arena {
         }
     }
 
+    /// Number of nodes in the immutable shared base arena (0 if unlayered).
+    #[inline]
+    pub fn base_len(&self) -> usize {
+        self.base_len
+    }
+
     /// Size the index for `nodes` nodes at once: growing it while loading a
     /// large export rewrites the whole table each time it doubles.
     pub fn reserve(&mut self, nodes: usize) {
@@ -778,6 +784,23 @@ impl Arena {
                 at = (at + 1) & mask;
             }
             self.slots[at] = slot(id, hash);
+        }
+    }
+
+    /// Append `node` directly into this layer without inserting into `slots`
+    /// when `slots` is empty (zero hashing, zero hash-table memory — used for
+    /// already-deduplicated Susz proof blocks decoded into worker overlays).
+    #[inline]
+    pub fn push_unindexed(&mut self, node: Node) -> ExprId {
+        if self.unindexed || self.slots.is_empty() {
+            let id = ExprId::from_index(self.base_len + self.nodes.len);
+            let meta = self.compute_meta(&node);
+            self.nodes.push(node);
+            self.metas.push_ready(meta);
+            self.temp_start = self.nodes.len;
+            id
+        } else {
+            self.intern(node)
         }
     }
 
@@ -1145,6 +1168,8 @@ impl Arena {
             self.nodes.truncate(size);
             self.metas.truncate(size);
             self.temp_start = self.temp_start.min(size);
+            self.nodes.shrink();
+            self.metas.shrink();
             return;
         }
         while self.nodes.len > size && self.nodes.len > self.temp_start {
@@ -1165,6 +1190,10 @@ impl Arena {
         // A declaration that built many temporary nodes leaves the table
         // sized for all of them; shrink it once it is mostly empty.
         let indexed = self.nodes.len.saturating_sub(self.temp_start);
+        if indexed == 0 && self.reserved == 0 && self.base.is_some() {
+            self.slots = Vec::new();
+            return;
+        }
         let wanted = ((indexed + 1) * 2).next_power_of_two().max(1 << 12).max(self.reserved);
         if self.slots.len() > 4 * wanted {
             self.rebuild(wanted);

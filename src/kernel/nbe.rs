@@ -15,8 +15,10 @@
 //! checker must be sound, but need not be complete.
 
 use super::{
-    FLAG_HAS_VALUE, FLAG_NATIVE, FLAG_PARTIAL, FLAG_QUOTIENT, FLAG_RECURSOR, FLAG_UNSAFE, Kernel,
+    FLAG_HAS_VALUE, FLAG_INDUCTIVE, FLAG_NATIVE, FLAG_PARTIAL, FLAG_QUOTIENT, FLAG_RECURSOR,
+    FLAG_UNSAFE, Kernel,
     natural::{NatError, NatId, NatOutcome, NatStore, NatValue, arithmetic},
+    nbe_derive::{DOut, DRule, DTree, DeriveSlot, HOT_THRESHOLD, MAX_SLOTS, derive_rule},
 };
 use crate::{
     arena::{
@@ -51,9 +53,9 @@ const CHUNK_SHIFT: u32 = 19;
 const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 const WORDS_PER_CHUNK_SHIFT: u32 = CHUNK_SHIFT - 3;
 const WORDS_PER_CHUNK_MASK: usize = (1 << WORDS_PER_CHUNK_SHIFT) - 1;
-/// Maximum retained chunks kept warm across session resets (16 × 512 KiB = 8 MiB,
-/// matching `bump_limit` so routine resets perform zero `mmap`/`munmap` churn).
-const RETAIN_CHUNKS: usize = 16;
+/// Maximum retained chunks kept warm across session resets (8 × 512 KiB = 4 MiB,
+/// bounding multi-worker RSS while keeping routine resets allocation-free).
+const RETAIN_CHUNKS: usize = 8;
 
 /// Monotonic 8-byte-aligned bump allocator for `Copy` / non-`Drop` NbE objects.
 ///
@@ -435,7 +437,7 @@ impl SparseEnvIntern {
 
     fn clear_or_shrink(&mut self) {
         self.len = 0;
-        if self.slots.len() > 131_072 {
+        if self.slots.len() > 65_536 {
             self.slots = Vec::new();
             self.epoch = 1;
             return;
@@ -621,7 +623,7 @@ impl OpenValTable {
 
     fn clear_or_shrink(&mut self) {
         self.len = 0;
-        if self.slots.len() > 131_072 {
+        if self.slots.len() > 65_536 {
             self.slots = Vec::new();
             self.epoch = 1;
             return;
@@ -757,7 +759,7 @@ impl OpenTyTable {
 
     fn clear_or_shrink(&mut self) {
         self.len = 0;
-        if self.slots.len() > 131_072 {
+        if self.slots.len() > 65_536 {
             self.slots = Vec::new();
             self.epoch = 1;
             return;
@@ -1585,6 +1587,87 @@ impl<const BITS: u32> ThinCache<BITS> {
     }
 }
 
+/// Compact 16-byte direct-mapped cache for closed checked terms across
+/// declarations in a session: `term -> (ty, scope)`. `scope == Params::EMPTY`
+/// means the term has no universe parameters and is valid under every
+/// declaration's universe scope; otherwise it is valid whenever `scope` is
+/// included in the current declaration's universe parameters.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct CheckedTySlot {
+    term: u32,
+    ty: VPtr,
+    scope: Params,
+    epoch: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<CheckedTySlot>() == 16);
+
+impl CheckedTySlot {
+    const EMPTY: Self = Self {
+        term: 0,
+        ty: VPtr(NonZeroU32::MIN),
+        scope: Params::EMPTY,
+        epoch: 0,
+    };
+}
+
+struct CheckedTyCache<const BITS: u32> {
+    slots: Vec<CheckedTySlot>,
+    epoch: u32,
+}
+
+impl<const BITS: u32> Default for CheckedTyCache<BITS> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            epoch: 1,
+        }
+    }
+}
+
+impl<const BITS: u32> CheckedTyCache<BITS> {
+    #[inline(always)]
+    fn index(term: u32) -> usize {
+        (u64::from(term).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - BITS)) as usize
+    }
+
+    #[inline]
+    fn get(&self, term: ExprId) -> Option<(VPtr, Params)> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let raw = term.raw();
+        let slot = unsafe { *self.slots.get_unchecked(Self::index(raw)) };
+        (slot.epoch == self.epoch && slot.term == raw).then_some((slot.ty, slot.scope))
+    }
+
+    #[inline]
+    fn insert(&mut self, term: ExprId, ty: VPtr, scope: Params) {
+        if self.slots.is_empty() {
+            self.slots = vec![CheckedTySlot::EMPTY; 1usize << BITS];
+        }
+        let raw = term.raw();
+        let idx = Self::index(raw);
+        unsafe {
+            *self.slots.get_unchecked_mut(idx) = CheckedTySlot {
+                term: raw,
+                ty,
+                scope,
+                epoch: self.epoch,
+            };
+        }
+    }
+
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slots.fill(CheckedTySlot::EMPTY);
+            self.epoch = 1;
+        }
+    }
+}
+
 /// Lazily cached interned `Name` handles for well-known kernel constants so
 /// hot paths avoid thread-local `Name::new(...)` lookups and string compares.
 #[derive(Default)]
@@ -1753,6 +1836,8 @@ pub(super) struct Nbe {
     /// Atom interning for zero-arg constants (shares inline whnf/ty memos) and sorts.
     const_atoms: HashMap<(Name, Levels), VPtr>,
     sort_atoms: HashMap<Univ, VPtr>,
+    /// Fast direct-indexed cache for small `Nat` literals `0..256` (1 KiB).
+    small_nats: Vec<Option<VPtr>>,
     /// Large natural numbers (> u64::MAX): input literals by node, computed
     /// ones evicted past a budget and replayed from their recipe.
     nats: NatStore,
@@ -1790,9 +1875,16 @@ pub(super) struct Nbe {
     /// (bit 63 = overflow >= 63). Bounded and cleared on `reset()` instead of
     /// allocating a full `arena_nodes * 8 B` dense array per worker thread.
     free_bvars: HashMap<ExprId, u64>,
-    /// Monotonically incremented per declaration so `open_types` checked entries
-    /// expire in O(1) without clearing the table between declarations.
+    /// Monotonically incremented whenever the declaration's universe parameter
+    /// scope changes so `open_types` checked entries stay valid across
+    /// consecutive declarations sharing the same universe parameters.
     decl_epoch: u32,
+    /// Universe parameter list of the active declaration in this session.
+    cur_decl_params: Params,
+    /// Highest constant `order` observed during the current session (or
+    /// `u32::MAX` if a negative visibility / failed check occurred). A session
+    /// only needs to reset on order regression when `cur <= max_const_order`.
+    max_const_order: Cell<u32>,
     /// Whether dense per-`ExprId` open-term arrays are active for this session.
     dense_active: bool,
     /// Target length for dense arrays (= arena node count at start of declaration).
@@ -1804,7 +1896,7 @@ pub(super) struct Nbe {
     /// conversions, plus exact DAG caches for open terms.
     closed_values: Lossy<(ExprId, u32), VPtr, 14>,
     closed_types: Lossy<(ExprId, u32), VPtr, 11>,
-    checked_types: Lossy<ExprId, VPtr, 13>,
+    checked_types: CheckedTyCache<14>,
     /// Unified open value & thunk cache (overflow when dense is active).
     open_values: OpenValTable,
     /// Unified open type cache (overflow when dense is active).
@@ -1824,6 +1916,12 @@ pub(super) struct Nbe {
     proof_args_64: HashMap<Name, u64>,
     /// Fallback for huge arities (`> 64`).
     proof_args: HashMap<(Name, u32), ProofMask>,
+    /// L1-resident direct-mapped cache for hot-definition rule IDs:
+    /// `0` = rejected, `id >= 1` = `derive_pool[id - 1]`.
+    derive_fast: Lossy<Name, u32, 10>,
+    derive_pool: Vec<std::rc::Rc<DRule>>,
+    /// Per-constant hot-definition decision trees (VPtr-free; survive routine resets).
+    derive_rules: HashMap<Name, DeriveSlot>,
     steps: u64,
     /// Times a computation hit the temporary soft step cap (fast-bool
     /// probing) in this session; used to avoid caching context-dependent
@@ -1867,7 +1965,12 @@ impl Nbe {
     /// declarations (the environment only grows, and declarations are
     /// checked in order), except those checked against the declaration's
     /// universe parameters.
-    fn start_declaration(&mut self, arena_nodes: usize) {
+    fn start_declaration(
+        &mut self,
+        arena_nodes: usize,
+        order_limit: Option<u32>,
+        decl_params: Params,
+    ) {
         let want_dense = arena_nodes <= MAX_DENSE_EXPRS;
         self.dense_target = arena_nodes.min(MAX_DENSE_EXPRS);
         let bump_limit = if want_dense {
@@ -1875,21 +1978,32 @@ impl Nbe {
         } else {
             8 * 1024 * 1024
         };
-        if self.val_count > session_values()
+        let order_regressed = match order_limit {
+            Some(cur) => {
+                let m = self.max_const_order.get();
+                self.val_count > 0 && (m == u32::MAX || cur <= m)
+            }
+            None => self.val_count > 0 && self.max_const_order.get() == u32::MAX,
+        };
+        if order_regressed
+            || self.val_count > session_values()
             || self.bump.total_bytes + self.nats.bytes() > bump_limit
-            || self.open_values.len + self.sparse_envs.len() > 48_000
+            || self.open_values.len > 42_000
+            || self.sparse_envs.len() > 42_000
             || self.subs.is_empty()
             || (self.dense_active && !want_dense)
         {
             self.reset(want_dense, false);
         }
-        self.checked_types.clear();
-        self.validated_levels.clear();
-        self.decl_epoch = self.decl_epoch.wrapping_add(1);
-        if self.decl_epoch >= 1024 {
-            self.open_types.clear_or_shrink();
-            self.dense_open_types.fill(DenseTySlot::EMPTY);
-            self.decl_epoch = 1;
+        if decl_params != self.cur_decl_params {
+            self.cur_decl_params = decl_params;
+            self.validated_levels.clear();
+            self.decl_epoch = self.decl_epoch.wrapping_add(1);
+            if self.decl_epoch >= 1024 {
+                self.open_types.clear_or_shrink();
+                self.dense_open_types.fill(DenseTySlot::EMPTY);
+                self.decl_epoch = 1;
+            }
         }
         self.steps = 0;
         let limit = step_limit();
@@ -1901,10 +2015,22 @@ impl Nbe {
     }
 
     /// Force a full NbE cache/arena reset before the next declaration (called
-    /// whenever `Kernel` truncates `Arena` nodes so no stale `ExprId` can ever
-    /// survive across arena truncation).
+    /// whenever `Kernel` truncates `Arena` nodes in non-session mode).
     pub(super) fn invalidate(&mut self) {
         self.reset(false, true);
+    }
+
+    /// Clear all `ExprId`- and `Bump`-dependent caches after an overlay arena
+    /// truncation in `Kernel::end_session`, preserving `Name`/`Univ`-only
+    /// metadata (`derive_rules`, `subs`, universe algebra caches).
+    pub(super) fn invalidate_arena_only(&mut self) {
+        self.reset(false, false);
+        self.free_bvars_fast.clear();
+        if self.free_bvars.capacity() > 65_536 {
+            self.free_bvars = HashMap::default();
+        } else {
+            self.free_bvars.clear();
+        }
     }
 
     fn reset(&mut self, want_dense: bool, full_invalidate: bool) {
@@ -1914,53 +2040,74 @@ impl Nbe {
         for slot in &mut self.const_atom_fast {
             slot.val = None;
         }
-        self.const_atoms.clear();
-        self.sort_atoms.clear();
+        if self.const_atoms.capacity() > 16_384 {
+            self.const_atoms = HashMap::default();
+        } else {
+            self.const_atoms.clear();
+        }
+        if self.sort_atoms.capacity() > 4_096 {
+            self.sort_atoms = HashMap::default();
+        } else {
+            self.sort_atoms.clear();
+        }
+        self.small_nats.fill(None);
         self.nats.clear();
         // Universe algebra caches hold only permanent `Univ`/`Levels` handles
         // and never depend on bump pointers, `Arena`, or `order_limit`.
-        if self.succ_cache.len() > 65_536 {
-            self.succ_cache.clear();
+        if self.succ_cache.len() > 16_384 || self.succ_cache.capacity() > 32_768 {
+            self.succ_cache = HashMap::default();
         }
-        if self.imax_cache.len() > 65_536 {
-            self.imax_cache.clear();
+        if self.imax_cache.len() > 16_384 || self.imax_cache.capacity() > 32_768 {
+            self.imax_cache = HashMap::default();
         }
-        if self.univ_eq_cache.len() > 65_536 {
-            self.univ_eq_cache.clear();
+        if self.univ_eq_cache.len() > 16_384 || self.univ_eq_cache.capacity() > 32_768 {
+            self.univ_eq_cache = HashMap::default();
         }
-        if self.levels_eq_cache.len() > 65_536 {
-            self.levels_eq_cache.clear();
+        if self.levels_eq_cache.len() > 16_384 || self.levels_eq_cache.capacity() > 32_768 {
+            self.levels_eq_cache = HashMap::default();
         }
-        if self.zero_univ_cache.len() > 65_536 {
-            self.zero_univ_cache.clear();
+        if self.zero_univ_cache.len() > 16_384 || self.zero_univ_cache.capacity() > 32_768 {
+            self.zero_univ_cache = HashMap::default();
         }
         // Universe substitutions depend only on `(Params, Levels)` and never on
         // bump pointers; preserve across routine resets (capped below 16_384 so
         // `sub` fits in 14 bits of `OpenTySlot::meta`).
-        if full_invalidate || self.subs.is_empty() || self.subs.len() > 12_000 {
-            self.subs.clear();
+        if full_invalidate || self.subs.is_empty() || self.subs.len() > 8_000 {
+            if self.subs.capacity() > 16_384 {
+                self.subs = Vec::new();
+            } else {
+                self.subs.clear();
+            }
             self.subs.push(Sub {
                 params: Params::EMPTY,
                 levels: Levels::EMPTY,
             });
             self.sub_fast.clear();
-            self.sub_ids.clear();
+            self.sub_ids = HashMap::default();
             self.univ_fast.clear();
-            self.univ_cache.clear();
+            self.univ_cache = HashMap::default();
             self.levels_fast.clear();
-            self.levels_cache.clear();
+            self.levels_cache = HashMap::default();
         } else {
-            if self.univ_cache.len() > 65_536 {
+            if self.univ_cache.len() > 16_384 || self.univ_cache.capacity() > 32_768 {
                 self.univ_fast.clear();
-                self.univ_cache.clear();
+                self.univ_cache = HashMap::default();
             }
-            if self.levels_cache.len() > 65_536 {
+            if self.levels_cache.len() > 16_384 || self.levels_cache.capacity() > 32_768 {
                 self.levels_fast.clear();
-                self.levels_cache.clear();
+                self.levels_cache = HashMap::default();
             }
         }
-        self.local_types.clear();
-        self.local_intern.clear();
+        if self.local_types.capacity() > 16_384 {
+            self.local_types = Vec::new();
+        } else {
+            self.local_types.clear();
+        }
+        if self.local_intern.capacity() > 16_384 {
+            self.local_intern = HashMap::default();
+        } else {
+            self.local_intern.clear();
+        }
         self.sparse_envs.clear_or_shrink();
         self.single_var_envs.clear();
         self.pair_var_envs.clear();
@@ -1998,7 +2145,14 @@ impl Nbe {
             self.dense_open_values.fill(DenseValSlot::EMPTY);
             self.dense_open_types.fill(DenseTySlot::EMPTY);
         }
+        if full_invalidate {
+            self.derive_fast.clear();
+            self.derive_pool.clear();
+            self.derive_rules.clear();
+        }
         self.decl_epoch = 1;
+        self.cur_decl_params = Params::EMPTY;
+        self.max_const_order.set(0);
         self.conv_cache.clear();
     }
 
@@ -2166,6 +2320,25 @@ impl Nbe {
 
     #[inline]
     fn alloc_nat_small(&mut self, n: u64) -> VPtr {
+        if n < 256 {
+            let idx = n as usize;
+            if let Some(&Some(v)) = self.small_nats.get(idx) {
+                return v;
+            }
+            pcount(PC::ValsAlloc, 1);
+            self.val_count += 1;
+            let v = VPtr(self.bump.alloc_val(NatSmallVal {
+                tag: ValTag::NatSmall,
+                _pad: 0,
+                next_lvl: 0,
+                n,
+            }));
+            if self.small_nats.is_empty() {
+                self.small_nats = vec![None; 256];
+            }
+            self.small_nats[idx] = Some(v);
+            return v;
+        }
         pcount(PC::ValsAlloc, 1);
         self.val_count += 1;
         VPtr(self.bump.alloc_val(NatSmallVal {
@@ -2204,7 +2377,9 @@ impl Nbe {
     fn alloc_binder(&mut self, tag: ValTag, domain: VPtr, clo: Clo) -> VPtr {
         pcount(PC::ValsAlloc, 1);
         self.val_count += 1;
-        let next_lvl = domain.next_lvl(&self.bump).max(env_next_lvl(&self.bump, clo.env));
+        let next_lvl = domain
+            .next_lvl(&self.bump)
+            .max(env_next_lvl(&self.bump, clo.env));
         VPtr(self.bump.alloc_val(BinderVal {
             tag,
             _pad: 0,
@@ -2303,7 +2478,9 @@ impl Nbe {
         pcount(PC::ValsAlloc, 1);
         self.val_count += 1;
         let header_size = std::mem::size_of::<NeuLocalVal>();
-        let (id, raw) = self.bump.alloc_raw(header_size + total * std::mem::size_of::<VPtr>());
+        let (id, raw) = self
+            .bump
+            .alloc_raw(header_size + total * std::mem::size_of::<VPtr>());
         unsafe {
             raw.cast::<NeuLocalVal>().as_ptr().write(NeuLocalVal {
                 tag: ValTag::NeuLocal,
@@ -2345,7 +2522,9 @@ impl Nbe {
         pcount(PC::ValsAlloc, 1);
         self.val_count += 1;
         let header_size = std::mem::size_of::<NeuConstVal>();
-        let (id, raw) = self.bump.alloc_raw(header_size + total * std::mem::size_of::<VPtr>());
+        let (id, raw) = self
+            .bump
+            .alloc_raw(header_size + total * std::mem::size_of::<VPtr>());
         unsafe {
             raw.cast::<NeuConstVal>().as_ptr().write(NeuConstVal {
                 tag: ValTag::NeuConst,
@@ -2388,7 +2567,9 @@ impl Nbe {
         pcount(PC::ValsAlloc, 1);
         self.val_count += 1;
         let header_size = std::mem::size_of::<NeuProjVal>();
-        let (id, raw) = self.bump.alloc_raw(header_size + total * std::mem::size_of::<VPtr>());
+        let (id, raw) = self
+            .bump
+            .alloc_raw(header_size + total * std::mem::size_of::<VPtr>());
         unsafe {
             raw.cast::<NeuProjVal>().as_ptr().write(NeuProjVal {
                 tag: ValTag::NeuProj,
@@ -2521,9 +2702,17 @@ pub(super) fn enabled() -> bool {
 
 impl Kernel {
     /// Try to show that a declaration is well typed: `true` if it is.
-    pub(super) fn nbe_check(&mut self, ty: ExprId, value: Option<ExprId>, theorem: bool) -> bool {
+    pub(super) fn nbe_check(
+        &mut self,
+        params: &[Name],
+        ty: ExprId,
+        value: Option<ExprId>,
+        theorem: bool,
+    ) -> bool {
         crate::profile_span!("nbe_check");
-        self.nbe.start_declaration(self.arena.checkpoint());
+        let decl_params = Params::from_names(params);
+        self.nbe
+            .start_declaration(self.arena.checkpoint(), self.order_limit, decl_params);
         let debug = nbe_debug();
         let t0 = debug.then(std::time::Instant::now);
         if debug {
@@ -2531,6 +2720,9 @@ impl Kernel {
         }
         let result = self.nbe_check_inner(ty, value, theorem);
         let accepted = matches!(result, Ok(true));
+        if !accepted {
+            self.nbe.max_const_order.set(u32::MAX);
+        }
         if debug && !accepted {
             DEBUG_UNFOLDS.with(|d| {
                 if let Some(map) = d.borrow_mut().as_mut() {
@@ -2710,7 +2902,7 @@ impl Kernel {
         // Preserve DAG sharing if `arg` already has a cached checked type.
         if arg_closed {
             if sub == 0
-                && let Some(cached) = self.nbe.checked_types.get(&arg)
+                && let Some(cached) = self.v_get_checked_type(arg, true)
             {
                 pcount(PC::CheckedTyHit, 1);
                 return self.v_conv(cached, expected);
@@ -2867,7 +3059,7 @@ impl Kernel {
         {
             if arg_closed {
                 if sub == 0 {
-                    self.nbe.checked_types.insert(orig_arg, orig_expected);
+                    self.v_insert_checked_type(orig_arg, orig_expected);
                 }
             } else {
                 self.nbe
@@ -2882,13 +3074,16 @@ impl Kernel {
     /// caller can fall back to the substitution kernel.
     pub(super) fn nbe_ctor_field_sorts(
         &mut self,
+        params: &[Name],
         parameters: &[ExprId],
         fields: &[ExprId],
     ) -> Option<Vec<Univ>> {
         if !enabled() || self.allow_unsafe || self.allow_partial {
             return None;
         }
-        self.nbe.start_declaration(self.arena.checkpoint());
+        let decl_params = Params::from_names(params);
+        self.nbe
+            .start_declaration(self.arena.checkpoint(), self.order_limit, decl_params);
         let mut env: Env = None;
         let mut min_level: u16 = 0;
         for &param_dom in parameters {
@@ -3325,11 +3520,58 @@ impl Kernel {
     }
 
     #[inline]
+    fn nbe_record_order(&self, order: u32) {
+        if order > self.nbe.max_const_order.get() {
+            self.nbe.max_const_order.set(order);
+        }
+    }
+
+    #[inline]
+    fn nbe_fast_const(&self, name: Name) -> Option<&super::FastConst> {
+        match self.fast_const(name) {
+            Some(fc) => {
+                self.nbe_record_order(fc.order);
+                Some(fc)
+            }
+            None => {
+                self.nbe.max_const_order.set(u32::MAX);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn nbe_visible_constant(&self, name: &Name) -> Option<&super::Constant> {
+        match self.visible_constant(name) {
+            Some(c) => {
+                self.nbe_record_order(c.order);
+                Some(c)
+            }
+            None => {
+                self.nbe.max_const_order.set(u32::MAX);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn nbe_has_nat(&mut self) -> bool {
+        if self.has_nat() {
+            let nat = self.nbe.known_names.nat();
+            let _ = self.nbe_fast_const(nat);
+            true
+        } else {
+            self.nbe.max_const_order.set(u32::MAX);
+            false
+        }
+    }
+
+    #[inline]
     fn v_sub_for(&mut self, name: Name, levels: Levels) -> R<u32> {
         if levels.is_empty() {
             return Ok(0);
         }
-        let params = self.fast_const(name).ok_or(Bail(line!()))?.params;
+        let params = self.nbe_fast_const(name).ok_or(Bail(line!()))?.params;
         self.v_sub_for_params(params, levels)
     }
 
@@ -3834,68 +4076,84 @@ impl Kernel {
             }
             Node::Nat(_) | Node::String(_) => return self.v_eval_atom(term),
             Node::App(..) if !closed => {
-                // Fast-path leaf-only application spines (e.g. `Eq α a b`,
-                // `List α`, `LE.le α inst x y`) directly against `(base, frame)`
+                // Fast-path application spines whose arguments are leaves or
+                // closed terms (e.g. `Eq (List Nat) xs ys`, `LE.le Nat inst x y`,
+                // `HAdd.hAdd Nat Nat Nat inst x y`) directly against `(base, frame)`
                 // without materializing a `SparseEnv` or probing `open_values`.
                 let mut args = SmallBuf::<ExprId, 16>::new();
                 let mut head = term;
-                let mut all_leaves = true;
+                let mut all_fast = true;
                 while let Node::App(fun, arg) = *self.arena.get(head) {
-                    if !matches!(
-                        self.arena.get(arg),
-                        Node::Bvar(_)
-                            | Node::Const(..)
-                            | Node::Sort(_)
-                            | Node::Nat(_)
-                            | Node::String(_)
-                    ) {
-                        all_leaves = false;
+                    let (anode, aclosed) = self.arena.node_and_closed(arg);
+                    if !aclosed
+                        && !matches!(
+                            *anode,
+                            Node::Bvar(_)
+                                | Node::Const(..)
+                                | Node::Sort(_)
+                                | Node::Nat(_)
+                                | Node::String(_)
+                        )
+                    {
+                        all_fast = false;
                         break;
                     }
                     args.push(arg);
                     head = fun;
                 }
-                if all_leaves
-                    && matches!(
-                        self.arena.get(head),
-                        Node::Const(..) | Node::Bvar(_)
-                    )
-                {
-                    let head_node = *self.arena.get(head);
-                    let mut values = SmallBuf::<VPtr, 16>::new();
-                    for &arg in args.as_slice().iter().rev() {
-                        let v = match *self.arena.get(arg) {
-                            Node::Bvar(idx) => self.v_frame_lookup(base, frame, idx)?,
-                            Node::Sort(univ) => {
-                                let univ = self.v_subst_univ(univ, sub);
-                                self.nbe.alloc_sort(univ)
-                            }
+                if all_fast {
+                    let (hnode, hclosed) = self.arena.node_and_closed(head);
+                    if matches!(*hnode, Node::Const(..) | Node::Bvar(_)) || hclosed {
+                        let head_node = *hnode;
+                        let mut values = SmallBuf::<VPtr, 16>::new();
+                        for &arg in args.as_slice().iter().rev() {
+                            let (anode, aclosed, a_has_univ) = self.arena.node_closed_univ(arg);
+                            let asub = if a_has_univ { sub } else { 0 };
+                            let v = match *anode {
+                                Node::Bvar(idx) => self.v_frame_lookup(base, frame, idx)?,
+                                Node::Sort(univ) => {
+                                    let univ = self.v_subst_univ(univ, asub);
+                                    self.nbe.alloc_sort(univ)
+                                }
+                                Node::Const(name, levels) => {
+                                    let levels = self.v_subst_levels(levels, asub);
+                                    self.nbe.alloc_const_atom(name, levels)
+                                }
+                                Node::Nat(_) | Node::String(_) => self.v_eval_atom(arg)?,
+                                _ => {
+                                    debug_assert!(aclosed);
+                                    if let Some(cached) = self.nbe.closed_values.get(&(arg, asub)) {
+                                        pcount(PC::ClosedValHit, 1);
+                                        cached
+                                    } else {
+                                        pcount(PC::ClosedValMiss, 1);
+                                        self.nbe.get_or_alloc_thunk(arg, asub, None)
+                                    }
+                                }
+                            };
+                            values.push(v);
+                        }
+                        return match head_node {
                             Node::Const(name, levels) => {
                                 let levels = self.v_subst_levels(levels, sub);
-                                self.nbe.alloc_const_atom(name, levels)
+                                Ok(self.nbe.alloc_neu_const(
+                                    name,
+                                    levels,
+                                    0,
+                                    (std::ptr::null(), 0),
+                                    values.as_slice(),
+                                ))
                             }
-                            Node::Nat(_) | Node::String(_) => self.v_eval_atom(arg)?,
-                            _ => unreachable!(),
+                            Node::Bvar(idx) => {
+                                let head_val = self.v_frame_lookup(base, frame, idx)?;
+                                self.v_apply(head_val, values.as_slice())
+                            }
+                            _ => {
+                                let head_val = self.v_eval(head, None, sub)?;
+                                self.v_apply(head_val, values.as_slice())
+                            }
                         };
-                        values.push(v);
                     }
-                    return match head_node {
-                        Node::Const(name, levels) => {
-                            let levels = self.v_subst_levels(levels, sub);
-                            Ok(self.nbe.alloc_neu_const(
-                                name,
-                                levels,
-                                0,
-                                (std::ptr::null(), 0),
-                                values.as_slice(),
-                            ))
-                        }
-                        Node::Bvar(idx) => {
-                            let head_val = self.v_frame_lookup(base, frame, idx)?;
-                            self.v_apply(head_val, values.as_slice())
-                        }
-                        _ => unreachable!(),
-                    };
                 }
             }
             _ => {}
@@ -3974,7 +4232,7 @@ impl Kernel {
         let value = self.v_force(value)?;
         if value.tag(&self.nbe.bump) == ValTag::NeuConst {
             let c = value.as_neu_const(&self.nbe.bump);
-            if let Some(fc) = self.fast_const(c.name) {
+            if let Some(fc) = self.nbe_fast_const(c.name) {
                 if (fc.flags & (FLAG_RECURSOR | FLAG_QUOTIENT)) == 0 {
                     return Ok(value);
                 }
@@ -4005,7 +4263,7 @@ impl Kernel {
             let reduced = match value.tag(&self.nbe.bump) {
                 ValTag::NeuProj => {
                     let p = value.as_neu_proj(&self.nbe.bump);
-                    let structure = self.v_whnf(p.structure)?;
+                    let structure = self.v_whnf_core(p.structure)?;
                     match self.v_field(p.name, p.index, structure)? {
                         Some(field) => Some(self.v_apply_neu_range(field, value, 0, p.len as usize)?),
                         None => None,
@@ -4026,7 +4284,7 @@ impl Kernel {
 
     /// Field `index` of a structure value in constructor form.
     fn v_field(&mut self, name: Name, index: u32, structure: VPtr) -> R<Option<VPtr>> {
-        if self.visible_constant(&name).is_none() {
+        if self.nbe_visible_constant(&name).is_none() {
             return Err(Bail(line!()));
         }
         let Some(info) = self.structures.get(&name) else {
@@ -4077,7 +4335,7 @@ impl Kernel {
     fn v_nat_ctor(&mut self, value: VPtr) -> R<VPtr> {
         match value.tag(&self.nbe.bump) {
             ValTag::NatSmall => {
-                if !self.has_nat() {
+                if !self.nbe_has_nat() {
                     return Err(Bail(line!()));
                 }
                 let n = value.as_nat_small(&self.nbe.bump).n;
@@ -4092,7 +4350,7 @@ impl Kernel {
                 }
             }
             ValTag::NatBig => {
-                if !self.has_nat() {
+                if !self.nbe_has_nat() {
                     return Err(Bail(line!()));
                 }
                 let id = value.as_nat_big(&self.nbe.bump).id;
@@ -4122,7 +4380,7 @@ impl Kernel {
             return Ok(value);
         }
         let of_list_name = Name::new("s6:Strings6:ofList");
-        if self.visible_constant(&of_list_name).is_none() {
+        if self.nbe_visible_constant(&of_list_name).is_none() {
             return Err(Bail(line!()));
         }
         let term = value.as_str(&self.nbe.bump).term;
@@ -4150,7 +4408,7 @@ impl Kernel {
     /// Recursor and quotient reduction on a constructor.
     fn v_iota(&mut self, name: Name, levels: Levels, neu: VPtr, argc: usize) -> R<Option<VPtr>> {
         pcount(PC::IotaCalls, 1);
-        if self.visible_constant(&name).is_none() {
+        if self.nbe_visible_constant(&name).is_none() {
             return Ok(None);
         }
         if let Some(rec) = self.recursors.get(&name) {
@@ -4301,44 +4559,358 @@ impl Kernel {
         Ok(Some((rule, fields)))
     }
 
-    /// Unfold the head definition of a value, if it has one.
+    /// Unfold the head definition of a value, if it has one (or force-reduce a
+    /// stuck projection via `v_whnf(p.structure)`).
     fn v_unfold(&mut self, value: VPtr) -> R<Option<VPtr>> {
-        pcount(PC::UnfoldCalls, 1);
-        if value.tag(&self.nbe.bump) != ValTag::NeuConst {
-            return Ok(None);
-        }
-        let c = value.as_neu_const(&self.nbe.bump);
-        let Some(fc) = self.fast_const(c.name) else {
-            return Err(Bail(line!()));
-        };
-        let Some(body) = fc.value else {
-            return Ok(None);
-        };
-        let params = fc.params;
-        if nbe_debug() {
-            DEBUG_UNFOLDS.with(|d| {
-                if let Some(map) = d.borrow_mut().as_mut() {
-                    *map.entry(c.name.as_str().to_string()).or_insert(0) += 1;
+        match value.tag(&self.nbe.bump) {
+            ValTag::NeuConst => {
+                pcount(PC::UnfoldCalls, 1);
+                let c = value.as_neu_const(&self.nbe.bump);
+                let (cname, clevels, clen) = (c.name, c.levels, c.len as usize);
+                let Some(fc) = self.nbe_fast_const(cname) else {
+                    return Err(Bail(line!()));
+                };
+                let Some(body) = fc.value else {
+                    return Ok(None);
+                };
+                let (params, flags, order) = (fc.params, fc.flags, fc.order);
+                if nbe_debug() {
+                    DEBUG_UNFOLDS.with(|d| {
+                        if let Some(map) = d.borrow_mut().as_mut() {
+                            *map.entry(cname.as_str().to_string()).or_insert(0) += 1;
+                        }
+                    });
                 }
-            });
+                if params.len() != clevels.len() {
+                    return Err(Bail(line!()));
+                }
+                if clen > 0 && (flags & (FLAG_UNSAFE | FLAG_PARTIAL | FLAG_NATIVE)) == 0 {
+                    if let Some(id) = self.nbe.derive_fast.get(&cname) {
+                        if id != 0 {
+                            let rule = std::rc::Rc::clone(&self.nbe.derive_pool[(id - 1) as usize]);
+                            if clen >= rule.arity as usize
+                                && let Some(res) =
+                                    self.v_fire_rule(&rule, clevels, params, value, clen)?
+                            {
+                                return Ok(Some(res));
+                            }
+                        }
+                    } else {
+                        let mut rule_opt: Option<std::rc::Rc<DRule>> = None;
+                        let mut should_derive = false;
+                        match self.nbe.derive_rules.get_mut(&cname) {
+                            Some(DeriveSlot::Compiled(r)) => {
+                                rule_opt = Some(std::rc::Rc::clone(r));
+                            }
+                            Some(DeriveSlot::Rejected) => {
+                                self.nbe.derive_fast.insert(cname, 0);
+                            }
+                            Some(DeriveSlot::Counting(cnt)) => {
+                                *cnt = cnt.saturating_add(1);
+                                if *cnt >= HOT_THRESHOLD {
+                                    should_derive = true;
+                                }
+                            }
+                            None => {
+                                self.nbe
+                                    .derive_rules
+                                    .insert(cname, DeriveSlot::Counting(1));
+                            }
+                        }
+                        if should_derive {
+                            let nat_rec = self.nbe.known_names.nat_rec();
+                            let nat_zero = self.nbe.known_names.nat_zero();
+                            let nat_succ = self.nbe.known_names.nat_succ();
+                            if let Some(rule) =
+                                derive_rule(self, body, order, nat_rec, nat_zero, nat_succ)
+                            {
+                                let rc = std::rc::Rc::new(rule);
+                                self.nbe.derive_pool.push(std::rc::Rc::clone(&rc));
+                                let id = self.nbe.derive_pool.len() as u32;
+                                self.nbe.derive_fast.insert(cname, id);
+                                self.nbe
+                                    .derive_rules
+                                    .insert(cname, DeriveSlot::Compiled(std::rc::Rc::clone(&rc)));
+                                rule_opt = Some(rc);
+                            } else {
+                                self.nbe.derive_fast.insert(cname, 0);
+                                self.nbe.derive_rules.insert(cname, DeriveSlot::Rejected);
+                            }
+                        }
+                        if let Some(rule) = rule_opt
+                            && clen >= rule.arity as usize
+                            && let Some(res) =
+                                self.v_fire_rule(&rule, clevels, params, value, clen)?
+                        {
+                            return Ok(Some(res));
+                        }
+                    }
+                }
+                let sub = self.v_sub_for_params(params, clevels)?;
+                let body = self.v_eval(body, None, sub)?;
+                Ok(Some(self.v_apply_neu_range(body, value, 0, clen)?))
+            }
+            ValTag::NeuProj => {
+                let p = value.as_neu_proj(&self.nbe.bump);
+                let (name, index, orig_s, len) = (p.name, p.index, p.structure, p.len as usize);
+                let structure = self.v_whnf(orig_s)?;
+                if let Some(field) = self.v_field(name, index, structure)? {
+                    return Ok(Some(self.v_apply_neu_range(field, value, 0, len)?));
+                }
+                if structure != orig_s {
+                    let (old_ptr, old_len) = value.neu_args_ptr_len(&self.nbe.bump);
+                    let rebuilt = self.nbe.alloc_neu_proj(
+                        name,
+                        index,
+                        structure,
+                        0,
+                        (old_ptr, old_len),
+                        &[],
+                    );
+                    return Ok(Some(rebuilt));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
         }
-        if params.len() != c.levels.len() {
-            return Err(Bail(line!()));
+    }
+
+    /// Execute a derived hot-definition decision tree on `value`. Returns
+    /// `Ok(None)` if a scrutinee does not match a constructor (falling back to
+    /// standard `v_unfold`).
+    fn v_fire_rule(
+        &mut self,
+        rule: &DRule,
+        levels: Levels,
+        params: Params,
+        value: VPtr,
+        argc: usize,
+    ) -> R<Option<VPtr>> {
+        let arity = rule.arity as usize;
+        let mut vars = [VPtr(NonZeroU32::MIN); MAX_SLOTS];
+        let (ptr, _) = value.neu_args_ptr_len(&self.nbe.bump);
+        // SAFETY: `arity <= argc <= len`, bump args stay pinned.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, vars.as_mut_ptr(), arity);
         }
-        let sub = self.v_sub_for_params(params, c.levels)?;
-        let body = self.v_eval(body, None, sub)?;
-        Ok(Some(self.v_apply_neu_range(body, value, 0, c.len as usize)?))
+        let mut node = &rule.tree;
+        loop {
+            match node {
+                DTree::Proj {
+                    var,
+                    struct_name,
+                    ctor,
+                    num_params,
+                    fields,
+                    field_idx,
+                    dst,
+                    next,
+                } => {
+                    // Never call `v_whnf` here: preserve lazy projection
+                    // semantics when `vars[var]` is an unfoldable definition
+                    // (e.g. a typeclass instance) by producing `NeuProj`.
+                    let s = self.v_whnf_core(vars[*var as usize])?;
+                    let want_len = (*num_params as usize) + (*fields as usize);
+                    if s.tag(&self.nbe.bump) == ValTag::NeuConst
+                        && {
+                            let sc = s.as_neu_const(&self.nbe.bump);
+                            sc.name == *ctor && sc.len as usize == want_len
+                        }
+                    {
+                        vars[*dst as usize] = s.neu_arg(
+                            &self.nbe.bump,
+                            (*num_params as usize) + (*field_idx as usize),
+                        );
+                        node = next;
+                    } else if matches!(**next, DTree::Return(DOut::Var(v)) if v == *dst) {
+                        let (old_ptr, _) = value.neu_args_ptr_len(&self.nbe.bump);
+                        let extra = unsafe {
+                            std::slice::from_raw_parts(old_ptr.add(arity), argc - arity)
+                        };
+                        return Ok(Some(self.nbe.alloc_neu_proj(
+                            *struct_name,
+                            u32::from(*field_idx),
+                            s,
+                            0,
+                            (std::ptr::null(), 0),
+                            extra,
+                        )));
+                    } else {
+                        vars[*dst as usize] =
+                            self.v_neu(Head::Proj(*struct_name, u32::from(*field_idx), s), &[]);
+                        node = next;
+                    }
+                }
+                DTree::Switch { var, is_nat, cases } => {
+                    let major = self.v_whnf(vars[*var as usize])?;
+                    if *is_nat {
+                        match major.tag(&self.nbe.bump) {
+                            ValTag::NatSmall => {
+                                if !self.nbe_has_nat() {
+                                    return Ok(None);
+                                }
+                                let n = major.as_nat_small(&self.nbe.bump).n;
+                                if n == 0 {
+                                    let zero = self.nbe.known_names.nat_zero();
+                                    let Some(case) =
+                                        cases.iter().find(|c| c.ctor == zero && c.ctor_arity == 0)
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    node = &case.next;
+                                } else {
+                                    let succ = self.nbe.known_names.nat_succ();
+                                    let Some(case) =
+                                        cases.iter().find(|c| c.ctor == succ && c.ctor_arity == 1)
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    vars[case.field_base as usize] =
+                                        self.nbe.alloc_nat_small(n - 1);
+                                    node = &case.next;
+                                }
+                                continue;
+                            }
+                            ValTag::NatBig => {
+                                if !self.nbe_has_nat() {
+                                    return Ok(None);
+                                }
+                                let id = major.as_nat_big(&self.nbe.bump).id;
+                                if self.nbe.nats.is_zero(id) {
+                                    let zero = self.nbe.known_names.nat_zero();
+                                    let Some(case) =
+                                        cases.iter().find(|c| c.ctor == zero && c.ctor_arity == 0)
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    node = &case.next;
+                                } else {
+                                    let succ = self.nbe.known_names.nat_succ();
+                                    let Some(case) =
+                                        cases.iter().find(|c| c.ctor == succ && c.ctor_arity == 1)
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    let pred = self
+                                        .nbe
+                                        .nats
+                                        .pred(id, &self.arena)
+                                        .map_err(Self::v_nat_error)?;
+                                    vars[case.field_base as usize] = self.v_nat_from_id(pred);
+                                    node = &case.next;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if major.tag(&self.nbe.bump) != ValTag::NeuConst {
+                        return Ok(None);
+                    }
+                    let mc = major.as_neu_const(&self.nbe.bump);
+                    let Some(case) = cases.iter().find(|c| {
+                        c.ctor == mc.name
+                            && (c.ctor_params as usize) + (c.ctor_arity as usize)
+                                == mc.len as usize
+                    }) else {
+                        return Ok(None);
+                    };
+                    let base = case.field_base as usize;
+                    let cp = case.ctor_params as usize;
+                    let ca = case.ctor_arity as usize;
+                    if ca > 0 {
+                        let (mptr, _) = major.neu_args_ptr_len(&self.nbe.bump);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                mptr.add(cp),
+                                vars.as_mut_ptr().add(base),
+                                ca,
+                            );
+                        }
+                    }
+                    node = &case.next;
+                }
+                DTree::Return(out) => {
+                    let sub = if rule.needs_sub {
+                        self.v_sub_for_params(params, levels)?
+                    } else {
+                        0
+                    };
+                    let res = self.v_eval_dout(out, &vars, sub)?;
+                    return Ok(Some(self.v_apply_neu_range(res, value, arity, argc)?));
+                }
+            }
+        }
+    }
+
+    fn v_eval_dout(&mut self, out: &DOut, vars: &[VPtr; MAX_SLOTS], sub: u32) -> R<VPtr> {
+        match out {
+            DOut::Var(v) => Ok(vars[*v as usize]),
+            DOut::Const(name, levels) => {
+                let levels = self.v_subst_levels(*levels, sub);
+                Ok(self.nbe.alloc_const_atom(*name, levels))
+            }
+            DOut::Nat(n) => Ok(self.nbe.alloc_nat_small(*n)),
+            DOut::ConstApp(name, levels, args) => {
+                let levels = self.v_subst_levels(*levels, sub);
+                let mut vals = SmallBuf::<VPtr, 16>::new();
+                for a in args.iter() {
+                    vals.push(self.v_eval_dout(a, vars, sub)?);
+                }
+                Ok(self.nbe.alloc_neu_const(
+                    *name,
+                    levels,
+                    0,
+                    (std::ptr::null(), 0),
+                    vals.as_slice(),
+                ))
+            }
+            DOut::Apply(head, args) => {
+                let h = self.v_eval_dout(head, vars, sub)?;
+                let mut vals = SmallBuf::<VPtr, 16>::new();
+                for a in args.iter() {
+                    vals.push(self.v_eval_dout(a, vars, sub)?);
+                }
+                self.v_apply(h, vals.as_slice())
+            }
+            DOut::Proj(name, idx, inner) => {
+                let s = self.v_eval_dout(inner, vars, sub)?;
+                Ok(self.v_neu(Head::Proj(*name, *idx, s), &[]))
+            }
+        }
     }
 
     /// The height of an unfoldable head, for lazy unfolding.
     #[inline]
     fn v_height(&self, value: VPtr) -> Option<u64> {
-        if value.tag(&self.nbe.bump) != ValTag::NeuConst {
-            return None;
+        match value.tag(&self.nbe.bump) {
+            ValTag::NeuConst => {
+                let name = value.as_neu_const(&self.nbe.bump).name;
+                let fc = self.nbe_fast_const(name)?;
+                (fc.flags & FLAG_HAS_VALUE != 0).then_some(fc.height)
+            }
+            ValTag::NeuProj => {
+                let s = self.v_unwrap_forced(value.as_neu_proj(&self.nbe.bump).structure);
+                match s.tag(&self.nbe.bump) {
+                    ValTag::Thunk => Some(u64::MAX),
+                    ValTag::NeuConst => {
+                        let name = s.as_neu_const(&self.nbe.bump).name;
+                        let fc = self.nbe_fast_const(name)?;
+                        if (fc.flags & FLAG_HAS_VALUE) != 0 {
+                            Some(fc.height)
+                        } else if (fc.flags & (FLAG_RECURSOR | FLAG_QUOTIENT | FLAG_NATIVE)) != 0 {
+                            Some(0)
+                        } else {
+                            None
+                        }
+                    }
+                    ValTag::NeuProj => self.v_height(s),
+                    ValTag::NatSmall | ValTag::NatBig | ValTag::Str => Some(0),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
-        let name = value.as_neu_const(&self.nbe.bump).name;
-        let fc = self.fast_const(name)?;
-        (fc.flags & FLAG_HAS_VALUE != 0).then_some(fc.height)
     }
 
     /// Whether `value` is a fully-applied native `Nat` operation (2 args, no levels).
@@ -4351,7 +4923,7 @@ impl Kernel {
         c.len == 2
             && c.levels.is_empty()
             && self
-                .fast_const(c.name)
+                .nbe_fast_const(c.name)
                 .is_some_and(|fc| fc.native_op.is_some())
     }
 
@@ -4364,14 +4936,31 @@ impl Kernel {
         if c.len != 2 || !c.levels.is_empty() {
             return Ok(None);
         }
-        let Some(fc) = self.fast_const(c.name) else {
+        let Some(fc) = self.nbe_fast_const(c.name) else {
             return Ok(None);
         };
         let Some(op) = fc.native_op else {
             return Ok(None);
         };
-        let (a, b) = (value.neu_arg(&self.nbe.bump, 0), value.neu_arg(&self.nbe.bump, 1));
-        let (Some(a), Some(b)) = (self.v_nat_literal(a)?, self.v_nat_literal(b)?) else {
+        let (a_arg, b_arg) = (value.neu_arg(&self.nbe.bump, 0), value.neu_arg(&self.nbe.bump, 1));
+        // Cheap pre-screen: if either operand is already stuck on a local
+        // variable or non-Nat value after `v_whnf_core`, skip delta-unfolding
+        // the other operand in `v_nat_literal`.
+        let fa = self.v_whnf_core(a_arg)?;
+        if matches!(
+            fa.tag(&self.nbe.bump),
+            ValTag::NeuLocal | ValTag::Sort | ValTag::Pi | ValTag::Lam | ValTag::Str
+        ) {
+            return Ok(None);
+        }
+        let fb = self.v_whnf_core(b_arg)?;
+        if matches!(
+            fb.tag(&self.nbe.bump),
+            ValTag::NeuLocal | ValTag::Sort | ValTag::Pi | ValTag::Lam | ValTag::Str
+        ) {
+            return Ok(None);
+        }
+        let (Some(a), Some(b)) = (self.v_nat_literal(fa)?, self.v_nat_literal(fb)?) else {
             return Ok(None);
         };
         if let (NatLit::Small(x), NatLit::Small(y)) = (a, b)
@@ -4472,7 +5061,7 @@ impl Kernel {
         let value = self.v_force(value)?;
         if value.tag(&self.nbe.bump) == ValTag::NeuConst {
             let c = value.as_neu_const(&self.nbe.bump);
-            if let Some(fc) = self.fast_const(c.name)
+            if let Some(fc) = self.nbe_fast_const(c.name)
                 && (fc.flags & (FLAG_RECURSOR | FLAG_QUOTIENT | FLAG_NATIVE | FLAG_HAS_VALUE)) == 0
             {
                 return Ok(value);
@@ -4581,7 +5170,7 @@ impl Kernel {
     }
 
     fn v_const_type(&mut self, name: Name, levels: Levels, check: bool) -> R<VPtr> {
-        let Some(fc) = self.fast_const(name) else {
+        let Some(fc) = self.nbe_fast_const(name) else {
             return Err(Bail(line!()));
         };
         let params = fc.params;
@@ -4601,14 +5190,14 @@ impl Kernel {
     #[inline]
     fn v_literal_type(&mut self, is_nat: bool) -> R<VPtr> {
         let name = if is_nat {
-            if !self.has_nat() {
+            if !self.nbe_has_nat() {
                 return Err(Bail(line!()));
             }
             self.nbe.known_names.nat()
         } else {
             self.nbe.known_names.string()
         };
-        if self.visible_constant(&name).is_none() {
+        if self.nbe_visible_constant(&name).is_none() {
             return Err(Bail(line!()));
         }
         Ok(self.nbe.alloc_const_atom(name, Levels::EMPTY))
@@ -4678,7 +5267,7 @@ impl Kernel {
                         let c = value.as_neu_const(&self.nbe.bump);
                         let len = c.len as usize;
                         if len > 0
-                            && let Some(fc) = self.fast_const(c.name)
+                            && let Some(fc) = self.nbe_fast_const(c.name)
                             && (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) == 0
                             && fc.params.len() == c.levels.len()
                             && let Some(mut body) = fc.ty
@@ -4746,7 +5335,7 @@ impl Kernel {
 
     /// The type of projection `index` out of a structure value.
     fn v_proj_type(&mut self, name: Name, index: u32, structure: VPtr) -> R<VPtr> {
-        if self.visible_constant(&name).is_none() {
+        if self.nbe_visible_constant(&name).is_none() {
             return Err(Bail(line!()));
         }
         let Some(info) = self.structures.get(&name) else {
@@ -4767,7 +5356,7 @@ impl Kernel {
         }
         let is_prop = self.v_is_prop(ty)?;
         if !is_prop
-            && let Some(fc) = self.fast_const(ctor)
+            && let Some(fc) = self.nbe_fast_const(ctor)
             && (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) == 0
             && fc.params.len() == c.levels.len()
             && let Some(mut body) = fc.ty
@@ -4859,6 +5448,28 @@ impl Kernel {
         self.v_infer_thinned(term, env, closed, sub, check)
     }
 
+    #[inline]
+    fn v_get_checked_type(&self, term: ExprId, check: bool) -> Option<VPtr> {
+        let (ty, scope) = self.nbe.checked_types.get(term)?;
+        if !check || scope == Params::EMPTY || scope == self.nbe.cur_decl_params {
+            return Some(ty);
+        }
+        if scope.as_slice().iter().all(|p| self.params.contains(p)) {
+            return Some(ty);
+        }
+        None
+    }
+
+    #[inline]
+    fn v_insert_checked_type(&mut self, term: ExprId, ty: VPtr) {
+        let scope = if self.arena.has_univ_param(term) {
+            self.nbe.cur_decl_params
+        } else {
+            Params::EMPTY
+        };
+        self.nbe.checked_types.insert(term, ty, scope);
+    }
+
     fn v_infer_thinned(
         &mut self,
         term: ExprId,
@@ -4882,8 +5493,29 @@ impl Kernel {
         }
         if closed {
             if sub == 0 {
-                if let Some(ty) = self.nbe.checked_types.get(&term) {
+                if let Some(ty) = self.v_get_checked_type(term, check) {
                     pcount(PC::CheckedTyHit, 1);
+                    return Ok(ty);
+                }
+                if check
+                    && (term.raw() as usize) <= self.arena.base_len()
+                    && !self.arena.has_univ_param(term)
+                    && let Some(valid_from) = self
+                        .shared_nbe_meta
+                        .as_ref()
+                        .and_then(|s| s.is_checked_closed(term, self.order_limit))
+                {
+                    self.nbe_record_order(valid_from - 1);
+                    let ty = if let Some(ty) = self.nbe.closed_types.get(&(term, 0)) {
+                        pcount(PC::ClosedTyHit, 1);
+                        ty
+                    } else {
+                        self.v_enter()?;
+                        let result = self.v_infer_uncached(term, None, 0, false);
+                        self.v_leave();
+                        result?
+                    };
+                    self.v_insert_checked_type(term, ty);
                     return Ok(ty);
                 }
                 pcount(PC::CheckedTyMiss, 1);
@@ -4908,7 +5540,20 @@ impl Kernel {
         let ty = result?;
         if closed {
             if check && sub == 0 {
-                self.nbe.checked_types.insert(term, ty);
+                self.v_insert_checked_type(term, ty);
+                if (term.raw() as usize) <= self.arena.base_len()
+                    && !self.arena.has_univ_param(term)
+                    && !matches!(self.arena.get(term), Node::Const(..) | Node::Sort(_))
+                    && let Some(shared) = &self.shared_nbe_meta
+                {
+                    let max_ord = self.nbe.max_const_order.get();
+                    if max_ord != u32::MAX {
+                        let valid_from = max_ord.saturating_add(1);
+                        if self.order_limit.is_none_or(|limit| valid_from <= limit) {
+                            shared.mark_checked_closed(term, valid_from);
+                        }
+                    }
+                }
             } else if !check {
                 self.nbe.closed_types.insert((term, sub), ty);
             }
@@ -4948,7 +5593,7 @@ impl Kernel {
                 let slice = args.as_slice();
                 let mut i = slice.len();
                 let mut ty = if let Node::Const(name, raw_levels) = *self.arena.get(head)
-                    && let Some(fc) = self.fast_const(name)
+                    && let Some(fc) = self.nbe_fast_const(name)
                     && (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) == 0
                     && fc.params.len() == raw_levels.len()
                     && let Some(const_ty) = fc.ty
@@ -5362,8 +6007,8 @@ impl Kernel {
                 }
                 let res = self.fast_eval_bool_expr(t.term)?;
                 self.nbe.fast_bool_uses += 1;
-                self.nbe.fast_bool_uses += 1;
-            return Some(res == target);
+                self.nbe_record_order(self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)));
+                return Some(res == target);
             }
         }
         let other = self.v_unwrap_forced(other);
@@ -5380,6 +6025,8 @@ impl Kernel {
                 args.push(self.v_as_fast_arg(other.neu_arg(&self.nbe.bump, i), 64)?);
             }
             let res = self.fast_eval_bool_app(c.name, &args)?;
+            self.nbe.fast_bool_uses += 1;
+            self.nbe_record_order(self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)));
             return Some(res == target);
         }
         None
@@ -5588,6 +6235,8 @@ impl Kernel {
         if let Some(result) = self.v_proof_irrelevance(a, b)? {
             return Ok(result);
         }
+        let mut a_stuck = false;
+        let mut b_stuck = false;
         loop {
             self.v_step()?;
             if !tried_fast_bool && self.nbe.steps.saturating_sub(start_steps) >= 4_000 {
@@ -5609,6 +6258,9 @@ impl Kernel {
                         && tb.sub == 0
                         && self.fast_eval_disprove_closed(ta.term, tb.term)
                     {
+                        self.nbe_record_order(
+                            self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
+                        );
                         return Ok(false);
                     }
                 }
@@ -5616,15 +6268,8 @@ impl Kernel {
             if let Some(result) = self.v_conv_structural(a, b)? {
                 return Ok(result);
             }
-            if let Some(next) = self.v_native(a)? {
-                a = self.v_whnf_core(next)?;
-                continue;
-            }
-            if let Some(next) = self.v_native(b)? {
-                b = self.v_whnf_core(next)?;
-                continue;
-            }
-            let (ha, hb) = (self.v_height(a), self.v_height(b));
+            let ha = if a_stuck { None } else { self.v_height(a) };
+            let hb = if b_stuck { None } else { self.v_height(b) };
             match (ha, hb) {
                 (None, None) => return self.v_conv_stuck(a, b),
                 (Some(x), Some(y)) => {
@@ -5636,40 +6281,119 @@ impl Kernel {
                     let ba = self.v_has_closed_branch_scrutinee(a);
                     let bb = self.v_has_closed_branch_scrutinee(b);
                     if a_nat && !b_nat {
-                        b = self.v_unfold_core(b)?;
+                        match self.v_try_unfold_core(b)? {
+                            Some(next) => {
+                                b = next;
+                                b_stuck = false;
+                            }
+                            None => b_stuck = true,
+                        }
                     } else if b_nat && !a_nat {
-                        a = self.v_unfold_core(a)?;
+                        match self.v_try_unfold_core(a)? {
+                            Some(next) => {
+                                a = next;
+                                a_stuck = false;
+                            }
+                            None => a_stuck = true,
+                        }
                     } else if ba && !bb {
-                        a = self.v_unfold_core(a)?;
+                        match self.v_try_unfold_core(a)? {
+                            Some(next) => {
+                                a = next;
+                                a_stuck = false;
+                            }
+                            None => a_stuck = true,
+                        }
                     } else if bb && !ba {
-                        b = self.v_unfold_core(b)?;
+                        match self.v_try_unfold_core(b)? {
+                            Some(next) => {
+                                b = next;
+                                b_stuck = false;
+                            }
+                            None => b_stuck = true,
+                        }
                     } else if x == y {
                         // `v_conv_structural` above already checked `v_same_head && v_args_eq`.
                         if self.v_same_head(a, b)? {
-                            a = self.v_unfold_core(a)?;
-                            b = self.v_unfold_core(b)?;
+                            match self.v_try_unfold_core(a)? {
+                                Some(next) => {
+                                    a = next;
+                                    a_stuck = false;
+                                }
+                                None => a_stuck = true,
+                            }
+                            match self.v_try_unfold_core(b)? {
+                                Some(next) => {
+                                    b = next;
+                                    b_stuck = false;
+                                }
+                                None => b_stuck = true,
+                            }
                         } else {
-                            let a1 = self.v_unfold_core(a)?;
-                            if a1 == b || self.v_same_head(a1, b)? {
-                                a = a1;
-                            } else {
-                                let b1 = self.v_unfold_core(b)?;
-                                if a == b1 || self.v_same_head(a, b1)? {
-                                    b = b1;
-                                } else {
-                                    a = a1;
-                                    b = b1;
+                            let a1 = self.v_try_unfold_core(a)?;
+                            match a1 {
+                                Some(a1) => {
+                                    if a1 == b || self.v_same_head(a1, b)? {
+                                        a = a1;
+                                        a_stuck = false;
+                                    } else {
+                                        match self.v_try_unfold_core(b)? {
+                                            Some(b1) => {
+                                                if a == b1 || self.v_same_head(a, b1)? {
+                                                    b = b1;
+                                                    b_stuck = false;
+                                                } else {
+                                                    a = a1;
+                                                    a_stuck = false;
+                                                    b = b1;
+                                                    b_stuck = false;
+                                                }
+                                            }
+                                            None => {
+                                                a = a1;
+                                                a_stuck = false;
+                                                b_stuck = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    a_stuck = true;
                                 }
                             }
                         }
                     } else if x > y {
-                        a = self.v_unfold_core(a)?;
+                        match self.v_try_unfold_core(a)? {
+                            Some(next) => {
+                                a = next;
+                                a_stuck = false;
+                            }
+                            None => a_stuck = true,
+                        }
                     } else {
-                        b = self.v_unfold_core(b)?;
+                        match self.v_try_unfold_core(b)? {
+                            Some(next) => {
+                                b = next;
+                                b_stuck = false;
+                            }
+                            None => b_stuck = true,
+                        }
                     }
                 }
-                (Some(_), None) => a = self.v_unfold_core(a)?,
-                (None, Some(_)) => b = self.v_unfold_core(b)?,
+                (Some(_), None) => match self.v_try_unfold_core(a)? {
+                    Some(next) => {
+                        a = next;
+                        a_stuck = false;
+                    }
+                    None => a_stuck = true,
+                },
+                (None, Some(_)) => match self.v_try_unfold_core(b)? {
+                    Some(next) => {
+                        b = next;
+                        b_stuck = false;
+                    }
+                    None => b_stuck = true,
+                },
             }
             if a == b {
                 return Ok(true);
@@ -5677,9 +6401,14 @@ impl Kernel {
         }
     }
 
-    fn v_unfold_core(&mut self, value: VPtr) -> R<VPtr> {
-        let unfolded = self.v_unfold(value)?.ok_or(Bail(line!()))?;
-        self.v_whnf_core(unfolded)
+    fn v_try_unfold_core(&mut self, value: VPtr) -> R<Option<VPtr>> {
+        if let Some(next) = self.v_native(value)? {
+            return Ok(Some(self.v_whnf_core(next)?));
+        }
+        let Some(unfolded) = self.v_unfold(value)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.v_whnf_core(unfolded)?))
     }
 
     fn v_level_eq(&mut self, a: Univ, b: Univ) -> R<bool> {
@@ -5750,6 +6479,38 @@ impl Kernel {
             Head::Const(name, _) => Some(self.proof_args(name, n as u32)),
             _ => None,
         };
+        // For unfoldable heads with multiple args, quickly test later
+        // non-proof value arguments first with a tiny soft budget so obvious
+        // value mismatches fail before comparing large leading typeclass
+        // instances; swallow any bail because earlier dependent type arguments
+        // haven't been checked equal yet.
+        if n >= 2 && self.v_height(a).is_some() {
+            let saved_cap = self.nbe.step_cap;
+            let saved_soft = self.nbe.soft_bails;
+            let probe_cap = self.nbe.steps.saturating_add(128).min(saved_cap);
+            self.nbe.step_cap = probe_cap;
+            let mut refuted = false;
+            for i in (0..n).rev() {
+                if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) {
+                    continue;
+                }
+                // SAFETY: bump chunks stay pinned for the entire declaration.
+                let (ai, bi) = unsafe { (*a_ptr.add(i), *b_ptr.add(i)) };
+                match self.v_conv(ai, bi) {
+                    Ok(false) if self.nbe.soft_bails == saved_soft => {
+                        refuted = true;
+                        break;
+                    }
+                    Ok(true) => continue,
+                    _ => break,
+                }
+            }
+            self.nbe.step_cap = saved_cap;
+            self.nbe.soft_bails = saved_soft;
+            if refuted {
+                return Ok(false);
+            }
+        }
         for i in 0..n {
             if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) {
                 continue;
@@ -5887,7 +6648,7 @@ impl Kernel {
             }
         }
         if let Some(shared) = &self.shared_nbe_meta
-            && let Some(fc) = self.fast_const(name)
+            && let Some(fc) = self.nbe_fast_const(name)
             && let Some(slot) = shared.pos_sort_arity.get(name.raw() as usize)
         {
             let tag = slot.load(std::sync::atomic::Ordering::Relaxed);
@@ -5914,7 +6675,7 @@ impl Kernel {
             }
             return pis == count;
         }
-        let Some(constant) = self.visible_constant(&name) else {
+        let Some(constant) = self.nbe_visible_constant(&name) else {
             return false;
         };
         self.strip_pis(constant.ty, count).is_some_and(|ty| {
@@ -5978,7 +6739,7 @@ impl Kernel {
                 let c = value.as_neu_const(&self.nbe.bump);
                 let (name, len) = (c.name, c.len);
                 if let Some(shared) = &self.shared_nbe_meta
-                    && let Some(fc) = self.fast_const(name)
+                    && let Some(fc) = self.nbe_fast_const(name)
                     && let Some(slot) = shared.not_proof_arity.get(name.raw() as usize)
                 {
                     let tag = slot.load(std::sync::atomic::Ordering::Relaxed);
@@ -6020,7 +6781,7 @@ impl Kernel {
                     return known;
                 }
                 let known = self
-                    .fast_const(name)
+                    .nbe_fast_const(name)
                     .and_then(|fc| fc.ty)
                     .is_some_and(|const_ty| {
                         self.strip_pis(const_ty, len as usize).is_some_and(|ty| {
@@ -6062,7 +6823,7 @@ impl Kernel {
         const READY_BIT: u64 = 1u64 << 63;
         if count <= 63
             && let Some(shared) = &self.shared_nbe_meta
-            && let Some(fc) = self.fast_const(name)
+            && let Some(fc) = self.nbe_fast_const(name)
             && let Some(slot) = shared.proof_args_63.get(name.raw() as usize)
         {
             let cached = slot.load(std::sync::atomic::Ordering::Relaxed);
@@ -6098,9 +6859,9 @@ impl Kernel {
             let mut domains = SmallBuf::<ExprId, 64>::new();
             let mut bits = 0u64;
             if let Some(ty) = self
-                .fast_const(name)
+                .nbe_fast_const(name)
                 .and_then(|fc| fc.ty)
-                .or_else(|| self.visible_constant(&name).map(|c| c.ty))
+                .or_else(|| self.nbe_visible_constant(&name).map(|c| c.ty))
             {
                 let mut ty = ty;
                 for i in 0..64u32 {
@@ -6123,7 +6884,7 @@ impl Kernel {
         }
         let mut domains = SmallBuf::<ExprId, 64>::new();
         let mut vec = vec![false; count as usize];
-        if let Some(constant) = self.visible_constant(&name) {
+        if let Some(constant) = self.nbe_visible_constant(&name) {
             let mut ty = constant.ty;
             for slot in &mut vec {
                 let Node::Pi(domain, body) = *self.arena.get(ty) else {
@@ -6194,7 +6955,7 @@ impl Kernel {
         }
         let (head, count) = self.arena.application_shape(ty);
         match *self.arena.get(head) {
-            Node::Const(family, _) => self.visible_constant(&family).is_some_and(|constant| {
+            Node::Const(family, _) => self.nbe_visible_constant(&family).is_some_and(|constant| {
                 self.strip_pis(constant.ty, count).is_some_and(|t| {
                     matches!(self.arena.get(t), Node::Sort(level) if level.is_zero())
                 })
@@ -6310,7 +7071,7 @@ impl Kernel {
                                 }
                             }
                         }
-                        if let Some(fc) = self.fast_const(c.name) {
+                        if let Some(fc) = self.nbe_fast_const(c.name) {
                             if fc.proj_arg != 0 && (c.len as usize) >= (fc.proj_arg as usize) {
                                 let idx = (fc.proj_arg - 1) as usize;
                                 if !self.v_same_non_ctor_head(
@@ -6355,7 +7116,7 @@ impl Kernel {
                     c.len == 1 && c.levels.is_empty() && c.name == succ_name
                 }
             {
-                if !self.has_nat() {
+                if !self.nbe_has_nat() {
                     return Err(Bail(line!()));
                 }
                 self.v_step()?;
@@ -6381,7 +7142,7 @@ impl Kernel {
                     c.len == 1 && c.levels.is_empty() && c.name == succ_name
                 }
             {
-                if !self.has_nat() {
+                if !self.nbe_has_nat() {
                     return Err(Bail(line!()));
                 }
                 self.v_step()?;
@@ -6411,31 +7172,50 @@ impl Kernel {
             let b = self.v_str_ctor(b)?;
             return self.v_conv(a, b);
         }
+        // Zero-field structures: any two inhabitants of the same non-Prop
+        // 0-field eta structure are definitionally equal, including neutrals.
+        // Skip inductive families (whose type is `Sort u` / `Pi ... Sort u`,
+        // never a structure inhabitant or structure constructor).
+        let is_inductive_head = |v: VPtr| {
+            v.tag(&self.nbe.bump) == ValTag::NeuConst
+                && self
+                    .nbe_fast_const(v.as_neu_const(&self.nbe.bump).name)
+                    .is_some_and(|fc| (fc.flags & FLAG_INDUCTIVE) != 0 && (fc.flags & FLAG_HAS_VALUE) == 0)
+        };
+        if is_inductive_head(a) || is_inductive_head(b) {
+            return Ok(false);
+        }
+        if !matches!(
+            a_tag,
+            ValTag::Sort | ValTag::Pi | ValTag::Lam | ValTag::NatSmall | ValTag::NatBig | ValTag::Str
+        ) && !matches!(
+            b_tag,
+            ValTag::Sort | ValTag::Pi | ValTag::Lam | ValTag::NatSmall | ValTag::NatBig | ValTag::Str
+        ) {
+            let ta = self.v_type(a)?;
+            let head = self.v_whnf(ta)?;
+            if head.tag(&self.nbe.bump) == ValTag::NeuConst {
+                let type_name = head.as_neu_const(&self.nbe.bump).name;
+                if self
+                    .structures
+                    .get(&type_name)
+                    .is_some_and(|s| s.fields == 0 && s.eta)
+                    && self.nbe_visible_constant(&type_name).is_some()
+                    && !self.v_is_prop(ta)?
+                {
+                    let tb = self.v_type(b)?;
+                    if self.v_conv(ta, tb)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         Ok(self.v_struct_eta(a, b)? || self.v_struct_eta(b, a)?)
     }
 
     /// Structure eta: `a` a constructor application of a structure, each of
     /// whose fields equals the projection of `b`.
     fn v_struct_eta(&mut self, a: VPtr, b: VPtr) -> R<bool> {
-        // Zero-field structures: any two inhabitants of the same such type
-        // are definitionally equal (eta), including two neutrals. Mirrors
-        // the kernel's `structure_eta` early return for `fields == 0`.
-        {
-            let (ta, tb) = (self.v_type(a)?, self.v_type(b)?);
-            if self.v_conv(ta, tb)? && !self.v_is_prop(ta)? {
-                let head = self.v_whnf(ta)?;
-                if head.tag(&self.nbe.bump) == ValTag::NeuConst {
-                    let type_name = head.as_neu_const(&self.nbe.bump).name;
-                    if self
-                        .ctor_structures
-                        .values()
-                        .any(|(n, _, f)| *n == type_name && *f == 0)
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
         if a.tag(&self.nbe.bump) != ValTag::NeuConst {
             return Ok(false);
         }
@@ -6443,7 +7223,7 @@ impl Kernel {
         let Some(&(name, params, fields)) = self.ctor_structures.get(&c.name) else {
             return Ok(false);
         };
-        if self.visible_constant(&name).is_none() {
+        if self.nbe_visible_constant(&name).is_none() {
             return Ok(false);
         }
         if c.len as usize != params + fields {
