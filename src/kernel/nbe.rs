@@ -1667,7 +1667,25 @@ fn step_limit() -> u64 {
         std::env::var("AITP_NBE_STEPS")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(1_000_000)
+            .unwrap_or(10_000_000)
+    })
+}
+
+/// Step budget for a single top-level conversion check (`v_conv`), preventing
+/// one diverging conversion on a bad proof or pathological AIG term from
+/// consuming the whole per-declaration budget while letting large valid proofs
+/// (many moderate conversions) finish in NbE without falling back.
+const CONV_STEP_LIMIT: u64 = 1_000_000;
+
+/// Per-declaration NbE bump memory safety cap (default 256 MiB).
+fn bump_decl_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("AITP_NBE_MAX_BUMP_MB")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(256)
+            .saturating_mul(1024 * 1024)
     })
 }
 
@@ -1809,6 +1827,8 @@ pub(super) struct Nbe {
     steps: u64,
     step_cap: u64,
     hard_step_limit: u64,
+    conv_depth: u32,
+    bump_decl_limit: usize,
     depth: usize,
 }
 
@@ -1869,6 +1889,8 @@ impl Nbe {
         let limit = step_limit();
         self.hard_step_limit = limit;
         self.step_cap = limit;
+        self.conv_depth = 0;
+        self.bump_decl_limit = bump_decl_limit();
         self.depth = 0;
     }
 
@@ -3228,6 +3250,9 @@ impl Kernel {
             if self.nbe.step_cap < self.nbe.hard_step_limit {
                 return Err(Bail(SOFT_BAIL_LINE));
             }
+            return Err(Bail(line!()));
+        }
+        if (self.nbe.steps & 4095) == 0 && self.nbe.bump.total_bytes > self.nbe.bump_decl_limit {
             return Err(Bail(line!()));
         }
         Ok(())
@@ -5475,6 +5500,24 @@ impl Kernel {
     }
 
     fn v_conv_uncached(&mut self, a: VPtr, b: VPtr) -> R<bool> {
+        let saved_hard = self.nbe.hard_step_limit;
+        let saved_cap = self.nbe.step_cap;
+        if self.nbe.conv_depth == 0 {
+            let conv_limit = saved_hard.min(self.nbe.steps.saturating_add(CONV_STEP_LIMIT));
+            self.nbe.hard_step_limit = conv_limit;
+            self.nbe.step_cap = saved_cap.min(conv_limit);
+        }
+        self.nbe.conv_depth += 1;
+        let res = self.v_conv_uncached_inner(a, b);
+        self.nbe.conv_depth -= 1;
+        if self.nbe.conv_depth == 0 {
+            self.nbe.hard_step_limit = saved_hard;
+            self.nbe.step_cap = saved_cap;
+        }
+        res
+    }
+
+    fn v_conv_uncached_inner(&mut self, a: VPtr, b: VPtr) -> R<bool> {
         if let Some(equal) = self.v_try_fast_bool(a, b, false) {
             return Ok(equal);
         }
@@ -5533,6 +5576,20 @@ impl Kernel {
                     .or_else(|| self.v_try_fast_bool(a, b, true))
                 {
                     return Ok(equal);
+                }
+                if orig_a.tag(&self.nbe.bump) == ValTag::Thunk
+                    && orig_b.tag(&self.nbe.bump) == ValTag::Thunk
+                {
+                    let ta = orig_a.as_thunk(&self.nbe.bump);
+                    let tb = orig_b.as_thunk(&self.nbe.bump);
+                    if ta.env.is_none()
+                        && ta.sub == 0
+                        && tb.env.is_none()
+                        && tb.sub == 0
+                        && self.fast_eval_disprove_closed(ta.term, tb.term)
+                    {
+                        return Ok(false);
+                    }
                 }
             }
             if let Some(result) = self.v_conv_structural(a, b)? {

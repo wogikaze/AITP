@@ -217,16 +217,33 @@ impl NatStore {
         }
     }
 
-    /// Clear all entries while keeping backing table allocations for reuse.
+    /// Clear all entries while keeping modest backing table allocations for reuse,
+    /// releasing oversized tables so `bytes()` drops back below session reset limits.
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.by_hash.clear();
+        if self.entries.capacity() > 4096 {
+            self.entries = Vec::new();
+        } else {
+            self.entries.clear();
+        }
+        if self.by_hash.capacity() > 4096 {
+            self.by_hash = HashMap::default();
+        } else {
+            self.by_hash.clear();
+        }
         self.clock = 0;
         self.kept_bytes = 0;
         self.normal.bytes = 0;
-        self.normal.resident.clear();
+        if self.normal.resident.capacity() > 4096 {
+            self.normal.resident = Vec::new();
+        } else {
+            self.normal.resident.clear();
+        }
         self.pow.bytes = 0;
-        self.pow.resident.clear();
+        if self.pow.resident.capacity() > 4096 {
+            self.pow.resident = Vec::new();
+        } else {
+            self.pow.resident.clear();
+        }
     }
 
     /// Bytes held by computed numbers and the tables, roughly.
