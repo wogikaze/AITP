@@ -129,4 +129,20 @@ impl<'a> Scanner<'a> {
         }
         self.eat(b']')
     }
+
+    /// Skip a JSON array of unsigned integers without allocating or storing them.
+    #[inline]
+    pub(super) fn skip_number_array(&mut self) -> Option<()> {
+        self.eat(b'[')?;
+        if self.eat(b']').is_some() {
+            return Some(());
+        }
+        loop {
+            self.number()?;
+            if self.eat(b',').is_none() {
+                break;
+            }
+        }
+        self.eat(b']')
+    }
 }

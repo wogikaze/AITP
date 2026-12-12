@@ -39,6 +39,7 @@ impl<T: Clone> Table<T> {
         self.dense.reserve(cap);
     }
 
+    #[inline]
     fn get(&self, index: usize) -> Option<&T> {
         if let Some(Some(value)) = self.dense.get(index) {
             return Some(value);
@@ -50,7 +51,12 @@ impl<T: Clone> Table<T> {
         }
     }
 
+    #[inline]
     fn put(&mut self, index: usize, value: T) -> Result<()> {
+        if index == self.dense.len() && self.sparse.is_empty() {
+            self.dense.push(Some(value));
+            return Ok(());
+        }
         if self.get(index).is_some() {
             return Err(invalid("duplicate export index"));
         }
@@ -66,14 +72,248 @@ impl<T: Clone> Table<T> {
     }
 }
 
-pub(crate) struct Export {
-    names: Table<Name>,
-    levels: Table<Univ>,
-    exprs: Table<ExprId>,
-    /// Reusable scratch buffers for zero-allocation fast-path loading.
+/// Expression table with a zero-allocation identity fast path: when the base
+/// arena is unindexed and `lean4export` emits consecutive `ie = 0, 1, 2, ...`,
+/// `export_id -> ExprId::from_raw(export_id + 1)` requires 0 bytes of RAM and
+/// 0 memory loads. Falls back transparently to `Table<ExprId>` if any record
+/// breaks identity order.
+struct ExprTable {
+    identity_len: Option<usize>,
+    table: Table<ExprId>,
+}
+
+impl ExprTable {
+    fn new(identity: bool) -> Self {
+        Self {
+            identity_len: identity.then_some(0),
+            table: Table {
+                dense: Vec::new(),
+                sparse: HashMap::new(),
+            },
+        }
+    }
+
+    fn reserve(&mut self, cap: usize) {
+        if self.identity_len.is_none() {
+            self.table.reserve(cap);
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<ExprId> {
+        if let Some(len) = self.identity_len {
+            if index < len {
+                return ExprId::from_raw((index + 1) as u32);
+            }
+            return None;
+        }
+        self.table.get(index).copied()
+    }
+
+    #[inline]
+    fn put(&mut self, index: usize, value: ExprId) -> Result<()> {
+        if let Some(len) = self.identity_len {
+            if index == len && value.raw() as usize == len + 1 {
+                self.identity_len = Some(len + 1);
+                return Ok(());
+            }
+            self.table.dense = (0..len)
+                .map(|i| ExprId::from_raw((i + 1) as u32))
+                .collect();
+            self.identity_len = None;
+        }
+        self.table.put(index, value)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RawNamePart {
+    Str { off: u32, len: u32 },
+    Num(u64),
+}
+
+#[derive(Clone, Copy)]
+struct RawName {
+    parent: u32,
+    part: RawNamePart,
+}
+
+/// Lazy name table: stores raw `(parent, component)` records compactly during
+/// export loading and only formats + interns a `Name` when a `Const`, `Proj`,
+/// `Level::Param`, or declaration actually references it (skipping millions of
+/// unused `lam`/`forallE`/`letE` binder names).
+struct NameTable {
+    resolved: Table<Name>,
+    raw_dense: Vec<Option<RawName>>,
+    raw_bytes: Vec<u8>,
     name_buf: String,
+    resolve_stack: Vec<usize>,
+}
+
+#[inline]
+fn push_usize_ascii(buf: &mut String, mut n: usize) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: `tmp[i..]` contains only ASCII digits.
+    buf.push_str(unsafe { std::str::from_utf8_unchecked(&tmp[i..]) });
+}
+
+impl NameTable {
+    fn new() -> Self {
+        Self {
+            resolved: Table::with(0, Name::new("")),
+            raw_dense: vec![None],
+            raw_bytes: Vec::new(),
+            name_buf: String::with_capacity(128),
+            resolve_stack: Vec::with_capacity(16),
+        }
+    }
+
+    fn reserve(&mut self, est_names: usize) {
+        self.resolved.reserve(est_names);
+        self.raw_dense.reserve(est_names);
+        self.raw_bytes.reserve(est_names.saturating_mul(10));
+        // Only ~25% of export names are non-binder names that ever get interned.
+        Name::reserve((est_names / 4).max(64));
+    }
+
+    #[inline]
+    fn exists(&self, id: usize) -> bool {
+        self.resolved.get(id).is_some()
+            || self.raw_dense.get(id).is_some_and(Option::is_some)
+    }
+
+    #[inline]
+    fn put_raw_str(&mut self, id: usize, parent: usize, part: &str) -> Result<()> {
+        if !self.exists(parent) {
+            return Err(invalid(format!("unknown export index {parent}")));
+        }
+        if id == self.raw_dense.len()
+            && id == self.resolved.dense.len()
+            && self.resolved.sparse.is_empty()
+            && let (Ok(parent32), Ok(off), Ok(len)) = (
+                u32::try_from(parent),
+                u32::try_from(self.raw_bytes.len()),
+                u32::try_from(part.len()),
+            )
+        {
+            self.raw_bytes.extend_from_slice(part.as_bytes());
+            self.raw_dense.push(Some(RawName {
+                parent: parent32,
+                part: RawNamePart::Str { off, len },
+            }));
+            self.resolved.dense.push(None);
+            return Ok(());
+        }
+        if self.exists(id) {
+            return Err(invalid("duplicate export index"));
+        }
+        let parent_name = self.resolve(parent).ok_or_else(|| invalid(format!("unknown export index {parent}")))?;
+        self.name_buf.clear();
+        self.name_buf.push_str(parent_name.as_str());
+        self.name_buf.push('s');
+        push_usize_ascii(&mut self.name_buf, part.len());
+        self.name_buf.push(':');
+        self.name_buf.push_str(part);
+        let interned = Name::new(&self.name_buf);
+        self.resolved.put(id, interned)
+    }
+
+    #[inline]
+    fn put_raw_num(&mut self, id: usize, parent: usize, num: u64) -> Result<()> {
+        if !self.exists(parent) {
+            return Err(invalid(format!("unknown export index {parent}")));
+        }
+        if id == self.raw_dense.len()
+            && id == self.resolved.dense.len()
+            && self.resolved.sparse.is_empty()
+            && let Ok(parent32) = u32::try_from(parent)
+        {
+            self.raw_dense.push(Some(RawName {
+                parent: parent32,
+                part: RawNamePart::Num(num),
+            }));
+            self.resolved.dense.push(None);
+            return Ok(());
+        }
+        if self.exists(id) {
+            return Err(invalid("duplicate export index"));
+        }
+        let parent_name = self.resolve(parent).ok_or_else(|| invalid(format!("unknown export index {parent}")))?;
+        self.name_buf.clear();
+        self.name_buf.push_str(parent_name.as_str());
+        self.name_buf.push('n');
+        push_usize_ascii(&mut self.name_buf, usize::try_from(num).map_err(|_| invalid("index out of range"))?);
+        self.name_buf.push(':');
+        let interned = Name::new(&self.name_buf);
+        self.resolved.put(id, interned)
+    }
+
+    #[inline]
+    fn resolve(&mut self, id: usize) -> Option<Name> {
+        if let Some(&name) = self.resolved.get(id) {
+            return Some(name);
+        }
+        self.resolve_slow(id)
+    }
+
+    #[cold]
+    fn resolve_slow(&mut self, id: usize) -> Option<Name> {
+        self.resolve_stack.clear();
+        let mut cur = id;
+        let base_name = loop {
+            if let Some(&name) = self.resolved.get(cur) {
+                break name;
+            }
+            let raw = (*self.raw_dense.get(cur)?)?;
+            self.resolve_stack.push(cur);
+            cur = raw.parent as usize;
+        };
+        self.name_buf.clear();
+        self.name_buf.push_str(base_name.as_str());
+        for &node_id in self.resolve_stack.iter().rev() {
+            let raw = self.raw_dense[node_id].expect("checked above");
+            match raw.part {
+                RawNamePart::Str { off, len } => {
+                    let start = off as usize;
+                    let end = start + len as usize;
+                    // SAFETY: `raw_bytes` only ever receives bytes from valid `&str`s.
+                    let part = unsafe { std::str::from_utf8_unchecked(&self.raw_bytes[start..end]) };
+                    self.name_buf.push('s');
+                    push_usize_ascii(&mut self.name_buf, part.len());
+                    self.name_buf.push(':');
+                    self.name_buf.push_str(part);
+                }
+                RawNamePart::Num(num) => {
+                    let n = usize::try_from(num).ok()?;
+                    self.name_buf.push('n');
+                    push_usize_ascii(&mut self.name_buf, n);
+                    self.name_buf.push(':');
+                }
+            }
+            let interned = Name::new(&self.name_buf);
+            self.resolved.dense[node_id] = Some(interned);
+        }
+        self.resolved.dense[id]
+    }
+}
+
+pub(crate) struct Export {
+    names: NameTable,
+    levels: Table<Univ>,
+    exprs: ExprTable,
+    /// Reusable scratch buffers for zero-allocation fast-path loading.
     u64_buf: Vec<u64>,
     level_buf: Vec<Univ>,
+    param_buf: Vec<Name>,
     empty_levels: Levels,
     /// Diagnostics for the declaration being checked.
     declaration: Option<crate::diag::DeclarationStart>,
@@ -111,41 +351,62 @@ fn indices<T: Clone>(table: &Table<T>, value: &Value) -> Result<Vec<T>> {
         .collect()
 }
 
+fn lookup_expr(table: &ExprTable, value: &Value) -> Result<ExprId> {
+    let id = index(value)?;
+    table
+        .get(id)
+        .ok_or_else(|| invalid(format!("unknown export index {id}")))
+}
+
+fn lookup_name(table: &mut NameTable, value: &Value) -> Result<Name> {
+    let id = index(value)?;
+    table
+        .resolve(id)
+        .ok_or_else(|| invalid(format!("unknown export index {id}")))
+}
+
+fn name_indices(table: &mut NameTable, value: &Value) -> Result<Vec<Name>> {
+    value
+        .as_array()
+        .ok_or_else(|| invalid("expected an array of export indices"))?
+        .iter()
+        .map(|key| lookup_name(table, key))
+        .collect()
+}
+
 impl Export {
     pub(crate) fn take_declaration(&mut self) -> Option<crate::diag::DeclarationStart> {
         self.declaration.take()
     }
 
     pub(crate) fn reserve(&mut self, file_bytes: u64) {
-        let est_exprs = usize::try_from(file_bytes / 56).unwrap_or(0).min(1 << 25);
+        let est_exprs = usize::try_from(file_bytes / 56).unwrap_or(0).min(1 << 28);
         self.exprs.reserve(est_exprs);
-        self.names.reserve((est_exprs / 8).max(64));
+        let est_names = (est_exprs / 20).max(64);
+        self.names.reserve(est_names);
         self.levels.reserve((est_exprs / 64).max(32));
     }
 
-    pub(crate) fn new(meta: &Value) -> Result<Self> {
+    pub(crate) fn new(meta: &Value, identity_exprs: bool) -> Result<Self> {
         if !matches!(meta["format"]["version"].as_str(), Some("3.1.0" | "3.2.0")) {
             return Err(invalid("unsupported: lean4export version"));
         }
         Ok(Self {
-            names: Table::with(0, Name::new("")),
+            names: NameTable::new(),
             levels: Table::with(0, Univ::ZERO),
-            exprs: Table {
-                dense: Vec::new(),
-                sparse: HashMap::new(),
-            },
-            name_buf: String::with_capacity(128),
+            exprs: ExprTable::new(identity_exprs),
             u64_buf: Vec::with_capacity(8),
             level_buf: Vec::with_capacity(8),
+            param_buf: Vec::with_capacity(8),
             empty_levels: crate::arena::level::Levels::empty(),
             declaration: None,
         })
     }
 
-    /// Single-pass, zero-allocation fast path for name, level, and expression
-    /// records on `&[u8]`. Returns `None` for declarations or anything unusual,
+    /// Single-pass, zero-allocation fast path for name, level, expression, and
+    /// declaration records on `&[u8]`. Returns `None` for anything unusual,
     /// leaving `Export` and `Kernel` untouched so `serde_json` handles it.
-    pub(crate) fn scan_and_apply(&mut self, kernel: &mut Kernel, line: &[u8]) -> Option<()> {
+    pub(crate) fn scan_and_apply(&mut self, kernel: &mut Kernel, line: &[u8]) -> Option<Result<bool>> {
         self.u64_buf.clear();
         let scanned = scan_into(line, &mut self.u64_buf)?;
         // Borrow `u64_buf` via a temporary swap to satisfy the borrow checker
@@ -156,17 +417,54 @@ impl Export {
         res
     }
 
+    /// Issue software prefetches for the child `Entry` cache lines of a future
+    /// scanned expression so `Arena::compute_meta` overlaps DRAM misses.
+    #[inline(always)]
+    pub(crate) fn prefetch_scanned(&self, kernel: &Kernel, record: Scanned) {
+        if let Scanned::Expr(_, expr) = record {
+            match expr {
+                ScannedExpr::App(a, b) | ScannedExpr::Lam(a, b) | ScannedExpr::Pi(a, b) => {
+                    if let Some(id) = self.exprs.get(a as usize) {
+                        kernel.prefetch_expr(id);
+                    }
+                    if let Some(id) = self.exprs.get(b as usize) {
+                        kernel.prefetch_expr(id);
+                    }
+                }
+                ScannedExpr::Let(t, v, b) => {
+                    if let Some(id) = self.exprs.get(t as usize) {
+                        kernel.prefetch_expr(id);
+                    }
+                    if let Some(id) = self.exprs.get(v as usize) {
+                        kernel.prefetch_expr(id);
+                    }
+                    if let Some(id) = self.exprs.get(b as usize) {
+                        kernel.prefetch_expr(id);
+                    }
+                }
+                ScannedExpr::Proj(_, _, e) => {
+                    if let Some(id) = self.exprs.get(e as usize) {
+                        kernel.prefetch_expr(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Add a scanned record to the tables: `None` if it needs the general
-    /// path (which then reports any error).
+    /// path (which then reports any error). Returns `Some(Ok(true))` when a
+    /// declaration was added, `Some(Ok(false))` for name/level/expr records,
+    /// and `Some(Err(err))` when the kernel rejected a declaration.
     pub(crate) fn apply(
         &mut self,
         kernel: &mut Kernel,
         record: Scanned,
         line: &[u8],
         u64_pool: &[u64],
-    ) -> Option<()> {
+    ) -> Option<Result<bool>> {
         let index = |n: u64| usize::try_from(n).ok();
-        let expr = |exprs: &Table<ExprId>, n: u64| exprs.get(index(n)?).copied();
+        let expr = |exprs: &ExprTable, n: u32| exprs.get(n as usize);
         let slice_str = |off: u32, len: u32| -> &str {
             let start = off as usize;
             let end = start + len as usize;
@@ -175,56 +473,175 @@ impl Export {
         };
         let (id, node) = match record {
             Scanned::Name(id, parent, part) => {
-                let id = index(id)?;
-                if self.names.get(id).is_some() {
+                let id = id as usize;
+                let parent = parent as usize;
+                let res = match part {
+                    Part::Str(off, len) => self.names.put_raw_str(id, parent, slice_str(off, len)),
+                    Part::Num(i) => self.names.put_raw_num(id, parent, u64::from(i)),
+                };
+                if res.is_err() {
                     return None;
                 }
-                let parent = self.names.get(index(parent)?)?.as_str();
-                self.name_buf.clear();
-                self.name_buf.push_str(parent);
-                match part {
-                    Part::Str(off, len) => {
-                        use std::fmt::Write as _;
-                        let part = slice_str(off, len);
-                        let _ = write!(self.name_buf, "s{}:{part}", part.len());
-                    }
-                    Part::Num(i) => {
-                        use std::fmt::Write as _;
-                        let _ = write!(self.name_buf, "n{}:", index(i)?);
-                    }
-                }
-                self.names.put(id, Name::new(&self.name_buf)).ok()?;
-                return Some(());
+                return Some(Ok(false));
             }
             Scanned::Level(id, item) => {
-                let id = index(id)?;
-                if self.levels.get(id).is_some() {
+                let id = id as usize;
+                let item = match item {
+                    ScannedLevel::Succ(a) => Univ::succ(*self.levels.get(a as usize)?),
+                    ScannedLevel::Param(n) => Univ::param(self.names.resolve(n as usize)?),
+                    ScannedLevel::Max(a, b) => {
+                        Univ::max(*self.levels.get(a as usize)?, *self.levels.get(b as usize)?)
+                    }
+                    ScannedLevel::Imax(a, b) => {
+                        Univ::imax(*self.levels.get(a as usize)?, *self.levels.get(b as usize)?)
+                    }
+                };
+                if self.levels.put(id, item).is_err() {
                     return None;
                 }
-                let level = |n: u64| self.levels.get(index(n)?).copied();
-                let item = match item {
-                    ScannedLevel::Succ(a) => Univ::succ(level(a)?),
-                    ScannedLevel::Param(n) => Univ::param(*self.names.get(index(n)?)?),
-                    ScannedLevel::Max(a, b) => Univ::max(level(a)?, level(b)?),
-                    ScannedLevel::Imax(a, b) => Univ::imax(level(a)?, level(b)?),
-                };
-                self.levels.put(id, item).ok()?;
-                return Some(());
+                return Some(Ok(false));
             }
-            Scanned::Expr(id, node) => (index(id)?, node),
+            Scanned::Decl(decl) => {
+                let params_from_pool = |names: &mut NameTable,
+                                        param_buf: &mut Vec<Name>,
+                                        off: u32,
+                                        len: u32|
+                 -> Option<crate::arena::name::Params> {
+                    if len == 0 {
+                        return Some(crate::arena::name::Params::EMPTY);
+                    }
+                    let slice = &u64_pool[off as usize..off as usize + len as usize];
+                    param_buf.clear();
+                    for &n in slice {
+                        param_buf.push(names.resolve(index(n)?)?);
+                    }
+                    Some(crate::arena::name::Params::from_names(param_buf.as_slice()))
+                };
+                match decl {
+                    ScannedDecl::Thm {
+                        name,
+                        ty,
+                        val,
+                        lp_off,
+                        lp_len,
+                    } => {
+                        let name = self.names.resolve(name as usize)?;
+                        let ty = self.exprs.get(ty as usize)?;
+                        let val = self.exprs.get(val as usize)?;
+                        let params = params_from_pool(&mut self.names, &mut self.param_buf, lp_off, u32::from(lp_len))?;
+                        if crate::diag::level() >= crate::diag::BASIC {
+                            self.declaration = crate::diag::declaration_start(name.as_str(), "theorem");
+                        }
+                        let _d = crate::diag::enter(crate::diag::Phase::Declaration, 0, 0);
+                        let res = kernel.add_declaration(name, params, ty, Some(val), false, true);
+                        return Some(res.map(|()| true));
+                    }
+                    ScannedDecl::Def {
+                        name,
+                        ty,
+                        val,
+                        lp_meta,
+                        height,
+                    } => {
+                        let lp_off = lp_meta & 0x00FF_FFFF;
+                        let lp_len = (lp_meta >> 24) & 0x3F;
+                        let safety = (lp_meta >> 30) as u8;
+                        let name = self.names.resolve(name as usize)?;
+                        let ty = self.exprs.get(ty as usize)?;
+                        let val = self.exprs.get(val as usize)?;
+                        let params = params_from_pool(&mut self.names, &mut self.param_buf, lp_off, lp_len)?;
+                        if crate::diag::level() >= crate::diag::BASIC {
+                            self.declaration = crate::diag::declaration_start(name.as_str(), "definition");
+                        }
+                        let _d = crate::diag::enter(crate::diag::Phase::Declaration, 0, 0);
+                        let res = match safety {
+                            0 => kernel.add_declaration(name, params, ty, Some(val), true, false),
+                            1 => kernel.add_untrusted(name, params, ty, Some(val), true),
+                            2 => kernel.add_untrusted(name, params, ty, Some(val), false),
+                            _ => return None,
+                        };
+                        if let Err(err) = res {
+                            return Some(Err(err));
+                        }
+                        let height = if height == u32::MAX { u64::MAX } else { u64::from(height) };
+                        kernel.set_height(name, height);
+                        return Some(Ok(true));
+                    }
+                    ScannedDecl::Axiom {
+                        name,
+                        ty,
+                        lp_off,
+                        lp_len,
+                        is_unsafe,
+                    } => {
+                        let name = self.names.resolve(name as usize)?;
+                        let ty = self.exprs.get(ty as usize)?;
+                        let params = params_from_pool(&mut self.names, &mut self.param_buf, lp_off, u32::from(lp_len))?;
+                        if crate::diag::level() >= crate::diag::BASIC {
+                            self.declaration = crate::diag::declaration_start(name.as_str(), "axiom");
+                        }
+                        let _d = crate::diag::enter(crate::diag::Phase::Declaration, 0, 0);
+                        let res = if is_unsafe {
+                            kernel.add_untrusted(name, params, ty, None, true)
+                        } else {
+                            kernel.add_declaration(name, params, ty, None, false, false)
+                        };
+                        return Some(res.map(|()| true));
+                    }
+                    ScannedDecl::Opaque {
+                        name,
+                        ty,
+                        val,
+                        lp_off,
+                        lp_len,
+                    } => {
+                        let name = self.names.resolve(name as usize)?;
+                        let ty = self.exprs.get(ty as usize)?;
+                        let val = self.exprs.get(val as usize)?;
+                        let params = params_from_pool(&mut self.names, &mut self.param_buf, lp_off, u32::from(lp_len))?;
+                        if crate::diag::level() >= crate::diag::BASIC {
+                            self.declaration = crate::diag::declaration_start(name.as_str(), "opaque");
+                        }
+                        let _d = crate::diag::enter(crate::diag::Phase::Declaration, 0, 0);
+                        let res = kernel.add_declaration(name, params, ty, Some(val), false, false);
+                        return Some(res.map(|()| true));
+                    }
+                    ScannedDecl::Quot {
+                        name,
+                        ty,
+                        lp_off,
+                        lp_len,
+                        kind,
+                    } => {
+                        let name = self.names.resolve(name as usize)?;
+                        let ty = self.exprs.get(ty as usize)?;
+                        let params = params_from_pool(&mut self.names, &mut self.param_buf, lp_off, u32::from(lp_len))?;
+                        let kind = match kind {
+                            0 => "type",
+                            1 => "ctor",
+                            2 => "lift",
+                            3 => "ind",
+                            _ => return None,
+                        };
+                        if crate::diag::level() >= crate::diag::BASIC {
+                            self.declaration = crate::diag::declaration_start(name.as_str(), "quotient");
+                        }
+                        let _d = crate::diag::enter(crate::diag::Phase::Declaration, 0, 0);
+                        let res = kernel.add_quotient(kind, name, params, ty);
+                        return Some(res.map(|()| true));
+                    }
+                }
+            }
+            Scanned::Expr(id, node) => (id as usize, node),
         };
-        if self.exprs.get(id).is_some() {
-            return None;
-        }
-        let exprs = &self.exprs;
         let node = match node {
-            ScannedExpr::App(f, a) => Node::App(expr(exprs, f)?, expr(exprs, a)?),
-            ScannedExpr::Lam(t, b) => Node::Lam(expr(exprs, t)?, expr(exprs, b)?),
-            ScannedExpr::Pi(t, b) => Node::Pi(expr(exprs, t)?, expr(exprs, b)?),
-            ScannedExpr::Bvar(n) => Node::Bvar(index(n)?),
-            ScannedExpr::Sort(l) => Node::Sort(*self.levels.get(index(l)?)?),
+            ScannedExpr::App(f, a) => Node::App(expr(&self.exprs, f)?, expr(&self.exprs, a)?),
+            ScannedExpr::Lam(t, b) => Node::Lam(expr(&self.exprs, t)?, expr(&self.exprs, b)?),
+            ScannedExpr::Pi(t, b) => Node::Pi(expr(&self.exprs, t)?, expr(&self.exprs, b)?),
+            ScannedExpr::Bvar(n) => Node::Bvar(n as usize),
+            ScannedExpr::Sort(l) => Node::Sort(*self.levels.get(l as usize)?),
             ScannedExpr::Const(name, off, len) => {
-                let name = *self.names.get(index(name)?)?;
+                let name = self.names.resolve(name as usize)?;
                 let levels = if len == 0 {
                     self.empty_levels
                 } else {
@@ -238,26 +655,30 @@ impl Export {
                 Node::Const(name, levels)
             }
             ScannedExpr::Let(t, v, b) => {
-                Node::Let(expr(exprs, t)?, expr(exprs, v)?, expr(exprs, b)?)
+                Node::Let(expr(&self.exprs, t)?, expr(&self.exprs, v)?, expr(&self.exprs, b)?)
             }
             ScannedExpr::Proj(name, idx, e) => Node::Proj(
-                *self.names.get(index(name)?)?,
-                u32::try_from(idx).ok()?,
-                expr(exprs, e)?,
+                self.names.resolve(name as usize)?,
+                idx,
+                expr(&self.exprs, e)?,
             ),
             ScannedExpr::Nat(off, len) => {
                 let digits = slice_str(off, len);
                 let term = kernel.lower_nat_literal(digits).ok()?;
-                self.exprs.put(id, term).ok()?;
-                return Some(());
+                if self.exprs.put(id, term).is_err() {
+                    return None;
+                }
+                return Some(Ok(false));
             }
             ScannedExpr::Str(off, len) => {
                 Node::String(crate::arena::lit::StrLit::new(slice_str(off, len)))
             }
         };
         let term = kernel.intern(node);
-        self.exprs.put(id, term).ok()?;
-        Some(())
+        if self.exprs.put(id, term).is_err() {
+            return None;
+        }
+        Some(Ok(false))
     }
 
     pub(crate) fn record(&mut self, kernel: &mut Kernel, value: Value) -> Result<bool> {
@@ -273,46 +694,45 @@ impl Export {
         if payloads.next().is_some() {
             return Err(invalid("multiple export record payloads"));
         }
-        let expr = |key: &Value| lookup(&self.exprs, key);
-        let name = |key: &Value| lookup(&self.names, key);
-        let level = |key: &Value| lookup(&self.levels, key);
-
         let _build =
             (fields.contains_key("ie") || fields.contains_key("in") || fields.contains_key("il"))
                 .then(|| crate::diag::enter(crate::diag::Phase::Build, 0, 0));
         if let Some(id) = fields.get("in") {
-            let mut parent = name(&data["pre"])?.as_str().to_owned();
+            let id = index(id)?;
+            let parent = index(&data["pre"])?;
             // Preserve the distinction between string and numeral components.
             match tag.as_str() {
                 "str" => {
                     let part = data["str"]
                         .as_str()
                         .ok_or_else(|| invalid("invalid string name component"))?;
-                    parent.push_str(&format!("s{}:{part}", part.len()));
+                    self.names.put_raw_str(id, parent, part)?;
                 }
                 "num" => {
-                    let part = index(&data["i"])?;
-                    parent.push_str(&format!("n{part}:"));
+                    let part = data["i"]
+                        .as_u64()
+                        .ok_or_else(|| invalid("expected an unsigned export index"))?;
+                    self.names.put_raw_num(id, parent, part)?;
                 }
                 _ => return Err(invalid(format!("unsupported: name record {tag}"))),
             }
-            insert(&mut self.names, id, Name::new(&parent))?;
         } else if let Some(id) = fields.get("il") {
             let item = match tag.as_str() {
-                "succ" => Univ::succ(level(data)?),
-                "param" => Univ::param(name(data)?),
-                "max" => Univ::max(level(&data[0])?, level(&data[1])?),
-                "imax" => Univ::imax(level(&data[0])?, level(&data[1])?),
+                "succ" => Univ::succ(lookup(&self.levels, data)?),
+                "param" => Univ::param(lookup_name(&mut self.names, data)?),
+                "max" => Univ::max(lookup(&self.levels, &data[0])?, lookup(&self.levels, &data[1])?),
+                "imax" => Univ::imax(lookup(&self.levels, &data[0])?, lookup(&self.levels, &data[1])?),
                 _ => return Err(invalid(format!("unsupported: level record {tag}"))),
             };
             insert(&mut self.levels, id, item)?;
         } else if let Some(id) = fields.get("ie") {
+            let id_idx = index(id)?;
             let node = match tag.as_str() {
                 "proj" => Node::Proj(
-                    name(&data["typeName"])?,
+                    lookup_name(&mut self.names, &data["typeName"])?,
                     u32::try_from(index(&data["idx"])?)
                         .map_err(|_| invalid("projection index out of range"))?,
-                    expr(&data["struct"])?,
+                    lookup_expr(&self.exprs, &data["struct"])?,
                 ),
                 "bvar" => Node::Bvar(index(data)?),
                 "natVal" => {
@@ -320,32 +740,32 @@ impl Export {
                         .as_str()
                         .ok_or_else(|| invalid("expected a natural literal string"))?;
                     let term = kernel.lower_nat_literal(value)?;
-                    insert(&mut self.exprs, id, term)?;
+                    self.exprs.put(id_idx, term)?;
                     return Ok(false);
                 }
                 "strVal" => Node::String(crate::arena::lit::StrLit::new(
                     data.as_str()
                         .ok_or_else(|| invalid("expected string literal"))?,
                 )),
-                "sort" => Node::Sort(level(data)?),
+                "sort" => Node::Sort(lookup(&self.levels, data)?),
                 "const" => {
                     let us = indices(&self.levels, &data["us"])?;
-                    Node::Const(name(&data["name"])?, Levels::from_univs(&us))
+                    Node::Const(lookup_name(&mut self.names, &data["name"])?, Levels::from_univs(&us))
                 }
-                "app" => Node::App(expr(&data["fn"])?, expr(&data["arg"])?),
-                "lam" => Node::Lam(expr(&data["type"])?, expr(&data["body"])?),
-                "forallE" => Node::Pi(expr(&data["type"])?, expr(&data["body"])?),
+                "app" => Node::App(lookup_expr(&self.exprs, &data["fn"])?, lookup_expr(&self.exprs, &data["arg"])?),
+                "lam" => Node::Lam(lookup_expr(&self.exprs, &data["type"])?, lookup_expr(&self.exprs, &data["body"])?),
+                "forallE" => Node::Pi(lookup_expr(&self.exprs, &data["type"])?, lookup_expr(&self.exprs, &data["body"])?),
                 "letE" => Node::Let(
-                    expr(&data["type"])?,
-                    expr(&data["value"])?,
-                    expr(&data["body"])?,
+                    lookup_expr(&self.exprs, &data["type"])?,
+                    lookup_expr(&self.exprs, &data["value"])?,
+                    lookup_expr(&self.exprs, &data["body"])?,
                 ),
                 _ => return Err(invalid(format!("unsupported: expression record {tag}"))),
             };
             let intern = crate::diag::enter(crate::diag::Phase::Intern, 0, 0);
             let term = kernel.intern(node);
             drop(intern);
-            insert(&mut self.exprs, id, term)?;
+            self.exprs.put(id_idx, term)?;
         } else {
             if crate::diag::level() >= crate::diag::BASIC {
                 let kind = match tag.as_str() {
@@ -362,7 +782,7 @@ impl Export {
                 } else {
                     &data["name"]
                 };
-                let decl_name = name(key).map_or("", |name| name.as_str());
+                let decl_name = lookup_name(&mut self.names, key).map_or("", |name| name.as_str());
                 self.declaration = crate::diag::declaration_start(decl_name, kind);
             }
             let _declaration = crate::diag::enter(crate::diag::Phase::Declaration, 0, 0);
@@ -371,12 +791,10 @@ impl Export {
                     let kind = data["kind"]
                         .as_str()
                         .ok_or_else(|| invalid("missing quotient kind"))?;
-                    kernel.add_quotient(
-                        kind,
-                        name(&data["name"])?,
-                        indices(&self.names, &data["levelParams"])?,
-                        expr(&data["type"])?,
-                    )?;
+                    let qname = lookup_name(&mut self.names, &data["name"])?;
+                    let qparams = name_indices(&mut self.names, &data["levelParams"])?;
+                    let qty = lookup_expr(&self.exprs, &data["type"])?;
+                    kernel.add_quotient(kind, qname, qparams, qty)?;
                     return Ok(true);
                 }
                 "inductive" => {
@@ -387,11 +805,11 @@ impl Export {
                     let value = if tag == "axiom" {
                         None
                     } else {
-                        Some(expr(&data["value"])?)
+                        Some(lookup_expr(&self.exprs, &data["value"])?)
                     };
-                    let name = name(&data["name"])?;
-                    let params = indices(&self.names, &data["levelParams"])?;
-                    let ty = expr(&data["type"])?;
+                    let name = lookup_name(&mut self.names, &data["name"])?;
+                    let params = name_indices(&mut self.names, &data["levelParams"])?;
+                    let ty = lookup_expr(&self.exprs, &data["type"])?;
                     match (
                         tag.as_str(),
                         data["safety"].as_str(),
@@ -430,7 +848,7 @@ impl Export {
         }
         Ok(false)
     }
-    fn simple_inductive(&self, kernel: &mut Kernel, data: &Value) -> Result<()> {
+    fn simple_inductive(&mut self, kernel: &mut Kernel, data: &Value) -> Result<()> {
         fn array<'a>(data: &'a Value, key: &str) -> Result<&'a [Value]> {
             data[key]
                 .as_array()
@@ -445,13 +863,10 @@ impl Export {
         let ctors = array(data, "ctors")?;
         let num_params = index(&ty["numParams"])?;
         let num_indices = index(&ty["numIndices"])?;
-        let name = |value: &Value| lookup(&self.names, value);
-        let expr = |value: &Value| lookup(&self.exprs, value);
-        let params = |decl: &Value| indices(&self.names, &decl["levelParams"]);
-        let type_name = name(&ty["name"])?;
-        let type_params = params(ty)?;
+        let type_name = lookup_name(&mut self.names, &ty["name"])?;
+        let type_params = name_indices(&mut self.names, &ty["levelParams"])?;
         if ty["isUnsafe"].as_bool() != Some(false)
-            || indices(&self.names, &ty["all"])? != [type_name]
+            || name_indices(&mut self.names, &ty["all"])? != [type_name]
         {
             return Err(invalid("invalid enumeration metadata"));
         }
@@ -460,8 +875,8 @@ impl Export {
             if ctor["isUnsafe"].as_bool() != Some(false)
                 || index(&ctor["numParams"])? != num_params
                 || index(&ctor["cidx"])? != i
-                || name(&ctor["induct"])? != type_name
-                || params(ctor)? != type_params
+                || lookup_name(&mut self.names, &ctor["induct"])? != type_name
+                || name_indices(&mut self.names, &ctor["levelParams"])? != type_params
             {
                 return Err(invalid("invalid enumeration constructor metadata"));
             }
@@ -469,9 +884,13 @@ impl Export {
             if fields > 512 {
                 return Err(invalid("unsupported: more than 512 constructor fields"));
             }
-            constructors.push((name(&ctor["name"])?, expr(&ctor["type"])?, fields));
+            constructors.push((
+                lookup_name(&mut self.names, &ctor["name"])?,
+                lookup_expr(&self.exprs, &ctor["type"])?,
+                fields,
+            ));
         }
-        if indices(&self.names, &ty["ctors"])?
+        if name_indices(&mut self.names, &ty["ctors"])?
             .iter()
             .ne(constructors.iter().map(|(name, _, _)| name))
         {
@@ -484,22 +903,22 @@ impl Export {
                 || index(&rec["numIndices"])? != num_indices
                 || rec["numMotives"].as_u64() != Some(1)
                 || index(&rec["numMinors"])? != ctors.len()
-                || indices(&self.names, &rec["all"])? != [type_name]
+                || name_indices(&mut self.names, &rec["all"])? != [type_name]
             {
                 return Err(invalid("invalid enumeration recursor metadata"));
             }
             let mut rules = Vec::new();
             for rule in array(rec, "rules")? {
                 rules.push((
-                    name(&rule["ctor"])?,
-                    expr(&rule["rhs"])?,
+                    lookup_name(&mut self.names, &rule["ctor"])?,
+                    lookup_expr(&self.exprs, &rule["rhs"])?,
                     index(&rule["nfields"])?,
                 ));
             }
             recursors.push(SimpleRecursor {
-                name: name(&rec["name"])?,
-                params: params(rec)?,
-                ty: expr(&rec["type"])?,
+                name: lookup_name(&mut self.names, &rec["name"])?,
+                params: name_indices(&mut self.names, &rec["levelParams"])?,
+                ty: lookup_expr(&self.exprs, &rec["type"])?,
                 k: rec["k"]
                     .as_bool()
                     .ok_or_else(|| invalid("invalid enumeration recursor K flag"))?,
@@ -511,57 +930,54 @@ impl Export {
             num_params,
             num_indices,
             params: type_params,
-            ty: expr(&ty["type"])?,
+            ty: lookup_expr(&self.exprs, &ty["type"])?,
             constructors,
             recursors,
         })
     }
-    fn grouped_inductive(&self, kernel: &mut Kernel, data: &Value) -> Result<()> {
+    fn grouped_inductive(&mut self, kernel: &mut Kernel, data: &Value) -> Result<()> {
         let array = |key: &str| {
             data[key]
                 .as_array()
                 .ok_or_else(|| invalid(format!("expected {key} array")))
         };
-        let name = |value: &Value| lookup(&self.names, value);
-        let expr = |value: &Value| lookup(&self.exprs, value);
-        let params = |decl: &Value| indices(&self.names, &decl["levelParams"]);
         let types = array("types")?;
         let ctors = array("ctors")?;
         let recs = array("recs")?;
-        let members = types
-            .iter()
-            .map(|ty| name(&ty["name"]))
-            .collect::<Result<Vec<_>>>()?;
+        let mut members = Vec::with_capacity(types.len());
+        for ty in types {
+            members.push(lookup_name(&mut self.names, &ty["name"])?);
+        }
         let mut block = Vec::new();
         let mut total = 0;
         for ty in types {
-            let type_name = name(&ty["name"])?;
+            let type_name = lookup_name(&mut self.names, &ty["name"])?;
             if ty["isUnsafe"].as_bool() != Some(false)
-                || indices(&self.names, &ty["all"])? != members
+                || name_indices(&mut self.names, &ty["all"])? != members
             {
                 return Err(invalid("invalid inductive block membership"));
             }
-            let type_params = params(ty)?;
+            let type_params = name_indices(&mut self.names, &ty["levelParams"])?;
             let num_params = index(&ty["numParams"])?;
             let mut constructors = Vec::new();
             for ctor in ctors {
-                if name(&ctor["induct"])? != type_name {
+                if lookup_name(&mut self.names, &ctor["induct"])? != type_name {
                     continue;
                 }
                 if ctor["isUnsafe"].as_bool() != Some(false)
                     || index(&ctor["numParams"])? != num_params
                     || index(&ctor["cidx"])? != constructors.len()
-                    || params(ctor)? != type_params
+                    || name_indices(&mut self.names, &ctor["levelParams"])? != type_params
                 {
                     return Err(invalid("invalid grouped constructor metadata"));
                 }
                 constructors.push((
-                    name(&ctor["name"])?,
-                    expr(&ctor["type"])?,
+                    lookup_name(&mut self.names, &ctor["name"])?,
+                    lookup_expr(&self.exprs, &ctor["type"])?,
                     index(&ctor["numFields"])?,
                 ));
             }
-            let names = indices(&self.names, &ty["ctors"])?;
+            let names = name_indices(&mut self.names, &ty["ctors"])?;
             if names
                 .iter()
                 .ne(constructors.iter().map(|(name, _, _)| name))
@@ -573,7 +989,7 @@ impl Export {
                 SimpleInductive {
                     name: type_name,
                     params: type_params,
-                    ty: expr(&ty["type"])?,
+                    ty: lookup_expr(&self.exprs, &ty["type"])?,
                     num_params,
                     num_indices: index(&ty["numIndices"])?,
                     constructors,
@@ -588,22 +1004,27 @@ impl Export {
         let mut recursors = Vec::new();
         for rec in recs {
             if rec["isUnsafe"].as_bool() != Some(false)
-                || indices(&self.names, &rec["all"])? != members
+                || name_indices(&mut self.names, &rec["all"])? != members
                 || index(&rec["numMotives"])? != recs.len()
                 || index(&rec["numParams"])? != block[0].0.num_params
             {
                 return Err(invalid("invalid grouped recursor metadata"));
             }
-            let rules = rec["rules"]
+            let mut rules = Vec::new();
+            for r in rec["rules"]
                 .as_array()
                 .ok_or_else(|| invalid("invalid grouped recursor rules"))?
-                .iter()
-                .map(|r| Ok((name(&r["ctor"])?, expr(&r["rhs"])?, index(&r["nfields"])?)))
-                .collect::<Result<Vec<_>>>()?;
+            {
+                rules.push((
+                    lookup_name(&mut self.names, &r["ctor"])?,
+                    lookup_expr(&self.exprs, &r["rhs"])?,
+                    index(&r["nfields"])?,
+                ));
+            }
             recursors.push(SimpleRecursor {
-                name: name(&rec["name"])?,
-                params: params(rec)?,
-                ty: expr(&rec["type"])?,
+                name: lookup_name(&mut self.names, &rec["name"])?,
+                params: name_indices(&mut self.names, &rec["levelParams"])?,
+                ty: lookup_expr(&self.exprs, &rec["type"])?,
                 k: rec["k"]
                     .as_bool()
                     .ok_or_else(|| invalid("invalid grouped recursor K flag"))?,
@@ -621,41 +1042,83 @@ impl Export {
     }
 }
 
-/// A zero-allocation, `Copy` name, level or expression record, read without
-/// the tables so scanning lines can run in parallel ahead of applying them.
+/// A zero-allocation, `Copy` name, level, expression, or declaration record,
+/// packed to 24 bytes so `(u32, u32, Option<Scanned>)` fits in 32 bytes (2 per
+/// 64-byte cache line).
 #[derive(Clone, Copy)]
 pub(crate) enum Scanned {
-    Name(u64, u64, Part),
-    Level(u64, ScannedLevel),
-    Expr(u64, ScannedExpr),
+    Name(u32, u32, Part),
+    Level(u32, ScannedLevel),
+    Expr(u32, ScannedExpr),
+    Decl(ScannedDecl),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ScannedDecl {
+    Thm {
+        name: u32,
+        ty: u32,
+        val: u32,
+        lp_off: u32,
+        lp_len: u16,
+    },
+    /// `lp_meta = (safety << 30) | (lp_len << 24) | lp_off`; `height == u32::MAX` means `abbrev`.
+    Def {
+        name: u32,
+        ty: u32,
+        val: u32,
+        lp_meta: u32,
+        height: u32,
+    },
+    Axiom {
+        name: u32,
+        ty: u32,
+        lp_off: u32,
+        lp_len: u16,
+        is_unsafe: bool,
+    },
+    Opaque {
+        name: u32,
+        ty: u32,
+        val: u32,
+        lp_off: u32,
+        lp_len: u16,
+    },
+    Quot {
+        name: u32,
+        ty: u32,
+        lp_off: u32,
+        lp_len: u16,
+        kind: u8,
+    },
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Part {
     /// Byte `(offset, len)` inside the record line (validated UTF-8).
     Str(u32, u32),
-    Num(u64),
+    Num(u32),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum ScannedLevel {
-    Succ(u64),
-    Param(u64),
-    Max(u64, u64),
-    Imax(u64, u64),
+    Succ(u32),
+    Param(u32),
+    Max(u32, u32),
+    Imax(u32, u32),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum ScannedExpr {
-    App(u64, u64),
-    Lam(u64, u64),
-    Pi(u64, u64),
-    Bvar(u64),
-    Sort(u64),
+    App(u32, u32),
+    Lam(u32, u32),
+    Pi(u32, u32),
+    Bvar(u32),
+    Sort(u32),
     /// `(name_idx, u64_pool_offset, u64_pool_len)`
-    Const(u64, u32, u32),
-    Let(u64, u64, u64),
-    Proj(u64, u64, u64),
+    Const(u32, u32, u32),
+    Let(u32, u32, u32),
+    Proj(u32, u32, u32),
     /// Byte `(offset, len)` inside the record line (validated UTF-8).
     Nat(u32, u32),
     /// Byte `(offset, len)` inside the record line (validated UTF-8).
@@ -663,6 +1126,196 @@ pub(crate) enum ScannedExpr {
 }
 
 const _: () = assert!(!std::mem::needs_drop::<Scanned>());
+const _: () = assert!(std::mem::size_of::<(u32, u32, Option<Scanned>)>() == 32);
+
+/// Zero-allocation scanner for `thm`, `def`, `axiom`, `opaque`, and `quot`
+/// declaration records. Falls back to `None` (`serde_json`) on any unexpected
+/// key, duplicate key, or out-of-range index.
+fn scan_decl(
+    tag: &[u8],
+    s: &mut super::fast::Scanner<'_>,
+    u64_pool: &mut Vec<u64>,
+) -> Option<ScannedDecl> {
+    s.eat(b'{')?;
+    let mut name = 0u32;
+    let mut ty = 0u32;
+    let mut val = 0u32;
+    let mut lp_off = 0u32;
+    let mut lp_len = 0u32;
+    let mut is_unsafe = false;
+    let mut safety = 0u8;
+    let mut height = 0u64;
+    let mut quot_kind = 0u8;
+    // Bitmask of seen keys:
+    // 0: name, 1: type, 2: value, 3: levelParams, 4: all, 5: isUnsafe, 6: safety, 7: hints, 8: kind
+    let mut seen = 0u16;
+    if s.eat(b'}').is_some() {
+        return None;
+    }
+    loop {
+        let key = s.string_bytes()?;
+        s.eat(b':')?;
+        match key {
+            b"name" if seen & (1 << 0) == 0 => {
+                name = u32::try_from(s.number()?).ok()?;
+                seen |= 1 << 0;
+            }
+            b"type" if seen & (1 << 1) == 0 => {
+                ty = u32::try_from(s.number()?).ok()?;
+                seen |= 1 << 1;
+            }
+            b"value" if seen & (1 << 2) == 0 => {
+                val = u32::try_from(s.number()?).ok()?;
+                seen |= 1 << 2;
+            }
+            b"levelParams" if seen & (1 << 3) == 0 => {
+                let start = u64_pool.len();
+                s.number_array_append(u64_pool)?;
+                lp_off = u32::try_from(start).ok()?;
+                lp_len = u32::try_from(u64_pool.len() - start).ok()?;
+                seen |= 1 << 3;
+            }
+            b"all" if seen & (1 << 4) == 0 => {
+                s.skip_number_array()?;
+                seen |= 1 << 4;
+            }
+            b"isUnsafe" if seen & (1 << 5) == 0 => {
+                is_unsafe = s.bool_val()?;
+                seen |= 1 << 5;
+            }
+            b"safety" if seen & (1 << 6) == 0 => {
+                safety = match s.string_bytes()? {
+                    b"safe" => 0,
+                    b"unsafe" => 1,
+                    b"partial" => 2,
+                    _ => return None,
+                };
+                seen |= 1 << 6;
+            }
+            b"hints" if seen & (1 << 7) == 0 => {
+                match s.peek()? {
+                    b'"' => {
+                        height = match s.string_bytes()? {
+                            b"abbrev" => u64::MAX,
+                            b"opaque" => 0,
+                            _ => return None,
+                        };
+                    }
+                    b'{' => {
+                        s.eat(b'{')?;
+                        if s.string_bytes()? != b"regular" {
+                            return None;
+                        }
+                        s.eat(b':')?;
+                        height = s.number()?;
+                        s.eat(b'}')?;
+                    }
+                    _ => return None,
+                }
+                seen |= 1 << 7;
+            }
+            b"kind" if seen & (1 << 8) == 0 => {
+                quot_kind = match s.string_bytes()? {
+                    b"type" => 0,
+                    b"ctor" => 1,
+                    b"lift" => 2,
+                    b"ind" => 3,
+                    _ => return None,
+                };
+                seen |= 1 << 8;
+            }
+            _ => return None,
+        }
+        if s.eat(b',').is_none() {
+            break;
+        }
+    }
+    s.eat(b'}')?;
+    const BASE_REQ: u16 = (1 << 0) | (1 << 1) | (1 << 3);
+    match tag {
+        b"thm" => {
+            const REQ: u16 = BASE_REQ | (1 << 2);
+            const ALLOWED: u16 = REQ | (1 << 4);
+            if (seen & REQ) != REQ || (seen & !ALLOWED) != 0 {
+                return None;
+            }
+            Some(ScannedDecl::Thm {
+                name,
+                ty,
+                val,
+                lp_off,
+                lp_len: u16::try_from(lp_len).ok()?,
+            })
+        }
+        b"def" => {
+            const REQ: u16 = BASE_REQ | (1 << 2) | (1 << 6);
+            const ALLOWED: u16 = REQ | (1 << 4) | (1 << 7);
+            if (seen & REQ) != REQ || (seen & !ALLOWED) != 0 {
+                return None;
+            }
+            if lp_off >= (1 << 24) || lp_len >= 64 || safety >= 4 {
+                return None;
+            }
+            let h32 = if height == u64::MAX {
+                u32::MAX
+            } else if height < u64::from(u32::MAX) {
+                height as u32
+            } else {
+                return None;
+            };
+            let lp_meta = lp_off | (lp_len << 24) | (u32::from(safety) << 30);
+            Some(ScannedDecl::Def {
+                name,
+                ty,
+                val,
+                lp_meta,
+                height: h32,
+            })
+        }
+        b"axiom" => {
+            const REQ: u16 = BASE_REQ;
+            const ALLOWED: u16 = REQ | (1 << 5);
+            if (seen & REQ) != REQ || (seen & !ALLOWED) != 0 {
+                return None;
+            }
+            Some(ScannedDecl::Axiom {
+                name,
+                ty,
+                lp_off,
+                lp_len: u16::try_from(lp_len).ok()?,
+                is_unsafe,
+            })
+        }
+        b"opaque" => {
+            const REQ: u16 = BASE_REQ | (1 << 2);
+            const ALLOWED: u16 = REQ | (1 << 4) | (1 << 5);
+            if (seen & REQ) != REQ || (seen & !ALLOWED) != 0 {
+                return None;
+            }
+            Some(ScannedDecl::Opaque {
+                name,
+                ty,
+                val,
+                lp_off,
+                lp_len: u16::try_from(lp_len).ok()?,
+            })
+        }
+        b"quot" => {
+            const REQ: u16 = BASE_REQ | (1 << 8);
+            if seen != REQ {
+                return None;
+            }
+            Some(ScannedDecl::Quot {
+                name,
+                ty,
+                lp_off,
+                lp_len: u16::try_from(lp_len).ok()?,
+                kind: quot_kind,
+            })
+        }
+        _ => None,
+    }
+}
 
 /// Single-pass, zero-allocation scanner for name, level, and expression
 /// records. Appends any `const` universe-level index lists into `u64_pool`.
@@ -680,10 +1333,12 @@ pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned>
     };
 
     enum Payload {
-        Name(u64, Part),
+        Name(u32, Part),
         Level(ScannedLevel),
         Expr(ScannedExpr),
     }
+
+    let num32 = |s: &mut Scanner<'_>| -> Option<u32> { u32::try_from(s.number()?).ok() };
 
     let parse_payload = |tag: &[u8],
                          s: &mut Scanner<'_>,
@@ -692,17 +1347,17 @@ pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned>
         match tag {
             b"app" => {
                 s.eat(b'{')?;
-                let (mut seen, mut f, mut a) = (0u8, 0u64, 0u64);
+                let (mut seen, mut f, mut a) = (0u8, 0u32, 0u32);
                 for _ in 0..2 {
                     match s.string_bytes()? {
                         b"fn" if seen & 1 == 0 => {
                             s.eat(b':')?;
-                            f = s.number()?;
+                            f = num32(s)?;
                             seen |= 1;
                         }
                         b"arg" if seen & 2 == 0 => {
                             s.eat(b':')?;
-                            a = s.number()?;
+                            a = num32(s)?;
                             seen |= 2;
                         }
                         _ => return None,
@@ -716,17 +1371,17 @@ pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned>
             }
             b"lam" | b"forallE" => {
                 s.eat(b'{')?;
-                let (mut seen, mut ty, mut body) = (0u8, 0u64, 0u64);
+                let (mut seen, mut ty, mut body) = (0u8, 0u32, 0u32);
                 for _ in 0..4 {
                     match s.string_bytes()? {
                         b"type" if seen & 1 == 0 => {
                             s.eat(b':')?;
-                            ty = s.number()?;
+                            ty = num32(s)?;
                             seen |= 1;
                         }
                         b"body" if seen & 2 == 0 => {
                             s.eat(b':')?;
-                            body = s.number()?;
+                            body = num32(s)?;
                             seen |= 2;
                         }
                         b"name" if seen & 4 == 0 => {
@@ -756,17 +1411,17 @@ pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned>
                 };
                 Some((b"ie", Payload::Expr(e)))
             }
-            b"bvar" => Some((b"ie", Payload::Expr(ScannedExpr::Bvar(s.number()?)))),
-            b"sort" => Some((b"ie", Payload::Expr(ScannedExpr::Sort(s.number()?)))),
+            b"bvar" => Some((b"ie", Payload::Expr(ScannedExpr::Bvar(num32(s)?)))),
+            b"sort" => Some((b"ie", Payload::Expr(ScannedExpr::Sort(num32(s)?)))),
             b"const" => {
                 s.eat(b'{')?;
-                let (mut seen, mut name) = (0u8, 0u64);
+                let (mut seen, mut name) = (0u8, 0u32);
                 let (mut off, mut len) = (0u32, 0u32);
                 for _ in 0..2 {
                     match s.string_bytes()? {
                         b"name" if seen & 1 == 0 => {
                             s.eat(b':')?;
-                            name = s.number()?;
+                            name = num32(s)?;
                             seen |= 1;
                         }
                         b"us" if seen & 2 == 0 => {
@@ -788,22 +1443,22 @@ pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned>
             }
             b"letE" => {
                 s.eat(b'{')?;
-                let (mut seen, mut ty, mut val, mut body) = (0u8, 0u64, 0u64, 0u64);
+                let (mut seen, mut ty, mut val, mut body) = (0u8, 0u32, 0u32, 0u32);
                 for _ in 0..5 {
                     match s.string_bytes()? {
                         b"type" if seen & 1 == 0 => {
                             s.eat(b':')?;
-                            ty = s.number()?;
+                            ty = num32(s)?;
                             seen |= 1;
                         }
                         b"value" if seen & 2 == 0 => {
                             s.eat(b':')?;
-                            val = s.number()?;
+                            val = num32(s)?;
                             seen |= 2;
                         }
                         b"body" if seen & 4 == 0 => {
                             s.eat(b':')?;
-                            body = s.number()?;
+                            body = num32(s)?;
                             seen |= 4;
                         }
                         b"name" if seen & 8 == 0 => {
@@ -827,22 +1482,22 @@ pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned>
             }
             b"proj" => {
                 s.eat(b'{')?;
-                let (mut seen, mut tn, mut idx, mut st) = (0u8, 0u64, 0u64, 0u64);
+                let (mut seen, mut tn, mut idx, mut st) = (0u8, 0u32, 0u32, 0u32);
                 for _ in 0..3 {
                     match s.string_bytes()? {
                         b"typeName" if seen & 1 == 0 => {
                             s.eat(b':')?;
-                            tn = s.number()?;
+                            tn = num32(s)?;
                             seen |= 1;
                         }
                         b"idx" if seen & 2 == 0 => {
                             s.eat(b':')?;
-                            idx = s.number()?;
+                            idx = num32(s)?;
                             seen |= 2;
                         }
                         b"struct" if seen & 4 == 0 => {
                             s.eat(b':')?;
-                            st = s.number()?;
+                            st = num32(s)?;
                             seen |= 4;
                         }
                         _ => return None,
@@ -864,12 +1519,12 @@ pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned>
             }
             b"str" => {
                 s.eat(b'{')?;
-                let (mut seen, mut pre, mut off, mut len) = (0u8, 0u64, 0u32, 0u32);
+                let (mut seen, mut pre, mut off, mut len) = (0u8, 0u32, 0u32, 0u32);
                 for _ in 0..2 {
                     match s.string_bytes()? {
                         b"pre" if seen & 1 == 0 => {
                             s.eat(b':')?;
-                            pre = s.number()?;
+                            pre = num32(s)?;
                             seen |= 1;
                         }
                         b"str" if seen & 2 == 0 => {
@@ -890,17 +1545,17 @@ pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned>
             }
             b"num" => {
                 s.eat(b'{')?;
-                let (mut seen, mut pre, mut i) = (0u8, 0u64, 0u64);
+                let (mut seen, mut pre, mut i) = (0u8, 0u32, 0u32);
                 for _ in 0..2 {
                     match s.string_bytes()? {
                         b"pre" if seen & 1 == 0 => {
                             s.eat(b':')?;
-                            pre = s.number()?;
+                            pre = num32(s)?;
                             seen |= 1;
                         }
                         b"i" if seen & 2 == 0 => {
                             s.eat(b':')?;
-                            i = s.number()?;
+                            i = num32(s)?;
                             seen |= 2;
                         }
                         _ => return None,
@@ -912,13 +1567,13 @@ pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned>
                 s.eat(b'}')?;
                 Some((b"in", Payload::Name(pre, Part::Num(i))))
             }
-            b"succ" => Some((b"il", Payload::Level(ScannedLevel::Succ(s.number()?)))),
-            b"param" => Some((b"il", Payload::Level(ScannedLevel::Param(s.number()?)))),
+            b"succ" => Some((b"il", Payload::Level(ScannedLevel::Succ(num32(s)?)))),
+            b"param" => Some((b"il", Payload::Level(ScannedLevel::Param(num32(s)?)))),
             b"max" | b"imax" => {
                 s.eat(b'[')?;
-                let a = s.number()?;
+                let a = num32(s)?;
                 s.eat(b',')?;
-                let b = s.number()?;
+                let b = num32(s)?;
                 s.eat(b']')?;
                 let l = if tag == b"max" {
                     ScannedLevel::Max(a, b)
@@ -936,8 +1591,16 @@ pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned>
         s.eat(b'{')?;
         let k1 = s.string_bytes()?;
         s.eat(b':')?;
+        if matches!(k1, b"thm" | b"def" | b"axiom" | b"opaque" | b"quot") {
+            let decl = scan_decl(k1, &mut s, u64_pool)?;
+            s.eat(b'}')?;
+            if !s.at_end() {
+                return None;
+            }
+            return Some(Scanned::Decl(decl));
+        }
         let (id, payload) = if matches!(k1, b"ie" | b"in" | b"il") {
-            let id = s.number()?;
+            let id = num32(&mut s)?;
             s.eat(b',')?;
             let tag = s.string_bytes()?;
             s.eat(b':')?;
@@ -958,7 +1621,7 @@ pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned>
                 return None;
             }
             s.eat(b':')?;
-            let id = s.number()?;
+            let id = num32(&mut s)?;
             s.eat(b'}')?;
             if !s.at_end() {
                 return None;

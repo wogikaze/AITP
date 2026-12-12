@@ -21,7 +21,7 @@ use crate::{
     arena::{
         expr::{ExprId, Node},
         interner::Arena,
-        name::Name,
+        name::{Name, Params},
     },
     environment::{Constant, Environment},
     error::{ErrKind, Error, Result},
@@ -90,7 +90,7 @@ pub(super) struct FastConst {
     pub ty: Option<ExprId>,
     pub value: Option<ExprId>,
     pub order: u32,
-    pub params_len: u16,
+    pub params: Params,
     pub flags: u8,
     pub native_op: Option<natural::NatOp>,
     /// If non-zero: `value` is a structure projection wrapper
@@ -110,7 +110,7 @@ impl FastConst {
         ty: None,
         value: None,
         order: u32::MAX,
-        params_len: 0,
+        params: Params::EMPTY,
         flags: 0,
         native_op: None,
         proj_arg: 0,
@@ -129,6 +129,7 @@ pub struct Seed {
     heights: Arc<HashMap<Name, u64>>,
     theorem_values: Arc<HashMap<Name, ExprId>>,
     structures: Arc<HashMap<Name, projection::Structure>>,
+    ctor_structures: Arc<HashMap<Name, (Name, usize, usize)>>,
     recursors: Arc<HashMap<Name, recursor::Recursor>>,
     inductives: Arc<HashSet<Name>>,
     quotients: Arc<HashSet<Name>>,
@@ -154,16 +155,26 @@ struct SessionCaches {
     checked: HashMap<(ExprId, u32), ExprId>,
 }
 
+/// Payload of a deferred declaration check.
+pub(crate) enum TaskKind {
+    Constant {
+        params: Params,
+        ty: ExprId,
+        value: Option<ExprId>,
+        susz_block: Option<susz::read::BlockRef>,
+        theorem: bool,
+        allow_unsafe: bool,
+        allow_partial: bool,
+    },
+    SimpleInductive(Box<inductive::SimpleInductive>),
+}
+
 /// A deferred check of a declaration.
 pub struct Task {
-    name: Name,
-    params: Vec<Name>,
-    ty: ExprId,
-    value: Option<ExprId>,
-    susz_block: Option<susz::read::BlockRef>,
-    theorem: bool,
-    order: u32,
+    pub(crate) name: Name,
+    pub(crate) order: u32,
     pub line: usize,
+    pub(crate) kind: TaskKind,
 }
 
 impl Task {
@@ -306,6 +317,11 @@ pub struct Kernel {
     decisions: HashMap<ExprId, Option<ExprId>>,
     /// For each constructor, which fields are proofs (their type is a `Prop`).
     proof_fields: Arc<HashMap<Name, Vec<bool>>>,
+    /// Lazily computed per-worker `proof_fields` for deferred simple inductives.
+    local_proof_fields: HashMap<Name, Vec<bool>>,
+    /// Reusable scratch buffers for `mentions` DAG traversals (avoids per-field allocs).
+    mentions_stack: Vec<ExprId>,
+    mentions_seen: HashSet<ExprId>,
     /// Set while a closed native operation evaluates its operands.
     evaluating_operands: bool,
     eval_constructors: HashMap<Name, Option<(usize, usize, bool)>>,
@@ -314,6 +330,7 @@ pub struct Kernel {
     /// Minimum arena watermark that must not be truncated (e.g. `k_indices`).
     pinned_nodes: usize,
     structures: Arc<HashMap<Name, projection::Structure>>,
+    ctor_structures: Arc<HashMap<Name, (Name, usize, usize)>>,
     recursors: Arc<HashMap<Name, recursor::Recursor>>,
     inductives: Arc<HashSet<Name>>,
 }
@@ -354,22 +371,34 @@ impl Kernel {
 
     pub(crate) fn set_height(&mut self, name: Name, height: u64) {
         Arc::make_mut(&mut self.heights).insert(name, height);
-        self.sync_fast_const(name);
+        if let Some(slot) = self.local_fast.get_mut(name.raw() as usize)
+            && slot.ty.is_some()
+        {
+            slot.height = height;
+        } else {
+            self.sync_fast_const(name);
+        }
     }
 
     pub(crate) fn intern(&mut self, node: Node) -> ExprId {
         self.arena.intern(node)
     }
 
+    #[inline(always)]
+    pub(crate) fn prefetch_expr(&self, id: ExprId) {
+        self.arena.prefetch_id(id);
+    }
+
     pub(crate) fn add_lowered(
         &mut self,
         name: Name,
-        params: Vec<Name>,
+        params: impl Into<Params>,
         ty: ExprId,
         value: Option<ExprId>,
         unfold: bool,
         theorem: bool,
     ) -> Result<()> {
+        let params = params.into();
         self.check_new_name(name, &params)?;
         if skip_checks() {
             self.params = params.iter().cloned().collect();
@@ -387,26 +416,31 @@ impl Kernel {
     pub(crate) fn add_declaration(
         &mut self,
         name: Name,
-        params: Vec<Name>,
+        params: impl Into<Params>,
         ty: ExprId,
         value: Option<ExprId>,
         unfold: bool,
         theorem: bool,
     ) -> Result<()> {
+        let params = params.into();
         if !self.defer {
             return self.add_lowered(name, params, ty, value, unfold, theorem);
         }
         self.check_new_name(name, &params)?;
-        let order = self.register(name, params.clone(), ty, value, unfold, theorem);
+        let order = self.register(name, params, ty, value, unfold, theorem);
         self.tasks.push(Task {
             name,
-            params,
-            ty,
-            value,
-            susz_block: None,
-            theorem,
             order,
             line: self.line,
+            kind: TaskKind::Constant {
+                params,
+                ty,
+                value,
+                susz_block: None,
+                theorem,
+                allow_unsafe: false,
+                allow_partial: false,
+            },
         });
         Ok(())
     }
@@ -416,22 +450,27 @@ impl Kernel {
     pub(crate) fn add_susz_thm_block(
         &mut self,
         name: Name,
-        params: Vec<Name>,
+        params: impl Into<Params>,
         ty: ExprId,
         block: susz::read::BlockRef,
     ) -> Result<()> {
+        let params = params.into();
         debug_assert!(self.defer);
         self.check_new_name(name, &params)?;
-        let order = self.register(name, params.clone(), ty, None, false, true);
+        let order = self.register(name, params, ty, None, false, true);
         self.tasks.push(Task {
             name,
-            params,
-            ty,
-            value: None,
-            susz_block: Some(block),
-            theorem: true,
             order,
             line: self.line,
+            kind: TaskKind::Constant {
+                params,
+                ty,
+                value: None,
+                susz_block: Some(block),
+                theorem: true,
+                allow_unsafe: false,
+                allow_partial: false,
+            },
         });
         Ok(())
     }
@@ -466,7 +505,16 @@ impl Kernel {
                 format!("duplicate declaration {}", name.as_str()),
             ));
         }
-        if params.iter().collect::<HashSet<_>>().len() != params.len() {
+        if params.len() <= 16 {
+            for i in 0..params.len() {
+                if params[i + 1..].contains(&params[i]) {
+                    return Err(Error::kinded(
+                        ErrKind::DuplicateUniverseParameter,
+                        "duplicate universe parameter",
+                    ));
+                }
+            }
+        } else if params.iter().collect::<HashSet<_>>().len() != params.len() {
             return Err(Error::kinded(
                 ErrKind::DuplicateUniverseParameter,
                 "duplicate universe parameter",
@@ -478,7 +526,7 @@ impl Kernel {
     fn register(
         &mut self,
         name: Name,
-        params: Vec<Name>,
+        params: Params,
         ty: ExprId,
         value: Option<ExprId>,
         unfold: bool,
@@ -528,7 +576,11 @@ impl Kernel {
         self.params.clear();
         self.params.extend(params.iter().copied());
         self.refuel();
-        if nbe::enabled() && self.nbe_check(ty, value, theorem) {
+        if nbe::enabled()
+            && !self.allow_unsafe
+            && !self.allow_partial
+            && self.nbe_check(ty, value, theorem)
+        {
             #[cfg(feature = "profile")]
             if let Some(start) = decl_start {
                 crate::profiler::record_decl_ns(start.elapsed().as_nanos() as u64);
@@ -590,19 +642,19 @@ impl Kernel {
             return;
         };
         let mut flags = 0u8;
-        if self.unsafe_constants.contains(&name) {
+        if !self.unsafe_constants.is_empty() && self.unsafe_constants.contains(&name) {
             flags |= FLAG_UNSAFE;
         }
-        if self.partial_constants.contains(&name) {
+        if !self.partial_constants.is_empty() && self.partial_constants.contains(&name) {
             flags |= FLAG_PARTIAL;
         }
-        if self.recursors.contains_key(&name) {
+        if !self.recursors.is_empty() && self.recursors.contains_key(&name) {
             flags |= FLAG_RECURSOR;
         }
-        if self.inductives.contains(&name) {
+        if !self.inductives.is_empty() && self.inductives.contains(&name) {
             flags |= FLAG_INDUCTIVE;
         }
-        if self.quotients.contains(&name) {
+        if !self.quotients.is_empty() && self.quotients.contains(&name) {
             flags |= FLAG_QUOTIENT;
         }
         let native_op = self.native_operation(&name);
@@ -702,7 +754,7 @@ impl Kernel {
             ty: Some(constant.ty),
             value: constant.value,
             order: constant.order,
-            params_len: u16::try_from(constant.params.len()).unwrap_or(u16::MAX),
+            params: constant.params,
             flags,
             native_op,
             proj_arg,
@@ -737,11 +789,37 @@ impl Kernel {
     pub(crate) fn add_untrusted(
         &mut self,
         name: Name,
-        params: Vec<Name>,
+        params: impl Into<Params>,
         ty: ExprId,
         value: Option<ExprId>,
         unsafe_definition: bool,
     ) -> Result<()> {
+        let params = params.into();
+        if self.defer {
+            self.check_new_name(name, &params)?;
+            let order = self.register(name, params, ty, None, false, false);
+            if unsafe_definition {
+                Arc::make_mut(&mut self.unsafe_constants).insert(name);
+            } else {
+                Arc::make_mut(&mut self.partial_constants).insert(name);
+            }
+            self.sync_fast_const(name);
+            self.tasks.push(Task {
+                name,
+                order,
+                line: self.line,
+                kind: TaskKind::Constant {
+                    params,
+                    ty,
+                    value,
+                    susz_block: None,
+                    theorem: false,
+                    allow_unsafe: unsafe_definition,
+                    allow_partial: true,
+                },
+            });
+            return Ok(());
+        }
         self.allow_unsafe = unsafe_definition;
         self.allow_partial = true;
         let result = self.check_untrusted(&name, params, ty, value);
@@ -757,10 +835,46 @@ impl Kernel {
         Ok(())
     }
 
+    /// Ensure `proof_fields` is available for constructor `ctor` (computing it
+    /// lazily on demand when the inductive was deferred during loading).
+    /// NOTE: Must NEVER touch `self.nbe`, because `fast_eval` calls this from
+    /// inside an active `nbe_check` with live `VPtr` handles on the stack.
+    pub(super) fn ensure_proof_fields(&mut self, ctor: Name) -> Option<&[bool]> {
+        if self.proof_fields.contains_key(&ctor) {
+            return self.proof_fields.get(&ctor).map(Vec::as_slice);
+        }
+        if !self.local_proof_fields.contains_key(&ctor) {
+            let (params_n, fields_n, _) = self.constructor_info(&ctor)?;
+            let constant = self.visible_constant(&ctor)?.clone();
+            let (domains, _) = self.telescope(constant.ty, params_n + fields_n).ok()?;
+            let parameters = &domains[..params_n];
+            let fields = &domains[params_n..];
+            let saved_params = std::mem::take(&mut self.params);
+            let saved_session = self.session;
+            self.session = false;
+            self.params.extend(constant.params.iter().copied());
+            let mut flags = Vec::with_capacity(fields_n);
+            let mut ctx = parameters.to_vec();
+            for &field in fields {
+                let is_proof = self
+                    .sort_of_type(field, &mut ctx, 0)
+                    .ok()
+                    .and_then(|s| self.level_eq(s, crate::arena::level::Univ::ZERO).ok())
+                    .unwrap_or(false);
+                flags.push(is_proof);
+                ctx.push(field);
+            }
+            self.session = saved_session;
+            self.params = saved_params;
+            self.local_proof_fields.insert(ctor, flags);
+        }
+        self.local_proof_fields.get(&ctor).map(Vec::as_slice)
+    }
+
     fn check_untrusted(
         &mut self,
         name: &Name,
-        params: Vec<Name>,
+        params: Params,
         ty: ExprId,
         value: Option<ExprId>,
     ) -> Result<()> {
@@ -809,6 +923,14 @@ impl Kernel {
         self.arena.reserve(nodes);
     }
 
+    /// Pre-size declaration maps/vectors to avoid repeated rehashing during load.
+    pub fn reserve_decls(&mut self, decls: usize) {
+        Arc::make_mut(&mut self.env).reserve(decls);
+        self.tasks.reserve(decls);
+        Arc::make_mut(&mut self.theorem_values).reserve(decls / 2);
+        Arc::make_mut(&mut self.heights).reserve(decls / 4);
+    }
+
     /// Skip hash-consing on the base loading arena (used for large exports
     /// that are already hash-consed by `lean4export` and drop the base index
     /// before parallel checking).
@@ -826,7 +948,8 @@ impl Kernel {
         }
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
-        let fast_consts: Arc<[FastConst]> = self.local_fast.clone().into();
+        let fast_consts: Arc<[FastConst]> = std::mem::take(&mut self.local_fast).into();
+        self.fast_consts = Some(fast_consts.clone());
         Seed {
             arena,
             tables: crate::arena::SharedTables::freeze(),
@@ -835,6 +958,7 @@ impl Kernel {
             heights: self.heights.clone(),
             theorem_values: self.theorem_values.clone(),
             structures: self.structures.clone(),
+            ctor_structures: self.ctor_structures.clone(),
             recursors: self.recursors.clone(),
             inductives: self.inductives.clone(),
             quotients: self.quotients.clone(),
@@ -876,6 +1000,7 @@ impl Kernel {
             heights: seed.heights.clone(),
             theorem_values: seed.theorem_values.clone(),
             structures: seed.structures.clone(),
+            ctor_structures: seed.ctor_structures.clone(),
             recursors: seed.recursors.clone(),
             inductives: seed.inductives.clone(),
             quotients: seed.quotients.clone(),
@@ -892,45 +1017,120 @@ impl Kernel {
 
     /// Check a deferred declaration.
     pub fn check_task(&mut self, task: &Task) -> Result<()> {
-        self.order_limit = Some(task.order);
-        if self.session {
-            let value = match task.susz_block {
-                Some(block) => {
-                    let ctx = self
-                        .susz_ctx
-                        .clone()
-                        .expect("susz context required for proof block");
-                    Some(ctx.decode_block(block, self)?)
-                }
-                None => task.value,
-            };
-            let result =
-                self.check_constant(task.name, &task.params, task.ty, value, task.theorem);
-            if self.checkpoint() - self.session_start > session_nodes() {
-                self.end_session();
-            }
-            return result;
-        }
-        let checkpoint = self.checkpoint();
-        let value = match task.susz_block {
-            Some(block) => {
-                let ctx = self
-                    .susz_ctx
-                    .clone()
-                    .expect("susz context required for proof block");
-                match ctx.decode_block(block, self) {
-                    Ok(v) => Some(v),
-                    Err(err) => {
-                        self.discard_temporary(checkpoint);
-                        return Err(err);
+        match &task.kind {
+            TaskKind::SimpleInductive(decl) => {
+                self.order_limit = Some(task.order);
+                if self.session {
+                    let saved_session = self.session;
+                    self.session = false;
+                    let result = self.verify_simple_inductive(decl);
+                    self.session = saved_session;
+                    self.clear_working_state();
+                    if self.checkpoint() - self.session_start > session_nodes() {
+                        self.end_session();
                     }
+                    return result;
                 }
+                let checkpoint = self.checkpoint();
+                let result = self.verify_simple_inductive(decl);
+                self.discard_temporary(checkpoint);
+                return result;
             }
-            None => task.value,
-        };
-        let result = self.check_constant(task.name, &task.params, task.ty, value, task.theorem);
-        self.discard_temporary(checkpoint);
-        result
+            TaskKind::Constant {
+                params,
+                ty,
+                value,
+                susz_block,
+                theorem,
+                allow_unsafe,
+                allow_partial,
+            } => {
+                if *allow_unsafe || *allow_partial {
+                    let saved_session = self.session;
+                    let checkpoint = if saved_session { 0 } else { self.checkpoint() };
+                    self.session = false;
+                    self.allow_unsafe = *allow_unsafe;
+                    self.allow_partial = *allow_partial;
+                    // Type is checked before `name` is visible; value may reference
+                    // `name` itself (for `partial` self-recursion).
+                    self.order_limit = Some(task.order);
+                    let mut result = self.check_constant(task.name, params, *ty, None, false);
+                    if result.is_ok()
+                        && let Some(val) = *value
+                    {
+                        self.order_limit = Some(task.order + 1);
+                        self.params.clear();
+                        self.params.extend(params.iter().copied());
+                        self.refuel();
+                        self.clear_working_state();
+                        self.eval_fuel = self.fuel;
+                        let mut ctx = Vec::new();
+                        result = (|| {
+                            let inferred = self.infer(val, &mut ctx, 0)?;
+                            if self.defeq(inferred, *ty, &mut ctx, 0, true)? {
+                                Ok(())
+                            } else {
+                                Err(Error::kinded(
+                                    ErrKind::TypeMismatch,
+                                    format!("type mismatch in {}", task.name.as_str()),
+                                ))
+                            }
+                        })();
+                    }
+                    self.allow_unsafe = false;
+                    self.allow_partial = false;
+                    self.session = saved_session;
+                    if saved_session {
+                        self.clear_working_state();
+                        if self.checkpoint() - self.session_start > session_nodes() {
+                            self.end_session();
+                        }
+                    } else {
+                        self.discard_temporary(checkpoint);
+                    }
+                    return result;
+                }
+                self.order_limit = Some(task.order);
+                if self.session {
+                    let value = match *susz_block {
+                        Some(block) => {
+                            let ctx = self
+                                .susz_ctx
+                                .clone()
+                                .expect("susz context required for proof block");
+                            Some(ctx.decode_block(block, self)?)
+                        }
+                        None => *value,
+                    };
+                    let result =
+                        self.check_constant(task.name, params, *ty, value, *theorem);
+                    if self.checkpoint() - self.session_start > session_nodes() {
+                        self.end_session();
+                    }
+                    return result;
+                }
+                let checkpoint = self.checkpoint();
+                let value = match *susz_block {
+                    Some(block) => {
+                        let ctx = self
+                            .susz_ctx
+                            .clone()
+                            .expect("susz context required for proof block");
+                        match ctx.decode_block(block, self) {
+                            Ok(v) => Some(v),
+                            Err(err) => {
+                                self.discard_temporary(checkpoint);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    None => *value,
+                };
+                let result = self.check_constant(task.name, params, *ty, value, *theorem);
+                self.discard_temporary(checkpoint);
+                result
+            }
+        }
     }
 
     pub(crate) fn discard_temporary(&mut self, checkpoint: usize) {

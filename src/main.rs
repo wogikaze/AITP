@@ -19,7 +19,10 @@ fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
             }
             Ok(aitp::scheduler::check(BufReader::with_capacity(64 * 1024, file))?)
         }
-        _ => Ok(aitp::scheduler::check(io::stdin().lock())?),
+        _ => Ok(aitp::scheduler::check(BufReader::with_capacity(
+            64 * 1024,
+            io::stdin(),
+        ))?),
     }
 }
 

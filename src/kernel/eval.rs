@@ -322,7 +322,7 @@ impl Kernel {
                             // Equal fields would not show equal universe levels.
                             unknown = true;
                         }
-                        let proofs = self.proof_fields.get(c).cloned().unwrap_or_default();
+                        let proofs = self.ensure_proof_fields(*c).map(|p| p.to_vec()).unwrap_or_default();
                         // Visit the first field first, as the kernel compares
                         // arguments left to right; parameters come last.
                         for (i, (p, q)) in s.args[c_params..]
@@ -853,7 +853,7 @@ impl Kernel {
                     {
                         return Ok(false);
                     }
-                    let proofs = self.proof_fields.get(c).cloned().unwrap_or_default();
+                    let proofs = self.ensure_proof_fields(*c).map(|p| p.to_vec()).unwrap_or_default();
                     for (i, (p, q)) in s.args[params..]
                         .iter()
                         .zip(&t.args[params..])

@@ -9,7 +9,7 @@ use crate::reader::export::Scanned;
 use std::io::{BufRead, Cursor, Read};
 
 /// Declarations a worker checks before starting over with a fresh kernel.
-const RENEWAL: usize = 4096;
+const RENEWAL: usize = 32_768;
 
 /// Bytes read at a time for scanning on other threads.
 const BLOCK: usize = 4 << 20;
@@ -17,7 +17,7 @@ const BLOCK: usize = 4 << 20;
 /// Lines of a block, with each line's record when it scanned.
 struct Block {
     bytes: Vec<u8>,
-    lines: Vec<(std::ops::Range<usize>, Option<Scanned>)>,
+    lines: Vec<(u32, u32, Option<Scanned>)>,
     u64_pool: Vec<u64>,
 }
 
@@ -33,12 +33,12 @@ fn scan_block(mut block: Block) -> Block {
         block.u64_pool.reserve(est_pool - block.u64_pool.len());
     }
     let bytes = &block.bytes;
-    let mut start = 0;
+    let mut start = 0usize;
     while start < bytes.len() {
         let end = crate::reader::simd::find_newline(&bytes[start..])
             .map_or(bytes.len(), |offset| start + offset);
         let scanned = crate::reader::export::scan_into(&bytes[start..end], &mut block.u64_pool);
-        block.lines.push((start..end, scanned));
+        block.lines.push((start as u32, end as u32, scanned));
         start = end + 1;
     }
     block
@@ -57,14 +57,13 @@ const fn load_only() -> bool {
     false
 }
 
-/// Whether to disable the arena index (hash-consing) by default for a large
-/// input. Only safe when checks are skipped (load-only): with checks running,
-/// inductives are checked inline during loading, and without dedup every
-/// rebuilt term gets a fresh `ExprId`, so id-keyed caches always miss and
-/// node creation explodes (observed: >300M arena nodes and OOM on
-/// grh-compact, vs 20M nodes and completion with the index enabled).
-pub(crate) fn unindexed_by_default(threads: usize, large: bool, skip_checks: bool) -> bool {
-    threads > 1 && large && skip_checks
+/// Whether to disable the base arena index (hash-consing) by default for a
+/// large multi-threaded input. Simple inductives are deferred to indexed
+/// worker overlays, and inline grouped/fallback inductives enable a temporary
+/// hash-consing window (`Arena::begin_temp_index`) so rebuilt terms are always
+/// deduplicated without building a multi-GB base index during loading.
+pub(crate) fn unindexed_by_default(threads: usize, large: bool, _skip_checks: bool) -> bool {
+    threads > 1 && large
 }
 
 fn fast_scan_enabled() -> bool {
@@ -95,7 +94,7 @@ pub fn set_size_hint(bytes: u64) {
 /// Bytes of export per expression node, rounded down (mathlib: about 59).
 const BYTES_PER_NODE: u64 = 56;
 
-pub fn check(input: impl BufRead) -> Result<usize> {
+pub fn check(input: impl BufRead + Send) -> Result<usize> {
     crate::sampler::start();
     crate::profiler::start();
     let result = check_inner(input);
@@ -104,7 +103,7 @@ pub fn check(input: impl BufRead) -> Result<usize> {
     result
 }
 
-fn check_inner(mut input: impl BufRead) -> Result<usize> {
+fn check_inner(mut input: impl BufRead + Send) -> Result<usize> {
     {
         let head = input.fill_buf().map_err(|err| Error::new(err.to_string()))?;
         if head.starts_with(b"SUSZ\r\n\x1a\n") {
@@ -178,10 +177,14 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
         && let Some(meta) = header.get("meta")
     {
         let load_span = crate::profiler::enter_span("load_export");
-        let mut export =
-            Export::new(meta).map_err(|err| err.with_prefix(&format!("line {line}: ")))?;
+        let mut export = Export::new(meta, use_unindexed)
+            .map_err(|err| err.with_prefix(&format!("line {line}: ")))?;
         if size >= 4096 {
             export.reserve(size);
+            let est_decls = usize::try_from(size / 8192).unwrap_or(0).min(1 << 21);
+            if est_decls >= 64 {
+                kernel.reserve_decls(est_decls);
+            }
         }
         // Report declarations slower than AITP_SLOW seconds, for profiling.
         let slow = std::env::var("AITP_SLOW")
@@ -197,20 +200,49 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                           u64_pool: &[u64]|
          -> Result<bool> {
             let at_line = |err: String| Error::new(format!("line {number}: {err}"));
-            diag::read_bytes(bytes.len(), number as u64);
-            if bytes.iter().all(u8::is_ascii_whitespace) {
-                return Ok(false);
+            if let Some(scanned) = scanned {
+                let is_decl = matches!(scanned, Scanned::Decl(_));
+                let checkpoint = if is_decl { kernel.checkpoint() } else { 0 };
+                let started = if is_decl && slow.is_some() {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                if is_decl {
+                    kernel.set_line(number);
+                }
+                if let Some(res) = export.apply(kernel, scanned, bytes, u64_pool) {
+                    let added = match res {
+                        Ok(added) => added,
+                        Err(err) => {
+                            let tasks = kernel.take_tasks();
+                            if let Some(failure) = check_parallel(kernel, tasks, threads) {
+                                return Err(failure);
+                            }
+                            return Err(err.with_prefix(&format!("line {number}: ")));
+                        }
+                    };
+                    if added {
+                        diag::declaration_end(export.take_declaration(), kernel.checkpoint());
+                        if let (Some(limit), Some(started)) = (slow, started) {
+                            let seconds = started.elapsed().as_secs_f64();
+                            if seconds >= limit {
+                                eprintln!("slow: line {number}: {seconds:.2}s");
+                            }
+                        }
+                        kernel.discard_temporary(checkpoint);
+                    }
+                    return Ok(added);
+                }
             }
-            if let Some(scanned) = scanned
-                && export.apply(kernel, scanned, bytes, u64_pool).is_some()
-            {
+            if bytes.iter().all(u8::is_ascii_whitespace) {
                 return Ok(false);
             }
             let decode = diag::enter(Phase::Decode, 0, 0);
             let record = serde_json::from_slice(bytes).map_err(|err| at_line(err.to_string()))?;
             drop(decode);
             let checkpoint = kernel.checkpoint();
-            let started = std::time::Instant::now();
+            let started = slow.map(|_| std::time::Instant::now());
             kernel.set_line(number);
             let added = match export.record(kernel, record) {
                 Ok(added) => added,
@@ -226,7 +258,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
             };
             if added {
                 diag::declaration_end(export.take_declaration(), kernel.checkpoint());
-                if let Some(limit) = slow {
+                if let (Some(limit), Some(started)) = (slow, started) {
                     let seconds = started.elapsed().as_secs_f64();
                     if seconds >= limit {
                         eprintln!("slow: line {number}: {seconds:.2}s");
@@ -238,19 +270,34 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
         };
         let fast_scan = fast_scan_enabled();
         if fast_scan && threads > 1 && (size == 0 || size >= 6 << 20) {
-            // Lines are scanned on other threads, blocks of them ahead of
-            // adding them here in order.
+            // Dedicated I/O thread reads blocks into recycled buffers while
+            // scanner threads parse them in parallel and the main thread
+            // applies them in order (overlaps I/O, scanning, and apply).
             let max_blocks = if size == 0 { 12 } else { ((size as usize) / BLOCK).max(1) };
             let scanners = (threads - 1).min(12).min(max_blocks);
+            let inflight_limit = (scanners * 3).max(4);
             let (jobs, job_queue) = std::sync::mpsc::channel::<(usize, Block)>();
             let job_queue = std::sync::Mutex::new(job_queue);
+            let (recycle_tx, recycle_rx) = std::sync::mpsc::channel::<Block>();
+            let (io_err_tx, io_err_rx) = std::sync::mpsc::channel::<Error>();
+            // Seed bounded buffer pool so I/O never runs unboundedly ahead of apply.
+            for _ in 0..inflight_limit {
+                let _ = recycle_tx.send(Block {
+                    bytes: Vec::with_capacity(BLOCK + 4096),
+                    lines: Vec::new(),
+                    u64_pool: Vec::new(),
+                });
+            }
             let result: Result<()> = std::thread::scope(|scope| {
                 let (done, results) = std::sync::mpsc::channel::<(usize, Block)>();
                 for _ in 0..scanners {
                     let (job_queue, done) = (&job_queue, done.clone());
                     scope.spawn(move || {
                         loop {
-                            let job = job_queue.lock().map_err(|_| ()).and_then(|q| q.recv().map_err(|_| ()));
+                            let job = job_queue
+                                .lock()
+                                .map_err(|_| ())
+                                .and_then(|q| q.recv().map_err(|_| ()));
                             let Ok((index, block)) = job else {
                                 break;
                             };
@@ -266,91 +313,141 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                     });
                 }
                 drop(done);
-                let mut free_blocks: Vec<Block> = Vec::new();
-                let mut read_block = |free_blocks: &mut Vec<Block>| -> Result<Option<Block>> {
-                    crate::profile_span!("reader_io");
-                    let mut block = free_blocks.pop().unwrap_or_else(|| Block {
-                        bytes: Vec::with_capacity(BLOCK + 4096),
-                        lines: Vec::new(),
-                        u64_pool: Vec::new(),
-                    });
-                    block.bytes.clear();
-                    (&mut input)
-                        .take(BLOCK as u64)
-                        .read_to_end(&mut block.bytes)
-                        .map_err(|err| Error::new(err.to_string()))?;
-                    if block.bytes.is_empty() {
-                        return Ok(None);
-                    }
-                    if block.bytes.last() != Some(&b'\n') {
-                        input
-                            .read_until(b'\n', &mut block.bytes)
-                            .map_err(|err| Error::new(err.to_string()))?;
-                    }
-                    Ok(Some(block))
-                };
-                let (mut sent, mut applied, mut finished) = (0, 0, false);
-                let mut pending = std::collections::BTreeMap::new();
-                let result = (|| {
-                    loop {
-                        while !finished && sent < applied + scanners * 3 {
-                            match read_block(&mut free_blocks)? {
-                                Some(block) => {
-                                    jobs.send((sent, block)).map_err(|_| Error::new("scanner stopped".into()))?;
-                                    sent += 1;
+                // Dedicated I/O reader thread (holds `jobs` so closing it signals EOF).
+                scope.spawn(move || {
+                    let mut seq = 0usize;
+                    while let Ok(mut block) = recycle_rx.recv() {
+                        let read_res = (|| -> Result<bool> {
+                            crate::profile_span!("reader_io");
+                            block.bytes.clear();
+                            (&mut input)
+                                .take(BLOCK as u64)
+                                .read_to_end(&mut block.bytes)
+                                .map_err(|err| Error::new(err.to_string()))?;
+                            if block.bytes.is_empty() {
+                                return Ok(false);
+                            }
+                            if block.bytes.last() != Some(&b'\n') {
+                                input
+                                    .read_until(b'\n', &mut block.bytes)
+                                    .map_err(|err| Error::new(err.to_string()))?;
+                            }
+                            Ok(true)
+                        })();
+                        match read_res {
+                            Ok(true) => {
+                                if jobs.send((seq, block)).is_err() {
+                                    break;
                                 }
-                                None => finished = true,
+                                seq += 1;
+                            }
+                            Ok(false) => break,
+                            Err(err) => {
+                                let _ = io_err_tx.send(err);
+                                break;
                             }
                         }
-                        if applied == sent {
-                            return Ok(());
-                        }
+                    }
+                    drop(jobs);
+                    crate::profiler::flush_thread();
+                });
+                let mut applied = 0usize;
+                let mut pending = std::collections::BTreeMap::new();
+                let result = (|| -> Result<()> {
+                    loop {
                         let block = loop {
                             if let Some(block) = pending.remove(&applied) {
                                 break block;
                             }
-                            let (index, block) =
-                                results.recv().map_err(|_| Error::new("scanner stopped".into()))?;
-                            pending.insert(index, block);
+                            match results.recv() {
+                                Ok((index, block)) => {
+                                    pending.insert(index, block);
+                                }
+                                Err(_) => {
+                                    if let Ok(err) = io_err_rx.try_recv() {
+                                        return Err(err);
+                                    }
+                                    return Ok(());
+                                }
+                            }
                         };
                         applied += 1;
                         {
                             crate::profile_span!("arena_apply");
-                            for (range, scanned) in &block.lines {
+                            const PREFETCH_DIST: usize = 16;
+                            let lines = &block.lines;
+                            for (idx, &(start, end, scanned)) in lines.iter().enumerate() {
+                                if let Some(&(_, _, Some(ahead))) = lines.get(idx + PREFETCH_DIST) {
+                                    export.prefetch_scanned(&kernel, ahead);
+                                }
                                 number += 1;
                                 if handle(
                                     &mut kernel,
                                     &mut export,
                                     number,
-                                    &block.bytes[range.clone()],
-                                    *scanned,
+                                    &block.bytes[start as usize..end as usize],
+                                    scanned,
                                     &block.u64_pool,
                                 )? {
                                     count += 1;
                                 }
                             }
+                            diag::read_bytes(block.bytes.len(), number as u64);
                         }
-                        free_blocks.push(block);
+                        let _ = recycle_tx.send(block);
                     }
                 })();
-                drop(jobs);
+                drop(recycle_tx);
                 result
             });
             result?;
         } else {
             let mut scratch = Vec::new();
+            let mut process_line = |line_bytes: &[u8],
+                                    number: &mut usize,
+                                    count: &mut usize|
+             -> Result<()> {
+                *number += 1;
+                if line_bytes.is_empty() {
+                    diag::read_bytes(1, *number as u64);
+                    return Ok(());
+                }
+                if fast_scan {
+                    let checkpoint = kernel.checkpoint();
+                    kernel.set_line(*number);
+                    if let Some(res) = export.scan_and_apply(&mut kernel, line_bytes) {
+                        diag::read_bytes(line_bytes.len() + 1, *number as u64);
+                        let added = match res {
+                            Ok(added) => added,
+                            Err(err) => {
+                                let tasks = kernel.take_tasks();
+                                if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
+                                    return Err(failure);
+                                }
+                                return Err(err.with_prefix(&format!("line {}: ", *number)));
+                            }
+                        };
+                        if added {
+                            *count += 1;
+                            diag::declaration_end(export.take_declaration(), kernel.checkpoint());
+                            kernel.discard_temporary(checkpoint);
+                        }
+                        return Ok(());
+                    }
+                }
+                if handle(&mut kernel, &mut export, *number, line_bytes, None, &[])? {
+                    *count += 1;
+                }
+                diag::read_bytes(line_bytes.len(), *number as u64);
+                Ok(())
+            };
             loop {
                 let avail = input
                     .fill_buf()
                     .map_err(|err| Error::new(format!("line {}: {err}", number + 1)))?;
                 if avail.is_empty() {
                     if !scratch.is_empty() {
-                        number += 1;
-                        if fast_scan && export.scan_and_apply(&mut kernel, &scratch).is_some() {
-                            diag::read_bytes(scratch.len(), number as u64);
-                        } else if handle(&mut kernel, &mut export, number, &scratch, None, &[])? {
-                            count += 1;
-                        }
+                        process_line(&scratch, &mut number, &mut count)?;
                         scratch.clear();
                     }
                     break;
@@ -359,15 +456,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                     let mut pos = 0;
                     while let Some(rel) = crate::reader::simd::find_newline(&avail[pos..]) {
                         let line_bytes = &avail[pos..pos + rel];
-                        number += 1;
-                        if line_bytes.is_empty()
-                            || (fast_scan
-                                && export.scan_and_apply(&mut kernel, line_bytes).is_some())
-                        {
-                            diag::read_bytes(line_bytes.len() + 1, number as u64);
-                        } else if handle(&mut kernel, &mut export, number, line_bytes, None, &[])? {
-                            count += 1;
-                        }
+                        process_line(line_bytes, &mut number, &mut count)?;
                         pos += rel + 1;
                     }
                     if pos < avail.len() {
@@ -378,14 +467,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
                 } else if let Some(rel) = crate::reader::simd::find_newline(avail) {
                     scratch.extend_from_slice(&avail[..rel]);
                     input.consume(rel + 1);
-                    number += 1;
-                    if scratch.is_empty()
-                        || (fast_scan && export.scan_and_apply(&mut kernel, &scratch).is_some())
-                    {
-                        diag::read_bytes(scratch.len() + 1, number as u64);
-                    } else if handle(&mut kernel, &mut export, number, &scratch, None, &[])? {
-                        count += 1;
-                    }
+                    process_line(&scratch, &mut number, &mut count)?;
                     scratch.clear();
                 } else {
                     scratch.extend_from_slice(avail);
@@ -636,12 +718,9 @@ mod tests {
     use super::unindexed_by_default;
 
     #[test]
-    fn unindexed_only_when_checks_skipped() {
-        // Load-only on a large multi-threaded input may skip the index.
+    fn unindexed_for_large_parallel_inputs() {
         assert!(unindexed_by_default(12, true, true));
-        // Checking must keep the index: inline inductive checking without
-        // dedup misses every id-keyed cache and explodes node creation.
-        assert!(!unindexed_by_default(12, true, false));
+        assert!(unindexed_by_default(12, true, false));
         assert!(!unindexed_by_default(1, true, true));
         assert!(!unindexed_by_default(12, false, true));
     }

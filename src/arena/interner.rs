@@ -5,29 +5,58 @@ use super::expr::{Expr, ExprId, Node};
 /// and truncating gives whole chunks back.
 struct Chunked<T> {
     chunks: Vec<Vec<T>>,
+    /// Flat L1-friendly base pointers for every allocated chunk (never reallocate).
+    ptrs: Vec<*const T>,
     len: usize,
 }
+
+// SAFETY: `ptrs` holds pointers into `chunks` whose buffers never reallocate.
+unsafe impl<T: Send> Send for Chunked<T> {}
+unsafe impl<T: Sync> Sync for Chunked<T> {}
 
 const CHUNK_BITS: u32 = 16;
 const CHUNK: usize = 1 << CHUNK_BITS;
 
 impl<T> Default for Chunked<T> {
     fn default() -> Self {
-        Self { chunks: Vec::new(), len: 0 }
+        Self {
+            chunks: Vec::new(),
+            ptrs: Vec::new(),
+            len: 0,
+        }
     }
 }
 
 impl<T> Chunked<T> {
-    #[inline]
+    #[inline(always)]
     fn get(&self, index: usize) -> &T {
-        &self.chunks[index >> CHUNK_BITS][index & (CHUNK - 1)]
+        debug_assert!(index < self.len);
+        unsafe {
+            let chunk = *self.ptrs.get_unchecked(index >> CHUNK_BITS);
+            &*chunk.add(index & (CHUNK - 1))
+        }
     }
 
+    #[cold]
+    fn alloc_chunk(&mut self) {
+        let chunk = Vec::with_capacity(CHUNK);
+        let ptr = chunk.as_ptr();
+        self.chunks.push(chunk);
+        self.ptrs.push(ptr);
+    }
+
+    #[inline(always)]
     fn push(&mut self, value: T) {
-        if self.len & (CHUNK - 1) == 0 && self.len >> CHUNK_BITS == self.chunks.len() {
-            self.chunks.push(Vec::with_capacity(CHUNK));
+        let off = self.len & (CHUNK - 1);
+        let chunk_idx = self.len >> CHUNK_BITS;
+        if off == 0 && chunk_idx == self.chunks.len() {
+            self.alloc_chunk();
         }
-        self.chunks[self.len >> CHUNK_BITS].push(value);
+        unsafe {
+            let chunk = self.chunks.get_unchecked_mut(chunk_idx);
+            chunk.as_mut_ptr().add(off).write(value);
+            chunk.set_len(off + 1);
+        }
         self.len += 1;
     }
 
@@ -51,6 +80,7 @@ impl<T> Chunked<T> {
             full_chunks + 1
         };
         self.chunks.truncate(keep_chunks);
+        self.ptrs.truncate(keep_chunks);
         if rem != 0 {
             self.chunks[full_chunks].truncate(rem);
         }
@@ -59,17 +89,20 @@ impl<T> Chunked<T> {
 
     /// Give back the chunks past the end.
     fn shrink(&mut self) {
-        self.chunks.truncate(self.len.div_ceil(CHUNK));
+        let keep = self.len.div_ceil(CHUNK);
+        self.chunks.truncate(keep);
+        self.ptrs.truncate(keep);
     }
 }
 
 /// Hash-consed expression nodes with per-node metadata.
-#[derive(Default)]
 pub struct Arena {
     /// A frozen arena shared with other threads, holding the IDs below
     /// `base_len`; this one only holds newer nodes. Interning looks in the
     /// base first, so equal terms still get equal IDs.
     base: Option<std::sync::Arc<Arena>>,
+    /// Cached pointer to `base.nodes.ptrs.as_ptr()` for 1-load base lookups.
+    base_ptrs: *const *const Entry,
     base_len: usize,
     /// Nodes with their metadata, together so that one cache line has both.
     nodes: Chunked<Entry>,
@@ -84,6 +117,29 @@ pub struct Arena {
     /// when loading large already-hash-consed exports whose base index would
     /// be dropped before parallel checking anyway).
     unindexed: bool,
+    /// Start index in `nodes` for a temporary hash-consing window enabled over
+    /// an otherwise unindexed base arena (e.g. during inline nested inductive
+    /// checking).
+    temp_start: usize,
+}
+
+// SAFETY: `base_ptrs` only points into the immutable `Arc<Arena>` stored in `base`.
+unsafe impl Send for Arena {}
+unsafe impl Sync for Arena {}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Self {
+            base: None,
+            base_ptrs: std::ptr::null(),
+            base_len: 0,
+            nodes: Chunked::default(),
+            slots: Vec::new(),
+            reserved: 0,
+            unindexed: false,
+            temp_start: 0,
+        }
+    }
 }
 
 /// Packed per-node metadata in 8 bytes so `Entry` stays 24 bytes:
@@ -170,8 +226,11 @@ impl Arena {
     /// A new arena layered over `base`.
     pub fn overlay(base: std::sync::Arc<Arena>) -> Self {
         debug_assert!(base.base.is_none());
+        let base_ptrs = base.nodes.ptrs.as_ptr();
+        let base_len = base.checkpoint();
         Self {
-            base_len: base.checkpoint(),
+            base_ptrs,
+            base_len,
             base: Some(base),
             ..Self::default()
         }
@@ -194,8 +253,34 @@ impl Arena {
     /// probing a multi-GB hash table during large export loading).
     pub fn disable_index(&mut self) {
         self.unindexed = true;
+        self.temp_start = 0;
         self.slots = Vec::new();
         self.reserved = 0;
+    }
+
+    /// Temporarily enable hash-consing for nodes interned from the current end
+    /// onward (used when inline inductive checking runs on an unindexed base
+    /// arena so rebuilt terms are deduplicated without indexing the whole base).
+    pub(crate) fn begin_temp_index(&mut self) -> bool {
+        if self.unindexed && self.base.is_none() {
+            self.temp_start = self.nodes.len;
+            self.unindexed = false;
+            self.slots.clear();
+            self.reserved = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// End a temporary hash-consing window started by [`Self::begin_temp_index`].
+    pub(crate) fn end_temp_index(&mut self, active: bool) {
+        if active {
+            self.unindexed = true;
+            self.temp_start = 0;
+            self.slots = Vec::new();
+            self.reserved = 0;
+        }
     }
 
     /// Drop the index that shares equal nodes, before freezing a large arena:
@@ -235,13 +320,16 @@ impl Arena {
     fn rebuild(&mut self, capacity: usize) {
         // The slots keep each node's hash: collect them in ID order rather
         // than hashing every node again.
-        let mut hashes = vec![0u32; self.nodes.len];
-        let mut known = self.slots.iter().filter(|&&entry| entry != 0).count() == self.nodes.len;
+        let start = self.temp_start;
+        let indexed = self.nodes.len.saturating_sub(start);
+        let mut hashes = vec![0u32; indexed];
+        let mut known = self.slots.iter().filter(|&&entry| entry != 0).count() == indexed;
         if known {
             for &entry in self.slots.iter().filter(|&&entry| entry != 0) {
                 match slot_id(entry) {
-                    Some(id) if id.raw() as usize > self.base_len => {
-                        hashes[id.raw() as usize - 1 - self.base_len] = (entry >> 32) as u32;
+                    Some(id) if id.raw() as usize > self.base_len + start => {
+                        hashes[id.raw() as usize - 1 - self.base_len - start] =
+                            (entry >> 32) as u32;
                     }
                     _ => known = false,
                 }
@@ -249,10 +337,10 @@ impl Arena {
         }
         self.slots = vec![0; capacity];
         let mask = capacity - 1;
-        for index in 0..self.nodes.len {
+        for index in start..self.nodes.len {
             let id = ExprId::from_index(self.base_len + index);
             let hash = if known {
-                u64::from(hashes[index])
+                u64::from(hashes[index - start])
             } else {
                 self.hash(&self.nodes.get(index).node)
             };
@@ -281,7 +369,8 @@ impl Arena {
             crate::diag::count(crate::diag::Counter::InternHit);
             return id;
         }
-        if (self.nodes.len + 1) * 4 > self.slots.len() * 3 {
+        let indexed = self.nodes.len.saturating_sub(self.temp_start);
+        if (indexed + 1) * 4 > self.slots.len() * 3 {
             self.rebuild((self.slots.len() * 2).max(1 << 12));
         }
         let (at, found) = self.find_hashed(&node, hash);
@@ -363,12 +452,18 @@ impl Arena {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn entry(&self, id: ExprId) -> &Entry {
         let index = id.index();
-        match &self.base {
-            Some(base) if index < self.base_len => base.nodes.get(index),
-            _ => self.nodes.get(index - self.base_len),
+        if index < self.base_len {
+            // SAFETY: `index < self.base_len` guarantees `base` is `Some` and
+            // `base.nodes.ptrs[index >> CHUNK_BITS][index & (CHUNK - 1)]` is initialized.
+            unsafe {
+                let chunk = *self.base_ptrs.add(index >> CHUNK_BITS);
+                &*chunk.add(index & (CHUNK - 1))
+            }
+        } else {
+            self.nodes.get(index - self.base_len)
         }
     }
 
@@ -455,19 +550,25 @@ impl Arena {
         let size = size.checked_sub(self.base_len).expect("cannot truncate a shared base");
         if self.unindexed || self.slots.is_empty() {
             self.nodes.truncate(size);
+            self.temp_start = self.temp_start.min(size);
             return;
         }
-        while self.nodes.len > size {
+        while self.nodes.len > size && self.nodes.len > self.temp_start {
             let newest = ExprId::from_index(self.base_len + self.nodes.len - 1);
             let (at, found) = self.find(self.get(newest));
             debug_assert_eq!(found, Some(newest));
             self.slots[at] = 0;
             self.nodes.pop();
         }
+        if self.nodes.len > size {
+            self.nodes.truncate(size);
+            self.temp_start = size;
+        }
         self.nodes.shrink();
         // A declaration that built many temporary nodes leaves the table
         // sized for all of them; shrink it once it is mostly empty.
-        let wanted = ((size + 1) * 2).next_power_of_two().max(1 << 12).max(self.reserved);
+        let indexed = self.nodes.len.saturating_sub(self.temp_start);
+        let wanted = ((indexed + 1) * 2).next_power_of_two().max(1 << 12).max(self.reserved);
         if self.slots.len() > 4 * wanted {
             self.rebuild(wanted);
         }
@@ -476,6 +577,21 @@ impl Arena {
     #[inline]
     pub fn get(&self, id: ExprId) -> &Node {
         &self.entry(id).node
+    }
+
+    /// Issue a hardware prefetch for `id`'s `Entry` cache line (used to hide
+    /// DRAM latency during `compute_meta` on multi-GB base arenas).
+    #[inline(always)]
+    pub(crate) fn prefetch_id(&self, id: ExprId) {
+        let index = id.index();
+        if self.base.is_none() && index < self.nodes.len {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                let chunk = *self.nodes.ptrs.get_unchecked(index >> CHUNK_BITS);
+                let ptr = chunk.add(index & (CHUNK - 1)) as *const i8;
+                std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
+            }
+        }
     }
 
     /// Return the node and whether it is closed (no loose bound variables) in a

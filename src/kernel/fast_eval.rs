@@ -2436,7 +2436,7 @@ impl Compiler {
                 return;
             };
             let mut proof_mask = 0u64;
-            if let Some(fields) = kernel.proof_fields.get(&name) {
+            if let Some(fields) = kernel.ensure_proof_fields(name) {
                 for (i, &is_proof) in fields.iter().enumerate() {
                     if is_proof && i < 64 {
                         proof_mask |= 1u64 << i;
@@ -4329,12 +4329,14 @@ impl<'a> Machine<'a> {
                         self.compare_roots.clear();
                         return true;
                     }
-                    let proofs = self.kernel.proof_fields.get(&cx).cloned();
+                    self.kernel.ensure_proof_fields(cx);
+                    let proofs = self
+                        .kernel
+                        .proof_fields
+                        .get(&cx)
+                        .or_else(|| self.kernel.local_proof_fields.get(&cx));
                     for i in (0..cx_fields).rev() {
-                        if !proofs
-                            .as_ref()
-                            .is_some_and(|p| p.get(i).copied().unwrap_or(false))
-                        {
+                        if !proofs.is_some_and(|p| p.get(i).copied().unwrap_or(false)) {
                             let px = self.heap.args[sx as usize + cx_params + i];
                             let py = self.heap.args[sy as usize + cy_params + i];
                             self.compare_roots.push(py);

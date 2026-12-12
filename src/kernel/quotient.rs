@@ -67,9 +67,10 @@ impl Kernel {
         &mut self,
         kind: &str,
         name: Name,
-        params: Vec<Name>,
+        params: impl Into<crate::arena::name::Params>,
         ty: ExprId,
     ) -> Result<()> {
+        let params = params.into();
         let (expected_name, arity) = match kind {
             "type" => (QUOT, 1),
             "ctor" => (MK, 1),

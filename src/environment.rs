@@ -1,9 +1,12 @@
-use crate::arena::{expr::ExprId, name::Name};
+use crate::arena::{
+    expr::ExprId,
+    name::{Name, Params},
+};
 use crate::hash::HashMap;
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(crate) struct Constant {
-    pub params: Vec<Name>,
+    pub params: Params,
     pub ty: ExprId,
     pub value: Option<ExprId>,
     /// Position in declaration order: a declaration may only refer to

@@ -1,10 +1,13 @@
-use super::intern::{Interner, lookup, update, with_interner};
+use super::intern::{
+    Interner, StrInterner, adopt_str, freeze_str, lookup, lookup_str, update, update_str,
+    with_interner, with_str_interner,
+};
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use std::sync::Arc;
 
 with_interner!(BIG_NATS, BigUint);
-with_interner!(STR_LITS, str);
+with_str_interner!(STR_LITS);
 
 const BIG_BIT: u64 = 1u64 << 63;
 
@@ -128,14 +131,12 @@ pub struct StrLit(u32);
 
 impl StrLit {
     pub fn new(s: &str) -> Self {
-        Self(update(&STR_LITS, |table| {
-            table.intern(s, |s| Box::leak(s.to_owned().into_boxed_str()))
-        }))
+        Self(update_str(&STR_LITS, |table| table.intern(s)))
     }
 
     #[inline]
     pub fn as_str(self) -> &'static str {
-        lookup(&STR_LITS, self.0)
+        lookup_str(&STR_LITS, self.0)
     }
 
     #[inline]
@@ -165,16 +166,13 @@ impl std::fmt::Debug for StrLit {
     }
 }
 
-pub(crate) type FrozenLits = (Arc<Interner<BigUint>>, Arc<Interner<str>>);
+pub(crate) type FrozenLits = (Arc<Interner<BigUint>>, Arc<StrInterner>);
 
 pub(crate) fn freeze_lits() -> FrozenLits {
-    (
-        super::intern::freeze(&BIG_NATS),
-        super::intern::freeze(&STR_LITS),
-    )
+    (super::intern::freeze(&BIG_NATS), freeze_str(&STR_LITS))
 }
 
 pub(crate) fn adopt_lits((nats, strs): FrozenLits) {
     super::intern::adopt(&BIG_NATS, nats);
-    super::intern::adopt(&STR_LITS, strs);
+    adopt_str(&STR_LITS, strs);
 }

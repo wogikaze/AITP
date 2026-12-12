@@ -131,11 +131,14 @@ impl LevelTable {
     }
 }
 
+const LEVEL_LIST_SLAB_CAP: usize = 4096;
+
 pub(crate) struct LevelListTable {
     base: Option<Arc<LevelListTable>>,
     base_len: u32,
     lists: Vec<&'static [Univ]>,
     ids: HashMap<&'static [Univ], u32>,
+    chunks: Vec<Vec<Univ>>,
 }
 
 impl LevelListTable {
@@ -145,6 +148,7 @@ impl LevelListTable {
             base_len: 0,
             lists: Vec::with_capacity(64),
             ids: HashMap::default(),
+            chunks: Vec::new(),
         };
         let empty: &'static [Univ] = &[];
         t.lists.push(empty);
@@ -158,6 +162,7 @@ impl LevelListTable {
             base: Some(base),
             lists: Vec::new(),
             ids: HashMap::default(),
+            chunks: Vec::new(),
         }
     }
 
@@ -176,6 +181,23 @@ impl LevelListTable {
         self.ids.get(slice).copied()
     }
 
+    fn alloc_slice(&mut self, slice: &[Univ]) -> &'static [Univ] {
+        let need = slice.len();
+        let need_new = match self.chunks.last() {
+            Some(c) => c.capacity() - c.len() < need,
+            None => true,
+        };
+        if need_new {
+            self.chunks.push(Vec::with_capacity(LEVEL_LIST_SLAB_CAP.max(need)));
+        }
+        let chunk = self.chunks.last_mut().expect("chunk just ensured");
+        let start = chunk.len();
+        chunk.extend_from_slice(slice);
+        // SAFETY: chunks never reallocate (`capacity >= start + need`), and live
+        // until this `LevelListTable` (and any overlay holding an Arc to it) drops.
+        unsafe { std::slice::from_raw_parts(chunk.as_ptr().add(start), need) }
+    }
+
     fn intern(&mut self, slice: &[Univ]) -> u32 {
         if slice.is_empty() {
             return 0;
@@ -186,9 +208,9 @@ impl LevelListTable {
         crate::diag::count(crate::diag::Counter::LevelsCreated);
         let id = self.len();
         debug_assert!(id < PARAM_BIT, "universe level list table overflow");
-        let leaked: &'static [Univ] = Box::leak(slice.to_vec().into_boxed_slice());
-        self.lists.push(leaked);
-        self.ids.insert(leaked, id);
+        let stored = self.alloc_slice(slice);
+        self.lists.push(stored);
+        self.ids.insert(stored, id);
         id
     }
 
@@ -200,17 +222,6 @@ impl LevelListTable {
         match &self.base {
             Some(base) if id < self.base_len => base.get(id),
             _ => self.lists[(id - self.base_len) as usize],
-        }
-    }
-}
-
-impl Drop for LevelListTable {
-    fn drop(&mut self) {
-        self.ids.clear();
-        // Index 0 in a base table is the static `&[]` slice (not heap-allocated).
-        let skip = usize::from(self.base.is_none());
-        for slice in self.lists.drain(skip..) {
-            drop(unsafe { Box::from_raw(slice as *const [Univ] as *mut [Univ]) });
         }
     }
 }

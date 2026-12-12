@@ -72,6 +72,17 @@ impl Kernel {
     pub(crate) fn check_inductive_block(
         &mut self,
         types: Vec<(SimpleInductive, usize)>,
+        recs: Vec<SimpleRecursor>,
+    ) -> Result<()> {
+        let temp_idx = self.arena.begin_temp_index();
+        let res = self.check_inductive_block_inner(types, recs);
+        self.arena.end_temp_index(temp_idx);
+        res
+    }
+
+    fn check_inductive_block_inner(
+        &mut self,
+        types: Vec<(SimpleInductive, usize)>,
         mut recs: Vec<SimpleRecursor>,
     ) -> Result<()> {
         let _frame = crate::diag::enter(crate::diag::Phase::Inductive, 0, 0);
@@ -441,7 +452,9 @@ impl Kernel {
         let mut context = Vec::new();
         for (&actual, &expected) in domains.iter().zip(parameters) {
             let actual = self.erase_parameter_annotation(actual)?;
-            if !self.defeq(actual, expected, &mut context, 0, false)? {
+            if !self.arena.expr_eq(actual, expected)
+                && !self.defeq(actual, expected, &mut context, 0, false)?
+            {
                 return Err(Error::new("invalid inductive block parameter telescope".into()));
             }
             context.push(expected);
