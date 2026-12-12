@@ -57,6 +57,16 @@ const fn load_only() -> bool {
     false
 }
 
+/// Whether to disable the arena index (hash-consing) by default for a large
+/// input. Only safe when checks are skipped (load-only): with checks running,
+/// inductives are checked inline during loading, and without dedup every
+/// rebuilt term gets a fresh `ExprId`, so id-keyed caches always miss and
+/// node creation explodes (observed: >300M arena nodes and OOM on
+/// grh-compact, vs 20M nodes and completion with the index enabled).
+pub(crate) fn unindexed_by_default(threads: usize, large: bool, skip_checks: bool) -> bool {
+    threads > 1 && large && skip_checks
+}
+
 fn fast_scan_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("AITP_FAST_SCAN").map_or(true, |v| v != "0"))
@@ -153,7 +163,7 @@ fn check_inner(mut input: impl BufRead) -> Result<usize> {
     let use_unindexed = match unindexed_override.as_deref() {
         Some("1") => true,
         Some("0") => false,
-        _ => threads > 1 && size >= (16 << 20),
+        _ => unindexed_by_default(threads, size >= (16 << 20), load_only()),
     };
     if use_unindexed {
         kernel.disable_arena_index();
@@ -620,4 +630,20 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
 /// retried with the full limit.
 const WORKER_STACK: usize = 512 * 1024 * 1024;
 const WORKER_RECURSION: usize = 1 << 17;
+
+#[cfg(test)]
+mod tests {
+    use super::unindexed_by_default;
+
+    #[test]
+    fn unindexed_only_when_checks_skipped() {
+        // Load-only on a large multi-threaded input may skip the index.
+        assert!(unindexed_by_default(12, true, true));
+        // Checking must keep the index: inline inductive checking without
+        // dedup misses every id-keyed cache and explodes node creation.
+        assert!(!unindexed_by_default(12, true, false));
+        assert!(!unindexed_by_default(1, true, true));
+        assert!(!unindexed_by_default(12, false, true));
+    }
+}
 

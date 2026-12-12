@@ -587,7 +587,7 @@ pub fn check_susz(
     let use_unindexed = match unindexed_override.as_deref() {
         Some("1") => true,
         Some("0") => false,
-        _ => threads > 1 && main_exprs >= 250_000,
+        _ => crate::scheduler::unindexed_by_default(threads, main_exprs >= 250_000, skip_checks),
     };
     if use_unindexed {
         kernel.disable_arena_index();
