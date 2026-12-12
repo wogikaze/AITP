@@ -4711,4 +4711,23 @@ mod tests {
             .expect_err("type mismatch must be rejected");
         assert!(err.to_string().contains("type mismatch"));
     }
+
+    #[test]
+    fn field0_eta_thm_accepted() {
+        // `forall x y : CompletionItemTag, x = y := fun x y => Eq.refl x`
+        // where the inductive has a single fieldless constructor: every two
+        // inhabitants are definitionally equal by structure eta.
+        let ndjson = include_str!("../../tests/fixtures/lsp_eta.ndjson");
+        let count = crate::scheduler::check(std::io::Cursor::new(ndjson))
+            .expect("field-0 eta theorem must accept");
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn distinct_bvars_eq_rejected() {
+        // Same shape over a plain axiom type (no eta): `forall x y : P, x = y
+        // := fun x y => Eq.refl x` must be rejected.
+        let ndjson = include_str!("../../tests/fixtures/eq_bad.ndjson");
+        assert!(crate::scheduler::check(std::io::Cursor::new(ndjson)).is_err());
+    }
 }

@@ -1825,6 +1825,12 @@ pub(super) struct Nbe {
     /// Fallback for huge arities (`> 64`).
     proof_args: HashMap<(Name, u32), ProofMask>,
     steps: u64,
+    /// Times a computation hit the temporary soft step cap (fast-bool
+    /// probing) in this session; used to avoid caching context-dependent
+    /// negative conversion results.
+    soft_bails: u64,
+    /// Times `v_try_fast_bool` produced a decisive answer in this session.
+    fast_bool_uses: u64,
     step_cap: u64,
     hard_step_limit: u64,
     conv_depth: u32,
@@ -3248,6 +3254,7 @@ impl Kernel {
         self.nbe.steps += 1;
         if self.nbe.steps > self.nbe.step_cap {
             if self.nbe.step_cap < self.nbe.hard_step_limit {
+                self.nbe.soft_bails += 1;
                 return Err(Bail(SOFT_BAIL_LINE));
             }
             return Err(Bail(line!()));
@@ -5230,6 +5237,8 @@ impl Kernel {
     }
 
     fn v_conv(&mut self, a: VPtr, b: VPtr) -> R<bool> {
+        let soft_before = self.nbe.soft_bails;
+        let fb_before = self.nbe.fast_bool_uses;
         let a = self.v_unwrap_forced(a);
         let b = self.v_unwrap_forced(b);
         if a == b {
@@ -5254,10 +5263,20 @@ impl Kernel {
         let result = self.v_conv_uncached(a, b);
         self.v_leave();
         let result = result?;
-        self.nbe.conv_cache.insert(a, b, result);
+        // Negative results are only cached when this computation stayed
+        // within the full budget and never took a fast-bool shortcut: a
+        // `false` produced under a lowered soft cap (or by the fast-bool
+        // evaluator) can mean "not proven equal here" rather than a
+        // definitive mismatch, and caching it poisons later comparisons
+        // of the same pair in other contexts (observed on CategoryTheory
+        // eta/comp lemmas and `Units.ext`).
+        let untainted = self.nbe.soft_bails == soft_before && self.nbe.fast_bool_uses == fb_before;
+        if result || untainted {
+            self.nbe.conv_cache.insert(a, b, result);
+        }
         let fa = self.v_unwrap_forced(a);
         let fb = self.v_unwrap_forced(b);
-        if (fa != a || fb != b) && fa != fb {
+        if (result || untainted) && (fa != a || fb != b) && fa != fb {
             self.nbe.conv_cache.insert(fa, fb, result);
         }
         Ok(result)
@@ -5342,7 +5361,9 @@ impl Kernel {
                     }
                 }
                 let res = self.fast_eval_bool_expr(t.term)?;
-                return Some(res == target);
+                self.nbe.fast_bool_uses += 1;
+                self.nbe.fast_bool_uses += 1;
+            return Some(res == target);
             }
         }
         let other = self.v_unwrap_forced(other);
@@ -6396,6 +6417,25 @@ impl Kernel {
     /// Structure eta: `a` a constructor application of a structure, each of
     /// whose fields equals the projection of `b`.
     fn v_struct_eta(&mut self, a: VPtr, b: VPtr) -> R<bool> {
+        // Zero-field structures: any two inhabitants of the same such type
+        // are definitionally equal (eta), including two neutrals. Mirrors
+        // the kernel's `structure_eta` early return for `fields == 0`.
+        {
+            let (ta, tb) = (self.v_type(a)?, self.v_type(b)?);
+            if self.v_conv(ta, tb)? && !self.v_is_prop(ta)? {
+                let head = self.v_whnf(ta)?;
+                if head.tag(&self.nbe.bump) == ValTag::NeuConst {
+                    let type_name = head.as_neu_const(&self.nbe.bump).name;
+                    if self
+                        .ctor_structures
+                        .values()
+                        .any(|(n, _, f)| *n == type_name && *f == 0)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         if a.tag(&self.nbe.bump) != ValTag::NeuConst {
             return Ok(false);
         }
