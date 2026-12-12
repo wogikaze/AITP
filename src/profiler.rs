@@ -12,6 +12,9 @@
 //! 3. [`Report`]: structured report rendered as an aligned monospace table or
 //!    single-line JSON (`AITP_PROF=table|json|0`, `AITP_PROF_OUT=<path>`,
 //!    `AITP_PROF_JSON=<path>`).
+//! 4. Optional per-thread span timeline export in Chrome trace JSON format
+//!    (loadable by Perfetto UI / chrome://tracing) when
+//!    `AITP_PERFETTO_TRACE=<path>` is set.
 
 use serde::Serialize;
 use std::{
@@ -324,6 +327,7 @@ static STARTED: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 mod inner {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::sync::atomic::AtomicU32;
     use std::collections::HashMap;
 
     const MAX_SAMPLES_PER_THREAD: usize = 65_536;
@@ -338,6 +342,69 @@ mod inner {
         child_bytes: u64,
     }
 
+    /// One completed span instance for the Perfetto/Chrome timeline export.
+    pub(super) struct TraceEvent {
+        tid: u32,
+        start_ns: u64,
+        dur_ns: u64,
+        name: &'static str,
+    }
+
+    pub(super) static TRACE_EVENTS: OnceLock<Mutex<Vec<TraceEvent>>> = OnceLock::new();
+    pub(super) static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
+    pub(super) static TRACE_EPOCH: OnceLock<Instant> = OnceLock::new();
+    pub(super) static NEXT_TID: AtomicU32 = AtomicU32::new(1);
+    pub(super) const TRACE_MAX_PER_THREAD: usize = 150_000;
+
+    pub(super) fn trace_start() {
+        let _ = TRACE_EPOCH.set(Instant::now());
+        if let Some(global) = TRACE_EVENTS.get() {
+            global.lock().unwrap().clear();
+        }
+        TRACE_ENABLED.store(true, Relaxed);
+    }
+
+    pub(super) fn trace_stop() {
+        TRACE_ENABLED.store(false, Relaxed);
+    }
+
+    /// Write collected span instances as Chrome trace JSON (Perfetto UI
+    /// compatible: open https://ui.perfetto.dev and load the file).
+    pub(super) fn write_perfetto_trace(path: &str) {
+        let events = {
+            let global = TRACE_EVENTS.get_or_init(|| Mutex::new(Vec::new()));
+            std::mem::take(&mut *global.lock().unwrap())
+        };
+        if events.is_empty() {
+            return;
+        }
+        let pid = std::process::id();
+        let mut tids: Vec<u32> = events.iter().map(|e| e.tid).collect();
+        tids.sort_unstable();
+        tids.dedup();
+        let mut out = String::with_capacity(events.len() * 128 + tids.len() * 128);
+        out.push_str("{\"traceEvents\":[");
+        out.push_str(&format!(
+            "{{\"pid\":{pid},\"tid\":0,\"ph\":\"M\",\"name\":\"process_name\",\"args\":{{\"name\":\"aitp\"}}}}"
+        ));
+        for &tid in &tids {
+            out.push_str(&format!(
+                ",{{\"pid\":{pid},\"tid\":{tid},\"ph\":\"M\",\"name\":\"thread_name\",\"args\":{{\"name\":\"aitp-{tid}\"}}}}"
+            ));
+        }
+        for e in &events {
+            out.push_str(&format!(
+                ",{{\"pid\":{pid},\"tid\":{},\"ph\":\"X\",\"cat\":\"aitp\",\"name\":\"{}\",\"ts\":{:.3},\"dur\":{:.3},\"args\":{{}}}}",
+                e.tid,
+                e.name,
+                e.start_ns as f64 / 1000.0,
+                e.dur_ns as f64 / 1000.0,
+            ));
+        }
+        out.push_str("],\"displayTimeUnit\":\"ms\"}");
+        let _ = std::fs::write(path, out);
+    }
+
     struct ThreadState {
         stack: Vec<OpenSpan>,
         active: HashMap<&'static str, u32>,
@@ -347,6 +414,8 @@ mod inner {
         decl_max_ns: u64,
         decl_samples: Vec<u64>,
         rng: u64,
+        tid: u32,
+        trace: Vec<TraceEvent>,
     }
 
     impl Default for ThreadState {
@@ -360,6 +429,8 @@ mod inner {
                 decl_max_ns: 0,
                 decl_samples: Vec::new(),
                 rng: 0x9e37_79b9_7f4a_7c15,
+                tid: NEXT_TID.fetch_add(1, Relaxed),
+                trace: Vec::new(),
             }
         }
     }
@@ -493,6 +564,18 @@ mod inner {
                     parent.child_allocs += delta_allocs;
                     parent.child_bytes += delta_bytes;
                 }
+                if TRACE_ENABLED.load(Relaxed) && state.trace.len() < TRACE_MAX_PER_THREAD {
+                    let start_ns = TRACE_EPOCH
+                        .get()
+                        .map_or(0, |epoch| open.start.duration_since(*epoch).as_nanos() as u64);
+                    let tid = state.tid;
+                    state.trace.push(TraceEvent {
+                        tid,
+                        start_ns,
+                        dur_ns: elapsed_ns,
+                        name: open.name,
+                    });
+                }
             });
         }
     }
@@ -524,15 +607,24 @@ mod inner {
                 *dst = src.replace(0);
             }
         });
-        let (spans, decl_count, decl_total_ns, decl_max_ns, decl_samples) = STATE.with(|cell| {
-            let mut state = cell.borrow_mut();
-            let spans = std::mem::take(&mut state.spans);
-            let decl_count = std::mem::take(&mut state.decl_count);
-            let decl_total_ns = std::mem::take(&mut state.decl_total_ns);
-            let decl_max_ns = std::mem::take(&mut state.decl_max_ns);
-            let decl_samples = std::mem::take(&mut state.decl_samples);
-            (spans, decl_count, decl_total_ns, decl_max_ns, decl_samples)
-        });
+        let (spans, decl_count, decl_total_ns, decl_max_ns, decl_samples, trace) =
+            STATE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                let spans = std::mem::take(&mut state.spans);
+                let decl_count = std::mem::take(&mut state.decl_count);
+                let decl_total_ns = std::mem::take(&mut state.decl_total_ns);
+                let decl_max_ns = std::mem::take(&mut state.decl_max_ns);
+                let decl_samples = std::mem::take(&mut state.decl_samples);
+                let trace = std::mem::take(&mut state.trace);
+                (
+                    spans,
+                    decl_count,
+                    decl_total_ns,
+                    decl_max_ns,
+                    decl_samples,
+                    trace,
+                )
+            });
         let global = GLOBAL.get_or_init(|| Mutex::new(GlobalState::default()));
         let mut g = global.lock().unwrap();
         for (dst, src) in g.counters.iter_mut().zip(local_counts.iter()) {
@@ -548,6 +640,11 @@ mod inner {
         g.decl_total_ns += decl_total_ns;
         g.decl_max_ns = g.decl_max_ns.max(decl_max_ns);
         g.decl_samples.extend_from_slice(&decl_samples);
+        drop(g);
+        if !trace.is_empty() {
+            let global = TRACE_EVENTS.get_or_init(|| Mutex::new(Vec::new()));
+            global.lock().unwrap().extend(trace);
+        }
     }
 
     pub fn collect_report(wall_ns: u64) -> Report {
@@ -657,6 +754,9 @@ pub fn start() {
         *STARTED.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(Instant::now());
         ALLOC_ENABLED.store(true, Relaxed);
         ENABLED.store(true, Relaxed);
+        if std::env::var_os("AITP_PERFETTO_TRACE").is_some_and(|v| !v.is_empty()) {
+            inner::trace_start();
+        }
     }
 }
 
@@ -674,6 +774,12 @@ pub fn finish() {
         let report = collect_report(wall_ns);
         ENABLED.store(false, Relaxed);
         ALLOC_ENABLED.store(false, Relaxed);
+        if let Ok(trace_path) = std::env::var("AITP_PERFETTO_TRACE")
+            && !trace_path.is_empty()
+        {
+            inner::write_perfetto_trace(&trace_path);
+            inner::trace_stop();
+        }
 
         if let Ok(json_path) = std::env::var("AITP_PROF_JSON") {
             let _ = std::fs::write(json_path, format!("{}\n", report.format_json()));
@@ -967,5 +1073,30 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["wall_ns"], 12_345_678);
         assert_eq!(parsed["alloc"]["alloc_count"], 100);
+    }
+
+    #[cfg(feature = "profile")]
+    #[test]
+    fn perfetto_trace_records_spans() {
+        super::ENABLED.store(true, Relaxed);
+        super::inner::trace_start();
+        {
+            let _guard = super::enter_span("trace_test_span");
+        }
+        super::flush_thread();
+        let path = std::env::temp_dir().join("aitp-trace-test.json");
+        super::inner::write_perfetto_trace(path.to_str().unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        super::inner::trace_stop();
+        super::ENABLED.store(false, Relaxed);
+        let _ = std::fs::remove_file(&path);
+        assert!(text.contains("\"traceEvents\""), "missing traceEvents: {text}");
+        assert!(text.contains("\"ph\":\"X\""), "missing complete events: {text}");
+        assert!(
+            text.contains("\"name\":\"trace_test_span\""),
+            "missing recorded span: {text}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(parsed["traceEvents"].is_array());
     }
 }
