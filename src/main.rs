@@ -17,7 +17,7 @@ fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
             if let Ok(metadata) = file.metadata() {
                 aitp::scheduler::set_size_hint(metadata.len());
                 #[cfg(unix)]
-                if metadata.is_file() && metadata.len() >= (16 << 20) {
+                if metadata.is_file() && metadata.len() >= 8 {
                     return Ok(aitp::scheduler::check_file(file, metadata.len())?);
                 }
             }

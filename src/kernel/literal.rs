@@ -38,15 +38,23 @@ impl Kernel {
         self.nat(value)
     }
 
-    pub(crate) fn lower_nat_le_bytes(&mut self, bytes: &[u8]) -> Result<ExprId> {
+    pub(crate) fn nat_lit_from_le_bytes(bytes: &[u8]) -> Result<crate::arena::lit::NatLit> {
         if bytes.len() <= 8 {
             let mut buf = [0u8; 8];
             buf[..bytes.len()].copy_from_slice(bytes);
             let value = u64::from_le_bytes(buf);
-            return Ok(self.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(value))));
+            return Ok(crate::arena::lit::NatLit::from_u64(value));
         }
         let value = BigUint::from_bytes_le(bytes);
-        self.nat(value)
+        if value.bits() > MAX_BITS {
+            return Err(Error::new("natural numeral exceeds Lean's size limit".into()));
+        }
+        Ok(crate::arena::lit::NatLit::from_big(value))
+    }
+
+    pub(crate) fn lower_nat_le_bytes(&mut self, bytes: &[u8]) -> Result<ExprId> {
+        let lit = Self::nat_lit_from_le_bytes(bytes)?;
+        Ok(self.intern(Node::Nat(lit)))
     }
 
     fn nat(&mut self, value: BigUint) -> Result<ExprId> {

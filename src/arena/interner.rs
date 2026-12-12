@@ -203,12 +203,16 @@ impl<T> Chunked<T> {
     /// so parallel initialization incurs ~500x fewer page faults.
     fn prepare_extend(&mut self, add: usize) {
         let needed_chunks = (self.len + add).div_ceil(CHUNK);
-        if self.ptrs.is_empty() && needed_chunks >= 4 {
-            let total_bytes = needed_chunks * CHUNK * std::mem::size_of::<T>();
+        if needed_chunks <= self.ptrs.len() {
+            return;
+        }
+        let add_chunks = needed_chunks - self.ptrs.len();
+        if self.chunks.is_empty() && add_chunks >= 4 {
+            let total_bytes = add_chunks * CHUNK * std::mem::size_of::<T>();
             if let Some(slab) = BulkSlab::alloc(total_bytes) {
                 let base = slab.ptr as *const T;
-                self.ptrs.reserve(needed_chunks);
-                for c in 0..needed_chunks {
+                self.ptrs.reserve(add_chunks);
+                for c in 0..add_chunks {
                     self.ptrs.push(unsafe { base.add(c * CHUNK) });
                 }
                 self.bulk_chunks = needed_chunks;
@@ -455,23 +459,26 @@ impl ChunkedMeta {
     fn extend_uncomputed(&mut self, add: usize) {
         let new_len = self.len + add;
         let needed_chunks = new_len.div_ceil(CHUNK);
-        if self.ptrs.is_empty() && needed_chunks >= 4 {
-            // Anonymous `mmap` pages are kernel-zeroed on demand (0 faults during load!).
-            let total_bytes = needed_chunks * CHUNK * std::mem::size_of::<u64>();
-            if let Some(slab) = BulkSlab::alloc(total_bytes) {
-                let base = slab.ptr as *const AtomicU64;
-                self.ptrs.reserve(needed_chunks);
-                for c in 0..needed_chunks {
-                    self.ptrs.push(unsafe { base.add(c * CHUNK) });
+        if needed_chunks > self.ptrs.len() {
+            let add_chunks = needed_chunks - self.ptrs.len();
+            if self.chunks.is_empty() && add_chunks >= 4 {
+                // Anonymous `mmap` pages are kernel-zeroed on demand (0 faults during load!).
+                let total_bytes = add_chunks * CHUNK * std::mem::size_of::<u64>();
+                if let Some(slab) = BulkSlab::alloc(total_bytes) {
+                    let base = slab.ptr as *const AtomicU64;
+                    self.ptrs.reserve(add_chunks);
+                    for c in 0..add_chunks {
+                        self.ptrs.push(unsafe { base.add(c * CHUNK) });
+                    }
+                    self.bulk_chunks = needed_chunks;
+                    self.bulk_slabs.push(slab);
+                    self.len = new_len;
+                    return;
                 }
-                self.bulk_chunks = needed_chunks;
-                self.bulk_slabs.push(slab);
-                self.len = new_len;
-                return;
             }
-        }
-        while self.ptrs.len() < needed_chunks {
-            self.alloc_chunk();
+            while self.ptrs.len() < needed_chunks {
+                self.alloc_chunk();
+            }
         }
         self.len = new_len;
     }

@@ -103,52 +103,86 @@ pub fn check(input: impl BufRead + Send) -> Result<usize> {
     result
 }
 
-/// Fast path for regular files on Unix: attempts the two-phase parallel
-/// `pread` NDJSON loader when `fast_scan` and multi-threading are enabled,
-/// falling back transparently to [`check`] on any non-standard input.
+/// Fast path for regular files on Unix:
+/// - Susz 1 binary files (`SUSZ\r\n\x1a\n`): zero-copy `mmap` directly into `check_susz`.
+/// - Large NDJSON files (`>= 16 MiB`): single-pass parallel direct-to-Arena loader.
+/// Falls back transparently to [`check_inner`] on any non-standard input.
 #[cfg(unix)]
 pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
     use std::io::{BufReader, Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
 
     crate::sampler::start();
     crate::profiler::start();
     let result = (|| -> Result<usize> {
-        let threads = std::env::var("AITP_THREADS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(1, |n| n.get().min(24))
-            })
-            .max(1);
-        let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
-        let use_unindexed = match unindexed_override.as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => unindexed_by_default(threads, file_len >= (16 << 20), load_only()),
-        };
-        if fast_scan_enabled() && threads > 1 && use_unindexed {
+        let mut magic = [0u8; 8];
+        if file_len >= 8
+            && file.read_exact_at(&mut magic, 0).is_ok()
+            && &magic == b"SUSZ\r\n\x1a\n"
+        {
+            let bytes = if std::env::var("AITP_MMAP").map_or(true, |v| v != "0")
+                && let Some(mapped) = crate::reader::loader::MappedFile::map(&file, file_len)
+            {
+                std::sync::Arc::new(crate::reader::loader::FileBytes::Mapped(mapped))
+            } else {
+                let mut buf = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+                file.read_to_end(&mut buf)
+                    .map_err(|err| Error::new(err.to_string()))?;
+                std::sync::Arc::new(crate::reader::loader::FileBytes::Owned(buf))
+            };
             let mut kernel = Kernel::default();
-            kernel.disable_arena_index();
-            kernel.defer_checks();
-            match crate::reader::parallel_ndjson::load_parallel_file(
-                &file,
-                file_len,
-                &mut kernel,
-                threads,
-            )? {
-                Some(count) => {
-                    if load_only() {
+            let skip = load_only();
+            let threads = std::env::var("AITP_THREADS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or_else(|| {
+                    if bytes.len() < (1 << 20) && !skip {
+                        1
+                    } else {
+                        std::thread::available_parallelism().map_or(1, |n| n.get().min(24))
+                    }
+                })
+                .max(1);
+            return crate::reader::susz::check_susz(bytes, &mut kernel, threads, skip);
+        }
+        if file_len >= (16 << 20) {
+            let threads = std::env::var("AITP_THREADS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism().map_or(1, |n| n.get().min(24))
+                })
+                .max(1);
+            let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
+            let use_unindexed = match unindexed_override.as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => unindexed_by_default(threads, file_len >= (16 << 20), load_only()),
+            };
+            if fast_scan_enabled() && threads > 1 && use_unindexed {
+                let mut kernel = Kernel::default();
+                kernel.disable_arena_index();
+                kernel.defer_checks();
+                match crate::reader::parallel_ndjson::load_parallel_file(
+                    &file,
+                    file_len,
+                    &mut kernel,
+                    threads,
+                )? {
+                    Some(count) => {
+                        if load_only() {
+                            return Ok(count);
+                        }
+                        let tasks = kernel.take_tasks();
+                        if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
+                            return Err(failure);
+                        }
                         return Ok(count);
                     }
-                    let tasks = kernel.take_tasks();
-                    if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
-                        return Err(failure);
+                    None => {
+                        file.seek(SeekFrom::Start(0))
+                            .map_err(|err| Error::new(err.to_string()))?;
                     }
-                    return Ok(count);
-                }
-                None => {
-                    file.seek(SeekFrom::Start(0))
-                        .map_err(|err| Error::new(err.to_string()))?;
                 }
             }
         }
@@ -163,11 +197,13 @@ fn check_inner(mut input: impl BufRead + Send) -> Result<usize> {
     {
         let head = input.fill_buf().map_err(|err| Error::new(err.to_string()))?;
         if head.starts_with(b"SUSZ\r\n\x1a\n") {
-            let mut bytes = Vec::new();
+            let hint = usize::try_from(SIZE_HINT.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(0);
+            let mut bytes = Vec::with_capacity(hint);
             input
                 .read_to_end(&mut bytes)
                 .map_err(|err| Error::new(err.to_string()))?;
-            let bytes = std::sync::Arc::new(bytes);
+            let bytes = std::sync::Arc::new(crate::reader::loader::FileBytes::Owned(bytes));
             let mut kernel = Kernel::default();
             let skip = load_only();
             let threads = std::env::var("AITP_THREADS")

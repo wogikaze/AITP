@@ -34,23 +34,23 @@
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        intern::{STR_SHARDS, StrSlabOwner, str_shard},
-        interner::{Arena, ArenaSeqCursor},
+        interner::ArenaSeqCursor,
         level::{Levels, Univ},
         lit::{NatLit, StrLit},
-        name::{Name, Params},
     },
     diag,
     error::{Error, Result},
     hash::{HashMap, HashSet},
-    kernel::{
-        Kernel,
-        inductive::{SimpleInductive, SimpleRecursor},
-    },
+    kernel::Kernel,
     reader::{
         export::{
             Part, Scanned, ScannedDecl, ScannedExpr, ScannedLevel, apply_inductive_value,
             scan_into,
+        },
+        loader::{
+            CompactRawName, FastDeclKind, MappedFile, ParamsCache, RawNameSlab,
+            RawSimpleInductive, precheck_simple_inductive_ro, register_fast_decl,
+            register_raw_simple_inductive, resolve_names_parallel,
         },
         simd,
     },
@@ -59,158 +59,11 @@ use serde_json::Value;
 use std::{
     fs::File,
     os::unix::fs::FileExt,
-    os::unix::io::AsRawFd,
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
     time::Instant,
 };
 
 const IO_SLICE: usize = 2 << 20;
-
-unsafe extern "C" {
-    fn mmap(
-        addr: *mut std::ffi::c_void,
-        length: usize,
-        prot: i32,
-        flags: i32,
-        fd: i32,
-        offset: i64,
-    ) -> *mut std::ffi::c_void;
-    fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
-    fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
-}
-
-struct MappedFile {
-    ptr: *mut u8,
-    len: usize,
-}
-
-unsafe impl Send for MappedFile {}
-unsafe impl Sync for MappedFile {}
-
-impl MappedFile {
-    fn map(file: &File, file_len: u64) -> Option<Self> {
-        const PROT_READ: i32 = 1;
-        const MAP_PRIVATE: i32 = 2;
-        const MADV_SEQUENTIAL: i32 = 2;
-        let len = usize::try_from(file_len).ok()?;
-        if len == 0 {
-            return None;
-        }
-        let ptr = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                len,
-                PROT_READ,
-                MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr.is_null() || ptr as isize == -1 {
-            return None;
-        }
-        unsafe {
-            let _ = madvise(ptr, len, MADV_SEQUENTIAL);
-        }
-        Some(Self {
-            ptr: ptr as *mut u8,
-            len,
-        })
-    }
-
-    #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-impl Drop for MappedFile {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = munmap(self.ptr as *mut std::ffi::c_void, self.len);
-        }
-    }
-}
-
-/// THP-advised anonymous `mmap` array for `CompactRawName` (eliminates 34K 4 KiB faults).
-struct RawNameSlab {
-    ptr: *mut CompactRawName,
-    len: usize,
-    bytes: usize,
-}
-
-unsafe impl Send for RawNameSlab {}
-unsafe impl Sync for RawNameSlab {}
-
-impl RawNameSlab {
-    fn alloc(len: usize) -> Option<Self> {
-        const PROT_READ: i32 = 1;
-        const PROT_WRITE: i32 = 2;
-        const MAP_PRIVATE: i32 = 2;
-        const MAP_ANONYMOUS: i32 = 0x20;
-        const MADV_HUGEPAGE: i32 = 14;
-        let raw_bytes = len.checked_mul(std::mem::size_of::<CompactRawName>())?.max(4096);
-        let bytes = if raw_bytes >= (2 << 20) {
-            (raw_bytes + (2 << 20) - 1) & !((2 << 20) - 1)
-        } else {
-            (raw_bytes + 4095) & !4095
-        };
-        let ptr = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                bytes,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if ptr.is_null() || ptr as isize == -1 {
-            return None;
-        }
-        #[cfg(target_os = "linux")]
-        if bytes >= (2 << 20) {
-            unsafe {
-                let _ = madvise(ptr, bytes, MADV_HUGEPAGE);
-            }
-        }
-        Some(Self {
-            ptr: ptr as *mut CompactRawName,
-            len,
-            bytes,
-        })
-    }
-
-    #[inline(always)]
-    fn as_slice(&self) -> &[CompactRawName] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    #[inline(always)]
-    unsafe fn write(&self, idx: usize, val: CompactRawName) {
-        debug_assert!(idx < self.len);
-        unsafe {
-            self.ptr.add(idx).write(val);
-        }
-    }
-}
-
-impl Drop for RawNameSlab {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = munmap(self.ptr as *mut std::ffi::c_void, self.bytes);
-        }
-    }
-}
-
-/// Compact raw name record (16 bytes, `Copy`).
-#[derive(Clone, Copy)]
-struct CompactRawName {
-    parent: u32,
-    off_or_num: u32,
-    len: u32,
-    slab: u32,
-}
 
 #[derive(Clone, Copy)]
 enum PatchKind {
@@ -252,23 +105,6 @@ struct ChunkLevel {
     id: u32,
     kind: ScannedLevel,
     in_lim: u32,
-}
-
-/// Pre-parsed simple inductive with raw `u32` export indices + optional
-/// parallel-precomputed `(sort_level, any_recursive, k_empty)` metadata.
-struct RawSimpleInductive {
-    name: u32,
-    num_params: usize,
-    num_indices: usize,
-    params: Vec<u32>,
-    ty: u32,
-    constructors: Vec<(u32, u32, usize)>,
-    rec_name: u32,
-    rec_params: Vec<u32>,
-    rec_ty: u32,
-    rec_k: bool,
-    rec_rules: Vec<(u32, u32, usize)>,
-    prechecked: Option<(Univ, bool, bool)>,
 }
 
 enum DeclPayload {
@@ -648,124 +484,6 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
         rec_rules,
         prechecked: None,
     })
-}
-
-/// Read-only parallel precheck of a `RawSimpleInductive` against the completed
-/// base `Arena`, computing `(sort_level, any_recursive, k_empty)` without
-/// touching `Kernel` or TLS string tables.
-fn precheck_simple_inductive_ro(
-    arena: &Arena,
-    raw: &RawSimpleInductive,
-    resolved_names: &[Name],
-    domains_buf: &mut Vec<ExprId>,
-    stack: &mut Vec<ExprId>,
-    seen: &mut HashSet<ExprId>,
-) -> Option<(Univ, bool, bool)> {
-    let p = raw.num_params;
-    let n = raw.num_indices;
-    if p > 32 || n > 32 {
-        return None;
-    }
-    let m = raw.constructors.len();
-    if raw.rec_rules.len() != m {
-        return None;
-    }
-    for (&(cn, _, cf), &(rn, _, rf)) in raw.constructors.iter().zip(raw.rec_rules.iter()) {
-        if resolved_names[cn as usize] != resolved_names[rn as usize] || cf != rf {
-            return None;
-        }
-    }
-    // Walk `telescope(raw.ty, p + n)` on `&Arena`.
-    let mut cur = ExprId::from_raw(raw.ty + 1)?;
-    for _ in 0..(p + n) {
-        let Node::Pi(_, body) = *arena.get(cur) else {
-            return None;
-        };
-        cur = body;
-    }
-    let Node::Sort(level) = *arena.get(cur) else {
-        return None;
-    };
-    let target = resolved_names[raw.name as usize];
-    let mut any_recursive = false;
-    let mut k_empty = false;
-    for (ci, &(_, ct, cf)) in raw.constructors.iter().enumerate() {
-        domains_buf.clear();
-        let mut ccur = ExprId::from_raw(ct + 1)?;
-        for _ in 0..(p + cf) {
-            let Node::Pi(dom, body) = *arena.get(ccur) else {
-                return None;
-            };
-            domains_buf.push(dom);
-            ccur = body;
-        }
-        for &field in &domains_buf[p..] {
-            stack.clear();
-            seen.clear();
-            stack.push(field);
-            let mut found = false;
-            while let Some(id) = stack.pop() {
-                if !seen.insert(id) {
-                    continue;
-                }
-                match *arena.get(id) {
-                    Node::Const(name, _) if name == target => {
-                        found = true;
-                        break;
-                    }
-                    Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                        stack.push(a);
-                        stack.push(b);
-                    }
-                    Node::Let(a, b, c) => {
-                        stack.push(a);
-                        stack.push(b);
-                        stack.push(c);
-                    }
-                    Node::Proj(_, _, a) => stack.push(a),
-                    _ => {}
-                }
-            }
-            if found {
-                any_recursive = true;
-                break;
-            }
-        }
-        if raw.rec_k && ci == 0 {
-            if m != 1 || cf != 0 || n != 0 {
-                // Non-zero K-indices (e.g. `Eq`, `HEq`) need `syntactic_inductive_indices`
-                // on the main thread; only ~5 in all of Mathlib.
-                return None;
-            }
-            // For `n == 0`, verify `cresult` is `target p_0 ... p_{p-1}`.
-            let mut head = ccur;
-            let mut argc = 0usize;
-            while let Node::App(f, a) = *arena.get(head) {
-                if argc >= p {
-                    return None;
-                }
-                if *arena.get(a) != Node::Bvar(argc) {
-                    return None;
-                }
-                head = f;
-                argc += 1;
-            }
-            if argc != p {
-                return None;
-            }
-            let Node::Const(hname, _) = *arena.get(head) else {
-                return None;
-            };
-            if hname != target {
-                return None;
-            }
-            k_empty = true;
-        }
-    }
-    if m == 1 && n == 0 && any_recursive {
-        return None;
-    }
-    Some((level, any_recursive, k_empty))
 }
 
 fn extract_ie_from_line(line: &[u8]) -> Option<u32> {
@@ -1409,7 +1127,7 @@ fn parse_non_pure_streaming(
                                 && p + 3 <= slice.len()
                                 && &slice[p..p + 3] == b"}}\n"
                             {
-                                push_in_direct!(raw_names, out, id, pre, num, u32::MAX, worker_id);
+                                push_in_direct!(raw_names, out, id, pre, num, u32::MAX, 0);
                                 *pos = start + p + 3;
                                 return Ok(());
                             }
@@ -1787,7 +1505,7 @@ fn parse_line_fallback(
                 push_in_direct!(raw_names, out, id, pre, dst_off, slen, worker_id);
             }
             Part::Num(i) => {
-                push_in_direct!(raw_names, out, id, pre, i, u32::MAX, worker_id);
+                push_in_direct!(raw_names, out, id, pre, i, u32::MAX, 0);
             }
         },
         Scanned::Level(id, lvl) => {
@@ -2294,52 +2012,6 @@ fn align_to_newline(file: &File, approx: u64, end: u64) -> Option<u64> {
 }
 
 #[inline]
-fn push_u32_ascii(buf: &mut Vec<u8>, mut n: u32) {
-    let mut tmp = [0u8; 10];
-    let mut i = tmp.len();
-    loop {
-        i -= 1;
-        tmp[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    buf.extend_from_slice(&tmp[i..]);
-}
-
-fn format_raw_name(
-    in_id: u32,
-    raw_names: &[CompactRawName],
-    name_slabs: &[Vec<u8>],
-    stack: &mut Vec<u32>,
-    out_buf: &mut Vec<u8>,
-) {
-    stack.clear();
-    let mut cur = in_id;
-    while cur != 0 {
-        stack.push(cur);
-        cur = raw_names[cur as usize].parent;
-    }
-    out_buf.clear();
-    for &id in stack.iter().rev() {
-        let r = raw_names[id as usize];
-        if r.len == u32::MAX {
-            out_buf.push(b'n');
-            push_u32_ascii(out_buf, r.off_or_num);
-            out_buf.push(b':');
-        } else {
-            let start = r.off_or_num as usize;
-            let end = start + r.len as usize;
-            let part = &name_slabs[r.slab as usize][start..end];
-            out_buf.push(b's');
-            push_u32_ascii(out_buf, r.len);
-            out_buf.push(b':');
-            out_buf.extend_from_slice(part);
-        }
-    }
-}
-
 fn mark_inductive_names(data: &Value, needed: &[AtomicU8]) {
     let mark = |v: &Value| {
         if let Some(id) = v.as_u64()
@@ -2872,8 +2544,13 @@ pub(crate) fn load_parallel_file(
     }
 
     // Phase 2b: Parallel sharded formatting + deduplication + interning of all needed `Name`s.
-    let (resolved_names, nat_names, max_name_bound) =
-        resolve_names_parallel(raw_names_slab.as_slice(), &name_slabs, needed_in, workers);
+    let name_slab_slices: Vec<&[u8]> = name_slabs.iter().map(|v| v.as_slice()).collect();
+    let (resolved_names, nat_names, max_name_bound) = resolve_names_parallel(
+        raw_names_slab.as_slice(),
+        &name_slab_slices,
+        needed_in,
+        workers,
+    );
     drop(raw_names_slab);
     drop(name_slabs);
     drop(needed_backing);
@@ -3071,10 +2748,7 @@ pub(crate) fn load_parallel_file(
     kernel.reserve_decls(total_decls);
     kernel.reserve_local_fast(max_name_bound);
 
-    let mut param_buf: Vec<Name> = Vec::with_capacity(8);
-    let mut param_cache_1: HashMap<u32, Params> = HashMap::default();
-    let mut param_cache_2: HashMap<(u32, u32), Params> = HashMap::default();
-    let mut last_p1: (u32, Params) = (u32::MAX, Params::EMPTY);
+    let mut params_cache = ParamsCache::new();
     let mut decl_count = 0usize;
     let mut dur_ind = std::time::Duration::ZERO;
     let mut dur_ind_pre = std::time::Duration::ZERO;
@@ -3096,55 +2770,22 @@ pub(crate) fn load_parallel_file(
 
             let (res, needs_discard): (Result<()>, bool) = match &d.payload {
                 DeclPayload::Fast(sd) => {
-                    let mut params_of = |off: u32, len: u32| -> Params {
-                        match len {
-                            0 => Params::EMPTY,
-                            1 => {
-                                let n0 = c.decl_lp_pool[off as usize];
-                                if n0 == last_p1.0 {
-                                    return last_p1.1;
-                                }
-                                let p = *param_cache_1.entry(n0).or_insert_with(|| {
-                                    Params::from_names(&[resolved_names[n0 as usize]])
-                                });
-                                last_p1 = (n0, p);
-                                p
-                            }
-                            2 => {
-                                let n0 = c.decl_lp_pool[off as usize];
-                                let n1 = c.decl_lp_pool[off as usize + 1];
-                                *param_cache_2.entry((n0, n1)).or_insert_with(|| {
-                                    Params::from_names(&[
-                                        resolved_names[n0 as usize],
-                                        resolved_names[n1 as usize],
-                                    ])
-                                })
-                            }
-                            _ => {
-                                param_buf.clear();
-                                let slice =
-                                    &c.decl_lp_pool[off as usize..off as usize + len as usize];
-                                for &n in slice {
-                                    param_buf.push(resolved_names[n as usize]);
-                                }
-                                Params::from_names(param_buf.as_slice())
-                            }
-                        }
-                    };
-                    match *sd {
+                    let (name, lp_off, lp_len, ty, kind) = match *sd {
                         ScannedDecl::Thm {
                             name,
                             ty,
                             val,
                             lp_off,
                             lp_len,
-                        } => {
-                            let name = resolved_names[name as usize];
-                            let ty = ExprId::from_raw(ty + 1).unwrap();
-                            let val = ExprId::from_raw(val + 1).unwrap();
-                            let params = params_of(lp_off, u32::from(lp_len));
-                            (kernel.add_deferred_thm(name, params, ty, val), false)
-                        }
+                        } => (
+                            name,
+                            lp_off,
+                            u32::from(lp_len),
+                            ty,
+                            FastDeclKind::Thm {
+                                val: ExprId::from_raw(val + 1).unwrap(),
+                            },
+                        ),
                         ScannedDecl::Def {
                             name,
                             ty,
@@ -3155,27 +2796,21 @@ pub(crate) fn load_parallel_file(
                             let lp_off = lp_meta & 0x00FF_FFFF;
                             let lp_len = (lp_meta >> 24) & 0x3F;
                             let safety = (lp_meta >> 30) as u8;
-                            let name = resolved_names[name as usize];
-                            let ty = ExprId::from_raw(ty + 1).unwrap();
-                            let val = ExprId::from_raw(val + 1).unwrap();
-                            let params = params_of(lp_off, lp_len);
                             let h = if height == u32::MAX {
                                 u64::MAX
                             } else {
                                 u64::from(height)
                             };
-                            let check_native = nat_names.contains(&name);
                             (
-                                kernel.add_deferred_def(
-                                    name,
-                                    params,
-                                    ty,
-                                    val,
+                                name,
+                                lp_off,
+                                lp_len,
+                                ty,
+                                FastDeclKind::Def {
+                                    val: ExprId::from_raw(val + 1).unwrap(),
                                     safety,
-                                    h,
-                                    check_native,
-                                ),
-                                false,
+                                    height: h,
+                                },
                             )
                         }
                         ScannedDecl::Axiom {
@@ -3184,33 +2819,28 @@ pub(crate) fn load_parallel_file(
                             lp_off,
                             lp_len,
                             is_unsafe,
-                        } => {
-                            let name = resolved_names[name as usize];
-                            let ty = ExprId::from_raw(ty + 1).unwrap();
-                            let params = params_of(lp_off, u32::from(lp_len));
-                            let r = if is_unsafe {
-                                kernel.add_untrusted(name, params, ty, None, true)
-                            } else {
-                                kernel.add_declaration(name, params, ty, None, false, false)
-                            };
-                            (r, false)
-                        }
+                        } => (
+                            name,
+                            lp_off,
+                            u32::from(lp_len),
+                            ty,
+                            FastDeclKind::Axiom { is_unsafe },
+                        ),
                         ScannedDecl::Opaque {
                             name,
                             ty,
                             val,
                             lp_off,
                             lp_len,
-                        } => {
-                            let name = resolved_names[name as usize];
-                            let ty = ExprId::from_raw(ty + 1).unwrap();
-                            let val = ExprId::from_raw(val + 1).unwrap();
-                            let params = params_of(lp_off, u32::from(lp_len));
-                            (
-                                kernel.add_declaration(name, params, ty, Some(val), false, false),
-                                false,
-                            )
-                        }
+                        } => (
+                            name,
+                            lp_off,
+                            u32::from(lp_len),
+                            ty,
+                            FastDeclKind::Opaque {
+                                val: ExprId::from_raw(val + 1).unwrap(),
+                            },
+                        ),
                         ScannedDecl::Quot {
                             name,
                             ty,
@@ -3218,92 +2848,33 @@ pub(crate) fn load_parallel_file(
                             lp_len,
                             kind,
                         } => {
-                            let name = resolved_names[name as usize];
-                            let ty = ExprId::from_raw(ty + 1).unwrap();
-                            let params = params_of(lp_off, u32::from(lp_len));
-                            let kind_str = match kind {
-                                0 => "type",
-                                1 => "ctor",
-                                2 => "lift",
-                                3 => "ind",
-                                _ => return Ok(None),
-                            };
-                            (kernel.add_quotient(kind_str, name, params, ty), true)
+                            if kind > 3 {
+                                return Ok(None);
+                            }
+                            (name, lp_off, u32::from(lp_len), ty, FastDeclKind::Quot { kind })
                         }
-                    }
+                    };
+                    let lps = &c.decl_lp_pool[lp_off as usize..lp_off as usize + lp_len as usize];
+                    let params = params_cache.resolve_slice(lps, &resolved_names);
+                    register_fast_decl(
+                        kernel,
+                        resolved_names[name as usize],
+                        params,
+                        ExprId::from_raw(ty + 1).unwrap(),
+                        kind,
+                        &nat_names,
+                    )
                 }
                 DeclPayload::SimpleInd(raw) => {
                     let ti0 = if timing { Some(Instant::now()) } else { None };
-                    let checkpoint = kernel.checkpoint();
-                    let ind_name = resolved_names[raw.name as usize];
-                    let rec_name = resolved_names[raw.rec_name as usize];
-                    let params: Vec<Name> = raw
-                        .params
-                        .iter()
-                        .map(|&id| resolved_names[id as usize])
-                        .collect();
-                    let constructors: Vec<(Name, ExprId, usize)> = raw
-                        .constructors
-                        .iter()
-                        .map(|&(cn, ct, f)| {
-                            (
-                                resolved_names[cn as usize],
-                                ExprId::from_raw(ct + 1).unwrap(),
-                                f,
-                            )
-                        })
-                        .collect();
-                    let rec_params: Vec<Name> = raw
-                        .rec_params
-                        .iter()
-                        .map(|&id| resolved_names[id as usize])
-                        .collect();
-                    let rec_rules: Vec<(Name, ExprId, usize)> = raw
-                        .rec_rules
-                        .iter()
-                        .map(|&(rn, rt, f)| {
-                            (
-                                resolved_names[rn as usize],
-                                ExprId::from_raw(rt + 1).unwrap(),
-                                f,
-                            )
-                        })
-                        .collect();
-                    let decl = SimpleInductive {
-                        name: ind_name,
-                        num_params: raw.num_params,
-                        num_indices: raw.num_indices,
-                        params,
-                        ty: ExprId::from_raw(raw.ty + 1).unwrap(),
-                        constructors,
-                        recursors: vec![SimpleRecursor {
-                            name: rec_name,
-                            params: rec_params,
-                            ty: ExprId::from_raw(raw.rec_ty + 1).unwrap(),
-                            k: raw.rec_k,
-                            rules: rec_rules,
-                        }],
-                    };
-                    let r = if let Some((level, any_recursive, k_empty)) = raw.prechecked
-                        && rec_name.as_str().strip_prefix(ind_name.as_str()) == Some("s3:rec")
-                    {
+                    let (r, used_pre) = register_raw_simple_inductive(kernel, raw, &resolved_names);
+                    if used_pre {
                         n_ind_pre += 1;
-                        let r = kernel.register_prechecked_simple_inductive(
-                            decl,
-                            level,
-                            any_recursive,
-                            k_empty,
-                        );
                         if let Some(ti0) = ti0 {
                             dur_ind_pre += ti0.elapsed();
                         }
-                        r
                     } else {
                         n_ind_fall += 1;
-                        kernel.add_simple_inductive(decl)
-                    };
-                    if r.is_ok() && kernel.checkpoint() > checkpoint {
-                        kernel.discard_temporary(checkpoint);
                     }
                     if let Some(ti0) = ti0 {
                         dur_ind += ti0.elapsed();
@@ -3384,236 +2955,6 @@ pub(crate) fn load_parallel_file(
         );
     }
     Ok(Some(decl_count))
-}
-
-fn resolve_names_parallel(
-    raw_names: &[CompactRawName],
-    name_slabs: &[Vec<u8>],
-    needed: &[AtomicU8],
-    workers: usize,
-) -> (Vec<Name>, HashSet<Name>, usize) {
-    let total_in = raw_names.len();
-    let fresh = Name::interner_is_fresh();
-
-    struct WorkerFormatted {
-        buckets: [Vec<(u32, &'static str)>; STR_SHARDS],
-        slabs: Vec<Vec<u8>>,
-    }
-
-    let n_workers = workers.min(24).max(1);
-    let mut formatted: Vec<Option<WorkerFormatted>> = (0..n_workers).map(|_| None).collect();
-
-    std::thread::scope(|scope| {
-        for (w, slot) in formatted.iter_mut().enumerate() {
-            let start = (total_in * w) / n_workers;
-            let end = (total_in * (w + 1)) / n_workers;
-            scope.spawn(move || {
-                let mut buckets: [Vec<(u32, &'static str)>; STR_SHARDS] =
-                    std::array::from_fn(|_| Vec::new());
-                let mut slabs: Vec<Vec<u8>> = Vec::new();
-                let mut cur: Vec<u8> = Vec::with_capacity(1 << 20);
-                let mut stack: Vec<u32> = Vec::with_capacity(16);
-                let mut buf: Vec<u8> = Vec::with_capacity(128);
-
-                for id in start..end {
-                    if needed[id].load(Ordering::Relaxed) == 0 {
-                        continue;
-                    }
-                    let s: &'static str = if id == 0 {
-                        ""
-                    } else {
-                        format_raw_name(id as u32, raw_names, name_slabs, &mut stack, &mut buf);
-                        let blen = buf.len();
-                        if blen == 0 {
-                            ""
-                        } else if blen > (1 << 19) {
-                            let owned = buf.clone();
-                            let ptr = owned.as_ptr();
-                            slabs.push(owned);
-                            unsafe {
-                                std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, blen))
-                            }
-                        } else {
-                            if cur.len() + blen > cur.capacity() {
-                                let full = std::mem::replace(&mut cur, Vec::with_capacity(1 << 20));
-                                slabs.push(full);
-                            }
-                            let off = cur.len();
-                            cur.extend_from_slice(&buf);
-                            let ptr = unsafe { cur.as_ptr().add(off) };
-                            unsafe {
-                                std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, blen))
-                            }
-                        }
-                    };
-                    let sh = str_shard(s);
-                    buckets[sh].push((id as u32, s));
-                }
-                if !cur.is_empty() {
-                    slabs.push(cur);
-                }
-                *slot = Some(WorkerFormatted { buckets, slabs });
-            });
-        }
-    });
-
-    if !fresh {
-        let mut resolved = vec![Name::from_raw(0); total_in];
-        let mut nat_names = HashSet::default();
-        let mut max_raw = 0usize;
-        for wf in formatted.iter().flatten() {
-            for b in &wf.buckets {
-                for &(in_id, s) in b {
-                    let n = Name::new(s);
-                    resolved[in_id as usize] = n;
-                    max_raw = max_raw.max(n.raw() as usize + 1);
-                    if s.starts_with("s3:Nat") {
-                        nat_names.insert(n);
-                    }
-                }
-            }
-        }
-        return (resolved, nat_names, max_raw);
-    }
-
-    struct BuiltShard {
-        map: HashMap<&'static str, u32>,
-        values: Vec<&'static str>,
-        mappings: Vec<(u32, u32)>,
-        nat_locals: Vec<u32>,
-    }
-    let mut built_shards: Vec<Option<BuiltShard>> = (0..STR_SHARDS).map(|_| None).collect();
-    let built_ptr = built_shards.as_mut_ptr() as usize;
-
-    let next_shard = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..n_workers.min(STR_SHARDS) {
-            let formatted = &formatted;
-            let next_shard = &next_shard;
-            scope.spawn(move || {
-                loop {
-                    let sh = next_shard.fetch_add(1, Ordering::Relaxed);
-                    if sh >= STR_SHARDS {
-                        break;
-                    }
-                    let total_items: usize = formatted
-                        .iter()
-                        .flatten()
-                        .map(|wf| wf.buckets[sh].len())
-                        .sum();
-                    let mut map: HashMap<&'static str, u32> =
-                        HashMap::with_capacity_and_hasher(total_items, Default::default());
-                    let mut values: Vec<&'static str> = Vec::with_capacity(total_items);
-                    let mut mappings: Vec<(u32, u32)> = Vec::with_capacity(total_items);
-                    let mut nat_locals: Vec<u32> = Vec::new();
-                    for wf in formatted.iter().flatten() {
-                        for &(in_id, s) in &wf.buckets[sh] {
-                            let next_local = values.len() as u32;
-                            match map.entry(s) {
-                                std::collections::hash_map::Entry::Occupied(e) => {
-                                    mappings.push((in_id, *e.get()));
-                                }
-                                std::collections::hash_map::Entry::Vacant(e) => {
-                                    values.push(s);
-                                    e.insert(next_local);
-                                    if s.starts_with("s3:Nat") {
-                                        nat_locals.push(next_local);
-                                    }
-                                    mappings.push((in_id, next_local));
-                                }
-                            }
-                        }
-                    }
-                    unsafe {
-                        *(built_ptr as *mut Option<BuiltShard>).add(sh) = Some(BuiltShard {
-                            map,
-                            values,
-                            mappings,
-                            nat_locals,
-                        });
-                    }
-                }
-            });
-        }
-    });
-
-    let mut offsets = [0u32; STR_SHARDS];
-    let mut total_unique = 0u32;
-    for sh in 0..STR_SHARDS {
-        offsets[sh] = total_unique;
-        total_unique += built_shards[sh].as_ref().unwrap().values.len() as u32;
-    }
-
-    let mut all_values: Vec<&'static str> = Vec::with_capacity(total_unique as usize);
-    unsafe {
-        all_values.set_len(total_unique as usize);
-    }
-    // Allocate `resolved` via `vec![0u32; total_in]` (OS demand-zeroed `calloc`,
-    // zero single-thread memset!) and cast to `Vec<Name>` (`Name` is `#[repr(transparent)]`?
-    // Construct via `Vec::with_capacity` + `set_len` since only needed indices are read!).
-    let mut resolved: Vec<Name> = Vec::with_capacity(total_in);
-    unsafe {
-        resolved.set_len(total_in);
-    }
-    let values_ptr = all_values.as_mut_ptr() as usize;
-    let resolved_ptr = resolved.as_mut_ptr() as usize;
-
-    let next_shard = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..n_workers.min(STR_SHARDS) {
-            let next_shard = &next_shard;
-            scope.spawn(move || {
-                loop {
-                    let sh = next_shard.fetch_add(1, Ordering::Relaxed);
-                    if sh >= STR_SHARDS {
-                        break;
-                    }
-                    let base = offsets[sh];
-                    let bs = unsafe {
-                        (&mut *(built_ptr as *mut Option<BuiltShard>).add(sh))
-                            .as_mut()
-                            .unwrap()
-                    };
-                    if base != 0 {
-                        for v in bs.map.values_mut() {
-                            *v += base;
-                        }
-                    }
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bs.values.as_ptr(),
-                            (values_ptr as *mut &'static str).add(base as usize),
-                            bs.values.len(),
-                        );
-                    }
-                    for &(in_id, local_id) in &bs.mappings {
-                        unsafe {
-                            *(resolved_ptr as *mut Name).add(in_id as usize) =
-                                Name::from_raw(base + local_id);
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    let mut nat_names = HashSet::default();
-    let shards_array: Box<[HashMap<&'static str, u32>; STR_SHARDS]> =
-        Box::new(std::array::from_fn(|sh| {
-            let bs = built_shards[sh].take().unwrap();
-            let base = offsets[sh];
-            for local in bs.nat_locals {
-                nat_names.insert(Name::from_raw(base + local));
-            }
-            bs.map
-        }));
-    let slabs: Vec<StrSlabOwner> = formatted
-        .into_iter()
-        .flatten()
-        .map(|wf| StrSlabOwner { chunks: wf.slabs })
-        .collect();
-    Name::install_parallel_shards(shards_array, all_values, slabs);
-    (resolved, nat_names, total_unique as usize)
 }
 
 #[cfg(test)]
