@@ -94,6 +94,15 @@ impl StrInterner {
         self.base.is_none() && self.values.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn flat_base_values(&self) -> (*const &'static str, u32) {
+        if self.base.is_none() {
+            (self.values.as_ptr(), self.values.len() as u32)
+        } else {
+            (std::ptr::null(), 0)
+        }
+    }
+
     pub(crate) fn reserve(&mut self, extra: usize) {
         let per = (extra / STR_SHARDS).max(16);
         for s in self.shards.iter_mut() {

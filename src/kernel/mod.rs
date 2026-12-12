@@ -120,12 +120,60 @@ impl FastConst {
     };
 }
 
+/// Lock-free static syntactic NbE metadata shared across all worker threads
+/// (lazily computed on first touch via relaxed atomics, OS demand-zeroed via
+/// `calloc` at `Seed` creation so load/`seed()` cost is ~0 ms).
+pub(super) struct SharedNbeMeta {
+    /// Bit 63 = ready; bits 0..63 = proof-argument mask for the first 63 args.
+    pub proof_args_63: Box<[std::sync::atomic::AtomicU64]>,
+    /// `0` = uncomputed, `1` = never not-proof (or >= 254 args),
+    /// `2 + arity` = `v_not_proof(NeuConst(name, len))` is true iff `len == arity`.
+    pub not_proof_arity: Box<[std::sync::atomic::AtomicU8]>,
+    /// `0` = uncomputed, `1` = never positive sort (or >= 254 args),
+    /// `2 + arity` = `family_not_prop(name, count)` is true iff `count == arity`.
+    pub pos_sort_arity: Box<[std::sync::atomic::AtomicU8]>,
+}
+
+impl SharedNbeMeta {
+    fn new(len: usize) -> Self {
+        use std::sync::atomic::{AtomicU8, AtomicU64};
+        const _: () = assert!(
+            std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>()
+                && std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>()
+        );
+        const _: () = assert!(
+            std::mem::size_of::<AtomicU8>() == std::mem::size_of::<u8>()
+                && std::mem::align_of::<AtomicU8>() == std::mem::align_of::<u8>()
+        );
+        // SAFETY: zero-initialized `u64`/`u8` slices have identical representation
+        // and alignment to `AtomicU64`/`AtomicU8`; `vec![0; len]` uses OS `calloc`.
+        let proof_args_63 = unsafe {
+            let raw = Box::into_raw(vec![0u64; len].into_boxed_slice()) as *mut [AtomicU64];
+            Box::from_raw(raw)
+        };
+        let not_proof_arity = unsafe {
+            let raw = Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut [AtomicU8];
+            Box::from_raw(raw)
+        };
+        let pos_sort_arity = unsafe {
+            let raw = Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut [AtomicU8];
+            Box::from_raw(raw)
+        };
+        Self {
+            proof_args_63,
+            not_proof_arity,
+            pos_sort_arity,
+        }
+    }
+}
+
 /// What checker threads share: everything read before the deferred checks.
 pub struct Seed {
     arena: Arc<Arena>,
     tables: crate::arena::SharedTables,
     env: Arc<Environment>,
     fast_consts: Arc<[FastConst]>,
+    shared_nbe_meta: Arc<SharedNbeMeta>,
     heights: Arc<DenseHeightMap>,
     theorem_values: Arc<DenseExprMap>,
     structures: Arc<HashMap<Name, projection::Structure>>,
@@ -226,6 +274,7 @@ pub struct Kernel {
     arena: Arena,
     env: Arc<Environment>,
     fast_consts: Option<Arc<[FastConst]>>,
+    shared_nbe_meta: Option<Arc<SharedNbeMeta>>,
     local_fast: Vec<FastConst>,
     params: HashSet<Name>,
     fuel: usize,
@@ -1206,12 +1255,15 @@ impl Kernel {
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
         let fast_consts: Arc<[FastConst]> = std::mem::take(&mut self.local_fast).into();
+        let shared_nbe_meta = Arc::new(SharedNbeMeta::new(fast_consts.len()));
         self.fast_consts = Some(fast_consts.clone());
+        self.shared_nbe_meta = Some(shared_nbe_meta.clone());
         Seed {
             arena,
             tables: crate::arena::SharedTables::freeze(),
             env: self.env.clone(),
             fast_consts,
+            shared_nbe_meta,
             heights: self.heights.clone(),
             theorem_values: self.theorem_values.clone(),
             structures: self.structures.clone(),
@@ -1254,6 +1306,7 @@ impl Kernel {
             arena: Arena::overlay(seed.arena.clone()),
             env: seed.env.clone(),
             fast_consts: Some(seed.fast_consts.clone()),
+            shared_nbe_meta: Some(seed.shared_nbe_meta.clone()),
             heights: seed.heights.clone(),
             theorem_values: seed.theorem_values.clone(),
             structures: seed.structures.clone(),

@@ -3,6 +3,13 @@ use serde::{Deserialize, Deserializer};
 
 with_str_interner!(NAMES);
 
+thread_local! {
+    static BASE_NAME_VALUES: std::cell::Cell<(*const &'static str, u32)> =
+        const { std::cell::Cell::new((std::ptr::null(), 0)) };
+    static BASE_PARAM_LISTS: std::cell::Cell<(*const &'static [Name], u32)> =
+        const { std::cell::Cell::new((std::ptr::null(), 0)) };
+}
+
 /// A declaration or universe parameter name, interned per thread in a bump slab.
 /// Copying and comparing names is as cheap as for an integer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,9 +37,18 @@ impl Name {
         update_str(&NAMES, |table| table.install_parallel_shards(shards, values, slabs));
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn as_str(&self) -> &'static str {
-        lookup_str(&NAMES, self.0)
+        let (ptr, len) = BASE_NAME_VALUES.get();
+        if self.0 < len {
+            return unsafe { *ptr.add(self.0 as usize) };
+        }
+        Self::as_str_slow(self.0)
+    }
+
+    #[cold]
+    fn as_str_slow(id: u32) -> &'static str {
+        lookup_str(&NAMES, id)
     }
 
     #[inline]
@@ -77,11 +93,17 @@ impl<'de> Deserialize<'de> for Name {
 }
 
 pub(crate) fn freeze_names() -> std::sync::Arc<super::intern::StrInterner> {
-    super::intern::freeze_str(&NAMES)
+    BASE_NAME_VALUES.set((std::ptr::null(), 0));
+    let frozen = super::intern::freeze_str(&NAMES);
+    BASE_NAME_VALUES.set(frozen.flat_base_values());
+    frozen
 }
 
 pub(crate) fn adopt_names(base: std::sync::Arc<super::intern::StrInterner>) {
+    BASE_NAME_VALUES.set((std::ptr::null(), 0));
+    let flat = base.flat_base_values();
     super::intern::adopt_str(&NAMES, base);
+    BASE_NAME_VALUES.set(flat);
 }
 
 // ---------------------------------------------------------------------------
@@ -204,12 +226,21 @@ impl Params {
         Self(PARAM_LISTS.with(|t| t.borrow_mut().intern(names)))
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn as_slice(self) -> &'static [Name] {
         if self.0 == 0 {
             return &[];
         }
-        PARAM_LISTS.with(|t| t.borrow().get(self.0))
+        let (ptr, len) = BASE_PARAM_LISTS.get();
+        if self.0 < len {
+            return unsafe { *ptr.add(self.0 as usize) };
+        }
+        Self::as_slice_slow(self.0)
+    }
+
+    #[cold]
+    fn as_slice_slow(id: u32) -> &'static [Name] {
+        PARAM_LISTS.with(|t| t.borrow().get(id))
     }
 
     #[inline]
@@ -258,14 +289,25 @@ impl std::fmt::Debug for Params {
 }
 
 pub(crate) fn freeze_params() -> std::sync::Arc<ParamListTable> {
+    BASE_PARAM_LISTS.set((std::ptr::null(), 0));
     PARAM_LISTS.with(|t| {
         let mut table = t.borrow_mut();
         let frozen = std::sync::Arc::new(std::mem::replace(&mut *table, ParamListTable::new()));
+        if frozen.base.is_none() {
+            BASE_PARAM_LISTS.set((frozen.lists.as_ptr(), frozen.lists.len() as u32));
+        }
         *table = ParamListTable::overlay(frozen.clone());
         frozen
     })
 }
 
 pub(crate) fn adopt_params(base: std::sync::Arc<ParamListTable>) {
+    BASE_PARAM_LISTS.set((std::ptr::null(), 0));
+    let flat = if base.base.is_none() {
+        (base.lists.as_ptr(), base.lists.len() as u32)
+    } else {
+        (std::ptr::null(), 0)
+    };
     PARAM_LISTS.with(|t| *t.borrow_mut() = ParamListTable::overlay(base));
+    BASE_PARAM_LISTS.set(flat);
 }

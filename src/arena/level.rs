@@ -229,6 +229,12 @@ impl LevelListTable {
 thread_local! {
     static LEVEL_NODES: RefCell<LevelTable> = RefCell::new(LevelTable::new());
     static LEVEL_LISTS: RefCell<LevelListTable> = RefCell::new(LevelListTable::new());
+    /// Const-initialized fast-path pointers into the immutable frozen base tables
+    /// (zero lazy-TLS init check, zero `RefCell::borrow()`, zero `Arc` deref).
+    static BASE_LEVEL_NODES: std::cell::Cell<(*const LevelNode, u32)> =
+        const { std::cell::Cell::new((std::ptr::null(), 0)) };
+    static BASE_LEVEL_LISTS: std::cell::Cell<(*const &'static [Univ], u32)> =
+        const { std::cell::Cell::new((std::ptr::null(), 0)) };
 }
 
 /// An interned universe level (4 bytes, `Copy`, `!needs_drop`).
@@ -258,7 +264,7 @@ impl Univ {
         self.0
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn node(self) -> LevelNode {
         if self.0 == 0 {
             return LevelNode::Zero;
@@ -266,7 +272,17 @@ impl Univ {
         if self.0 == 1 {
             return LevelNode::Succ(Self::ZERO);
         }
-        LEVEL_NODES.with(|t| t.borrow().get(self.0 & INDEX_MASK))
+        let id = self.0 & INDEX_MASK;
+        let (ptr, len) = BASE_LEVEL_NODES.get();
+        if id < len {
+            return unsafe { *ptr.add(id as usize) };
+        }
+        Self::node_slow(id)
+    }
+
+    #[cold]
+    fn node_slow(id: u32) -> LevelNode {
+        LEVEL_NODES.with(|t| t.borrow().get(id))
     }
 
     #[inline]
@@ -401,12 +417,22 @@ impl Levels {
         self.0
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn as_slice(self) -> &'static [Univ] {
         if self.0 == 0 {
             return &[];
         }
-        LEVEL_LISTS.with(|t| t.borrow().get(self.0 & INDEX_MASK))
+        let id = self.0 & INDEX_MASK;
+        let (ptr, len) = BASE_LEVEL_LISTS.get();
+        if id < len {
+            return unsafe { *ptr.add(id as usize) };
+        }
+        Self::as_slice_slow(id)
+    }
+
+    #[cold]
+    fn as_slice_slow(id: u32) -> &'static [Univ] {
+        LEVEL_LISTS.with(|t| t.borrow().get(id))
     }
 
     #[inline]
@@ -471,15 +497,23 @@ impl std::fmt::Debug for Levels {
 pub(crate) type FrozenLevels = (Arc<LevelTable>, Arc<LevelListTable>);
 
 pub(crate) fn freeze_levels() -> FrozenLevels {
+    BASE_LEVEL_NODES.set((std::ptr::null(), 0));
+    BASE_LEVEL_LISTS.set((std::ptr::null(), 0));
     let nodes = LEVEL_NODES.with(|t| {
         let mut table = t.borrow_mut();
         let frozen = Arc::new(std::mem::replace(&mut *table, LevelTable::new()));
+        if frozen.base.is_none() {
+            BASE_LEVEL_NODES.set((frozen.nodes.as_ptr(), frozen.nodes.len() as u32));
+        }
         *table = LevelTable::overlay(frozen.clone());
         frozen
     });
     let lists = LEVEL_LISTS.with(|t| {
         let mut table = t.borrow_mut();
         let frozen = Arc::new(std::mem::replace(&mut *table, LevelListTable::new()));
+        if frozen.base.is_none() {
+            BASE_LEVEL_LISTS.set((frozen.lists.as_ptr(), frozen.lists.len() as u32));
+        }
         *table = LevelListTable::overlay(frozen.clone());
         frozen
     });
@@ -487,6 +521,20 @@ pub(crate) fn freeze_levels() -> FrozenLevels {
 }
 
 pub(crate) fn adopt_levels((nodes, lists): FrozenLevels) {
+    BASE_LEVEL_NODES.set((std::ptr::null(), 0));
+    BASE_LEVEL_LISTS.set((std::ptr::null(), 0));
+    let nodes_flat = if nodes.base.is_none() {
+        (nodes.nodes.as_ptr(), nodes.nodes.len() as u32)
+    } else {
+        (std::ptr::null(), 0)
+    };
+    let lists_flat = if lists.base.is_none() {
+        (lists.lists.as_ptr(), lists.lists.len() as u32)
+    } else {
+        (std::ptr::null(), 0)
+    };
     LEVEL_NODES.with(|t| *t.borrow_mut() = LevelTable::overlay(nodes));
     LEVEL_LISTS.with(|t| *t.borrow_mut() = LevelListTable::overlay(lists));
+    BASE_LEVEL_NODES.set(nodes_flat);
+    BASE_LEVEL_LISTS.set(lists_flat);
 }
