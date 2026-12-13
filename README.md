@@ -1,10 +1,10 @@
 # AITP
 
-Rust で実装した Lean 4 の依存型カーネルの初版です。
+Rust で実装した Lean 4 の依存型カーネルです。lean4export の NDJSON（および susz バイナリ形式）を入力として宣言を並列に型検査します。
 
 ```sh
-cargo run -- declarations.ndjson
-cargo run -- - < declarations.ndjson
+cargo run --release -- declarations.ndjson
+cargo run --release -- - < declarations.ndjson
 ```
 
 入力は独自の NDJSON と lean4export 3.1/3.2 NDJSON に対応します。以下は独自形式です。空行を飛ばし、依存先が先に現れる順で宣言を検査します。診断は行番号つきで標準エラーに出力します。終了コードは受理が 0、拒否が 1、未対応機能や検査上限による判定保留が 2 です。公理は仮定として環境に登録されます。
@@ -28,7 +28,24 @@ cargo run -- - < declarations.ndjson
 
 宇宙レベルは `"zero"`、`{"succ":"zero"}`、`{"param":"u"}`、`{"max":[a,b]}`、`{"imax":[a,b]}` の形式です。`a` と `b` には宇宙レベルを入れます。
 
-型検査は β・δ・ι・ζ 簡約、関数と構造体の η、証明無関係性、`imax` を含む宇宙比較に対応します。lean4export 入力では、帰納型から再帰子の型と簡約規則を再構成し、エクスポート内の宣言と照合します。添字付き帰納型、閉じた相互・入れ子の帰納型、射影、商型、自然数と文字列リテラルに対応しています。閉じた `Decidable.decide` の評価と、閉じたデータ値どうしの比較（一致・不一致の判定）には、置換を行わない call-by-need 評価器を使います。この評価器はカーネルの簡約規則だけを適用し、定理の証明も展開するので、整礎再帰による計算もたどれます。値の一致は、宇宙レベルが引数で決まる場合にしか結論しません。簡約が止まった場合は通常の簡約に戻ります。検査には宣言ごとの計算量と再帰深度の上限があります。環境変数 `AITP_SLOW` に秒数を指定すると、その時間以上かかった宣言の行番号と所要時間を標準エラーに出力します。計算量の上限は環境変数 `AITP_FUEL` で変更できます。
+型検査は β・δ・ι・ζ 簡約、関数と構造体の η、証明無関係性、`imax` を含む宇宙比較に対応します。lean4export 入力では、帰納型から再帰子の型と簡約規則を再構成し、エクスポート内の宣言と照合します。添字付き帰納型、閉じた相互・入れ子の帰納型、射影、商型、自然数と文字列リテラルに対応しています。閉じた `Decidable.decide` の評価と、閉じたデータ値どうしの比較（一致・不一致の判定）には、置換を行わない call-by-need 評価器を使います。この評価器はカーネルの簡約規則だけを適用し、定理の証明も展開するので、整礎再帰による計算もたどれます。値の一致は、宇宙レベルが引数で決まる場合にしか結論しません。簡約が止まった場合は通常の簡約に戻ります。検査には宣言ごとの計算量と再帰深度の上限があります。
+
+## 環境変数
+
+| 変数 | 内容 |
+| --- | --- |
+| `AITP_THREADS` | 検査ワーカー数。未指定時は入力サイズで決まります（1 MiB未満は1、16 MiB未満は2、それ以上は利用可能コア数（最大24））。stdinなどサイズ不明の場合は全コアです |
+| `AITP_FUEL` | 宣言ごとの計算量（fuel）上限 |
+| `AITP_SLOW` | 秒数を指定すると、その時間以上かかった宣言の行番号と所要時間を標準エラーに出力します |
+| `AITP_DIAG` | 実行時診断（下記） |
+| `AITP_PROFILE` | SIGPROFサンプリングプロファイラの出力先。呼び出し元を記録するには `RUSTFLAGS="-C force-frame-pointers=yes"` でビルドしてください |
+| `AITP_PROF` / `AITP_PROF_OUT` / `AITP_PROF_JSON` | フェーズ内訳の出力（`table`/`json`/`0`）。`AITP_PERFETTO_TRACE=<path>` で Perfetto/Chrome形式トレースも出力します |
+| `AITP_UNINDEXED_ARENA` | ベースアリーナのハッシュコンシングを無効化するか（`1`=常時無効、`0`=常時有効、それ以外は大規模入力時に自動） |
+| `AITP_FAST_SCAN` | 大規模NDJSONの並列直接ロードを無効化するには `0` |
+| `AITP_FORCE_WORKERS` | 宣言数によらずワーカー数を使います（`1`） |
+| `AITP_SESSION_NODES` | NbEセッションを維持するノード数の上限（既定32768、0でセッション無効） |
+| `AITP_MMAP` | susz/NDJSONの大規模ファイルのmmapを無効化するには `0` |
+| `AITP_SUSZ_EAGER_BLOCKS` | suszのproofブロックを遅延デコードせず常時先読みします（`1`） |
 
 ## 実行時診断
 
@@ -57,7 +74,7 @@ python3 scripts/run-arena.py target/arena
 
 ```sh
 git clone --depth 1 https://github.com/leanprover/lean-kernel-arena ../lean-kernel-arena
-(cd ../lean-kernel-arena && uv run lka.py build-test init std reachability)
+(cd ../lean-kernel-arena && uv run lka.py build-test init std reachability cedar)
 python3 scripts/run-arena.py target/arena --only 'large/*'
 ```
 
@@ -67,35 +84,46 @@ python3 scripts/run-arena.py target/arena --only 'large/*'
 
 ## テスト結果
 
-Lean Kernel Arena での結果です（2026-12-11 時点）。✋ は拒否が期待されるケース、👍 は受理が期待されるケースです。
+Lean Kernel Arena での結果です（2026-12-13 計測、最新コード）。✋ は拒否が期待されるケース、👍 は受理が期待されるケースです。
 
 | 対象 | 件数 | 正解 | 誤判定 | 判定保留 |
 | --- | --- | --- | --- | --- |
 | 配布アーカイブ ✋（`bad/`） | 98 | 98 | 0 | 0 |
 | 配布アーカイブ 👍（`good/`） | 140 | 140 | 0 | 0 |
-| 大規模テスト 👍（`large/`、生成済みの 8 件） | 8 | 8 | 0 | 0 |
+| 大規模テスト 👍（`large/`、生成済みの 9 件） | 9 | 9 | 0 | 0 |
 
-大規模テストの内訳は次のとおりです。⏱ は経過時間、🧠 は最大 RSS です。
+配布アーカイブの小規模スイート（`good/` と `bad/` の238件）について、実行スクリプトの `--no-large` 実行（`bad/perf/ite-taken-branch-bad` を除く237件、診断オフ）では、受理は合計5.15秒、拒否は合計2.89秒（最大RSSのピークは131.8MB）でした。`ite-taken-branch-bad` はスクリプトの検証対象からは外していますが、個別実行では拒否できていることを確認しています（1.5秒、123MB）。ケース1件あたりの時間の中央値は約5msです。
 
-| テスト | 結果 | ⏱ | 🧠 |
-| --- | --- | --- | --- |
-| init-prelude | 👍 | 145 ms | 16.3 MB |
-| reachability | 👍 | 7.77 s | 52.9 MB |
-| init | 👍 | 1.36 min | 532 MB |
-| std | 👍 | 2.87 min | 1.6 GB |
-| navier-stokes-euler | 👍 | 2.11 min | 4.1 GB |
-| con-leche | 👍 | 10.6 min | 4.7 GB |
-| cslib | 👍 | 11.8 min | 4.0 GB |
-| mathlib | 👍 | 7.8 min | 8.2 GB |
-| cedar | 未生成 | — | — |
+大規模テストの内訳は次のとおりです。⏱ は経過時間、🧠 は最大 RSS です。計測は外部 wall-clock と最大 RSS で、同一機械（Intel Core Ultra 7 155H、22スレッド、約12 GiB RAM、WSL2）上で1回ずつ実行しました。
 
-mathlib と navier-stokes-euler は現在のコードで個別に実行した結果で、それ以外の大規模テストは 2026-12-10 の一括実行の結果です。
+| テスト | 宣言数 | 結果 | ⏱ | 🧠 |
+| --- | --- | --- | --- | --- |
+| init-prelude | 1,840 | 👍 | 0.05 s | 15.5 MB |
+| reachability | 4,413 | 👍 | 4.5 s | 418 MB |
+| init | 58,547 | 👍 | 2.3 s | 449 MB |
+| std | 101,146 | 👍 | 3.9 s | 750 MB |
+| con-leche | 36,747 | 👍 | 26.6 s | 3.7 GB |
+| navier-stokes-euler | 126,468 | 👍 | 17.1 s | 2.0 GB |
+| cslib | 401,985 | 👍 | 24.0 s | 3.2 GB |
+| cedar | 146,058 | 👍 | 7.0 s | 1.2 GB |
+| mathlib | 721,845 | 👍 | 86.2 s | 8.0 GB |
 
-## 他カーネルとの速度比較
+## 他カーネルとの比較
 
-2026-12-11 に同一機械（Intel Core Ultra 7 155H、11 GiB RAM、WSL2）上で、AITP と Lean 4.35 ツールチェイン同梱の他カーネルバイナリを同一 NDJSON 入力で比較しました。計測は外部 wall-clock と最大 RSS で、小規模スイートは good/bad 全 238 件（1 回）、init-prelude と reachability は 3 回反復の中央値です。使用スレッドは AITP が既定（最大 12）、nanoda と con-leche / con-ron が 4、公式 leanchecker と lean4lean が 1 です。生データは `target/arena/bench-small.tsv`、`bench-med.tsv`、`bench-init.tsv` にあります。
+2026-12-13 に同一機械（上記）上で、AITP と Lean 4.35 ツールチェイン同梱の他カーネルバイナリを同一 NDJSON 入力で比較しました。計測は外部 wall-clock と最大 RSS で、各カーネル1回ずつ（init-prelude は3回の中央値）です。使用スレッドは AITP が入力サイズにより自動（上記 `AITP_THREADS` の既定。init-prelude は2、reachability と init は全コア）、公式 leanchecker と lean4lean が1、nanoda と con-leche / con-ron が4です。con-leche と con-ron は `--verified` モードで実行しました。
 
-配布アーカイブ全件の合計（タイムアウトした実行を除く）:
+大規模テストの比較（⏱ は経過時間、🧠 は最大 RSS）:
+
+| テスト | AITP | 公式 | nanoda | lean4lean | con-leche | con-ron |
+| --- | --- | --- | --- | --- | --- | --- |
+| init-prelude | 0.05 s / 15.5 MB | 0.30 s / 106 MB | 0.075 s / 8.4 MB | 0.33 s / 31 MB | 0.27 s / 23 MB | 0.18 s / 60 MB |
+| reachability | 4.5 s / 418 MB | 61 s / 1.7 GB | 16 s / 2.3 GB | 誤って拒否（1.0 s） | 39 s / 4.8 GB | 21 s / 2.9 GB |
+| init | 2.3 s / 449 MB | 117 s / 607 MB | 29 s / 539 MB | 166 s / 531 MB | 54 s / 537 MB | 27 s / 734 MB |
+| cedar | 7.0 s / 1.2 GB | 256 s / 1.5 GB | 600 s 超でタイムアウト | 未計測 | 未計測 | 17.2 s / 1.0 GB（decline） |
+
+init-prelude の RSS では nanoda（8.4MB）に劣りますが、それ以外は計測した全ケースで AITP が最速で、RSSも cedar を除く全ケースで最小です。cedar の RSS は con-ron の decline 時の値（1.0GB）を除けば最小です。
+
+参考として、2026-12-11 に負荷の高い環境で計測した配布アーカイブ全件（238件）の合計は次のとおりでした（他カーネルはタイムアウトした実行を除く）。現在の AITP は上記のとおりさらに高速化しています。
 
 | カーネル | 正解（👍/✋） | 👍 合計 ⏱ | ✋ 合計 ⏱ | 👍 タイムアウト（>120 s） | 👍 最大 🧠 |
 | --- | --- | --- | --- | --- | --- |
@@ -106,14 +134,4 @@ mathlib と navier-stokes-euler は現在のコードで個別に実行した結
 | con-leche | 129/98 | 308 s | 131 s | 2 | 4.6 GB |
 | con-ron | 129/98 | 337 s | 93 s | 2 | 5.8 GB |
 
-`perf/` の 36 件では AITP の合計が 5.3 s であるのに対し、他カーネルは 306〜473 s（タイムアウト分を除く）でした。例えば `magma-list-deep-n36` は AITP が 0.37 s で完了する一方、他カーネルはすべて 120 s の上限に達し、`gf3-matrix-product` も AITP が 0.88 s に対し公式 8.0 s、nanoda 15.9 s、con-leche 31.9 s、con-ron は上限超過でした。通常の小ケースは起動時間律速で、AITP は nanoda と同程度（中央値 4 ms）です。
-
-大規模テストの比較（⏱ は中央値〈init は 1 回〉、🧠 は最大 RSS）: 計測中は別作業の影響で機械に負荷がかかっており絶対値は無負荷時の 2〜4 倍に膨らんでいるため、比率として読んでください（無負荷時の予備計測では init-prelude が AITP 0.15 s、公式 0.58 s、nanoda 0.14 s でした）。
-
-| テスト | AITP | 公式 | nanoda | lean4lean | con-leche | con-ron |
-| --- | --- | --- | --- | --- | --- | --- |
-| init-prelude | 0.54 s / 68 MB | 2.41 s / 106 MB | 0.49 s / 13 MB | 2.58 s / 31 MB | 1.93 s / 23 MB | 1.42 s / 57 MB |
-| reachability | 24.5 s / 403 MB | 130.8 s / 1.7 GB | 28.7 s / 2.3 GB | 誤って拒否（1.5 s） | 65.5 s / 4.9 GB | 42.0 s / 2.6 GB |
-| init | （下記参照） | 162 s / 604 MB | 34 s / 505 MB | 5 分超で打ち切り | 未計測 | 未計測 |
-
-計測時点の作業ツリー版 AITP は `init.ndjson` を拒否してしまうため、init の AITP 値は入っていません（上表の過去結果は修正前のコードによるものです）。修正後に再計測して更新します。なお nanoda と lean4lean の判定の差には、ツールチェイン同梱バイナリの設定依存の可能性もあるため、各プロジェクトの最新ビルドでの再計測が必要です。
+`perf/` のケースでは、例えば `magma-list-deep-n36` は AITP が 0.15 s で完了します（2026-12-11 計測では他カーネルはすべて 120 s の上限に達しました）。`gf3-matrix-product` も AITP が 0.76 s に対し、公式は 8.0 s、nanoda は 15.9 s、con-leche は 31.9 s、con-ron は上限超過でした（いずれも 2026-12-11 計測）。なお nanoda と lean4lean の判定の差には、ツールチェイン同梱バイナリの設定依存の可能性もあるため、各プロジェクトの最新ビルドでの再計測が必要です。
