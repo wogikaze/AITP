@@ -2988,6 +2988,7 @@ fn parallel_phase1(
     total_il: usize,
     main_exprs: usize,
     est_decls: usize,
+    mapped_base: Option<usize>,
 ) -> Option<Phase1Out> {
     let timing = std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1");
     let tp0 = Instant::now();
@@ -3118,6 +3119,16 @@ fn parallel_phase1(
                         ChunkDecodeOut::failed()
                     }
                 };
+                // This chunk's MAIN pages are never read again by this
+                // phase; drop them from RSS (name resolution re-faults
+                // only the pages holding name strings).
+                if let Some(base) = mapped_base {
+                    let abs = (main_sec.offset + plan.start as u64) as usize;
+                    crate::reader::loader::madvise_dontneed(
+                        unsafe { (base as *const u8).add(abs) },
+                        plan.end - plan.start,
+                    );
+                }
                 unsafe {
                     *(outs_ptr as *mut Option<ChunkDecodeOut>).add(i) = Some(out);
                 }
@@ -3487,6 +3498,10 @@ fn check_susz_fast_inner(
         && (file.counts[2] as usize) < u32::MAX as usize - 1;
     let mut loaded: Option<Phase1Out> = None;
     if parallel_attempt {
+        #[cfg(unix)]
+        let mapped_base = bytes.mapped_ptr().map(|p| p as usize);
+        #[cfg(not(unix))]
+        let mapped_base = None::<usize>;
         loaded = parallel_phase1(
             bytes_slice,
             &file,
@@ -3496,6 +3511,7 @@ fn check_susz_fast_inner(
             total_il,
             main_exprs,
             est_decls,
+            mapped_base,
         );
         if loaded.is_none() {
             // Parallel attempt may have written part of the arena; the kernel
@@ -3517,6 +3533,9 @@ fn check_susz_fast_inner(
             est_decls,
         )?,
     };
+    #[cfg(unix)]
+    let main_range =
+        file.section(susz::format::SEC_MAIN).map(|s| (s.offset as usize, s.length as usize));
     drop(file);
     let t1 = Instant::now();
 
@@ -3546,6 +3565,13 @@ fn check_susz_fast_inner(
     let (resolved_names, nat_names, mut max_name_bound) =
         resolve_names_parallel(raw_names.as_slice(), &slab_slices, needed_atomic, threads);
     let t2 = Instant::now();
+    // Name bytes were the last readers of MAIN; drop its resident pages
+    // (later phases work from in-memory tables, and lazy proof decoding
+    // uses the separate PROOFS range / backing file).
+    #[cfg(unix)]
+    if let Some((off, len)) = main_range {
+        bytes.release_range(off, len);
+    }
 
     // Phase 2b: Resolve `Level`s and precompute 1-element `[u]` `Levels` table
     // (gives every worker lock-free O(1) lookup for both MAIN and PROOFS).
@@ -5120,6 +5146,11 @@ pub(crate) fn check_susz(
     };
 
     let decoded = decode(&file, &mut visit);
+    // The serial decode has passed over the whole file; drop its resident
+    // mapped pages. Lazy proof-block decoding re-faults block pages on
+    // demand (transparent for private file mappings).
+    #[cfg(unix)]
+    bytes.release_range(0, bytes.len());
     drop(load_span);
 
     match decoded {

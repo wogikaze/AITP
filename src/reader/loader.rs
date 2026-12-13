@@ -46,6 +46,39 @@ unsafe extern "C" {
     ) -> *mut std::ffi::c_void;
     fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
     fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+    fn sysconf(name: i32) -> i64;
+}
+
+/// Page size for aligning `MADV_DONTNEED` ranges (process-wide, cached).
+#[cfg(unix)]
+fn page_size() -> usize {
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // _SC_PAGESIZE on Linux/glibc and musl.
+        let n = unsafe { sysconf(30) };
+        if n > 0 { n as usize } else { 4096 }
+    })
+}
+
+/// `MADV_DONTNEED` the page-aligned interior of `ptr..ptr + length`;
+/// boundary pages are left resident (see `MappedFile::release_range`).
+#[cfg(unix)]
+pub(crate) fn madvise_dontneed(ptr: *const u8, length: usize) {
+    const MADV_DONTNEED: i32 = 4;
+    let page = page_size();
+    let begin = ptr as usize;
+    let end = begin + length;
+    let aligned_start = begin.div_ceil(page) * page;
+    let aligned_end = end / page * page;
+    if aligned_end > aligned_start {
+        unsafe {
+            let _ = madvise(
+                aligned_start as *mut std::ffi::c_void,
+                aligned_end - aligned_start,
+                MADV_DONTNEED,
+            );
+        }
+    }
 }
 
 /// Read-only `mmap`ped file with `MADV_SEQUENTIAL`.
@@ -96,6 +129,19 @@ impl MappedFile {
     pub(crate) fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
+
+    /// Drop resident pages wholly inside `start..start + length` via
+    /// `MADV_DONTNEED`. The range is shrunk to page boundaries strictly
+    /// inside the requested span, so pages shared with adjacent ranges
+    /// (still being read by other workers) are never released. Re-access
+    /// simply re-faults the pages from the file, so this is always safe
+    /// for our read-only private mappings; it only costs a re-read.
+    pub(crate) fn release_range(&self, start: usize, length: usize) {
+        let base = self.ptr as usize;
+        let begin = base + start.min(self.len);
+        let end = (base + start.saturating_add(length)).min(base + self.len);
+        madvise_dontneed(begin as *const u8, end - begin);
+    }
 }
 
 #[cfg(unix)]
@@ -112,6 +158,27 @@ pub(crate) enum FileBytes {
     Owned(Vec<u8>),
     #[cfg(unix)]
     Mapped(MappedFile),
+}
+
+impl FileBytes {
+    /// Release resident mapped pages inside the range (see
+    /// [`MappedFile::release_range`]); a no-op for owned buffers.
+    #[cfg(unix)]
+    pub(crate) fn release_range(&self, start: usize, length: usize) {
+        if let FileBytes::Mapped(m) = self {
+            m.release_range(start, length);
+        }
+    }
+
+    /// Base pointer when the bytes are an `mmap` (for `madvise_dontneed`
+    /// on sub-ranges decoded in parallel), else `None`.
+    #[cfg(unix)]
+    pub(crate) fn mapped_ptr(&self) -> Option<*const u8> {
+        match self {
+            FileBytes::Mapped(m) => Some(m.as_slice().as_ptr()),
+            FileBytes::Owned(_) => None,
+        }
+    }
 }
 
 impl Deref for FileBytes {

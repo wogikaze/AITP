@@ -1735,6 +1735,7 @@ fn scan_slice_direct(
     worker_id: u32,
     name_bytes: &mut Vec<u8>,
     out: &mut ChunkScanResult,
+    release_mmap: bool,
 ) -> bool {
     let len = buf.len();
     let mut safe_end = len;
@@ -1745,7 +1746,20 @@ fn scan_slice_direct(
     let mut lines = out.line_count;
     let hot_end = safe_end.saturating_sub(128);
     let base = buf.as_ptr();
+    // Periodically drop resident mmap pages behind the scan cursor so a
+    // multi-GB file does not accumulate in RSS for the whole load phase
+    // (pages re-fault transparently if ever touched again).
+    let mut released_to = 0usize;
+    let mut next_release = 8usize << 20;
     while pos < hot_end {
+        if release_mmap && pos >= next_release {
+            crate::reader::loader::madvise_dontneed(
+                unsafe { base.add(released_to) },
+                pos - released_to,
+            );
+            released_to = pos;
+            next_release = pos + (8usize << 20);
+        }
         let line_off = lines;
         lines += 1;
         match unsafe { try_parse_pure_expr_hot(base, &mut pos, cursor) } {
@@ -1861,11 +1875,14 @@ fn scan_chunk_direct(
             scratch.worker_id,
             &mut scratch.name_bytes,
             &mut out,
+            true,
         ) || cursor.index() != cursor.end()
             || out.in_cursor != out.in_end
         {
             out.ok = false;
         }
+        // This chunk is never read again; drop its resident file pages.
+        mf.release_range(start as usize, (end - start) as usize);
         return out;
     }
 
