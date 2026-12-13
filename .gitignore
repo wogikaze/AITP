@@ -1,4 +1,5 @@
 /target/
+scripts/lean4export-fast/.lake/
 
 # 実行時診断のログ
 aitp-diag-*.ndjson

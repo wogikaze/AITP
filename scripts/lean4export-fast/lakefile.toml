@@ -1,0 +1,7 @@
+name = "lean4export-fast"
+defaultTargets = ["lean4export-fast"]
+
+[[lean_exe]]
+name = "lean4export-fast"
+root = "Main"
+supportInterpreter = true
