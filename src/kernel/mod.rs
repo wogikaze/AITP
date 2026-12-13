@@ -126,7 +126,12 @@ impl FastConst {
 /// Lock-free static syntactic NbE metadata shared across all worker threads
 /// (lazily computed on first touch via relaxed atomics, OS demand-zeroed via
 /// `calloc` at `Seed` creation so load/`seed()` cost is ~0 ms).
-const SHARED_CHECKED_BITS: usize = 19; // 524,288 slots × 8 B = 4 MiB shared across all workers.
+/// The `checked_closed` direct-mapped cache is sized to the arena (see
+/// `SharedNbeMeta::new`): a fixed maximum would fault in megabytes of
+/// scattered slots even for tiny inputs, while the cap bounds its cost
+/// on huge ones.
+const SHARED_CHECKED_MIN_BITS: u32 = 12; // 4,096 slots × 8 B = 32 KiB
+const SHARED_CHECKED_MAX_BITS: u32 = 19; // 524,288 slots × 8 B = 4 MiB shared across all workers.
 
 pub(super) struct SharedNbeMeta {
     /// Bit 63 = ready; bits 0..63 = proof-argument mask for the first 63 args.
@@ -141,6 +146,8 @@ pub(super) struct SharedNbeMeta {
     /// `ExprId`s already verified well-typed: `(term_raw << 32) | valid_from`
     /// where `valid_from = max_const_order + 1` (0 = empty).
     pub checked_closed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Log2 of `checked_closed.len()`, chosen from the arena size at `Seed`.
+    checked_bits: u32,
     /// Shared compiled `nbe_derive` rule state per `Name`:
     /// `0` = unknown, `1` = rejected, `id >= 2` = `derive_pool[id - 2]`.
     pub(self) derive_state: Box<[std::sync::atomic::AtomicU32]>,
@@ -148,7 +155,7 @@ pub(super) struct SharedNbeMeta {
 }
 
 impl SharedNbeMeta {
-    fn new(len: usize) -> Self {
+    fn new(len: usize, arena_nodes: usize) -> Self {
         use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
         const _: () = assert!(
             std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>()
@@ -176,8 +183,13 @@ impl SharedNbeMeta {
             let raw = Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut [AtomicU8];
             Box::from_raw(raw)
         };
+        let checked_bits = arena_nodes
+            .max(1)
+            .next_power_of_two()
+            .trailing_zeros()
+            .clamp(SHARED_CHECKED_MIN_BITS, SHARED_CHECKED_MAX_BITS);
         let checked_closed = unsafe {
-            let raw = Box::into_raw(vec![0u64; 1usize << SHARED_CHECKED_BITS].into_boxed_slice())
+            let raw = Box::into_raw(vec![0u64; 1usize << checked_bits].into_boxed_slice())
                 as *mut [AtomicU64];
             Box::from_raw(raw)
         };
@@ -190,6 +202,7 @@ impl SharedNbeMeta {
             not_proof_arity,
             pos_sort_arity,
             checked_closed,
+            checked_bits,
             derive_state,
             derive_pool: std::sync::RwLock::new(Vec::new()),
         }
@@ -198,8 +211,8 @@ impl SharedNbeMeta {
     #[inline]
     pub fn is_checked_closed(&self, term: ExprId, order_limit: Option<u32>) -> Option<u32> {
         let raw = term.raw();
-        let idx = (u64::from(raw).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            >> (64 - SHARED_CHECKED_BITS)) as usize;
+        let idx = (u64::from(raw).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - self.checked_bits))
+            as usize;
         let entry = self.checked_closed[idx].load(std::sync::atomic::Ordering::Relaxed);
         if (entry >> 32) as u32 != raw {
             return None;
@@ -219,8 +232,8 @@ impl SharedNbeMeta {
             return;
         }
         let raw = term.raw();
-        let idx = (u64::from(raw).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            >> (64 - SHARED_CHECKED_BITS)) as usize;
+        let idx = (u64::from(raw).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - self.checked_bits))
+            as usize;
         let prev = self.checked_closed[idx].load(std::sync::atomic::Ordering::Relaxed);
         if (prev >> 32) as u32 == raw && (prev as u32) <= valid_from {
             return;
@@ -1327,7 +1340,8 @@ impl Kernel {
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
         let fast_consts: Arc<[FastConst]> = std::mem::take(&mut self.local_fast).into();
-        let shared_nbe_meta = Arc::new(SharedNbeMeta::new(fast_consts.len()));
+        let shared_nbe_meta =
+            Arc::new(SharedNbeMeta::new(fast_consts.len(), arena.checkpoint()));
         self.fast_consts = Some(fast_consts.clone());
         self.shared_nbe_meta = Some(shared_nbe_meta.clone());
         if std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1") {
