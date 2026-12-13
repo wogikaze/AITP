@@ -461,21 +461,53 @@ tr.logrow td { white-space: normal; background: var(--head); }
 tr.logrow pre { margin: 4px 0 8px; max-height: 480px; overflow: auto; font-size: .78rem;
   line-height: 1.35; white-space: pre; }
 .loghead { color: var(--muted); font-size: .8rem; }
+tr.group-summary label { cursor: pointer; display: block; }
+tr.group-summary .group-toggle { display: none; }
+tbody.group:not(:has(.group-toggle:checked)) tr:not(.group-summary) { display: none; }
+tr.group-summary .group-arrow::before { content: "▸ "; }
+tbody.group:has(.group-toggle:checked) .group-arrow::before { content: "▾ "; }
+td.group-member { padding-left: 2.4em; }
+.bg-success { background-color: #d4edda !important; }
+.bg-error { background-color: #f8d7da !important; }
+.bg-warning { background-color: #fff3cd !important; }
+th.spacer-col, td.spacer-col { width: 100%; }
+.text-muted { color: var(--muted); }
 """
 
+# Extra rules layered on top of the arena's own stylesheet when it is found
+# in a lean-kernel-arena checkout (so local reports render like
+# arena.lean-lang.org); the log expansion rows are our local addition.
+EXTRA_CSS = """
+tr.has-log td:first-child { cursor: pointer; text-decoration: underline dotted; }
+tr.logrow.hidden { display: none; }
+tr.logrow td { white-space: normal; background: var(--bg-secondary-color, #f3f3f6); }
+tr.logrow pre { margin: 4px 0 8px; max-height: 480px; overflow: auto; font-size: .78rem;
+  line-height: 1.35; white-space: pre; }
+.loghead { color: var(--color-grey, #888); font-size: .8rem; }
+td.diag { max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
+"""
+
+
+def arena_css():
+    """Inline the arena site's chota + custom CSS when a checkout is found."""
+    for root in (DEFAULT_ARENA_REPO, Path(__file__).resolve().parents[2] / "lean-kernel-arena"):
+        static = root / "templates" / "static"
+        chota, style = static / "chota.min.css", static / "style.css"
+        if chota.is_file() and style.is_file():
+            custom = style.read_text(encoding="utf-8")
+            custom = "\n".join(
+                line for line in custom.splitlines() if not line.startswith("@import")
+            )
+            return (
+                "@import url('https://cdnjs.cloudflare.com/ajax/libs/juliamono/0.051/juliamono.css');\n"
+                + chota.read_text(encoding="utf-8")
+                + "\n"
+                + custom
+                + EXTRA_CSS
+            )
+    return STYLE
+
 SCRIPT = """
-document.querySelectorAll('tr.group').forEach(function (row) {
-  row.addEventListener('click', function () {
-    var open = row.classList.toggle('open');
-    document.querySelectorAll('tr.member[data-group="' + row.dataset.group + '"]')
-      .forEach(function (member) {
-        member.classList.toggle('hidden', !open);
-        if (!open && member.dataset.log) {
-          document.getElementById(member.dataset.log).classList.add('hidden');
-        }
-      });
-  });
-});
 document.querySelectorAll('tr.has-log').forEach(function (row) {
   row.addEventListener('click', function () {
     document.getElementById(row.dataset.log).classList.toggle('hidden');
@@ -485,6 +517,7 @@ document.querySelectorAll('tr.has-log').forEach(function (row) {
 
 
 def write_html(results, path, checker_name, checker_path):
+    """Render a checker page mirroring arena.lean-lang.org/checker/<name>/."""
     counts = tally(results)
     missing = sum(r.verdict == "missing" for r in results)
     timed = [r for r in results if r.timed and r.seconds is not None]
@@ -492,16 +525,16 @@ def write_html(results, path, checker_name, checker_path):
     peak = max((r.rss for r in timed if r.rss is not None), default=None)
     e = html.escape
 
+    def bg_class(r):
+        return {"correct": "bg-success", "wrong": "bg-error"}.get(r.verdict, "bg-warning")
+
     rows_made = [0]
 
     def test_row(r, group=None):
-        classes = [r.verdict] if r.verdict != "correct" else []
+        classes = []
         attrs = ""
         if group is not None:
-            classes.append("member")
-            if r.verdict == "correct" and group != "perf":
-                classes.append("hidden")
-            attrs = f' data-group="{e(group)}"'
+            classes.append("group-member")
         text = read_log(r.log) if r.log else ""
         log_row = ""
         if text.strip():
@@ -511,65 +544,128 @@ def write_html(results, path, checker_name, checker_path):
             attrs += f' data-log="{ident}"'
             link = os.path.relpath(Path(r.log).resolve(), path.parent.resolve())
             log_row = (
-                f'<tr class="logrow hidden" id="{ident}"><td colspan="6">'
+                f'<tr class="logrow hidden" id="{ident}"><td colspan="7">'
                 f'<div class="loghead">log · <a href="{e(link)}">full log</a> '
                 f"({format_size(len(text.encode()))})</div>"
                 f"<pre>{e(condense_log(text))}</pre></td></tr>"
             )
+        name_cell = (
+            f'<td class="group-member" title="{e(r.case)}">{e(r.name)}</td>'
+            if group is not None
+            else f'<td title="{e(r.case)}">{e(r.name)}</td>'
+        )
         return (
-            f'<tr class="{" ".join(classes)}"{attrs}><td title="{e(r.case)}">{e(r.name)}</td>'
-            f'<td class="icon">{VERDICT_ICON[r.expected]}</td>'
-            f'<td class="icon" title="exit {e(str(r.code))}">{RESULT_ICON[r.outcome]}</td>'
-            f'<td class="num">{format_time(r.seconds if r.timed else None)}</td>'
-            f'<td class="num">{format_size(r.rss if r.timed else None)}</td>'
+            f'<tr id="test-{e(r.case)}" class="{" ".join(classes)}"{attrs}>{name_cell}'
+            f'<td class="spacer-col"></td>'
+            f'<td class="text-center">{VERDICT_ICON[r.expected]}</td>'
+            f'<td class="text-center {bg_class(r)}" title="exit {e(str(r.code))}">'
+            f"{RESULT_ICON[r.outcome]}</td>"
+            f'<td class="text-right">{format_time(r.seconds if r.timed else None)}</td>'
+            f'<td class="text-right">{format_size(r.rss if r.timed else None)}</td>'
             f'<td class="diag" title="{e(r.diagnostic)}">{e(r.diagnostic)}</td></tr>'
             + log_row
         )
 
     top, named = groups(results)
-    body = [test_row(r) for r in top]
+    bodies = ["<tbody>\n" + "\n".join(test_row(r) for r in top) + "\n</tbody>"]
     for group, members in named.items():
         passed, seconds, rss = group_totals(members)
-        is_open = " open" if group == "perf" else ""
-        body.append(
-            f'<tr class="group{is_open}" data-group="{e(group)}"><td>{e(group)}/ '
-            f'({plural(len(members))})</td><td></td><td class="icon">{passed}</td>'
-            f'<td class="num">{format_time(seconds)}</td><td class="num">{format_size(rss)}</td>'
-            f"<td></td></tr>"
+        wrong_acc = sum(r.verdict == "wrong" and r.expected == "reject" for r in members)
+        wrong_rej = sum(r.verdict == "wrong" and r.expected == "accept" for r in members)
+        declined = sum(r.verdict == "declined" for r in members)
+        summary_cls = (
+            "bg-success" if not (wrong_acc or wrong_rej or declined)
+            else "bg-error" if (wrong_acc or wrong_rej) else "bg-warning"
         )
-        body.extend(test_row(r, group) for r in members)
+        checked = " checked" if group == "perf" else ""
+        rows = [
+            f'<tr class="group-summary"><td><label title="Click to show the individual tests">'
+            f'<input type="checkbox" class="group-toggle"{checked}><span class="group-arrow"></span>'
+            f'{e(group)}/ <span class="text-muted">({plural(len(members))})</span></label></td>'
+            f'<td class="spacer-col"></td><td class="text-center"></td>'
+            f'<td class="text-center {summary_cls}"><span title="{passed} correct, '
+            f"{wrong_acc} wrongly accepted, {wrong_rej} wrongly rejected, "
+            f'{declined} declined or crashed">{passed}</span></td>'
+            f'<td class="text-right">{format_time(seconds)}</td>'
+            f'<td class="text-right">{format_size(rss)}</td><td></td></tr>'
+        ]
+        rows.extend(test_row(r, group) for r in members)
+        bodies.append(f'<tbody class="group">\n' + "\n".join(rows) + "\n</tbody>")
 
-    def card(title, values):
-        correct, wrong, declined = values
-        return (f'<div class="card"><h3>{title}</h3><div class="counts">{correct} ✅ '
-                f"{wrong} ❌ {declined} 🚫</div></div>")
+    def card(title, values, spans):
+        body = " ".join(
+            f'<span title="{label}">{n}&nbsp;{icon}</span>' for n, icon, label in zip(values, spans[0], spans[1])
+        )
+        return (
+            f'<div class="col-4"><div class="card"><header>{title}</header>'
+            f'<p class="is-center" style="font-size: 2rem; gap: 0.75em;">{body}</p></div></div>'
+        )
+
+    corner = [r for r in results if r.group == "corner-cases"]
+    if missing:
+        third = (
+            '<div class="col-4"><div class="card"><header>Not built yet</header>'
+            f'<p class="is-center" style="font-size: 2rem; gap: 0.75em;">'
+            f'<span title="Large tests not built yet">{missing}&nbsp;⬜</span></p></div></div>'
+        )
+    elif corner:
+        ok = sum(r.verdict == "correct" for r in corner)
+        bad = sum(r.verdict == "declined" for r in corner)
+        third = card(
+            "Corner cases (no outcome prescribed)",
+            [ok, bad],
+            [("✅", "🚫"), ("Accepted or rejected", "Declined to process, crashed or timed out")],
+        )
+    else:
+        third = (
+            '<div class="col-4"><div class="card"><header>Corner cases (no outcome prescribed)</header>'
+            '<p class="is-center" style="font-size: 2rem; gap: 0.75em;">'
+            '<span title="Accepted or rejected">0&nbsp;✅</span> '
+            '<span title="Declined to process, crashed or timed out">0&nbsp;🚫</span></p></div></div>'
+        )
 
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    page = f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Arena Results</title><style>{STYLE}</style></head>
-<body><main>
-<div class="meta">Lean Kernel Arena (local run)</div>
-<h1>Checker “{e(checker_name)}”</h1>
-<div class="meta">{len(results)} tests · ⏱ total {format_time(total)} · 🧠 peak {format_size(peak)}
- · binary <code>{e(str(checker_path))}</code></div>
-<div class="cards">
-{card("Soundness (rightfully rejected tests)", counts["reject"])}
-{card("Completeness (rightfully accepted tests)", counts["accept"])}
-<div class="card"><h3>Large tests not built yet</h3><div class="counts">{missing} ⬜</div></div>
+    page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{e(checker_name)} - Lean Kernel Arena</title>
+<style>{arena_css()}</style>
+</head>
+<body>
+<div class="container">
+<header class="is-center">
+<h1><a href="../../">Lean Kernel Arena</a> / {e(checker_name)}</h1>
+</header>
+<main>
+<section>
+<header><h2>Checker &quot;{e(checker_name)}&quot;</h2></header>
+<p><strong>Language:</strong> Rust · <strong>Binary:</strong> <code>{e(str(checker_path))}</code>
+ · <strong>Tests:</strong> {len(results)} · <strong>⏱ total:</strong> {format_time(total)}
+ · <strong>🧠 peak:</strong> {format_size(peak)} · <strong>Generated:</strong> {generated} (local run)</p>
+<div class="row">
+{card("Soundness (rightfully rejected tests)", counts["reject"], [("✅", "❌", "🚫"), ("Correctly rejected", "Wrongly accepted (unsound)", "Declined to process, crashed or timed out")])}
+{card("Completeness (rightfully accepted tests)", counts["accept"], [("✅", "❌", "🚫"), ("Correctly accepted", "Wrongly rejected (incomplete)", "Declined to process, crashed or timed out")])}
+{third}
 </div>
-<h2>Tests</h2>
-<div class="scroll"><table>
-<thead><tr><th>Test</th><th class="icon">Expected</th><th class="icon">Result</th>
-<th class="num">⏱</th><th class="num">🧠</th><th>Diagnostic</th></tr></thead>
-<tbody>
-{chr(10).join(body)}
-</tbody></table></div>
+<div style="overflow-x:auto">
+<table class="striped">
+<thead><tr><th>Test</th><th class="spacer-col"></th><th class="text-center">Expected</th>
+<th class="text-center">Result</th><th class="text-right">⏱️</th><th class="text-right">🧠</th>
+<th>Diagnostic</th></tr></thead>
+{chr(10).join(bodies)}
+</table>
+</div>
+</section>
+</main>
 <footer>👍 accept · ✋ reject · 🚫 declined · 💥 crash · ⌛ timeout · ⬜ large test not
 built yet. Crashes and timeouts count as declined. Click a group to expand it, and a test to
-show its log. Generated on {generated}.</footer>
-</main><script>{SCRIPT}</script></body></html>
+show its log. Local run of scripts/run-arena.py.</footer>
+</div>
+<script>{SCRIPT}</script>
+</body>
+</html>
 """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(page, encoding="utf-8")
