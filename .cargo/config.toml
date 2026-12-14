@@ -1,0 +1,6 @@
+[build]
+target = "x86_64-unknown-linux-musl"
+
+[env]
+CC_x86_64_unknown_linux_musl = { value = "scripts/musl-cc", relative = true }
+AR_x86_64_unknown_linux_musl = { value = "scripts/musl-ar", relative = true }
