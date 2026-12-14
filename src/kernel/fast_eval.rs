@@ -3230,6 +3230,7 @@ struct Machine<'a> {
     /// GC-rooted worklist for `disprove_equal`.
     compare_roots: Vec<H>,
     steps: u64,
+    step_limit: u64,
     saved_env_len: usize,
     saved_order_limit: Option<u32>,
     saved_has_nat: bool,
@@ -3264,6 +3265,7 @@ impl<'a> Machine<'a> {
             closed_cafs_touched: st.closed_cafs_touched,
             compare_roots: st.compare_roots,
             steps: 0,
+            step_limit: FAST_STEP_LIMIT,
             saved_env_len: st.env_len,
             saved_order_limit: st.order_limit,
             saved_has_nat: st.has_nat,
@@ -3348,7 +3350,7 @@ impl<'a> Machine<'a> {
     #[inline(always)]
     fn tick(&mut self) -> R<()> {
         self.steps += 1;
-        if self.steps > FAST_STEP_LIMIT || self.frames.len() > MAX_FRAME_DEPTH {
+        if self.steps > self.step_limit || self.frames.len() > MAX_FRAME_DEPTH {
             return Err(Stuck);
         }
         Ok(())
@@ -4335,13 +4337,37 @@ impl<'a> Machine<'a> {
                         .proof_fields
                         .get(&cx)
                         .or_else(|| self.kernel.local_proof_fields.get(&cx));
-                    for i in (0..cx_fields).rev() {
-                        if !proofs.is_some_and(|p| p.get(i).copied().unwrap_or(false)) {
-                            let px = self.heap.args[sx as usize + cx_params + i];
-                            let py = self.heap.args[sy as usize + cy_params + i];
-                            self.compare_roots.push(py);
-                            self.compare_roots.push(px);
+                    // Cheap-first field order: a mismatch in any field refutes
+                    // the pair, so compare fields whose heads are already
+                    // known (immediates / evaluated constructor applications)
+                    // before thunk fields that need full evaluation. Without
+                    // this, `(expensive, false) = (expensive', true)` evaluates
+                    // both expensive fields before seeing the cheap mismatch.
+                    let mut cheap: Vec<(H, H)> = Vec::new();
+                    let mut costly: Vec<(H, H)> = Vec::new();
+                    for i in 0..cx_fields {
+                        if proofs.is_some_and(|p| p.get(i).copied().unwrap_or(false)) {
+                            continue;
                         }
+                        let px = self.heap.args[sx as usize + cx_params + i];
+                        let py = self.heap.args[sy as usize + cy_params + i];
+                        let head_known = |h: H| {
+                            let h = self.heap.deref(h);
+                            h.is_imm()
+                                || matches!(
+                                    self.heap.nodes[h.0 as usize],
+                                    Obj::App { .. } | Obj::Nat(_)
+                                )
+                        };
+                        if head_known(px) && head_known(py) {
+                            cheap.push((px, py));
+                        } else {
+                            costly.push((px, py));
+                        }
+                    }
+                    for (px, py) in costly.iter().rev().chain(cheap.iter().rev()) {
+                        self.compare_roots.push(*py);
+                        self.compare_roots.push(*px);
                     }
                     continue;
                 }
@@ -6033,6 +6059,29 @@ impl Kernel {
     /// distinct literals or distinct constructors of a non-`Prop` inductive at
     /// the same non-proof data path.
     pub(super) fn fast_eval_disprove_closed(&mut self, a: ExprId, b: ExprId) -> bool {
+        self.fast_eval_disprove_closed_inner(a, b, None)
+    }
+
+    /// Like `fast_eval_disprove_closed`, but abort (inconclusive) after
+    /// `budget` machine steps. For speculative attempts inside NbE
+    /// conversion, where an inconclusive result only wastes time and the
+    /// NbE conversion itself proceeds either way (e.g. shared-subterm terms
+    /// whose evaluation the machine repeats without cross-parent sharing).
+    pub(super) fn fast_eval_disprove_closed_budgeted(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        budget: u64,
+    ) -> bool {
+        self.fast_eval_disprove_closed_inner(a, b, Some(budget))
+    }
+
+    fn fast_eval_disprove_closed_inner(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        budget: Option<u64>,
+    ) -> bool {
         if !fast_eval_enabled()
             || self.arena.highest_bvar(a).is_some()
             || self.arena.highest_bvar(b).is_some()
@@ -6043,6 +6092,9 @@ impl Kernel {
         }
         crate::profile_span!("fast_eval_disprove");
         self.with_fast_eval(|machine| {
+            if let Some(budget) = budget {
+                machine.step_limit = budget;
+            }
             let raw_a = machine
                 .compiler
                 .compile_expr(machine.kernel, &mut machine.nats, a);
@@ -6066,6 +6118,73 @@ impl Kernel {
                 env_len: 0,
             });
             machine.disprove_equal(ha, hb)
+        })
+    }
+
+    /// Evaluate two closed expressions in the fast machine and compare them
+    /// as natural-number literals, within `budget` machine steps.
+    /// `Some(true)`/`Some(false)` only when both evaluate to literal
+    /// naturals; inconclusive otherwise.
+    pub(super) fn fast_eval_nat_eq_closed(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        budget: u64,
+    ) -> Option<bool> {
+        if !fast_eval_enabled()
+            || self.arena.highest_bvar(a).is_some()
+            || self.arena.highest_bvar(b).is_some()
+            || self.arena.highest_local(a).is_some()
+            || self.arena.highest_local(b).is_some()
+        {
+            return None;
+        }
+        self.with_fast_eval(|machine| {
+            machine.step_limit = budget;
+            let raw_a = machine
+                .compiler
+                .compile_expr(machine.kernel, &mut machine.nats, a);
+            let ir_a = machine
+                .compiler
+                .opt_ir(machine.kernel, &mut machine.nats, raw_a, 0);
+            let raw_b = machine
+                .compiler
+                .compile_expr(machine.kernel, &mut machine.nats, b);
+            let ir_b = machine
+                .compiler
+                .opt_ir(machine.kernel, &mut machine.nats, raw_b, 0);
+            let ha = machine.heap.alloc(Obj::Thunk {
+                ir: ir_a,
+                env_start: 0,
+                env_len: 0,
+            });
+            let hb = machine.heap.alloc(Obj::Thunk {
+                ir: ir_b,
+                env_start: 0,
+                env_len: 0,
+            });
+            machine.compare_roots.clear();
+            let va = machine.run_whnf(ha).ok()?;
+            machine.compare_roots.push(va);
+            machine.cur_env.clear();
+            let vb = machine.run_whnf(hb).ok()?;
+            let va = machine.heap.deref(machine.compare_roots.pop().unwrap());
+            let vb = machine.heap.deref(vb);
+            let na = machine.extract_nat_head(va)?;
+            let nb = machine.extract_nat_head(vb)?;
+            let out = match (na, nb) {
+                (NatHead::Small(x), NatHead::Small(y)) => Some(x == y),
+                (NatHead::Small(x), NatHead::Big(id)) | (NatHead::Big(id), NatHead::Small(x)) => {
+                    let sid = machine.nats.small(u64::from(x));
+                    machine.nats.equal(sid, id, &machine.kernel.arena).ok()
+                }
+                (NatHead::Big(i), NatHead::Big(j)) => {
+                    machine.nats.equal(i, j, &machine.kernel.arena).ok()
+                }
+                _ => None,
+            };
+            machine.compare_roots.clear();
+            out
         })
     }
 }

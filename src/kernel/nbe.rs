@@ -26,16 +26,18 @@ use crate::{
         level::{LevelNode, Levels, Univ},
         name::{Name, Params},
     },
-    hash::HashMap,
+    hash::{HashMap, HashSet},
     profiler::{Counter as PC, count as pcount},
 };
 use std::{
-    alloc::{Layout, alloc, dealloc},
+    alloc::Layout,
     cell::Cell,
     mem::MaybeUninit,
     num::NonZeroU32,
     ptr::NonNull,
 };
+#[cfg(not(target_os = "linux"))]
+use std::alloc::{alloc, dealloc};
 
 /// Giving up: the declaration is left to the kernel.
 #[derive(Debug)]
@@ -56,6 +58,66 @@ const WORDS_PER_CHUNK_MASK: usize = (1 << WORDS_PER_CHUNK_SHIFT) - 1;
 /// Maximum retained chunks kept warm across session resets (3 × 256 KiB = 768 KiB,
 /// bounding multi-worker RSS while keeping routine resets allocation-free).
 const RETAIN_CHUNKS: usize = 3;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mmap(
+        addr: *mut std::ffi::c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+}
+
+/// Allocate one bump chunk. On Linux this is an anonymous `mmap`, so
+/// `Bump::reset`/`Drop` returning the chunk via `munmap` actually releases
+/// RSS; with the heap allocator, freed chunks stay resident in per-thread
+/// glibc arenas until thread exit (multi-GiB peak RSS on many-worker runs).
+fn bump_chunk_alloc() -> NonNull<u8> {
+    #[cfg(target_os = "linux")]
+    {
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const MAP_PRIVATE: i32 = 2;
+        const MAP_ANONYMOUS: i32 = 0x20;
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                CHUNK_SIZE,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if !ptr.is_null() && ptr as isize != -1 {
+            return NonNull::new(ptr as *mut u8).unwrap();
+        }
+        let layout = Layout::from_size_align(CHUNK_SIZE, 8).expect("valid bump chunk layout");
+        std::alloc::handle_alloc_error(layout);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let layout = Layout::from_size_align(CHUNK_SIZE, 8).expect("valid bump chunk layout");
+        let raw = unsafe { alloc(layout) };
+        NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
+    }
+}
+
+fn bump_chunk_free(ptr: NonNull<u8>) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = munmap(ptr.as_ptr() as *mut std::ffi::c_void, CHUNK_SIZE);
+    }
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        let layout = Layout::from_size_align(CHUNK_SIZE, 8).expect("valid bump chunk layout");
+        dealloc(ptr.as_ptr(), layout);
+    }
+}
 
 /// Monotonic 8-byte-aligned bump allocator for `Copy` / non-`Drop` NbE objects.
 ///
@@ -81,9 +143,8 @@ impl Default for Bump {
 
 impl Drop for Bump {
     fn drop(&mut self) {
-        let layout = Layout::from_size_align(CHUNK_SIZE, 8).expect("valid bump chunk layout");
         for ptr in self.chunks.drain(..) {
-            unsafe { dealloc(ptr.as_ptr(), layout) };
+            bump_chunk_free(ptr);
         }
     }
 }
@@ -130,22 +191,12 @@ impl Bump {
             "NbE bump allocation ({aligned} B) exceeds chunk size ({CHUNK_SIZE} B)"
         );
         let chunk = if self.chunks.is_empty() {
-            let layout = Layout::from_size_align(CHUNK_SIZE, 8).expect("valid bump chunk layout");
-            let raw = unsafe { alloc(layout) };
-            let Some(ptr) = NonNull::new(raw) else {
-                std::alloc::handle_alloc_error(layout);
-            };
-            self.chunks.push(ptr);
+            self.chunks.push(bump_chunk_alloc());
             0
         } else if self.cur_chunk + 1 < self.chunks.len() {
             self.cur_chunk + 1
         } else {
-            let layout = Layout::from_size_align(CHUNK_SIZE, 8).expect("valid bump chunk layout");
-            let raw = unsafe { alloc(layout) };
-            let Some(ptr) = NonNull::new(raw) else {
-                std::alloc::handle_alloc_error(layout);
-            };
-            self.chunks.push(ptr);
+            self.chunks.push(bump_chunk_alloc());
             self.chunks.len() - 1
         };
         self.cur_chunk = chunk;
@@ -166,10 +217,9 @@ impl Bump {
 
     /// Reset all allocations in O(1), retaining warm chunks up to `RETAIN_CHUNKS`.
     fn reset(&mut self) {
-        let layout = Layout::from_size_align(CHUNK_SIZE, 8).expect("valid bump chunk layout");
         let keep = self.chunks.len().min(RETAIN_CHUNKS);
         for ptr in self.chunks.drain(keep..) {
-            unsafe { dealloc(ptr.as_ptr(), layout) };
+            bump_chunk_free(ptr);
         }
         self.cur_chunk = 0;
         self.cur_off = if self.chunks.is_empty() { CHUNK_SIZE } else { 0 };
@@ -450,7 +500,7 @@ impl SparseEnvIntern {
     #[cold]
     fn grow(&mut self) {
         let new_cap = if self.slots.is_empty() {
-            4096
+            256
         } else {
             self.slots.len() * 2
         };
@@ -556,7 +606,7 @@ impl WideSparseEnvIntern {
     #[cold]
     fn grow(&mut self) {
         let new_cap = if self.slots.is_empty() {
-            1024
+            128
         } else {
             self.slots.len() * 2
         };
@@ -736,7 +786,7 @@ impl OpenValTable {
     #[cold]
     fn grow(&mut self) {
         let new_cap = if self.slots.is_empty() {
-            16_384
+            1024
         } else {
             self.slots.len() * 2
         };
@@ -872,7 +922,7 @@ impl OpenTyTable {
     #[cold]
     fn grow(&mut self) {
         let new_cap = if self.slots.is_empty() {
-            8_192
+            512
         } else {
             self.slots.len() * 2
         };
@@ -1981,11 +2031,11 @@ pub(super) struct Nbe {
     nats: NatStore,
     /// Universe substitutions; 0 is the identity.
     subs: Vec<Sub>,
-    sub_fast: Lossy<(Params, Levels), u32, 10>,
+    sub_fast: Lossy<(Params, Levels), u32, 8>,
     sub_ids: HashMap<(Params, Levels), u32>,
-    univ_fast: Lossy<(Univ, u32), Univ, 11>,
+    univ_fast: Lossy<(Univ, u32), Univ, 9>,
     univ_cache: HashMap<(Univ, u32), Univ>,
-    levels_fast: Lossy<(Levels, u32), Levels, 11>,
+    levels_fast: Lossy<(Levels, u32), Levels, 9>,
     levels_cache: HashMap<(Levels, u32), Levels>,
     /// Cached universe operations so `Sort`/`Pi`/`Prop` never clone `Level` trees.
     succ_cache: HashMap<Univ, Univ>,
@@ -2003,20 +2053,28 @@ pub(super) struct Nbe {
     wide_sparse_envs: WideSparseEnvIntern,
     /// L1/L2 direct-mapped fast cache for 1-variable sparse environments
     /// `(mask, val) -> EnvPtr` (avoids `Bump` pointer chasing in `SparseEnvIntern`).
-    single_var_envs: SingleVarCache<12>,
+    single_var_envs: SingleVarCache<10>,
     /// L2 direct-mapped fast cache for 2-variable sparse environments
     /// `(mask, v0, v1) -> EnvPtr`.
-    pair_var_envs: PairVarCache<12>,
+    pair_var_envs: PairVarCache<10>,
     /// Direct-mapped cache for `v_thin_env`: `(env, mask32) -> thinned_env`.
-    thin_cache: ThinCache<13>,
+    thin_cache: ThinCache<11>,
     /// Direct-mapped front cache for `v_free_bvars` (32 KiB, L1/L2 resident).
-    free_bvars_fast: Lossy<ExprId, u64, 11>,
+    free_bvars_fast: Lossy<ExprId, u64, 9>,
     /// Exact per-session DAG cache of free de Bruijn variable bitmasks
     /// (bit 63 = overflow >= 63). Bounded and cleared on `reset()` instead of
     /// allocating a full `arena_nodes * 8 B` dense array per worker thread.
     free_bvars: HashMap<ExprId, u64>,
     /// Exact sorted free de Bruijn variable lists for terms referencing `bvar >= 63`.
     wide_free_bvars: HashMap<ExprId, std::rc::Rc<[u16]>>,
+    /// Approximate retained bytes of `wide_free_bvars` lists (2 bytes/entry);
+    /// the map is cleared when this exceeds a few MiB so deep terms (e.g.
+    /// `app-lam` with thousands of binders) cannot retain O(depth^2) bytes.
+    wide_free_bvars_bytes: usize,
+    /// Terms whose exact wide free-variable list exceeds the supported size
+    /// (see `v_free_bvars_wide_compute`); remembering them avoids recomputing
+    /// (and re-aborting) the same large merges at every closure creation.
+    wide_too_wide: HashSet<ExprId>,
     /// Monotonically incremented whenever the declaration's universe parameter
     /// scope changes so `open_types` checked entries stay valid across
     /// consecutive declarations sharing the same universe parameters.
@@ -2036,31 +2094,31 @@ pub(super) struct Nbe {
     dense_open_types: Vec<DenseTySlot>,
     /// L1/L2-friendly direct-mapped caches for closed evaluations/types and
     /// conversions, plus exact DAG caches for open terms.
-    closed_values: Lossy<(ExprId, u32), VPtr, 13>,
-    closed_types: Lossy<(ExprId, u32), VPtr, 11>,
-    checked_types: CheckedTyCache<13>,
+    closed_values: Lossy<(ExprId, u32), VPtr, 11>,
+    closed_types: Lossy<(ExprId, u32), VPtr, 9>,
+    checked_types: CheckedTyCache<11>,
     /// Unified open value & thunk cache (overflow when dense is active).
     open_values: OpenValTable,
     /// Unified open type cache (overflow when dense is active).
     open_types: OpenTyTable,
-    conv_cache: ConvCache<12>,
+    conv_cache: ConvCache<10>,
     /// Per-declaration cache of validated parameterized `Levels` (cleared O(1) per decl).
-    validated_levels: Lossy<Levels, (), 8>,
+    validated_levels: Lossy<Levels, (), 6>,
     /// Lazily cached `Name` IDs for well-known kernel constants.
     known_names: KnownNames,
     /// Whether a constant applied to a number of arguments is never a
     /// proof, by the shape of its type.
-    not_proof_fast: Lossy<(Name, u32), bool, 11>,
+    not_proof_fast: Lossy<(Name, u32), bool, 9>,
     not_proof: HashMap<(Name, u32), bool>,
     /// Which of the first 64 arguments of a constant are proofs (keyed by
     /// `Name` alone so all arities `<= 64` share one entry).
-    proof_args_64_fast: Lossy<Name, u64, 11>,
+    proof_args_64_fast: Lossy<Name, u64, 9>,
     proof_args_64: HashMap<Name, u64>,
     /// Fallback for huge arities (`> 64`).
     proof_args: HashMap<(Name, u32), ProofMask>,
     /// L1-resident direct-mapped cache for hot-definition rule IDs:
     /// `0` = rejected, `id >= 1` = `derive_pool[id - 1]`.
-    derive_fast: Lossy<Name, u32, 10>,
+    derive_fast: Lossy<Name, u32, 8>,
     derive_pool: Vec<std::sync::Arc<DRule>>,
     /// Per-constant hot-definition decision trees (VPtr-free; survive routine resets).
     derive_rules: HashMap<Name, DeriveSlot>,
@@ -2113,6 +2171,11 @@ impl Nbe {
         order_limit: Option<u32>,
         decl_params: Params,
     ) {
+        if self.wide_free_bvars_bytes > (4 << 20) {
+            self.wide_free_bvars.clear();
+            self.wide_free_bvars_bytes = 0;
+            self.wide_too_wide.clear();
+        }
         let want_dense = arena_nodes <= MAX_DENSE_EXPRS;
         self.dense_target = arena_nodes.min(MAX_DENSE_EXPRS);
         let bump_limit = if want_dense {
@@ -2178,6 +2241,8 @@ impl Nbe {
         } else {
             self.wide_free_bvars.clear();
         }
+        self.wide_free_bvars_bytes = 0;
+        self.wide_too_wide.clear();
     }
 
     fn reset(&mut self, want_dense: bool, full_invalidate: bool) {
@@ -2276,6 +2341,8 @@ impl Nbe {
             } else {
                 self.wide_free_bvars.clear();
             }
+            self.wide_free_bvars_bytes = 0;
+            self.wide_too_wide.clear();
         }
         if self.not_proof.capacity() > 32_768 {
             self.not_proof_fast.clear();
@@ -3476,6 +3543,17 @@ impl Kernel {
         if let Some(cached) = self.nbe.wide_free_bvars.get(&term) {
             return Some(std::rc::Rc::clone(cached));
         }
+        if self.nbe.wide_too_wide.contains(&term) {
+            return None;
+        }
+        let result = self.v_free_bvars_wide_compute(term);
+        if result.is_none() && (self.v_free_bvars(term) & ENV_WIDE_BIT) != 0 {
+            self.nbe.wide_too_wide.insert(term);
+        }
+        result
+    }
+
+    fn v_free_bvars_wide_compute(&mut self, term: ExprId) -> Option<std::rc::Rc<[u16]>> {
         let m = self.v_free_bvars(term);
         if (m & ENV_WIDE_BIT) == 0 {
             let mut v = Vec::with_capacity(m.count_ones() as usize);
@@ -3541,14 +3619,53 @@ impl Kernel {
             | Node::Local(_)
             | Node::ErasedProof => Vec::new(),
         };
+        if list.len() > 256 {
+            // Exact wide lists for very wide terms cost O(size) memory per
+            // subterm (quadratic on deep terms like `app-lam`); callers fall
+            // back to unthinned envs on `None`, matching the pre-wide-env
+            // overflow behavior. Children above the threshold abort first,
+            // so this stays O(threshold) work per node.
+            return None;
+        }
         let rc: std::rc::Rc<[u16]> = list.into();
+        self.nbe.wide_free_bvars_bytes += rc.len() * std::mem::size_of::<u16>();
         self.nbe
             .wide_free_bvars
             .insert(term, std::rc::Rc::clone(&rc));
         Some(rc)
     }
 
+    /// Number of bindings in `ep` (chain walk; sparse heads count inline).
+    fn env_depth(&self, ep: EnvPtr) -> usize {
+        let mut depth = 0usize;
+        let mut cur = ep;
+        loop {
+            let m = cur.mask(&self.nbe.bump);
+            if m != 0 {
+                return depth
+                    + if (m & ENV_WIDE_BIT) != 0 {
+                        cur.wide_len(&self.nbe.bump)
+                    } else {
+                        m.count_ones() as usize
+                    };
+            }
+            depth += 1;
+            match cur.as_cons(&self.nbe.bump).rest {
+                Some(rest) => cur = rest,
+                None => return depth,
+            }
+        }
+    }
+
     fn v_thin_env_wide(&mut self, term: ExprId, ep: EnvPtr) -> Env {
+        if self.env_depth(ep) > 256 {
+            // Computing exact wide free-variable lists and materializing a
+            // wide env costs O(depth) walk + hash-consing per closure for
+            // little sharing gain on deep envs (e.g. `app-lam`); the
+            // unthinned env is correct (lookup by de Bruijn index is
+            // unaffected), matching the pre-wide-env overflow behavior.
+            return Some(ep);
+        }
         let Some(idxs) = self.v_free_bvars_wide(term) else {
             return Some(ep);
         };
@@ -4370,6 +4487,11 @@ impl Kernel {
             }
             env
         };
+        if frame.len() > 256 {
+            // See `v_thin_env_wide`: avoid exact wide free-variable lists and
+            // wide materialization for deep frames; the Cons chain is correct.
+            return push_all(self);
+        }
         let Some(idxs) = self.v_free_bvars_wide(term) else {
             return push_all(self);
         };
@@ -4775,6 +4897,35 @@ impl Kernel {
         }
     }
 
+    /// Extract the projected field of a stuck projection value *now*: whnf
+    /// the structure until its head is known (constructor arguments stay
+    /// lazy thunks), then take the field. Used by the lazy projection
+    /// comparison in `v_conv_structural`; returns `None` when the structure
+    /// stays neutral (e.g. a local variable) so the caller can fall back to
+    /// the unfold loop instead of forcing other fields.
+    fn v_proj_extract(&mut self, value: VPtr) -> R<Option<VPtr>> {
+        let p = value.as_neu_proj(&self.nbe.bump);
+        let (name, index, structure, len) = (p.name, p.index, p.structure, p.len as usize);
+        // Cheap paths first: already-constructor structures and one-step
+        // unfolds (the common `P a`/`Q a` shape) without a full whnf, which
+        // is expensive when projections are compared many times.
+        let structure = self.v_force(structure)?;
+        if let Some(field) = self.v_field(name, index, structure)? {
+            return Ok(Some(self.v_apply_neu_range(field, value, 0, len)?));
+        }
+        let Some(structure) = self.v_try_unfold_core(structure)? else {
+            return Ok(None);
+        };
+        if let Some(field) = self.v_field(name, index, structure)? {
+            return Ok(Some(self.v_apply_neu_range(field, value, 0, len)?));
+        }
+        let structure = self.v_whnf(structure)?;
+        match self.v_field(name, index, structure)? {
+            Some(field) => Ok(Some(self.v_apply_neu_range(field, value, 0, len)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Field `index` of a structure value in constructor form.
     fn v_field(&mut self, name: Name, index: u32, structure: VPtr) -> R<Option<VPtr>> {
         if self.nbe_visible_constant(&name).is_none() {
@@ -5054,6 +5205,42 @@ impl Kernel {
 
     /// Unfold the head definition of a value, if it has one (or force-reduce a
     /// stuck projection via `v_whnf(p.structure)`).
+    /// For `decide (b = true)` / `decide (true = b)` with the canonical
+    /// `instDecidableEqBool` instance, return the `b` argument value:
+    /// deciding a Bool equality against `true` reduces by cases on `b` to
+    /// `b` itself, without evaluating `b`.
+    fn v_decide_eq_bool_arg(&mut self, value: VPtr) -> R<Option<VPtr>> {
+        let inst = self.v_force(value.neu_arg(&self.nbe.bump, 1))?;
+        if inst.tag(&self.nbe.bump) != ValTag::NeuConst
+            || inst.as_neu_const(&self.nbe.bump).name != Name::new("s21:instDecidableEqBool")
+        {
+            return Ok(None);
+        }
+        let p = self.v_force(value.neu_arg(&self.nbe.bump, 0))?;
+        if p.tag(&self.nbe.bump) != ValTag::NeuConst {
+            return Ok(None);
+        }
+        let c = p.as_neu_const(&self.nbe.bump);
+        if c.name != Name::new("s2:Eq") || c.len != 3 {
+            return Ok(None);
+        }
+        let ty = self.v_force(p.neu_arg(&self.nbe.bump, 0))?;
+        if ty.tag(&self.nbe.bump) != ValTag::NeuConst
+            || ty.as_neu_const(&self.nbe.bump).name != Name::new("s4:Bool")
+        {
+            return Ok(None);
+        }
+        let lhs = self.v_force(p.neu_arg(&self.nbe.bump, 1))?;
+        let rhs = self.v_force(p.neu_arg(&self.nbe.bump, 2))?;
+        if self.v_bool_const(lhs) == Some(true) {
+            return Ok(Some(rhs));
+        }
+        if self.v_bool_const(rhs) == Some(true) {
+            return Ok(Some(lhs));
+        }
+        Ok(None)
+    }
+
     fn v_unfold(&mut self, value: VPtr) -> R<Option<VPtr>> {
         match value.tag(&self.nbe.bump) {
             ValTag::NeuConst => {
@@ -5067,6 +5254,11 @@ impl Kernel {
                     return Ok(None);
                 };
                 let (params, flags, order) = (fc.params, fc.flags, fc.order);
+                if clen >= 2 && cname == self.nbe.known_names.decide()
+                    && let Some(b) = self.v_decide_eq_bool_arg(value)?
+                {
+                    return Ok(Some(self.v_apply_neu_range(b, value, 2, clen)?));
+                }
                 if nbe_debug() {
                     DEBUG_UNFOLDS.with(|d| {
                         if let Some(map) = d.borrow_mut().as_mut() {
@@ -7034,6 +7226,29 @@ impl Kernel {
         let mut b_stuck = false;
         loop {
             self.v_step()?;
+            // `decide (b = true)` reduces to `b` itself: rewrite eagerly so
+            // the unfolding order below cannot dive into evaluating `b`
+            // (e.g. unfolding `Nat.allTR.loop`) before the syntactic match.
+            if a.tag(&self.nbe.bump) == ValTag::NeuConst
+                && a.as_neu_const(&self.nbe.bump).name == self.nbe.known_names.decide()
+                && let Some(bv) = self.v_decide_eq_bool_arg(a)?
+            {
+                a = self.v_whnf_core(bv)?;
+                a_stuck = false;
+                if a == b {
+                    return Ok(true);
+                }
+            }
+            if b.tag(&self.nbe.bump) == ValTag::NeuConst
+                && b.as_neu_const(&self.nbe.bump).name == self.nbe.known_names.decide()
+                && let Some(bv) = self.v_decide_eq_bool_arg(b)?
+            {
+                b = self.v_whnf_core(bv)?;
+                b_stuck = false;
+                if a == b {
+                    return Ok(true);
+                }
+            }
             if !tried_fast_bool && self.nbe.steps.saturating_sub(start_steps) >= 4_000 {
                 tried_fast_bool = true;
                 if let Some(equal) = self
@@ -7047,16 +7262,23 @@ impl Kernel {
                 {
                     let ta = orig_a.as_thunk(&self.nbe.bump);
                     let tb = orig_b.as_thunk(&self.nbe.bump);
-                    if ta.env.is_none()
-                        && ta.sub == 0
-                        && tb.env.is_none()
-                        && tb.sub == 0
-                        && self.fast_eval_disprove_closed(ta.term, tb.term)
-                    {
-                        self.nbe_record_order(
-                            self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
-                        );
-                        return Ok(false);
+                    // Closed terms may sit in captured-env thunks; the fast
+                    // evaluator re-checks closedness on the terms themselves.
+                    if ta.sub == 0 && tb.sub == 0 {
+                        if let Some(true) =
+                            self.fast_eval_nat_eq_closed(ta.term, tb.term, 200_000)
+                        {
+                            self.nbe_record_order(
+                                self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
+                            );
+                            return Ok(true);
+                        }
+                        if self.fast_eval_disprove_closed_budgeted(ta.term, tb.term, 200_000) {
+                            self.nbe_record_order(
+                                self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
+                            );
+                            return Ok(false);
+                        }
                     }
                 }
             }
@@ -7268,6 +7490,41 @@ impl Kernel {
         false
     }
 
+    /// Arguments of a fully-applied constant whose peeled body never
+    /// references them (bit `i` set = argument `i` can be skipped when
+    /// comparing applications, since both sides reduce to bodies that do
+    /// not depend on it).
+    fn v_discarded_args(&mut self, name: Name, n: usize) -> u64 {
+        if n >= 63 {
+            return 0;
+        }
+        let Some(mut body) = self.nbe_fast_const(name).and_then(|fc| fc.value) else {
+            return 0;
+        };
+        let mut peeled = 0usize;
+        while peeled < n && let Node::Lam(_, next) = *self.arena.get(body) {
+            body = next;
+            peeled += 1;
+        }
+        if peeled != n {
+            return 0;
+        }
+        let m = self.v_free_bvars(body);
+        if (m & (1u64 << 63)) != 0 {
+            return 0;
+        }
+        let mut used = 0u64;
+        let mut rem = m;
+        while rem != 0 {
+            let k = rem.trailing_zeros() as usize;
+            if k < n {
+                used |= 1u64 << (n - 1 - k);
+            }
+            rem &= rem - 1;
+        }
+        (!used) & ((1u64 << n) - 1)
+    }
+
     fn v_args_eq_const(
         &mut self,
         a: VPtr,
@@ -7279,15 +7536,25 @@ impl Kernel {
         let (a_ptr, _) = a.neu_args_ptr_len(&self.nbe.bump);
         let (b_ptr, _) = b.neu_args_ptr_len(&self.nbe.bump);
         let proofs = self.proof_args(name, n as u32);
+        let discarded = if unfoldable {
+            self.v_discarded_args(name, n)
+        } else {
+            0
+        };
         let mut checked_from = n;
-        if n >= 2 && unfoldable {
+        // Also probe stuck constructor heads (e.g. `Prod.mk`): a cheap
+        // later field mismatch then refutes without evaluating earlier
+        // expensive fields, and `false` here is only conclusive for
+        // inductive heads in the caller (injectivity), inconclusive
+        // otherwise.
+        if n >= 2 && (unfoldable || self.ctor_structures.contains_key(&name)) {
             let saved_cap = self.nbe.step_cap;
             let saved_soft = self.nbe.soft_bails;
             let probe_cap = self.nbe.steps.saturating_add(128).min(saved_cap);
             self.nbe.step_cap = probe_cap;
             let mut refuted = false;
             for i in (0..n).rev() {
-                if proofs.is_proof(i) {
+                if proofs.is_proof(i) || (discarded >> i) & 1 == 1 {
                     checked_from = i;
                     continue;
                 }
@@ -7318,7 +7585,7 @@ impl Kernel {
             }
         }
         for i in 0..checked_from {
-            if proofs.is_proof(i) {
+            if proofs.is_proof(i) || (discarded >> i) & 1 == 1 {
                 continue;
             }
             let (ai, bi) = unsafe { (*a_ptr.add(i), *b_ptr.add(i)) };
@@ -7345,20 +7612,27 @@ impl Kernel {
             Head::Const(name, _) => Some(self.proof_args(name, n as u32)),
             _ => None,
         };
+        let discarded = match ha {
+            Head::Const(name, _) => self.v_discarded_args(name, n),
+            _ => 0,
+        };
         // For unfoldable heads with multiple args, quickly test later
         // non-proof value arguments first with a tiny soft budget so obvious
         // value mismatches fail before comparing large leading typeclass
         // instances; track `checked_from` so arguments already proved equal
         // in reverse are never re-checked in the forward pass.
         let mut checked_from = n;
-        if n >= 2 && self.v_height(a).is_some() {
+        if n >= 2
+            && (self.v_height(a).is_some()
+                || matches!(ha, Head::Const(nm, _) if self.ctor_structures.contains_key(&nm)))
+        {
             let saved_cap = self.nbe.step_cap;
             let saved_soft = self.nbe.soft_bails;
             let probe_cap = self.nbe.steps.saturating_add(128).min(saved_cap);
             self.nbe.step_cap = probe_cap;
             let mut refuted = false;
             for i in (0..n).rev() {
-                if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) {
+                if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) || (discarded >> i) & 1 == 1 {
                     checked_from = i;
                     continue;
                 }
@@ -7390,7 +7664,7 @@ impl Kernel {
             }
         }
         for i in 0..checked_from {
-            if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) {
+            if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) || (discarded >> i) & 1 == 1 {
                 continue;
             }
             // SAFETY: bump chunks stay pinned for the entire declaration.
@@ -8002,6 +8276,74 @@ impl Kernel {
             (ValTag::Str, ValTag::Str) => {
                 let (at, bt) = (a.as_str(&self.nbe.bump).term, b.as_str(&self.nbe.bump).term);
                 Ok(Some(at == bt || self.arena.get(at) == self.arena.get(bt)))
+            }
+            (ValTag::NeuProj, ValTag::NeuProj) => {
+                let (pa, pb) = (a.as_neu_proj(&self.nbe.bump), b.as_neu_proj(&self.nbe.bump));
+                if pa.name != pb.name || pa.index != pb.index {
+                    return Ok(None);
+                }
+                let sa = self.v_unwrap_forced(pa.structure);
+                let sb = self.v_unwrap_forced(pb.structure);
+                // Trailing arguments applied after the projection must also
+                // match: same structure projected and applied differently is
+                // not the same value.
+                let trailing_eq = pa.len == pb.len
+                    && (0..pa.len as usize).all(|i| {
+                        a.neu_arg(&self.nbe.bump, i) == b.neu_arg(&self.nbe.bump, i)
+                    });
+                if sa == sb && trailing_eq {
+                    return Ok(Some(true));
+                }
+                // Congruence shortcut for (syntactically) equal structures
+                // applied to identical trailing arguments: their projections
+                // are equal without evaluating any field.
+                let mut fuel = 64;
+                if trailing_eq && self.v_same(sa, sb, &mut fuel) {
+                    return Ok(Some(true));
+                }
+                // One-step unfold congruence: unfolding an alias structure
+                // (`gC' s c := gC s c`) makes the sides syntactically equal
+                // without evaluating either structure to a constructor
+                // (which would decide e.g. `slowA = c` at great cost). Try
+                // the higher-height side first (the alias).
+                if trailing_eq {
+                    let (first, second) = if self.v_height(sb) >= self.v_height(sa) {
+                        (sb, sa)
+                    } else {
+                        (sa, sb)
+                    };
+                    if let Some(u) = self.v_try_unfold_core(first)? {
+                        let mut fuel = 64;
+                        if self.v_same(u, second, &mut fuel) {
+                            return Ok(Some(true));
+                        }
+                    }
+                    let mut fuel = 64;
+                    if let Some(u) = self.v_try_unfold_core(second)?
+                        && self.v_same(u, first, &mut fuel)
+                    {
+                        return Ok(Some(true));
+                    }
+                }
+                // Lazy projection comparison (official kernel strategy):
+                // unfold each structure only until its head is known, extract
+                // the projected field, and compare just that field. Comparing
+                // the full structures first would force every other field
+                // (e.g. `(P (slow n)).fst` vs `(Q (slow m)).fst` would evaluate
+                // both `slow` calls only to compare the unused second fields).
+                if let (Some(fa), Some(fb)) = (self.v_proj_extract(a)?, self.v_proj_extract(b)?) {
+                    return Ok(Some(self.v_conv(fa, fb)?));
+                }
+                // Fall back to the generic congruence path below (same-head
+                // structures plus equal trailing arguments): extraction can
+                // fail on stuck-neutral structures (e.g. projections of a
+                // local) whose congruence is still provable this way, and
+                // returning `None` here would lose that and end in the stuck
+                // path returning `false`.
+                if self.v_same_head(a, b)? && self.v_args_eq(a, b)? {
+                    return Ok(Some(true));
+                }
+                Ok(None)
             }
             (
                 ValTag::NeuLocal | ValTag::NeuConst | ValTag::NeuProj,

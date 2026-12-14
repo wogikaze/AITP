@@ -232,6 +232,30 @@ impl Kernel {
         }
     }
 
+    /// Whether forcing this thunk reaches a head without delta/iota
+    /// unfolding: already evaluated, or headed by a constructor/literal.
+    /// Used to order constructor-field comparisons cheap-first.
+    fn thunk_head_known(&mut self, thunk: &Thunk, depth: usize) -> bool {
+        let (expr, env) = match &*thunk.0.borrow() {
+            State::Done(_) => return true,
+            State::Forcing => return false,
+            State::Pending(expr, env) => (*expr, env.clone()),
+        };
+        let mut head = expr;
+        while let Node::App(fun, _) = *self.arena.get(head) {
+            head = fun;
+        }
+        match *self.arena.get(head) {
+            Node::Const(name, _) => self.is_constructor(&name),
+            Node::Nat(_) | Node::String(_) => true,
+            Node::Bvar(idx) if depth > 0 => match lookup(&env, idx) {
+                Ok(inner) => self.thunk_head_known(&inner, depth - 1),
+                Err(_) => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Compare two values constructor by constructor, forcing fields in
     /// order. `data` marks positions reached from the root through fields of
     /// non-`Prop` constructors, where a difference is conclusive.
@@ -323,18 +347,27 @@ impl Kernel {
                             unknown = true;
                         }
                         let proofs = self.ensure_proof_fields(*c).map(|p| p.to_vec()).unwrap_or_default();
-                        // Visit the first field first, as the kernel compares
-                        // arguments left to right; parameters come last.
-                        for (i, (p, q)) in s.args[c_params..]
-                            .iter()
-                            .zip(&t.args[c_params..])
-                            .enumerate()
-                            .rev()
-                        {
+                        // Cheap-first field order: a mismatch in any field
+                        // refutes the pair (at data positions), so visit
+                        // fields whose heads are already known (evaluated
+                        // values, constructor/literal-headed terms) before
+                        // fields that need delta/iota evaluation. Parameters
+                        // come last, as before.
+                        let mut cheap: Vec<(Thunk, Thunk)> = Vec::new();
+                        let mut costly: Vec<(Thunk, Thunk)> = Vec::new();
+                        for (i, (p, q)) in s.args[c_params..].iter().zip(&t.args[c_params..]).enumerate() {
                             // Proofs of one proposition are equal by irrelevance.
-                            if !proofs.get(i).copied().unwrap_or(false) {
-                                pending.push((p.clone(), q.clone(), data && c_data));
+                            if proofs.get(i).copied().unwrap_or(false) {
+                                continue;
                             }
+                            if self.thunk_head_known(p, 4) && self.thunk_head_known(q, 4) {
+                                cheap.push((p.clone(), q.clone()));
+                            } else {
+                                costly.push((p.clone(), q.clone()));
+                            }
+                        }
+                        for (p, q) in costly.iter().rev().chain(cheap.iter().rev()) {
+                            pending.push((p.clone(), q.clone(), data && c_data));
                         }
                         for (p, q) in s.args[..c_params].iter().zip(&t.args[..c_params]) {
                             pending.insert(0, (p.clone(), q.clone(), false));
@@ -471,7 +504,7 @@ impl Kernel {
         }
     }
 
-    fn is_constructor(&mut self, name: &Name) -> bool {
+    pub(super) fn is_constructor(&mut self, name: &Name) -> bool {
         // Recursors are only ever added, so their count identifies the set.
         if self.eval_constructor_names.0 != self.recursors.len() {
             let names = self
