@@ -10,6 +10,13 @@ use std::{
 #[global_allocator]
 static ALLOC: aitp::profiler::CountingAllocator = aitp::profiler::CountingAllocator;
 
+// musl's default allocator serializes badly under many same-size
+// allocations from worker threads; mimalloc scales there. On glibc the
+// system allocator's per-thread arenas have a smaller footprint.
+#[cfg(all(not(feature = "profile"), target_env = "musl"))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
     match path {
         Some(path) if path != "-" => {

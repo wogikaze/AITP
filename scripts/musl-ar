@@ -1,0 +1,16 @@
+#!/bin/bash
+# Archiver for the x86_64-unknown-linux-musl target (see musl-cc).
+if command -v x86_64-linux-musl-ar >/dev/null 2>&1; then
+  exec x86_64-linux-musl-ar "$@"
+fi
+zig=""
+for cand in "$ZIG" "$(command -v zig 2>/dev/null)" "$HOME/.local/bin/zig" \
+           "$HOME"/wgkz/openai-erh-check/zig-*/zig "$HOME"/.zig/zig*/zig \
+           /opt/zig/zig /usr/local/bin/zig; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then zig="$cand"; break; fi
+done
+if [ -z "$zig" ]; then
+  echo "musl-ar: no x86_64-linux-musl-ar or zig found." >&2
+  exit 1
+fi
+exec "$zig" ar "$@"

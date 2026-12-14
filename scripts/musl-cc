@@ -1,0 +1,31 @@
+#!/bin/bash
+# C compiler for the x86_64-unknown-linux-musl target: prefer a real
+# musl-gcc, otherwise fall back to `zig cc` (downloading zig is the
+# documented alternative; see README). Strips cc-rs's own --target args
+# (in `x86_64-unknown-linux-musl` triple form zig cannot parse) and
+# supplies ours.
+if command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
+  exec x86_64-linux-musl-gcc "$@"
+fi
+zig=""
+for cand in "$ZIG" "$(command -v zig 2>/dev/null)" "$HOME/.local/bin/zig" \
+           "$HOME"/wgkz/openai-erh-check/zig-*/zig "$HOME"/.zig/zig*/zig \
+           /opt/zig/zig /usr/local/bin/zig; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then zig="$cand"; break; fi
+done
+if [ -z "$zig" ]; then
+  echo "musl-cc: no x86_64-linux-musl-gcc or zig found." >&2
+  echo "Install musl-tools (apt install musl-tools) or zig, or set ZIG=<path-to-zig>." >&2
+  exit 1
+fi
+args=()
+skip=0
+for a in "$@"; do
+  if [ $skip = 1 ]; then skip=0; continue; fi
+  case "$a" in
+    --target|-target) skip=1 ;;
+    --target=*|-target=*) ;;
+    *) args+=("$a") ;;
+  esac
+done
+exec "$zig" cc --target=x86_64-linux-musl "${args[@]}"

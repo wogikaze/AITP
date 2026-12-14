@@ -564,6 +564,7 @@ struct Memory {
     mapped: u64,
 }
 
+#[cfg(target_env = "gnu")]
 #[repr(C)]
 struct MallInfo2 {
     arena: usize,
@@ -579,11 +580,13 @@ struct MallInfo2 {
 }
 
 unsafe extern "C" {
+    #[cfg(target_env = "gnu")]
     fn mallinfo2() -> MallInfo2;
     fn signal(signum: i32, handler: usize) -> usize;
 }
 
 fn memory(include_malloc: bool) -> Memory {
+    let _ = include_malloc; // only sampled on glibc targets below
     let mut memory = Memory {
         rss: 0,
         peak: 0,
@@ -609,6 +612,7 @@ fn memory(include_malloc: bool) -> Memory {
     // `mallinfo2()` acquires glibc's malloc arena locks and walks every heap
     // chunk, which can stall worker threads for seconds on fragmented heaps.
     // Only sample it when detailed diagnostics or a final summary asks for it.
+    #[cfg(target_env = "gnu")]
     if include_malloc {
         // SAFETY: mallinfo2 has no preconditions; it reads allocator statistics.
         let info = unsafe { mallinfo2() };
