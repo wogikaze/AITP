@@ -2001,10 +2001,27 @@ impl ProofMask {
     #[inline]
     fn is_proof(&self, idx: usize) -> bool {
         match self {
-            Self::Bits(bits) => ((bits >> idx) & 1) != 0,
-            Self::Large(slice) => slice[idx],
+            Self::Bits(bits) => mask_bit(*bits, idx),
+            // Out of range: not known to be a proof, so it is compared.
+            Self::Large(slice) => slice.get(idx).copied().unwrap_or(false),
         }
     }
+}
+
+/// Bit `idx` of `mask`; `false` past the 64 bits a mask can describe.
+#[inline]
+fn mask_bit(mask: u64, idx: usize) -> bool {
+    u32::try_from(idx)
+        .ok()
+        .and_then(|shift| mask.checked_shr(shift))
+        .is_some_and(|bits| bits & 1 != 0)
+}
+
+/// Whether argument `idx` is left out of a pairwise argument comparison:
+/// a proof (proof irrelevance) or an argument the unfolded head discards.
+#[inline]
+fn arg_skipped(proofs: Option<&ProofMask>, discarded: u64, idx: usize) -> bool {
+    proofs.is_some_and(|mask| mask.is_proof(idx)) || mask_bit(discarded, idx)
 }
 
 #[derive(Clone, Copy)]
@@ -7543,6 +7560,7 @@ impl Kernel {
         } else {
             0
         };
+        let skip = |i: usize| arg_skipped(Some(&proofs), discarded, i);
         let mut checked_from = n;
         // Also probe stuck constructor heads (e.g. `Prod.mk`): a cheap
         // later field mismatch then refutes without evaluating earlier
@@ -7556,7 +7574,7 @@ impl Kernel {
             self.nbe.step_cap = probe_cap;
             let mut refuted = false;
             for i in (0..n).rev() {
-                if proofs.is_proof(i) || (discarded >> i) & 1 == 1 {
+                if skip(i) {
                     checked_from = i;
                     continue;
                 }
@@ -7587,7 +7605,7 @@ impl Kernel {
             }
         }
         for i in 0..checked_from {
-            if proofs.is_proof(i) || (discarded >> i) & 1 == 1 {
+            if skip(i) {
                 continue;
             }
             let (ai, bi) = unsafe { (*a_ptr.add(i), *b_ptr.add(i)) };
@@ -7599,6 +7617,39 @@ impl Kernel {
             }
         }
         Ok(true)
+    }
+
+    /// Whether one of the first `n` compared argument pairs is already known
+    /// (from an untainted, hence definitive, cached `v_conv`) to differ. The
+    /// pairwise comparison is a conjunction, so such a pair refutes it without
+    /// first comparing the pairs before it, which for stuck recursors are
+    /// their (possibly deep) branches. The first differing pair is compared
+    /// first anyway, so only the later ones are looked up.
+    fn v_args_known_unequal(
+        &self,
+        a: VPtr,
+        b: VPtr,
+        n: usize,
+        skip: impl Fn(usize) -> bool,
+    ) -> bool {
+        let (_, a_len) = a.neu_args_ptr_len(&self.nbe.bump);
+        let (_, b_len) = b.neu_args_ptr_len(&self.nbe.bump);
+        let mut first = true;
+        for i in 0..n.min(a_len).min(b_len) {
+            let (ai, bi) = (a.neu_arg(&self.nbe.bump, i), b.neu_arg(&self.nbe.bump, i));
+            if ai == bi || skip(i) {
+                continue;
+            }
+            if first {
+                first = false;
+                continue;
+            }
+            let (ai, bi) = (self.v_unwrap_forced(ai), self.v_unwrap_forced(bi));
+            if ai != bi && self.nbe.conv_cache.get(ai, bi) == Some(false) {
+                return true;
+            }
+        }
+        false
     }
 
     fn v_args_eq(&mut self, a: VPtr, b: VPtr) -> R<bool> {
@@ -7618,6 +7669,7 @@ impl Kernel {
             Head::Const(name, _) => self.v_discarded_args(name, n),
             _ => 0,
         };
+        let skip = |i: usize| arg_skipped(proofs.as_ref(), discarded, i);
         // For unfoldable heads with multiple args, quickly test later
         // non-proof value arguments first with a tiny soft budget so obvious
         // value mismatches fail before comparing large leading typeclass
@@ -7634,7 +7686,7 @@ impl Kernel {
             self.nbe.step_cap = probe_cap;
             let mut refuted = false;
             for i in (0..n).rev() {
-                if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) || (discarded >> i) & 1 == 1 {
+                if skip(i) {
                     checked_from = i;
                     continue;
                 }
@@ -7665,8 +7717,16 @@ impl Kernel {
                 return Ok(true);
             }
         }
+        // A stuck recursor application lists its minor premises (branches)
+        // before its major premise and indices, so the forward pass below
+        // would compare the branches first.
+        let recursor = matches!(ha, Head::Const(name, _)
+            if self.fast_const(name).is_some_and(|fc| fc.flags & FLAG_RECURSOR != 0));
+        if recursor && self.v_args_known_unequal(a, b, checked_from, skip) {
+            return Ok(false);
+        }
         for i in 0..checked_from {
-            if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) || (discarded >> i) & 1 == 1 {
+            if skip(i) {
                 continue;
             }
             // SAFETY: bump chunks stay pinned for the entire declaration.
@@ -8699,5 +8759,24 @@ mod tests {
         assert_eq!(cache.get(&1), None);
         cache.insert(1, 200);
         assert_eq!(cache.get(&1), Some(200));
+    }
+
+    #[test]
+    fn argument_masks_handle_wide_applications() {
+        assert!(mask_bit(1 << 63, 63));
+        assert!(!mask_bit(u64::MAX, 64));
+        assert!(!mask_bit(u64::MAX, usize::MAX));
+        let bits = ProofMask::Bits(u64::MAX);
+        assert!(bits.is_proof(0) && bits.is_proof(63) && !bits.is_proof(64));
+        let large = ProofMask::Large(vec![false, true].into());
+        assert!(!large.is_proof(0) && large.is_proof(1) && !large.is_proof(2));
+        // Recursors with more than 64 arguments: no argument past the masks
+        // is skipped, and no shift overflows.
+        for i in 0..200 {
+            let skipped = arg_skipped(Some(&bits), 0, i);
+            assert_eq!(skipped, i < 64);
+            assert_eq!(arg_skipped(None, u64::MAX, i), i < 64);
+            assert!(!arg_skipped(Some(&large), 0, i + 2));
+        }
     }
 }

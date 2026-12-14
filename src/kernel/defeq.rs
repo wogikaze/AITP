@@ -59,6 +59,28 @@ impl Kernel {
         Ok(result)
     }
 
+    /// A completed earlier result of `defeq(a, b, ctx, _, proofs)`, if any.
+    fn cached_defeq(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        ctx: &[ExprId],
+        proofs: bool,
+    ) -> Option<bool> {
+        if a == b {
+            return Some(true);
+        }
+        if self.session && self.closed(a) && self.closed(b) {
+            return self.session_caches.defeq.get(&(a, b, proofs)).copied();
+        }
+        let context = if self.arena.highest_bvar(a).is_none() && self.arena.highest_bvar(b).is_none() {
+            0
+        } else {
+            self.context_id(ctx)
+        };
+        self.defeq_cache.get(&(a, b, context, proofs)).copied()
+    }
+
     fn defeq_uncached(
         &mut self,
         mut a: ExprId,
@@ -392,6 +414,15 @@ impl Kernel {
         if self.congruence_failures.contains(&key) {
             return Ok(false);
         }
+        // Congruence needs every pair equal: one pair already known to
+        // differ refutes it without comparing the others, which may be the
+        // deep remainders of the same unrolled computation.
+        for &(x, y) in pairs {
+            if self.cached_defeq(x, y, ctx, proofs) == Some(false) {
+                self.congruence_failures.insert(key);
+                return Ok(false);
+            }
+        }
         let result = self.try_congruence_uncached(pairs, ctx, depth, proofs, limit)?;
         if !result {
             self.congruence_failures.insert(key);
@@ -535,7 +566,16 @@ impl Kernel {
                 self.defeq(x, y, ctx, next, proofs)?
             }
             (Node::App(f, x), Node::App(g, y)) => {
-                self.defeq(f, g, ctx, next, proofs)? && self.defeq(x, y, ctx, next, proofs)?
+                // The result is a conjunction: a mismatch of the arguments
+                // already established (typically by the congruence probe on
+                // the same spines) decides it without first comparing the
+                // functions, which for stuck eliminators means descending
+                // their whole (possibly deep) branches.
+                if self.cached_defeq(x, y, ctx, proofs) == Some(false) {
+                    false
+                } else {
+                    self.defeq(f, g, ctx, next, proofs)? && self.defeq(x, y, ctx, next, proofs)?
+                }
             }
             (Node::Pi(d, x), Node::Pi(e, y)) | (Node::Lam(d, x), Node::Lam(e, y)) => {
                 if !self.defeq(d, e, ctx, next, proofs)? {
@@ -606,3 +646,79 @@ impl Kernel {
 const CONGRUENCE_FUEL: usize = 1 << 18;
 /// The same when only one argument differs.
 const CONGRUENCE_FUEL_SINGLE: usize = 1 << 22;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::{level::Levels, name::{Name, Params}};
+
+    /// A kernel with an opaque type `T : Type`, opaque `f g : T → T` and
+    /// distinct opaque `a b : T`, returning `(T, f, g, a, b)`.
+    fn opaque_kernel(k: &mut Kernel) -> [ExprId; 5] {
+        k.refuel();
+        let constant = |k: &mut Kernel, name: &str, ty: ExprId| {
+            let name = Name::new(name);
+            k.register(name, Params::EMPTY, ty, None, false, false);
+            k.intern(Node::Const(name, Levels::empty()))
+        };
+        let sort = k.intern(Node::Sort(Univ::ONE));
+        let t = constant(k, "s1:T", sort);
+        let arrow = k.intern(Node::Pi(t, t));
+        let f = constant(k, "s1:f", arrow);
+        let g = constant(k, "s1:g", arrow);
+        let a = constant(k, "s1:a", t);
+        let b = constant(k, "s1:b", t);
+        [t, f, g, a, b]
+    }
+
+    #[test]
+    fn compare_heads_uses_cached_argument_mismatch() {
+        let mut k = Kernel::default();
+        let [_, f, g, a, b] = opaque_kernel(&mut k);
+        let mut ctx = Vec::new();
+        assert!(!k.defeq(a, b, &mut ctx, 0, false).unwrap());
+        let (fa, gb) = (k.intern(Node::App(f, a)), k.intern(Node::App(g, b)));
+        // Without fuel, comparing the differing functions `f` and `g` would
+        // fail with a resource limit: the known argument mismatch decides
+        // the comparison before that.
+        k.fuel = 0;
+        assert!(!k.compare_heads(fa, gb, &mut ctx, 0, false).unwrap());
+        // The cached result is for `proofs = false` only: with proof
+        // irrelevance on, the functions are compared (and run out of fuel).
+        let err = k.compare_heads(fa, gb, &mut ctx, 0, true).unwrap_err();
+        assert!(err.message.contains("kernel resource limit"));
+    }
+
+    #[test]
+    fn congruence_uses_cached_pair_mismatch() {
+        let mut k = Kernel::default();
+        let [_, f, g, a, b] = opaque_kernel(&mut k);
+        let mut ctx = Vec::new();
+        assert!(!k.defeq(a, b, &mut ctx, 0, false).unwrap());
+        let (fa, gb) = (k.intern(Node::App(f, a)), k.intern(Node::App(g, b)));
+        let pairs = [(f, g), (a, b)];
+        assert!(!k.try_congruence((fa, gb), &pairs, &mut ctx, 1, false, 1 << 10).unwrap());
+        // `(f, g)` was never compared, and the refutation is remembered.
+        assert_eq!(k.cached_defeq(f, g, &ctx, false), None);
+        assert!(k.congruence_failures.contains(&(fa, gb, 0, false)));
+        // Without a cached mismatch, the pairs are compared in order.
+        assert!(!k.try_congruence((fa, gb), &pairs, &mut ctx, 1, true, 1 << 10).unwrap());
+        assert_eq!(k.cached_defeq(f, g, &ctx, true), Some(false));
+    }
+
+    #[test]
+    fn cached_defeq_separates_proof_flag_and_context() {
+        let mut k = Kernel::default();
+        let [t, f, ..] = opaque_kernel(&mut k);
+        let (x0, x1) = (k.intern(Node::Bvar(0)), k.intern(Node::Bvar(1)));
+        let (f0, f1) = (k.intern(Node::App(f, x0)), k.intern(Node::App(f, x1)));
+        let mut two = vec![t, t];
+        assert!(!k.defeq(f0, f1, &mut two, 0, false).unwrap());
+        assert_eq!(k.cached_defeq(f0, f1, &two, false), Some(false));
+        assert_eq!(k.cached_defeq(f0, f1, &two, true), None);
+        // Open terms are cached per context: another context knows nothing.
+        let three = vec![t, t, t];
+        assert_eq!(k.cached_defeq(f0, f1, &three, false), None);
+        assert_eq!(k.cached_defeq(f0, f0, &three, false), Some(true));
+    }
+}
