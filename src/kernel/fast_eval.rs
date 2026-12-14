@@ -6205,15 +6205,17 @@ impl Kernel {
                 env_start: 0,
                 env_len: 0,
             });
+            machine.compare_roots.clear();
+            let va = machine.run_whnf(ha).ok()?;
+            machine.compare_roots.push(va);
+            machine.cur_env.clear();
+            // Evaluating the left side can move or discard unrooted heap
+            // handles. Keep only the stable IR id until the right side runs.
             let hb = machine.heap.alloc(Obj::Thunk {
                 ir: ir_b,
                 env_start: 0,
                 env_len: 0,
             });
-            machine.compare_roots.clear();
-            let va = machine.run_whnf(ha).ok()?;
-            machine.compare_roots.push(va);
-            machine.cur_env.clear();
             let vb = machine.run_whnf(hb).ok()?;
             let va = machine.heap.deref(machine.compare_roots.pop().unwrap());
             let vb = machine.heap.deref(vb);
@@ -6389,6 +6391,26 @@ mod tests {
         let d1 = kernel.intern(Node::App(decide, prop));
         let expr = kernel.intern(Node::App(d1, app2));
         assert_eq!(kernel.fast_eval_bool_expr(expr), None);
+    }
+
+    #[test]
+    fn literal_comparison_survives_collection_on_the_first_side() {
+        // The GC limit is process-wide and read once. Isolate the stress
+        // configuration from every other test in this harness.
+        if std::env::var("AITP_GC_LIMIT").as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("literal_comparison_survives_collection_on_the_first_side")
+                .env("AITP_GC_LIMIT", "1")
+                .env("AITP_FAST_EVAL", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut k = Kernel::default();
+        let [a, b] = [1, 2].map(|n| k.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(n))));
+        assert_eq!(k.fast_eval_nat_eq_closed(a, b, 100), Some(false));
+        assert_eq!(k.fast_eval_nat_eq_closed(a, a, 100), Some(true));
     }
 
     #[test]
