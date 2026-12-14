@@ -4906,6 +4906,19 @@ impl Kernel {
     fn v_proj_extract(&mut self, value: VPtr) -> R<Option<VPtr>> {
         let p = value.as_neu_proj(&self.nbe.bump);
         let (name, index, structure, len) = (p.name, p.index, p.structure, p.len as usize);
+        // Cheap paths first: already-constructor structures and one-step
+        // unfolds (the common `P a`/`Q a` shape) without a full whnf, which
+        // is expensive when projections are compared many times.
+        let structure = self.v_force(structure)?;
+        if let Some(field) = self.v_field(name, index, structure)? {
+            return Ok(Some(self.v_apply_neu_range(field, value, 0, len)?));
+        }
+        let Some(structure) = self.v_try_unfold_core(structure)? else {
+            return Ok(None);
+        };
+        if let Some(field) = self.v_field(name, index, structure)? {
+            return Ok(Some(self.v_apply_neu_range(field, value, 0, len)?));
+        }
         let structure = self.v_whnf(structure)?;
         match self.v_field(name, index, structure)? {
             Some(field) => Ok(Some(self.v_apply_neu_range(field, value, 0, len)?)),
@@ -7189,7 +7202,7 @@ impl Kernel {
                         && ta.sub == 0
                         && tb.env.is_none()
                         && tb.sub == 0
-                        && self.fast_eval_disprove_closed(ta.term, tb.term)
+                        && self.fast_eval_disprove_closed_budgeted(ta.term, tb.term, 200_000)
                     {
                         self.nbe_record_order(
                             self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
@@ -8166,6 +8179,37 @@ impl Kernel {
                 if sa == sb && trailing_eq {
                     return Ok(Some(true));
                 }
+                // Congruence shortcut for (syntactically) equal structures
+                // applied to identical trailing arguments: their projections
+                // are equal without evaluating any field.
+                let mut fuel = 64;
+                if trailing_eq && self.v_same(sa, sb, &mut fuel) {
+                    return Ok(Some(true));
+                }
+                // One-step unfold congruence: unfolding an alias structure
+                // (`gC' s c := gC s c`) makes the sides syntactically equal
+                // without evaluating either structure to a constructor
+                // (which would decide e.g. `slowA = c` at great cost). Try
+                // the higher-height side first (the alias).
+                if trailing_eq {
+                    let (first, second) = if self.v_height(sb) >= self.v_height(sa) {
+                        (sb, sa)
+                    } else {
+                        (sa, sb)
+                    };
+                    if let Some(u) = self.v_try_unfold_core(first)? {
+                        let mut fuel = 64;
+                        if self.v_same(u, second, &mut fuel) {
+                            return Ok(Some(true));
+                        }
+                    }
+                    let mut fuel = 64;
+                    if let Some(u) = self.v_try_unfold_core(second)?
+                        && self.v_same(u, first, &mut fuel)
+                    {
+                        return Ok(Some(true));
+                    }
+                }
                 // Lazy projection comparison (official kernel strategy):
                 // unfold each structure only until its head is known, extract
                 // the projected field, and compare just that field. Comparing
@@ -8174,13 +8218,6 @@ impl Kernel {
                 // both `slow` calls only to compare the unused second fields).
                 if let (Some(fa), Some(fb)) = (self.v_proj_extract(a)?, self.v_proj_extract(b)?) {
                     return Ok(Some(self.v_conv(fa, fb)?));
-                }
-                // Congruence shortcut for (syntactically) equal structures
-                // applied to identical trailing arguments: their projections
-                // are equal without evaluating any field.
-                let mut fuel = 64;
-                if trailing_eq && self.v_same(sa, sb, &mut fuel) {
-                    return Ok(Some(true));
                 }
                 // Fall back to the generic congruence path below (same-head
                 // structures plus equal trailing arguments): extraction can

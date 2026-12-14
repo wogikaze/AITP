@@ -3230,6 +3230,7 @@ struct Machine<'a> {
     /// GC-rooted worklist for `disprove_equal`.
     compare_roots: Vec<H>,
     steps: u64,
+    step_limit: u64,
     saved_env_len: usize,
     saved_order_limit: Option<u32>,
     saved_has_nat: bool,
@@ -3264,6 +3265,7 @@ impl<'a> Machine<'a> {
             closed_cafs_touched: st.closed_cafs_touched,
             compare_roots: st.compare_roots,
             steps: 0,
+            step_limit: FAST_STEP_LIMIT,
             saved_env_len: st.env_len,
             saved_order_limit: st.order_limit,
             saved_has_nat: st.has_nat,
@@ -3348,7 +3350,7 @@ impl<'a> Machine<'a> {
     #[inline(always)]
     fn tick(&mut self) -> R<()> {
         self.steps += 1;
-        if self.steps > FAST_STEP_LIMIT || self.frames.len() > MAX_FRAME_DEPTH {
+        if self.steps > self.step_limit || self.frames.len() > MAX_FRAME_DEPTH {
             return Err(Stuck);
         }
         Ok(())
@@ -6057,6 +6059,29 @@ impl Kernel {
     /// distinct literals or distinct constructors of a non-`Prop` inductive at
     /// the same non-proof data path.
     pub(super) fn fast_eval_disprove_closed(&mut self, a: ExprId, b: ExprId) -> bool {
+        self.fast_eval_disprove_closed_inner(a, b, None)
+    }
+
+    /// Like `fast_eval_disprove_closed`, but abort (inconclusive) after
+    /// `budget` machine steps. For speculative attempts inside NbE
+    /// conversion, where an inconclusive result only wastes time and the
+    /// NbE conversion itself proceeds either way (e.g. shared-subterm terms
+    /// whose evaluation the machine repeats without cross-parent sharing).
+    pub(super) fn fast_eval_disprove_closed_budgeted(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        budget: u64,
+    ) -> bool {
+        self.fast_eval_disprove_closed_inner(a, b, Some(budget))
+    }
+
+    fn fast_eval_disprove_closed_inner(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        budget: Option<u64>,
+    ) -> bool {
         if !fast_eval_enabled()
             || self.arena.highest_bvar(a).is_some()
             || self.arena.highest_bvar(b).is_some()
@@ -6067,6 +6092,9 @@ impl Kernel {
         }
         crate::profile_span!("fast_eval_disprove");
         self.with_fast_eval(|machine| {
+            if let Some(budget) = budget {
+                machine.step_limit = budget;
+            }
             let raw_a = machine
                 .compiler
                 .compile_expr(machine.kernel, &mut machine.nats, a);
