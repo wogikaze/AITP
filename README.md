@@ -110,28 +110,23 @@ Lean Kernel Arena での結果です（2026-12-13 計測、最新コード）。
 
 ## 他カーネルとの比較
 
-2026-12-13 に同一機械（上記）上で、AITP と Lean 4.35 ツールチェイン同梱の他カーネルバイナリを同一 NDJSON 入力で比較しました。計測は外部 wall-clock と最大 RSS で、各カーネル1回ずつ（init-prelude は3回の中央値）です。使用スレッドは AITP が入力サイズにより自動（上記 `AITP_THREADS` の既定。init-prelude は2、reachability と init は全コア）、公式 leanchecker と lean4lean が1、nanoda と con-leche / con-ron が4です。con-leche と con-ron は `--verified` モードで実行しました。
+2026-12-14 に、arena 公式ランナー（`lka.py run`、perf による命令列・CPU・wall と GNU time による最大 RSS の計測）で、arena 最新定義の checker 群（ピンの rev からビルド）と AITP を同一条件・同一機械（AMD Ryzen 5 5500、12スレッド）上で比較しました。テストは配布 tarball 238件（sha256 がサイト公式定義と一致）に init / std / reachability と cedar を加えた242件です。詳細と全分野の勝敗・目標は [profiling/2026-12-14-arena-latest-comparison.md](profiling/2026-12-14-arena-latest-comparison.md) にあります（生データは `profiling/raw/arena-local-latest.json` と `arena-site-latest.json`）。
 
-大規模テストの比較（⏱ は経過時間、🧠 は最大 RSS）:
-
-| テスト | AITP | 公式 | nanoda | lean4lean | con-leche | con-ron |
-| --- | --- | --- | --- | --- | --- | --- |
-| init-prelude | 0.05 s / 15.5 MB | 0.30 s / 106 MB | 0.075 s / 8.4 MB | 0.33 s / 31 MB | 0.27 s / 23 MB | 0.18 s / 60 MB |
-| reachability | 7.5 s / 419 MB | 61 s / 1.7 GB | 16 s / 2.3 GB | 誤って拒否（1.0 s） | 39 s / 4.8 GB | 21 s / 2.9 GB |
-| init | 3.0 s / 272 MB | 117 s / 607 MB | 29 s / 539 MB | 166 s / 531 MB | 54 s / 537 MB | 27 s / 734 MB |
-| cedar | 6.4 s / 689 MB | 256 s / 1.5 GB | 600 s 超でタイムアウト | 未計測 | 未計測 | 17.2 s / 1.0 GB（decline） |
-
-init-prelude の RSS では nanoda（8.4MB）に劣りますが、それ以外は計測した全ケースで AITP が最速で、RSSも最小です。
-
-参考として、2026-12-11 に負荷の高い環境で計測した配布アーカイブ全件（238件）の合計は次のとおりでした（他カーネルはタイムアウトした実行を除く）。現在の AITP は上記のとおりさらに高速化しています。
-
-| カーネル | 正解（👍/✋） | 👍 合計 ⏱ | ✋ 合計 ⏱ | 👍 タイムアウト（>120 s） | 👍 最大 🧠 |
+| checker | 正解 | ⏱ 合計（242件） | CPU合計 | 命令列 | 最大 🧠 |
 | --- | --- | --- | --- | --- | --- |
-| AITP | 140/98 | 5.8 s | 13.1 s | 0 | 184 MB |
-| 公式 leanchecker | 138/98 | 483 s | 214 s | 2 | 4.3 GB |
-| nanoda | 129/92 | 325 s | 82 s | 2 | 4.4 GB |
-| lean4lean | 134/97 | 351 s | 55 s | 1 | 4.2 GB |
-| con-leche | 129/98 | 308 s | 131 s | 2 | 4.6 GB |
-| con-ron | 129/98 | 337 s | 93 s | 2 | 5.8 GB |
+| AITP | 242 | **23.7 s** | 119.4 s | 341.8 B | 635 MiB |
+| gruszka 0.3.5 | 242 | 43.3 s | 76.3 s | 252.8 B | 1049 MiB |
+| slean | 242 | 65.4 s | 149.7 s | 224.6 B | 3191 MiB |
+| nano-lean | 242 | 73.3 s | 144.7 s | 202.8 B | 3298 MiB |
+| nanoda | 238 (+4 decline) | 364.1 s | 692.2 s | 2312 B | 4152 MiB |
+| con-ron | 233 (+8 decline) | 331.8 s | 559.4 s | 1643 B | 3336 MiB |
+| con-leche | 233 (+8 decline) | 302.4 s | 602.5 s | 2137 B | 5727 MiB |
+| lean4lean | 236（誤拒否6） | 840.9 s | 836.2 s | 4028 B | 7954 MiB |
+| official-nightly | 242 | 734.0 s | 727.6 s | 2788 B | 7996 MiB |
+| official v4.35.0 | 242 | 787.2 s | 781.5 s | 3474 B | 7978 MiB |
 
-`perf/` のケースでは、例えば `magma-list-deep-n36` は AITP が 0.15 s で完了します（2026-12-11 計測では他カーネルはすべて 120 s の上限に達しました）。`gf3-matrix-product` も AITP が 0.76 s に対し、公式は 8.0 s、nanoda は 15.9 s、con-leche は 31.9 s、con-ron は上限超過でした（いずれも 2026-12-11 計測）。なお nanoda と lean4lean の判定の差には、ツールチェイン同梱バイナリの設定依存の可能性もあるため、各プロジェクトの最新ビルドでの再計測が必要です。
+AITP は合計・小規模（237件で7.97 s）・`perf/`（46件で5.22 s）の wall で最速で、正解数は最多タイです。一方、init / std の wall、reachability の wall・命令列（58.8 B、slean は8.7 B）、cedar の RSS・命令列、init-prelude の RSS（12 MiB、nanoda は8 MiB）、合計 CPU と命令列では nano-lean / slean / gruszka に劣る分野があり、これらを目標にしています。
+
+公式サイト [arena.lean-lang.org](https://arena.lean-lang.org/) の最新ラウンド（2026-12-13/14、42 checker）では、gruszka / slean / nano-lean が全278テスト正解で合計58〜78 s と最速群です（AITP は未登録）。mathlib では gruszka が20.3 s / 1.84 GiB、nano-lean が命令列315.8 B と最少です。
+
+なお上記「テスト結果」の大規模表は 2026-12-13 に別機械（Intel Core Ultra 7 155H）で測った旧計測です。

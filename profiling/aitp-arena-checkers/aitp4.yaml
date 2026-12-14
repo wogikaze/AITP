@@ -1,0 +1,12 @@
+description: |
+  **AITP (4 threads)** - Same binary as `aitp`, pinned to
+  `AITP_THREADS=4` worker threads for a thread-normalized comparison
+  against the other four-thread arena checkers. Local measurement
+  entry only (not submitted to the arena).
+language: rust
+url: https://github.com/wogikaze/AITP
+ref: main
+rev: d2c1412b13d7884e952e68b4649178c513c50180
+build: |
+  cargo build --release
+run: AITP_THREADS=4 ./target/release/aitp "$IN"

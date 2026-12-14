@@ -1,0 +1,17 @@
+description: |
+  **AITP** - An independent Lean 4 kernel checker written in Rust.
+  It ingests lean4export NDJSON (and susz) in parallel, hash-conses
+  expressions into an arena, and checks declarations on size-based
+  worker threads. Definitional equality uses a substitution kernel
+  with a call-by-need NbE evaluator for closed `Decidable.decide`
+  terms and closed data comparisons, sharing (not expanding) proof
+  terms so well-founded recursion in proofs can be traversed.
+  Exit codes follow the arena convention: 0 accept, 1 reject,
+  2 unsupported/limit (decline).
+language: rust
+url: https://github.com/wogikaze/AITP
+ref: main
+rev: d2c1412b13d7884e952e68b4649178c513c50180
+build: |
+  cargo build --release
+run: ./target/release/aitp "$IN"
