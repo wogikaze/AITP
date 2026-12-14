@@ -34,7 +34,7 @@
 | official-nightly | 242 | 734.0 s | 382.0 s | 370.2 s | 727.6 s | 2788 B | 7996 MiB |
 | official v4.35.0 | 242 | 787.2 s | 395.9 s | 385.1 s | 781.5 s | 3474 B | 7978 MiB |
 
-\* 小計 = 大規模5件（init-prelude/reachability/init/std/cedar）を除く237件、perf計 = `perf/*` 46件。
+\* 小計 = 大規模5件（init-prelude/reachability/init/std/cedar）を除く237件、perf計 = `perf/*` 44件。
 
 AITP は正解数で最多タイ（242）、合計・小計・perf の wall で最速。ただし CPU 合計と命令列では最良でない（後述）。
 
@@ -73,13 +73,15 @@ AITP は未登録のためサイト順位には入っていない。最新ラウ
 
 ## 分野ごとの現状（負けている分野が目標）
 
+[分野別・全242ケースの時間と最大 RSS の比較表](arena-table.md) で、各指標の最良の競合と AITP の勝敗を確認できます。
+
 | 分野 | 現状（AITP） | 最良の競合（本機） | 差 |
 | --- | --- | --- | --- |
 | 正確性 bad拒否 | 98/98、誤受理0 | 同点（100%勢） | タイ |
 | 正確性 good+large受理 | 144/144 | 同点 | タイ |
 | 合計wall（242件） | 23.69 s | **AITP最速**（次点 gruszka 43.31 s） | 勝ち |
 | 小規模wall（237件） | 7.97 s | **AITP最速** | 勝ち |
-| perf wall（46件） | 5.22 s | **AITP最速** | 勝ち |
+| perf wall（44件） | 5.22 s | **AITP最速** | 勝ち |
 | 合計CPU | 119.4 s | gruszka 76.3 s | **負け** |
 | 合計命令列 | 341.8 B | nano-lean 202.8 B | **負け** |
 | 最大RSS（242件） | 635 MiB | aitp4 590 MiB / gruszka 1049 MiB | 実質AITP系最良、cedarで悪化 |
@@ -99,7 +101,7 @@ AITP は未登録のためサイト順位には入っていない。最新ラウ
 | 正確性 | 242/242維持、誤受理0、decline/error 0 | 242/242 |
 | 合計wall（242件） | ≤ 19.0 s | 23.69 s |
 | 小規模wall（237件） | ≤ 6.5 s | 7.97 s |
-| perf wall（46件） | ≤ 4.5 s | 5.22 s |
+| perf wall（44件） | ≤ 4.5 s | 5.22 s |
 | init wall | ≤ 1.5 s | 2.35 s |
 | std wall | ≤ 2.5 s | 4.93 s |
 | reachability wall | ≤ 1.6 s | 4.62 s |
