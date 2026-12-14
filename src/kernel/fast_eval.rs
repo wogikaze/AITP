@@ -4335,13 +4335,37 @@ impl<'a> Machine<'a> {
                         .proof_fields
                         .get(&cx)
                         .or_else(|| self.kernel.local_proof_fields.get(&cx));
-                    for i in (0..cx_fields).rev() {
-                        if !proofs.is_some_and(|p| p.get(i).copied().unwrap_or(false)) {
-                            let px = self.heap.args[sx as usize + cx_params + i];
-                            let py = self.heap.args[sy as usize + cy_params + i];
-                            self.compare_roots.push(py);
-                            self.compare_roots.push(px);
+                    // Cheap-first field order: a mismatch in any field refutes
+                    // the pair, so compare fields whose heads are already
+                    // known (immediates / evaluated constructor applications)
+                    // before thunk fields that need full evaluation. Without
+                    // this, `(expensive, false) = (expensive', true)` evaluates
+                    // both expensive fields before seeing the cheap mismatch.
+                    let mut cheap: Vec<(H, H)> = Vec::new();
+                    let mut costly: Vec<(H, H)> = Vec::new();
+                    for i in 0..cx_fields {
+                        if proofs.is_some_and(|p| p.get(i).copied().unwrap_or(false)) {
+                            continue;
                         }
+                        let px = self.heap.args[sx as usize + cx_params + i];
+                        let py = self.heap.args[sy as usize + cy_params + i];
+                        let head_known = |h: H| {
+                            let h = self.heap.deref(h);
+                            h.is_imm()
+                                || matches!(
+                                    self.heap.nodes[h.0 as usize],
+                                    Obj::App { .. } | Obj::Nat(_)
+                                )
+                        };
+                        if head_known(px) && head_known(py) {
+                            cheap.push((px, py));
+                        } else {
+                            costly.push((px, py));
+                        }
+                    }
+                    for (px, py) in costly.iter().rev().chain(cheap.iter().rev()) {
+                        self.compare_roots.push(*py);
+                        self.compare_roots.push(*px);
                     }
                     continue;
                 }

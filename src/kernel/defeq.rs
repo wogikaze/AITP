@@ -140,6 +140,33 @@ impl Kernel {
             {
                 return self.compare_heads(a, b, ctx, next, proofs);
             }
+            // Constructor injectivity, cheap-first: for a saturated
+            // constructor head (same constant, same universe levels), a
+            // definitional mismatch in any field refutes the whole
+            // application. Try fields whose heads are already known
+            // (constructor/literal-headed terms) with exact defeq first, so
+            // a cheap refutation (e.g. a Bool field) avoids evaluating
+            // expensive sibling fields. The congruence probe below cannot
+            // conclude from a mismatch, so without this the fallthrough
+            // re-evaluates the expensive fields.
+            if same_head
+                && xs.len() == ys.len()
+                && !xs.is_empty()
+                && let Node::Const(ctor_name, _) = *self.arena.get(f)
+                && self.is_constructor(&ctor_name)
+                && let Some((c_params, c_fields, _)) = self.constructor_info(&ctor_name)
+                && xs.len() == c_params + c_fields
+            {
+                for i in c_params..xs.len() {
+                    let (x, y) = (xs[i], ys[i]);
+                    if x == y {
+                        continue;
+                    }
+                    if self.head_known(x) && self.head_known(y) && !self.defeq(x, y, ctx, next, proofs)? {
+                        return Ok(false);
+                    }
+                }
+            }
             if xs.len() == ys.len() && !xs.is_empty() && (same_head || xs == ys) {
                 let mut pairs = xs
                     .iter()
@@ -295,7 +322,20 @@ impl Kernel {
         if proofs && self.known_proofs_equal(a, b, ctx, next)? {
             return Ok(true);
         }
-        if let Some(equal) = self.closed_values_compare(a, b, next)? {
+        // `closed_values_compare` evaluates both sides fully; for
+        // same-head applications that attempt repeats at every level of a
+        // constructor descent (inconclusive at each level, then descending
+        // anyway), costing cubic time on e.g. successor towers. Same-head
+        // applications are decided exactly by congruence/`compare_heads`
+        // below, so only use the evaluator shortcut when heads differ.
+        let same_head_app = {
+            let (f, xs) = self.spine(a, next)?;
+            let (g, ys) = self.spine(b, next)?;
+            f == g && xs.len() == ys.len()
+        };
+        if !same_head_app
+            && let Some(equal) = self.closed_values_compare(a, b, next)?
+        {
             return Ok(equal);
         }
         let a = self.whnf(a, next)?;
@@ -318,6 +358,20 @@ impl Kernel {
             }
         }
         Ok(true)
+    }
+
+    /// Whether `e`'s head is already known without unfolding: a
+    /// constructor-headed application or a literal. Used to order
+    /// constructor-field comparisons cheap-first.
+    fn head_known(&mut self, mut e: ExprId) -> bool {
+        loop {
+            match *self.arena.get(e) {
+                Node::App(fun, _) => e = fun,
+                Node::Const(name, _) => return self.is_constructor(&name),
+                Node::Nat(_) | Node::String(_) => return true,
+                _ => return false,
+            }
+        }
     }
 
     fn try_congruence(
