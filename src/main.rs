@@ -37,7 +37,51 @@ fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
     }
 }
 
+/// Small inputs touch only a few bytes of each arena chunk. Faulting a
+/// whole 2 MiB page per region wastes memory and time zeroing it. For larger
+/// heaps the reduced TLB pressure pays off. Keep the default for streams.
+#[cfg(any(target_os = "linux", test))]
+fn wants_huge_pages(regular_file_size: Option<u64>) -> bool {
+    regular_file_size.is_none_or(|size| size >= 1 << 20)
+}
+
+/// Per-process transparent huge page switch (`PR_SET_THP_DISABLE`). The
+/// allocator `madvise`s its arenas for huge pages; this decides whether later
+/// page faults in them use them.
+#[cfg(target_os = "linux")]
+mod huge_pages {
+    use std::ffi::{c_int, c_ulong};
+
+    const PR_SET_THP_DISABLE: c_int = 41;
+    const PR_GET_THP_DISABLE: c_int = 42;
+
+    unsafe extern "C" {
+        fn prctl(option: c_int, ...) -> c_int;
+    }
+
+    /// Disable huge pages unless they already are (for example inherited from
+    /// the parent, which is then left alone). Returns whether this call
+    /// disabled them. Must run before the first heap allocation.
+    pub fn disable() -> bool {
+        unsafe {
+            prctl(PR_GET_THP_DISABLE, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) == 0
+                && prctl(PR_SET_THP_DISABLE, 1 as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) == 0
+        }
+    }
+
+    /// Undo `disable`.
+    pub fn enable() {
+        unsafe {
+            prctl(PR_SET_THP_DISABLE, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong);
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    // First, before anything allocates: whichever pages the heap touches
+    // before the input size is known stay small.
+    #[cfg(target_os = "linux")]
+    let restore_thp = huge_pages::disable();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         // Fix glibc's mmap threshold at 64 KiB (disabling dynamic escalation up
@@ -58,6 +102,18 @@ fn main() -> ExitCode {
     if args.next().is_some() {
         eprintln!("usage: aitp [FILE|-]");
         return ExitCode::FAILURE;
+    }
+    #[cfg(target_os = "linux")]
+    if restore_thp {
+        // Restore the inherited policy before the worker allocates its heap.
+        let size = path.as_ref()
+            .filter(|p| *p != "-")
+            .and_then(|p| std::fs::metadata(p).ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        if wants_huge_pages(size) {
+            huge_pages::enable();
+        }
     }
     // Diagnostics (`AITP_DIAG`) go to stderr and their own log, never stdout.
     let monitor = aitp::diag::start(
@@ -110,5 +166,18 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_pages_only_for_large_or_unknown_inputs() {
+        assert!(!wants_huge_pages(Some(0)));
+        assert!(!wants_huge_pages(Some((1 << 20) - 1)));
+        assert!(wants_huge_pages(Some(1 << 20)));
+        assert!(wants_huge_pages(None));
     }
 }
