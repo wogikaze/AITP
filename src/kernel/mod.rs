@@ -443,6 +443,12 @@ pub struct Kernel {
     eval_fuel: usize,
     /// Evaluated `Decidable.decide` applications in the current declaration.
     decisions: HashMap<ExprId, Option<ExprId>>,
+    /// Pairs of closed terms (smaller id first) that the fast evaluator has
+    /// shown to reduce to different data in the current declaration. Kept
+    /// from the NbE attempt into the kernel's fallback of the same
+    /// declaration, so that a refutation found by either is not computed
+    /// again; cleared when the next declaration starts.
+    refuted_closed: HashSet<(ExprId, ExprId)>,
     /// For each constructor, which fields are proofs (their type is a `Prop`).
     proof_fields: Arc<HashMap<Name, Vec<bool>>>,
     /// Lazily computed per-worker `proof_fields` for deferred simple inductives.
@@ -966,6 +972,7 @@ impl Kernel {
         self.params.clear();
         self.params.extend(params.iter().copied());
         self.refuel();
+        reset(&mut self.refuted_closed);
         if nbe::enabled()
             && !self.allow_unsafe
             && !self.allow_partial
@@ -1392,6 +1399,7 @@ impl Kernel {
     /// Drop everything a session kept: its nodes and the results about them.
     fn end_session(&mut self) {
         self.clear_working_state();
+        reset(&mut self.refuted_closed);
         self.session_caches = SessionCaches::default();
         reset(&mut self.local_theorem_values);
         reset(&mut self.instantiate_cache);
@@ -1554,6 +1562,8 @@ impl Kernel {
 
     pub(crate) fn discard_temporary(&mut self, checkpoint: usize) {
         self.clear_working_state();
+        // Keyed by `ExprId`s, which a truncation below may reuse.
+        reset(&mut self.refuted_closed);
         let floor = checkpoint.max(self.pinned_nodes);
         if self.arena.checkpoint() > floor {
             self.arena.truncate(floor);

@@ -1960,6 +1960,22 @@ fn bump_decl_limit() -> usize {
     })
 }
 
+/// Speculative fast-evaluator steps allowed per NbE step of a declaration
+/// for racing a conversion with refutation attempts (`v_race_disprove`).
+const DISPROVE_RATIO: u64 = 32;
+
+/// A refutation attempt racing a conversion of two closed terms that keeps
+/// unfolding (`Kernel::v_race_disprove`, `Kernel::v_race_tick`).
+#[derive(Clone, Copy)]
+struct DisproveRace {
+    a: ExprId,
+    b: ExprId,
+    /// Budget of the last attempt.
+    last_budget: u64,
+    /// The fast evaluator has shown the two terms different.
+    refuted: bool,
+}
+
 fn nbe_debug() -> bool {
     static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DEBUG.get_or_init(|| std::env::var_os("AITP_NBE_DEBUG").is_some())
@@ -1967,6 +1983,8 @@ fn nbe_debug() -> bool {
 
 const DEPTH_LIMIT: usize = 4_000;
 const SOFT_BAIL_LINE: u32 = u32::MAX;
+/// Unwinds to the conversion whose `DisproveRace` refuted its two sides.
+const RACE_BAIL_LINE: u32 = u32::MAX - 1;
 
 /// Values a session may create before it starts over.
 fn session_values() -> usize {
@@ -2148,6 +2166,11 @@ pub(super) struct Nbe {
     soft_bails: u64,
     /// Times `v_try_fast_bool` produced a decisive answer in this session.
     fast_bool_uses: u64,
+    /// Fast-evaluator steps spent in this declaration on speculative
+    /// refutations of closed conversion pairs (`v_race_disprove`).
+    spec_fast_steps: u64,
+    /// The refutation racing the outermost long conversion of closed terms.
+    race: Option<DisproveRace>,
     step_cap: u64,
     hard_step_limit: u64,
     conv_depth: u32,
@@ -2230,6 +2253,8 @@ impl Nbe {
             }
         }
         self.steps = 0;
+        self.spec_fast_steps = 0;
+        self.race = None;
         let limit = step_limit();
         self.hard_step_limit = limit;
         self.step_cap = limit;
@@ -3956,8 +3981,13 @@ impl Kernel {
             }
             return Err(Bail(line!()));
         }
-        if (self.nbe.steps & 4095) == 0 && self.nbe.bump.total_bytes > self.nbe.bump_decl_limit {
-            return Err(Bail(line!()));
+        if (self.nbe.steps & 4095) == 0 {
+            if self.nbe.race.is_some() {
+                self.v_race_tick()?;
+            }
+            if self.nbe.bump.total_bytes > self.nbe.bump_decl_limit {
+                return Err(Bail(line!()));
+            }
         }
         Ok(())
     }
@@ -6963,6 +6993,100 @@ impl Kernel {
         }
     }
 
+    /// Recover closed source terms without traversing or expanding a shared
+    /// value graph. Do not drop universe substitutions or applied arguments.
+    fn v_closed_expr(&mut self, v: VPtr) -> Option<ExprId> {
+        match v.tag(&self.nbe.bump) {
+            ValTag::Thunk => {
+                let t = v.as_thunk(&self.nbe.bump);
+                if t.sub == 0
+                    && self.arena.highest_bvar(t.term).is_none()
+                    && self.arena.highest_local(t.term).is_none()
+                {
+                    return Some(t.term);
+                }
+                None
+            }
+            ValTag::NeuConst => {
+                let c = v.as_neu_const(&self.nbe.bump);
+                if !c.levels.is_empty() || c.len != 0 {
+                    return None;
+                }
+                Some(self.intern(Node::Const(c.name, Levels::empty())))
+            }
+            _ => None,
+        }
+    }
+
+    /// Try to refute a conversion between two closed values with the fast
+    /// evaluator, which shows them different only when they reduce to
+    /// different constructors or literals of a type outside `Prop` at the
+    /// same data position (so the kernel would find them different too).
+    ///
+    /// A first attempt has a small budget. If it is inconclusive and no
+    /// other conversion is being raced, this one is: as it keeps unfolding,
+    /// `v_race_tick` retries with budgets at least four times the last,
+    /// paid from an allowance of `DISPROVE_RATIO` fast steps per NbE step
+    /// of the declaration, so an inconclusive race costs a bounded multiple
+    /// of the NbE work it races. A refutation is also recorded for the
+    /// kernel's fallback of the declaration (`Kernel::known_refuted_closed`).
+    fn v_race_disprove(&mut self, a: VPtr, b: VPtr) -> bool {
+        const FIRST_BUDGET: u64 = 200_000;
+        let Some(ta) = self.v_closed_expr(a) else {
+            return false;
+        };
+        let Some(tb) = self.v_closed_expr(b) else {
+            return false;
+        };
+        let (refuted, used) = self.fast_eval_disprove_closed_metered(ta, tb, FIRST_BUDGET);
+        self.nbe.spec_fast_steps = self.nbe.spec_fast_steps.saturating_add(used);
+        if !refuted && used >= FIRST_BUDGET && self.nbe.race.is_none() {
+            self.nbe.race = Some(DisproveRace {
+                a: ta,
+                b: tb,
+                last_budget: FIRST_BUDGET,
+                refuted: false,
+            });
+        }
+        refuted
+    }
+
+    /// A later attempt of the active race, when its allowance has grown
+    /// enough; unwinds to the raced conversion (`RACE_BAIL_LINE`) once the
+    /// two sides are refuted.
+    #[cold]
+    #[inline(never)]
+    fn v_race_tick(&mut self) -> R<()> {
+        let Some(race) = self.nbe.race else {
+            return Ok(());
+        };
+        if race.refuted {
+            self.nbe.soft_bails += 1;
+            return Err(Bail(RACE_BAIL_LINE));
+        }
+        let allowance = DISPROVE_RATIO
+            .saturating_mul(self.nbe.steps)
+            .saturating_sub(self.nbe.spec_fast_steps);
+        if allowance < race.last_budget.saturating_mul(4) {
+            return Ok(());
+        }
+        let (refuted, used) = self.fast_eval_disprove_closed_metered(race.a, race.b, allowance);
+        self.nbe.spec_fast_steps = self.nbe.spec_fast_steps.saturating_add(used);
+        self.nbe.race = Some(DisproveRace {
+            last_budget: allowance,
+            refuted,
+            ..race
+        });
+        if refuted {
+            // Results of conversions cut short on the way out (here or at
+            // a later tick, if a probe absorbs this one) are not
+            // definitive: keep them out of the caches.
+            self.nbe.soft_bails += 1;
+            return Err(Bail(RACE_BAIL_LINE));
+        }
+        Ok(())
+    }
+
     /// Fast closed-Boolean evaluation shortcut for `decide ... = true/false`
     /// comparisons, using the copying-GC IR evaluator (`fast_eval`).
     fn v_try_fast_bool(&mut self, a: VPtr, b: VPtr, forced: bool) -> Option<bool> {
@@ -7178,6 +7302,21 @@ impl Kernel {
     }
 
     fn v_conv_uncached_body(&mut self, a: VPtr, b: VPtr) -> R<bool> {
+        if self.nbe.race.is_some() {
+            return self.v_conv_uncached_body_inner(a, b);
+        }
+        let result = self.v_conv_uncached_body_inner(a, b);
+        // A race started by this conversion ends with it.
+        match (self.nbe.race.take(), result) {
+            (Some(race), Err(Bail(RACE_BAIL_LINE))) if race.refuted => {
+                self.nbe_record_order(self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)));
+                Ok(false)
+            }
+            (_, result) => result,
+        }
+    }
+
+    fn v_conv_uncached_body_inner(&mut self, a: VPtr, b: VPtr) -> R<bool> {
         let (orig_a, orig_b) = (a, b);
         let start_steps = self.nbe.steps;
         let mut tried_fast_bool = false;
@@ -7283,22 +7422,22 @@ impl Kernel {
                     let tb = orig_b.as_thunk(&self.nbe.bump);
                     // Closed terms may sit in captured-env thunks; the fast
                     // evaluator re-checks closedness on the terms themselves.
-                    if ta.sub == 0 && tb.sub == 0 {
-                        if let Some(true) =
+                    if ta.sub == 0
+                        && tb.sub == 0
+                        && let Some(true) =
                             self.fast_eval_nat_eq_closed(ta.term, tb.term, 200_000)
-                        {
-                            self.nbe_record_order(
-                                self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
-                            );
-                            return Ok(true);
-                        }
-                        if self.fast_eval_disprove_closed_budgeted(ta.term, tb.term, 200_000) {
-                            self.nbe_record_order(
-                                self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
-                            );
-                            return Ok(false);
-                        }
+                    {
+                        self.nbe_record_order(
+                            self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
+                        );
+                        return Ok(true);
                     }
+                }
+                if self.v_race_disprove(orig_a, orig_b) {
+                    self.nbe_record_order(
+                        self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
+                    );
+                    return Ok(false);
                 }
             }
             if let Some(result) = self.v_conv_structural(a, b)? {
@@ -8850,6 +8989,33 @@ mod tests {
             let (a, b) = if reverse { (rhs, proj) } else { (proj, rhs) };
             assert!(k.v_conv(a, b).unwrap());
         }
+    }
+
+    #[test]
+    fn closed_refutation_needs_a_decisive_result() {
+        let mut k = Kernel::default();
+        k.refuel();
+        let fx = crate::kernel::defeq::constructor_fixture(&mut k, 0);
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let [x, y] = fx.cheap_ctors.map(|name| k.v_neu(Head::Const(name, Levels::empty()), &[]));
+        let applied = k.v_neu(Head::Const(fx.mk, Levels::empty()), &[x]);
+        assert!(k.v_closed_expr(applied).is_none());
+        let a = k.v_closed_expr(x).unwrap();
+        let b = k.v_closed_expr(y).unwrap();
+        assert!(!k.fast_eval_disprove_closed_metered(a, b, 0).0);
+        assert!(!k.known_refuted_closed(a, b));
+        assert!(!k.v_race_disprove(x, x));
+        assert!(k.nbe.race.is_none());
+        k.nbe.race = Some(DisproveRace { a, b, last_budget: 200_000, refuted: false });
+        k.v_race_tick().unwrap();
+        assert!(!k.known_refuted_closed(b, a));
+        k.nbe.steps = 32_768;
+        assert!(matches!(k.v_race_tick(), Err(Bail(RACE_BAIL_LINE))));
+        assert!(k.known_refuted_closed(b, a));
+        assert_eq!(k.nbe.soft_bails, 1);
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        assert!(k.nbe.race.is_none());
+        assert_eq!(k.nbe.spec_fast_steps, 0);
     }
 
     #[test]

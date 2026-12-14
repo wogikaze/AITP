@@ -107,6 +107,13 @@ impl Kernel {
             {
                 return Ok(equal);
             }
+            // Closed terms the fast evaluator has already shown to reduce to
+            // different data (in this declaration's NbE attempt, or in an
+            // earlier comparison): every step of this loop is a reduction,
+            // so the original sides differ too.
+            if self.known_refuted_closed(a, b) {
+                return Ok(false);
+            }
             // A closed computation compared with a Boolean constant, as in
             // proofs by reflection (`cert = true` by `rfl`): evaluate it.
             if !evaluated {
@@ -776,6 +783,48 @@ mod tests {
         // irrelevance on, the functions are compared (and run out of fuel).
         let err = k.compare_heads(fa, gb, &mut ctx, 0, true).unwrap_err();
         assert!(err.message.contains("kernel resource limit"));
+    }
+
+    /// `chain` unfolds through `n` aliases `C000 := a`, `C001 := C000`, ...;
+    /// returns the aliases, outermost last.
+    fn alias_chain(k: &mut Kernel, t: ExprId, a: ExprId, n: u64) -> Vec<ExprId> {
+        let mut chain = Vec::new();
+        let mut value = a;
+        for i in 0..n {
+            let name = Name::new(&format!("s4:C{i:03}"));
+            k.register(name, Params::EMPTY, t, Some(value), true, false);
+            k.set_height(name, i + 2);
+            value = k.intern(Node::Const(name, Levels::empty()));
+            chain.push(value);
+        }
+        chain
+    }
+
+    #[test]
+    fn recorded_refutation_decides_lazy_delta() {
+        let mut k = Kernel::default();
+        let [t, _, _, a, b] = opaque_kernel(&mut k);
+        let chain = alias_chain(&mut k, t, a, 128);
+        let top = chain[127];
+        let mut ctx = Vec::new();
+        // Unfolding all 128 aliases needs more fuel than this.
+        const FUEL: usize = 64;
+        k.fuel = FUEL;
+        let err = k.defeq(top, b, &mut ctx, 0, false).unwrap_err();
+        assert!(err.message.contains("kernel resource limit"));
+        // A refutation of a pair that lazy delta reaches after a few
+        // unfoldings (recorded either way round) decides the comparison.
+        k.clear_working_state();
+        k.refuted_closed
+            .insert(super::super::fast_eval::closed_pair_key(b, chain[124]));
+        k.fuel = FUEL;
+        assert!(!k.defeq(top, b, &mut ctx, 0, false).unwrap());
+        assert!(!k.defeq(b, top, &mut ctx, 0, false).unwrap());
+        // It is dropped with the declaration's terms.
+        k.discard_temporary(k.arena.checkpoint());
+        assert!(k.refuted_closed.is_empty());
+        k.fuel = FUEL;
+        assert!(k.defeq(top, b, &mut ctx, 0, false).is_err());
     }
 
     #[test]

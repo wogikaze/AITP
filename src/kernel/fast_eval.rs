@@ -6016,6 +6016,12 @@ impl Machine<'_> {
     }
 }
 
+/// An unordered pair of terms as a key (smaller id first).
+#[inline]
+pub(super) fn closed_pair_key(a: ExprId, b: ExprId) -> (ExprId, ExprId) {
+    if a.raw() <= b.raw() { (a, b) } else { (b, a) }
+}
+
 impl Kernel {
     fn with_fast_eval<T>(&mut self, f: impl FnOnce(&mut Machine<'_>) -> T) -> T {
         let mut boxed = self
@@ -6083,21 +6089,30 @@ impl Kernel {
     /// distinct literals or distinct constructors of a non-`Prop` inductive at
     /// the same non-proof data path.
     pub(super) fn fast_eval_disprove_closed(&mut self, a: ExprId, b: ExprId) -> bool {
-        self.fast_eval_disprove_closed_inner(a, b, None)
+        self.fast_eval_disprove_closed_inner(a, b, None).0
     }
 
     /// Like `fast_eval_disprove_closed`, but abort (inconclusive) after
-    /// `budget` machine steps. For speculative attempts inside NbE
-    /// conversion, where an inconclusive result only wastes time and the
-    /// NbE conversion itself proceeds either way (e.g. shared-subterm terms
-    /// whose evaluation the machine repeats without cross-parent sharing).
-    pub(super) fn fast_eval_disprove_closed_budgeted(
+    /// `budget` machine steps, and also return the steps the attempt used.
+    /// For speculative attempts inside NbE conversion, where an inconclusive
+    /// result only wastes time and the NbE conversion itself proceeds either
+    /// way (e.g. shared-subterm terms whose evaluation the machine repeats
+    /// without cross-parent sharing).
+    pub(super) fn fast_eval_disprove_closed_metered(
         &mut self,
         a: ExprId,
         b: ExprId,
         budget: u64,
-    ) -> bool {
+    ) -> (bool, u64) {
         self.fast_eval_disprove_closed_inner(a, b, Some(budget))
+    }
+
+    /// Whether the fast evaluator has already shown, in this declaration,
+    /// that the closed terms `a` and `b` reduce to different data.
+    #[inline]
+    pub(super) fn known_refuted_closed(&self, a: ExprId, b: ExprId) -> bool {
+        !self.refuted_closed.is_empty()
+            && self.refuted_closed.contains(&closed_pair_key(a, b))
     }
 
     fn fast_eval_disprove_closed_inner(
@@ -6105,19 +6120,22 @@ impl Kernel {
         a: ExprId,
         b: ExprId,
         budget: Option<u64>,
-    ) -> bool {
+    ) -> (bool, u64) {
         if !fast_eval_enabled()
             || self.arena.highest_bvar(a).is_some()
             || self.arena.highest_bvar(b).is_some()
             || self.arena.highest_local(a).is_some()
             || self.arena.highest_local(b).is_some()
         {
-            return false;
+            return (false, 0);
+        }
+        if self.known_refuted_closed(a, b) {
+            return (true, 0);
         }
         crate::profile_span!("fast_eval_disprove");
-        self.with_fast_eval(|machine| {
+        let (refuted, steps) = self.with_fast_eval(|machine| {
             if let Some(budget) = budget {
-                machine.step_limit = budget;
+                machine.step_limit = machine.step_limit.min(budget);
             }
             let raw_a = machine
                 .compiler
@@ -6141,8 +6159,13 @@ impl Kernel {
                 env_start: 0,
                 env_len: 0,
             });
-            machine.disprove_equal(ha, hb)
-        })
+            let refuted = machine.disprove_equal(ha, hb);
+            (refuted, machine.steps)
+        });
+        if refuted {
+            self.refuted_closed.insert(closed_pair_key(a, b));
+        }
+        (refuted, steps)
     }
 
     /// Evaluate two closed expressions in the fast machine and compare them
