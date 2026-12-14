@@ -500,7 +500,7 @@ impl SparseEnvIntern {
     #[cold]
     fn grow(&mut self) {
         let new_cap = if self.slots.is_empty() {
-            4096
+            256
         } else {
             self.slots.len() * 2
         };
@@ -606,7 +606,7 @@ impl WideSparseEnvIntern {
     #[cold]
     fn grow(&mut self) {
         let new_cap = if self.slots.is_empty() {
-            1024
+            128
         } else {
             self.slots.len() * 2
         };
@@ -786,7 +786,7 @@ impl OpenValTable {
     #[cold]
     fn grow(&mut self) {
         let new_cap = if self.slots.is_empty() {
-            16_384
+            1024
         } else {
             self.slots.len() * 2
         };
@@ -922,7 +922,7 @@ impl OpenTyTable {
     #[cold]
     fn grow(&mut self) {
         let new_cap = if self.slots.is_empty() {
-            8_192
+            512
         } else {
             self.slots.len() * 2
         };
@@ -2031,11 +2031,11 @@ pub(super) struct Nbe {
     nats: NatStore,
     /// Universe substitutions; 0 is the identity.
     subs: Vec<Sub>,
-    sub_fast: Lossy<(Params, Levels), u32, 10>,
+    sub_fast: Lossy<(Params, Levels), u32, 8>,
     sub_ids: HashMap<(Params, Levels), u32>,
-    univ_fast: Lossy<(Univ, u32), Univ, 11>,
+    univ_fast: Lossy<(Univ, u32), Univ, 9>,
     univ_cache: HashMap<(Univ, u32), Univ>,
-    levels_fast: Lossy<(Levels, u32), Levels, 11>,
+    levels_fast: Lossy<(Levels, u32), Levels, 9>,
     levels_cache: HashMap<(Levels, u32), Levels>,
     /// Cached universe operations so `Sort`/`Pi`/`Prop` never clone `Level` trees.
     succ_cache: HashMap<Univ, Univ>,
@@ -2053,14 +2053,14 @@ pub(super) struct Nbe {
     wide_sparse_envs: WideSparseEnvIntern,
     /// L1/L2 direct-mapped fast cache for 1-variable sparse environments
     /// `(mask, val) -> EnvPtr` (avoids `Bump` pointer chasing in `SparseEnvIntern`).
-    single_var_envs: SingleVarCache<12>,
+    single_var_envs: SingleVarCache<10>,
     /// L2 direct-mapped fast cache for 2-variable sparse environments
     /// `(mask, v0, v1) -> EnvPtr`.
-    pair_var_envs: PairVarCache<12>,
+    pair_var_envs: PairVarCache<10>,
     /// Direct-mapped cache for `v_thin_env`: `(env, mask32) -> thinned_env`.
-    thin_cache: ThinCache<13>,
+    thin_cache: ThinCache<11>,
     /// Direct-mapped front cache for `v_free_bvars` (32 KiB, L1/L2 resident).
-    free_bvars_fast: Lossy<ExprId, u64, 11>,
+    free_bvars_fast: Lossy<ExprId, u64, 9>,
     /// Exact per-session DAG cache of free de Bruijn variable bitmasks
     /// (bit 63 = overflow >= 63). Bounded and cleared on `reset()` instead of
     /// allocating a full `arena_nodes * 8 B` dense array per worker thread.
@@ -2094,31 +2094,31 @@ pub(super) struct Nbe {
     dense_open_types: Vec<DenseTySlot>,
     /// L1/L2-friendly direct-mapped caches for closed evaluations/types and
     /// conversions, plus exact DAG caches for open terms.
-    closed_values: Lossy<(ExprId, u32), VPtr, 13>,
-    closed_types: Lossy<(ExprId, u32), VPtr, 11>,
-    checked_types: CheckedTyCache<13>,
+    closed_values: Lossy<(ExprId, u32), VPtr, 11>,
+    closed_types: Lossy<(ExprId, u32), VPtr, 9>,
+    checked_types: CheckedTyCache<11>,
     /// Unified open value & thunk cache (overflow when dense is active).
     open_values: OpenValTable,
     /// Unified open type cache (overflow when dense is active).
     open_types: OpenTyTable,
-    conv_cache: ConvCache<12>,
+    conv_cache: ConvCache<10>,
     /// Per-declaration cache of validated parameterized `Levels` (cleared O(1) per decl).
-    validated_levels: Lossy<Levels, (), 8>,
+    validated_levels: Lossy<Levels, (), 6>,
     /// Lazily cached `Name` IDs for well-known kernel constants.
     known_names: KnownNames,
     /// Whether a constant applied to a number of arguments is never a
     /// proof, by the shape of its type.
-    not_proof_fast: Lossy<(Name, u32), bool, 11>,
+    not_proof_fast: Lossy<(Name, u32), bool, 9>,
     not_proof: HashMap<(Name, u32), bool>,
     /// Which of the first 64 arguments of a constant are proofs (keyed by
     /// `Name` alone so all arities `<= 64` share one entry).
-    proof_args_64_fast: Lossy<Name, u64, 11>,
+    proof_args_64_fast: Lossy<Name, u64, 9>,
     proof_args_64: HashMap<Name, u64>,
     /// Fallback for huge arities (`> 64`).
     proof_args: HashMap<(Name, u32), ProofMask>,
     /// L1-resident direct-mapped cache for hot-definition rule IDs:
     /// `0` = rejected, `id >= 1` = `derive_pool[id - 1]`.
-    derive_fast: Lossy<Name, u32, 10>,
+    derive_fast: Lossy<Name, u32, 8>,
     derive_pool: Vec<std::sync::Arc<DRule>>,
     /// Per-constant hot-definition decision trees (VPtr-free; survive routine resets).
     derive_rules: HashMap<Name, DeriveSlot>,
