@@ -74,6 +74,16 @@ python3 scripts/run-arena.py target/arena
 
 `cargo build --release` の成果物は musl バイナリ（`target/x86_64-unknown-linux-musl/release/aitp`）です。実行スクリプトはこのパスを自動で検出します。
 
+小さい入力で最大 RSS を抑えるには、Linux で次の任意ビルドを使えます。通常のビルドを上書きせず、`tests/fixtures/*.ndjson` の検査で実行された関数をリンカーで近くに配置します。
+
+```sh
+rustup component add llvm-tools
+scripts/layout-build.sh target/layout/aitp
+python3 scripts/run-arena.py target/arena --checker target/layout/aitp --no-large
+```
+
+通常のビルド環境に加えて Python 3 と GNU binutils が必要です。`perf` が利用できる場合は標準ライブラリなどの実行箇所もサンプリングします。無効にするには `AITP_LAYOUT_SAMPLES=0` を指定します。出力パスの後に学習用 NDJSON ファイルを列挙すると、既定の入力を置き換えられます。実行ファイルのページキャッシュの状態で RSS が変わるため、比較時には両ビルドを同じ条件で複数回計測してください。
+
 配布アーカイブには `mathlib` など 10 MB を超えるケースが含まれません。これらは [lean-kernel-arena](https://github.com/leanprover/lean-kernel-arena) のリポジトリで生成します。AITP と同じ階層に置くと、実行スクリプトが自動で検出します（場所は `--arena-repo` で指定できます）。
 
 ```sh
