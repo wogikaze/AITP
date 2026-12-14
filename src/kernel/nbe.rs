@@ -24,6 +24,7 @@ use crate::{
     arena::{
         expr::{ExprId, Node},
         level::{LevelNode, Levels, Univ},
+        lit::StrLit,
         name::{Name, Params},
     },
     hash::{HashMap, HashSet},
@@ -2058,6 +2059,10 @@ pub(super) struct Nbe {
     const_atom_fast: Vec<AtomFastSlot>,
     /// Atom interning for zero-arg constants (shares inline whnf/ty memos) and sorts.
     const_atoms: HashMap<(Name, Levels), VPtr>,
+    /// `String.ofList [...]` expansions of string literals, one per literal,
+    /// so that its reduction (UTF-8 encoding into a `ByteArray`) is shared by
+    /// every use of the literal through the expansion's whnf and thunk memos.
+    str_ctors: HashMap<StrLit, VPtr>,
     bool_true_val: Option<VPtr>,
     bool_false_val: Option<VPtr>,
     sort_atoms: HashMap<Univ, VPtr>,
@@ -2305,6 +2310,11 @@ impl Nbe {
             self.const_atoms = HashMap::default();
         } else {
             self.const_atoms.clear();
+        }
+        if self.str_ctors.capacity() > 4_096 {
+            self.str_ctors = HashMap::default();
+        } else {
+            self.str_ctors.clear();
         }
         self.bool_true_val = None;
         self.bool_false_val = None;
@@ -5085,6 +5095,9 @@ impl Kernel {
         let Node::String(lit) = *self.arena.get(term) else {
             return Err(Bail(line!()));
         };
+        if let Some(&expanded) = self.nbe.str_ctors.get(&lit) {
+            return Ok(expanded);
+        }
         let of_list = self.nbe.alloc_const_atom(of_list_name, Levels::EMPTY);
         let char_ty = self.nbe.alloc_const_atom(Name::new("s4:Char"), Levels::EMPTY);
         let of_nat = self
@@ -5100,7 +5113,9 @@ impl Kernel {
             let ch_val = self.v_apply(of_nat, &[code])?;
             chars = self.v_apply(cons, &[char_ty, ch_val, chars])?;
         }
-        self.v_apply(of_list, &[chars])
+        let expanded = self.v_apply(of_list, &[chars])?;
+        self.nbe.str_ctors.insert(lit, expanded);
+        Ok(expanded)
     }
 
     /// Recursor and quotient reduction on a constructor.
@@ -9035,6 +9050,31 @@ mod tests {
         assert_eq!(cache.get(&1), None);
         cache.insert(1, 200);
         assert_eq!(cache.get(&1), Some(200));
+    }
+
+    #[test]
+    fn string_expansions_share_only_visible_session_values() {
+        let mut k = Kernel::default();
+        k.refuel();
+        // Only expansion is tested; the head need not reduce.
+        let ty = k.intern(Node::Sort(Univ::ONE));
+        let name = Name::new("s6:Strings6:ofList");
+        let order = k.register(name, Params::EMPTY, ty, None, false, false);
+        let full = k.intern(Node::String(StrLit::new("é€😀")));
+        let short = k.intern(Node::String(StrLit::new("é€")));
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let first = k.nbe.alloc_str(full);
+        let expanded = k.v_str_ctor(first).unwrap();
+        let other = k.nbe.alloc_str(short);
+        assert!(k.v_str_ctor(other).unwrap() != expanded);
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let again = k.nbe.alloc_str(full);
+        assert!(k.v_str_ctor(again).unwrap() == expanded);
+        // Even a cache hit must not bypass the order check.
+        k.order_limit = Some(order);
+        assert!(k.v_str_ctor(again).is_err());
+        k.nbe.invalidate();
+        assert!(k.nbe.str_ctors.is_empty());
     }
 
     #[test]
