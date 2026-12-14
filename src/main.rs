@@ -13,9 +13,69 @@ static ALLOC: aitp::profiler::CountingAllocator = aitp::profiler::CountingAlloca
 // musl's default allocator serializes badly under many same-size
 // allocations from worker threads; mimalloc scales there. On glibc the
 // system allocator's per-thread arenas have a smaller footprint.
-#[cfg(all(not(feature = "profile"), target_env = "musl"))]
+#[cfg(all(not(feature = "profile"), target_env = "musl", not(target_os = "linux")))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(not(feature = "profile"), target_env = "musl", target_os = "linux"))]
+mod adaptive_heap {
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[global_allocator]
+    static ALLOC: GrowthWatch = GrowthWatch;
+    struct GrowthWatch;
+    static ARMED: AtomicBool = AtomicBool::new(false);
+
+    pub fn arm() {
+        ARMED.store(true, Ordering::Relaxed);
+    }
+
+    // Some short exports expand into large heaps. Check only on allocations
+    // at least as large as an NbE chunk, never on the ordinary small path.
+    #[inline]
+    fn check_growth(size: usize) {
+        if size >= 256 * 1024 && ARMED.load(Ordering::Relaxed) {
+            check_rss();
+        }
+    }
+
+    #[cold]
+    fn check_rss() {
+        // No allocations or locks in this callback. Linux reports KiB.
+        // SAFETY: rusage is a C integer record and the pointer is writable.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0
+            && usage.ru_maxrss >= 32 * 1024
+            && ARMED.swap(false, Ordering::Relaxed)
+        {
+            super::huge_pages::enable();
+        }
+    }
+
+    // SAFETY: every operation forwards its original pointer, layout and size
+    // to the same allocator. The page policy does not change allocation APIs.
+    unsafe impl GlobalAlloc for GrowthWatch {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            check_growth(layout.size());
+            unsafe { mimalloc::MiMalloc.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            check_growth(layout.size());
+            unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            check_growth(new_size);
+            unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+        }
+    }
+}
 
 fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
     match path {
@@ -39,10 +99,11 @@ fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
 
 /// Small inputs touch only a few bytes of each arena chunk. Faulting a
 /// whole 2 MiB page per region wastes memory and time zeroing it. For larger
-/// heaps the reduced TLB pressure pays off. Keep the default for streams.
+/// heaps the reduced TLB pressure pays off. Use the same threshold as the
+/// parallel loader's bulk slabs and keep the inherited policy for streams.
 #[cfg(any(target_os = "linux", test))]
 fn wants_huge_pages(regular_file_size: Option<u64>) -> bool {
-    regular_file_size.is_none_or(|size| size >= 1 << 20)
+    regular_file_size.is_none_or(|size| size >= 16 << 20)
 }
 
 /// Per-process transparent huge page switch (`PR_SET_THP_DISABLE`). The
@@ -50,14 +111,7 @@ fn wants_huge_pages(regular_file_size: Option<u64>) -> bool {
 /// page faults in them use them.
 #[cfg(target_os = "linux")]
 mod huge_pages {
-    use std::ffi::{c_int, c_ulong};
-
-    const PR_SET_THP_DISABLE: c_int = 41;
-    const PR_GET_THP_DISABLE: c_int = 42;
-
-    unsafe extern "C" {
-        fn prctl(option: c_int, ...) -> c_int;
-    }
+    use libc::{PR_GET_THP_DISABLE, PR_SET_THP_DISABLE, c_ulong, prctl};
 
     /// Disable huge pages unless they already are (for example inherited from
     /// the parent, which is then left alone). Returns whether this call
@@ -113,6 +167,9 @@ fn main() -> ExitCode {
             .map(|m| m.len());
         if wants_huge_pages(size) {
             huge_pages::enable();
+        } else {
+            #[cfg(all(not(feature = "profile"), target_env = "musl"))]
+            adaptive_heap::arm();
         }
     }
     // Diagnostics (`AITP_DIAG`) go to stderr and their own log, never stdout.
@@ -176,8 +233,9 @@ mod tests {
     #[test]
     fn huge_pages_only_for_large_or_unknown_inputs() {
         assert!(!wants_huge_pages(Some(0)));
-        assert!(!wants_huge_pages(Some((1 << 20) - 1)));
-        assert!(wants_huge_pages(Some(1 << 20)));
+        assert!(!wants_huge_pages(Some(1 << 20)));
+        assert!(!wants_huge_pages(Some((16 << 20) - 1)));
+        assert!(wants_huge_pages(Some(16 << 20)));
         assert!(wants_huge_pages(None));
     }
 }
