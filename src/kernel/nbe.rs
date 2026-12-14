@@ -5205,6 +5205,42 @@ impl Kernel {
 
     /// Unfold the head definition of a value, if it has one (or force-reduce a
     /// stuck projection via `v_whnf(p.structure)`).
+    /// For `decide (b = true)` / `decide (true = b)` with the canonical
+    /// `instDecidableEqBool` instance, return the `b` argument value:
+    /// deciding a Bool equality against `true` reduces by cases on `b` to
+    /// `b` itself, without evaluating `b`.
+    fn v_decide_eq_bool_arg(&mut self, value: VPtr) -> R<Option<VPtr>> {
+        let inst = self.v_force(value.neu_arg(&self.nbe.bump, 1))?;
+        if inst.tag(&self.nbe.bump) != ValTag::NeuConst
+            || inst.as_neu_const(&self.nbe.bump).name != Name::new("s21:instDecidableEqBool")
+        {
+            return Ok(None);
+        }
+        let p = self.v_force(value.neu_arg(&self.nbe.bump, 0))?;
+        if p.tag(&self.nbe.bump) != ValTag::NeuConst {
+            return Ok(None);
+        }
+        let c = p.as_neu_const(&self.nbe.bump);
+        if c.name != Name::new("s2:Eq") || c.len != 3 {
+            return Ok(None);
+        }
+        let ty = self.v_force(p.neu_arg(&self.nbe.bump, 0))?;
+        if ty.tag(&self.nbe.bump) != ValTag::NeuConst
+            || ty.as_neu_const(&self.nbe.bump).name != Name::new("s4:Bool")
+        {
+            return Ok(None);
+        }
+        let lhs = self.v_force(p.neu_arg(&self.nbe.bump, 1))?;
+        let rhs = self.v_force(p.neu_arg(&self.nbe.bump, 2))?;
+        if self.v_bool_const(lhs) == Some(true) {
+            return Ok(Some(rhs));
+        }
+        if self.v_bool_const(rhs) == Some(true) {
+            return Ok(Some(lhs));
+        }
+        Ok(None)
+    }
+
     fn v_unfold(&mut self, value: VPtr) -> R<Option<VPtr>> {
         match value.tag(&self.nbe.bump) {
             ValTag::NeuConst => {
@@ -5218,6 +5254,11 @@ impl Kernel {
                     return Ok(None);
                 };
                 let (params, flags, order) = (fc.params, fc.flags, fc.order);
+                if clen >= 2 && cname == self.nbe.known_names.decide()
+                    && let Some(b) = self.v_decide_eq_bool_arg(value)?
+                {
+                    return Ok(Some(self.v_apply_neu_range(b, value, 2, clen)?));
+                }
                 if nbe_debug() {
                     DEBUG_UNFOLDS.with(|d| {
                         if let Some(map) = d.borrow_mut().as_mut() {
@@ -7185,6 +7226,29 @@ impl Kernel {
         let mut b_stuck = false;
         loop {
             self.v_step()?;
+            // `decide (b = true)` reduces to `b` itself: rewrite eagerly so
+            // the unfolding order below cannot dive into evaluating `b`
+            // (e.g. unfolding `Nat.allTR.loop`) before the syntactic match.
+            if a.tag(&self.nbe.bump) == ValTag::NeuConst
+                && a.as_neu_const(&self.nbe.bump).name == self.nbe.known_names.decide()
+                && let Some(bv) = self.v_decide_eq_bool_arg(a)?
+            {
+                a = self.v_whnf_core(bv)?;
+                a_stuck = false;
+                if a == b {
+                    return Ok(true);
+                }
+            }
+            if b.tag(&self.nbe.bump) == ValTag::NeuConst
+                && b.as_neu_const(&self.nbe.bump).name == self.nbe.known_names.decide()
+                && let Some(bv) = self.v_decide_eq_bool_arg(b)?
+            {
+                b = self.v_whnf_core(bv)?;
+                b_stuck = false;
+                if a == b {
+                    return Ok(true);
+                }
+            }
             if !tried_fast_bool && self.nbe.steps.saturating_sub(start_steps) >= 4_000 {
                 tried_fast_bool = true;
                 if let Some(equal) = self
@@ -7419,6 +7483,41 @@ impl Kernel {
         false
     }
 
+    /// Arguments of a fully-applied constant whose peeled body never
+    /// references them (bit `i` set = argument `i` can be skipped when
+    /// comparing applications, since both sides reduce to bodies that do
+    /// not depend on it).
+    fn v_discarded_args(&mut self, name: Name, n: usize) -> u64 {
+        if n >= 63 {
+            return 0;
+        }
+        let Some(mut body) = self.nbe_fast_const(name).and_then(|fc| fc.value) else {
+            return 0;
+        };
+        let mut peeled = 0usize;
+        while peeled < n && let Node::Lam(_, next) = *self.arena.get(body) {
+            body = next;
+            peeled += 1;
+        }
+        if peeled != n {
+            return 0;
+        }
+        let m = self.v_free_bvars(body);
+        if (m & (1u64 << 63)) != 0 {
+            return 0;
+        }
+        let mut used = 0u64;
+        let mut rem = m;
+        while rem != 0 {
+            let k = rem.trailing_zeros() as usize;
+            if k < n {
+                used |= 1u64 << (n - 1 - k);
+            }
+            rem &= rem - 1;
+        }
+        (!used) & ((1u64 << n) - 1)
+    }
+
     fn v_args_eq_const(
         &mut self,
         a: VPtr,
@@ -7430,6 +7529,11 @@ impl Kernel {
         let (a_ptr, _) = a.neu_args_ptr_len(&self.nbe.bump);
         let (b_ptr, _) = b.neu_args_ptr_len(&self.nbe.bump);
         let proofs = self.proof_args(name, n as u32);
+        let discarded = if unfoldable {
+            self.v_discarded_args(name, n)
+        } else {
+            0
+        };
         let mut checked_from = n;
         // Also probe stuck constructor heads (e.g. `Prod.mk`): a cheap
         // later field mismatch then refutes without evaluating earlier
@@ -7443,7 +7547,7 @@ impl Kernel {
             self.nbe.step_cap = probe_cap;
             let mut refuted = false;
             for i in (0..n).rev() {
-                if proofs.is_proof(i) {
+                if proofs.is_proof(i) || (discarded >> i) & 1 == 1 {
                     checked_from = i;
                     continue;
                 }
@@ -7474,7 +7578,7 @@ impl Kernel {
             }
         }
         for i in 0..checked_from {
-            if proofs.is_proof(i) {
+            if proofs.is_proof(i) || (discarded >> i) & 1 == 1 {
                 continue;
             }
             let (ai, bi) = unsafe { (*a_ptr.add(i), *b_ptr.add(i)) };
@@ -7501,6 +7605,10 @@ impl Kernel {
             Head::Const(name, _) => Some(self.proof_args(name, n as u32)),
             _ => None,
         };
+        let discarded = match ha {
+            Head::Const(name, _) => self.v_discarded_args(name, n),
+            _ => 0,
+        };
         // For unfoldable heads with multiple args, quickly test later
         // non-proof value arguments first with a tiny soft budget so obvious
         // value mismatches fail before comparing large leading typeclass
@@ -7517,7 +7625,7 @@ impl Kernel {
             self.nbe.step_cap = probe_cap;
             let mut refuted = false;
             for i in (0..n).rev() {
-                if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) {
+                if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) || (discarded >> i) & 1 == 1 {
                     checked_from = i;
                     continue;
                 }
@@ -7549,7 +7657,7 @@ impl Kernel {
             }
         }
         for i in 0..checked_from {
-            if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) {
+            if proofs.as_ref().is_some_and(|mask| mask.is_proof(i)) || (discarded >> i) & 1 == 1 {
                 continue;
             }
             // SAFETY: bump chunks stay pinned for the entire declaration.
