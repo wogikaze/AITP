@@ -960,8 +960,10 @@ impl OpenTyTable {
 }
 
 /// Maximum arena size for enabling dense O(1) per-`ExprId` open-term caches
-/// (larger inputs like mathlib stay at 0 bytes for the dense arrays).
-const MAX_DENSE_EXPRS: usize = 131_072;
+/// Cap the two arrays at ~640 KiB per worker. Above this size, clearing
+/// both arrays at every session reset costs more than sparse lookup on
+/// workloads where each declaration touches only a fraction of the arena.
+const MAX_DENSE_EXPRS: usize = 32_768;
 
 #[derive(Clone, Copy)]
 struct DenseValSlot {

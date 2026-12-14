@@ -324,6 +324,19 @@ impl Kernel {
         {
             return Ok(None);
         }
+        // A closed `0 + i` can have an OfNat wrapper on the left. Try native
+        // addition before rebuilding i successors under a fresh local for
+        // every index. Keep the probe small so expensive addends still get
+        // the symbolic shortcut without forcing their full evaluation.
+        if name.as_str() == "s3:Nats3:add" && self.closed(term) {
+            let budget = self.fuel;
+            self.fuel = budget.min(128);
+            let probe = self.probe(depth, |kernel| kernel.reduce_native(term, depth + 1));
+            self.fuel += budget - budget.min(128);
+            if let Ok(Some(value)) = probe {
+                return Ok(Some(value));
+            }
+        }
         let budget = self.fuel;
         self.fuel = budget.min(3072);
         let result = self.reduce_small_right_operand(head, left, right, depth + 1);
@@ -503,4 +516,38 @@ pub(super) fn too_large(op: NatOp) -> Error {
         _ => "operation",
     };
     Error::new(format!("Nat.{name} exceeds Lean's numeral size limit"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::name::Params;
+
+    #[test]
+    fn wrapped_zero_plus_index_avoids_symbolic_locals() {
+        let mut k = Kernel::default();
+        k.refuel();
+        let sort = k.intern(Node::Sort(Univ::ONE));
+        k.register(Name::new(NAT), Params::EMPTY, sort, None, false, false);
+        k.canonical_nat = true;
+        let nat = k.literal_type(NAT).unwrap();
+        let unary = k.intern(Node::Pi(nat, nat));
+        let binary = k.intern(Node::Pi(nat, unary));
+        let var = k.intern(Node::Bvar(0));
+        let id = k.intern(Node::Lam(nat, var));
+        // Only the zero-left case is exercised; the fallback projects i.
+        let body = k.intern(Node::Lam(nat, id));
+        let name = Name::new("s3:Nats3:add");
+        k.register(name, Params::EMPTY, binary, Some(body), true, false);
+        let add = k.intern(Node::Const(name, Levels::empty()));
+        let zero = k.lower_nat_literal("0").unwrap();
+        let wrapped = k.intern(Node::App(id, zero));
+        for i in ["1", "128", "255"] {
+            let index = k.lower_nat_literal(i).unwrap();
+            let term = k.apply(add, [wrapped, index]);
+            assert_eq!(k.reduce_symbolic_nat(term, 0).unwrap(), Some(index));
+            assert_eq!(k.native_cache.get(&term), Some(&index));
+            assert!(k.locals.iter().all(|(_, value)| value.is_some()));
+        }
+    }
 }
