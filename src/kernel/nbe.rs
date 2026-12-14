@@ -3694,30 +3694,38 @@ impl Kernel {
         Some(rc)
     }
 
-    /// Number of bindings in `ep` (chain walk; sparse heads count inline).
-    fn env_depth(&self, ep: EnvPtr) -> usize {
+    /// Whether `ep` has more than `limit` bindings (sparse heads count
+    /// inline), in at most `limit + 1` steps: `cons_len` is a lower bound on the
+    /// cons cells below a node (it wraps, so it only ever undercounts), and
+    /// the walk stops once the limit is passed. Deep environments are exactly
+    /// the ones asked about, and a full walk made each query O(depth).
+    fn env_depth_exceeds(&self, ep: EnvPtr, limit: usize) -> bool {
         let mut depth = 0usize;
         let mut cur = ep;
         loop {
             let m = cur.mask(&self.nbe.bump);
             if m != 0 {
-                return depth
-                    + if (m & ENV_WIDE_BIT) != 0 {
-                        cur.wide_len(&self.nbe.bump)
-                    } else {
-                        m.count_ones() as usize
-                    };
+                let inline = if (m & ENV_WIDE_BIT) != 0 {
+                    cur.wide_len(&self.nbe.bump)
+                } else {
+                    m.count_ones() as usize
+                };
+                return depth + inline > limit;
+            }
+            let node = cur.as_cons(&self.nbe.bump);
+            if depth == limit || depth + usize::from(node.cons_len) > limit {
+                return true;
             }
             depth += 1;
-            match cur.as_cons(&self.nbe.bump).rest {
+            match node.rest {
                 Some(rest) => cur = rest,
-                None => return depth,
+                None => return false,
             }
         }
     }
 
     fn v_thin_env_wide(&mut self, term: ExprId, ep: EnvPtr) -> Env {
-        if self.env_depth(ep) > 256 {
+        if self.env_depth_exceeds(ep, 256) {
             // Computing exact wide free-variable lists and materializing a
             // wide env costs O(depth) walk + hash-consing per closure for
             // little sharing gain on deep envs (e.g. `app-lam`); the
@@ -9050,6 +9058,27 @@ mod tests {
         assert_eq!(cache.get(&1), None);
         cache.insert(1, 200);
         assert_eq!(cache.get(&1), Some(200));
+    }
+
+    #[test]
+    fn environment_depth_counts_sparse_tails_and_wrapped_cons_lengths() {
+        let mut k = Kernel::default();
+        k.nbe.start_declaration(0, None, Params::EMPTY);
+        let v = k.nbe.alloc_nat_small(0);
+        let tail = k.nbe.intern_single_var_env(1 << 5, v);
+        let mut env = Some(tail);
+        for _ in 0..255 {
+            env = k.nbe.push_env(env, v);
+        }
+        assert!(!k.env_depth_exceeds(env.unwrap(), 256));
+        env = k.nbe.push_env(env, v);
+        assert!(k.env_depth_exceeds(env.unwrap(), 256));
+        for _ in 256..=u16::MAX {
+            env = k.nbe.push_env(env, v);
+        }
+        let head = env.unwrap();
+        assert_eq!(head.as_cons(&k.nbe.bump).cons_len, 0);
+        assert!(k.env_depth_exceeds(head, 256));
     }
 
     #[test]
