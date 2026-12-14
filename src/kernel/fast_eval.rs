@@ -6120,6 +6120,73 @@ impl Kernel {
             machine.disprove_equal(ha, hb)
         })
     }
+
+    /// Evaluate two closed expressions in the fast machine and compare them
+    /// as natural-number literals, within `budget` machine steps.
+    /// `Some(true)`/`Some(false)` only when both evaluate to literal
+    /// naturals; inconclusive otherwise.
+    pub(super) fn fast_eval_nat_eq_closed(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        budget: u64,
+    ) -> Option<bool> {
+        if !fast_eval_enabled()
+            || self.arena.highest_bvar(a).is_some()
+            || self.arena.highest_bvar(b).is_some()
+            || self.arena.highest_local(a).is_some()
+            || self.arena.highest_local(b).is_some()
+        {
+            return None;
+        }
+        self.with_fast_eval(|machine| {
+            machine.step_limit = budget;
+            let raw_a = machine
+                .compiler
+                .compile_expr(machine.kernel, &mut machine.nats, a);
+            let ir_a = machine
+                .compiler
+                .opt_ir(machine.kernel, &mut machine.nats, raw_a, 0);
+            let raw_b = machine
+                .compiler
+                .compile_expr(machine.kernel, &mut machine.nats, b);
+            let ir_b = machine
+                .compiler
+                .opt_ir(machine.kernel, &mut machine.nats, raw_b, 0);
+            let ha = machine.heap.alloc(Obj::Thunk {
+                ir: ir_a,
+                env_start: 0,
+                env_len: 0,
+            });
+            let hb = machine.heap.alloc(Obj::Thunk {
+                ir: ir_b,
+                env_start: 0,
+                env_len: 0,
+            });
+            machine.compare_roots.clear();
+            let va = machine.run_whnf(ha).ok()?;
+            machine.compare_roots.push(va);
+            machine.cur_env.clear();
+            let vb = machine.run_whnf(hb).ok()?;
+            let va = machine.heap.deref(machine.compare_roots.pop().unwrap());
+            let vb = machine.heap.deref(vb);
+            let na = machine.extract_nat_head(va)?;
+            let nb = machine.extract_nat_head(vb)?;
+            let out = match (na, nb) {
+                (NatHead::Small(x), NatHead::Small(y)) => Some(x == y),
+                (NatHead::Small(x), NatHead::Big(id)) | (NatHead::Big(id), NatHead::Small(x)) => {
+                    let sid = machine.nats.small(u64::from(x));
+                    machine.nats.equal(sid, id, &machine.kernel.arena).ok()
+                }
+                (NatHead::Big(i), NatHead::Big(j)) => {
+                    machine.nats.equal(i, j, &machine.kernel.arena).ok()
+                }
+                _ => None,
+            };
+            machine.compare_roots.clear();
+            out
+        })
+    }
 }
 
 #[cfg(test)]

@@ -7262,16 +7262,23 @@ impl Kernel {
                 {
                     let ta = orig_a.as_thunk(&self.nbe.bump);
                     let tb = orig_b.as_thunk(&self.nbe.bump);
-                    if ta.env.is_none()
-                        && ta.sub == 0
-                        && tb.env.is_none()
-                        && tb.sub == 0
-                        && self.fast_eval_disprove_closed_budgeted(ta.term, tb.term, 200_000)
-                    {
-                        self.nbe_record_order(
-                            self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
-                        );
-                        return Ok(false);
+                    // Closed terms may sit in captured-env thunks; the fast
+                    // evaluator re-checks closedness on the terms themselves.
+                    if ta.sub == 0 && tb.sub == 0 {
+                        if let Some(true) =
+                            self.fast_eval_nat_eq_closed(ta.term, tb.term, 200_000)
+                        {
+                            self.nbe_record_order(
+                                self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
+                            );
+                            return Ok(true);
+                        }
+                        if self.fast_eval_disprove_closed_budgeted(ta.term, tb.term, 200_000) {
+                            self.nbe_record_order(
+                                self.order_limit.map_or(u32::MAX, |l| l.saturating_sub(1)),
+                            );
+                            return Ok(false);
+                        }
                     }
                 }
             }
