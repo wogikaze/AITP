@@ -77,6 +77,37 @@ mod adaptive_heap {
     }
 }
 
+/// Heap retention policy for the mimalloc builds.
+#[cfg(all(not(feature = "profile"), target_env = "musl"))]
+mod heap_policy {
+    use std::ffi::{c_int, c_long};
+
+    unsafe extern "C" {
+        fn mi_option_set_default(option: c_int, value: c_long);
+        #[cfg(test)]
+        pub(super) fn mi_option_get(option: c_int) -> c_long;
+    }
+
+    /// `mi_option_purge_delay` in mimalloc v3's `mi_option_t`.
+    pub(super) const MI_OPTION_PURGE_DELAY: c_int = 15;
+
+    /// mimalloc v3 keeps freed pages committed for a second (its default
+    /// `purge_delay`) before giving them back. A large export's loader
+    /// tables and the workers' grown caches are freed and replaced within
+    /// that window, so their pages piled up in the peak RSS: purge them at
+    /// once. Small inputs that churn one heavy declaration's tables pay
+    /// for every purge in page faults, so they keep freed pages briefly
+    /// (mimalloc v2's default). As defaults, an explicit
+    /// `MIMALLOC_PURGE_DELAY` still wins.
+    pub fn configure(large: bool) {
+        let delay = if large { 0 } else { 10 };
+        // SAFETY: plain option store in mimalloc's option table; the option
+        // is read on every purge decision, so setting it here takes effect
+        // for all later frees.
+        unsafe { mi_option_set_default(MI_OPTION_PURGE_DELAY, delay) };
+    }
+}
+
 fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
     match path {
         Some(path) if path != "-" => {
@@ -97,13 +128,34 @@ fn run(path: Option<OsString>) -> Result<usize, Box<dyn std::error::Error>> {
     }
 }
 
-/// Small inputs touch only a few bytes of each arena chunk. Faulting a
-/// whole 2 MiB page per region wastes memory and time zeroing it. For larger
-/// heaps the reduced TLB pressure pays off. Use the same threshold as the
-/// parallel loader's bulk slabs and keep the inherited policy for streams.
+/// Page size policy for the heap, from the input: a regular file's size, or
+/// `None` for a stream.
 #[cfg(any(target_os = "linux", test))]
-fn wants_huge_pages(regular_file_size: Option<u64>) -> bool {
-    regular_file_size.is_none_or(|size| size >= 16 << 20)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeapPages {
+    /// Small inputs touch only a few bytes of each arena chunk: faulting a
+    /// whole 2 MiB page per region wastes memory and time zeroing it. Huge
+    /// pages only once the heap has grown (`adaptive_heap`).
+    OnGrowth,
+    /// 4 KiB pages throughout. mimalloc advises every arena it reserves for
+    /// huge pages, so with them a large export's heap faulted in 2 MiB
+    /// pages that its small objects left partly empty: more peak RSS and
+    /// fault time than the TLB misses they saved.
+    Small,
+    /// The inherited policy.
+    Inherited,
+}
+
+/// Same threshold as the parallel loader's bulk slabs. Streams keep the
+/// inherited policy: the stream reader holds the input in heap buffers.
+#[cfg(any(target_os = "linux", test))]
+fn heap_pages(regular_file_size: Option<u64>) -> HeapPages {
+    match regular_file_size {
+        None => HeapPages::Inherited,
+        Some(size) if size < 16 << 20 => HeapPages::OnGrowth,
+        Some(_) if cfg!(all(not(feature = "profile"), target_env = "musl")) => HeapPages::Small,
+        Some(_) => HeapPages::Inherited,
+    }
 }
 
 /// Per-process transparent huge page switch (`PR_SET_THP_DISABLE`). The
@@ -157,19 +209,25 @@ fn main() -> ExitCode {
         eprintln!("usage: aitp [FILE|-]");
         return ExitCode::FAILURE;
     }
+    #[cfg(any(target_os = "linux", all(not(feature = "profile"), target_env = "musl")))]
+    let size = path
+        .as_ref()
+        .filter(|p| *p != "-")
+        .and_then(|p| std::fs::metadata(p).ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len());
+    #[cfg(all(not(feature = "profile"), target_env = "musl"))]
+    heap_policy::configure(size.is_none_or(|size| size >= 16 << 20));
     #[cfg(target_os = "linux")]
     if restore_thp {
-        // Restore the inherited policy before the worker allocates its heap.
-        let size = path.as_ref()
-            .filter(|p| *p != "-")
-            .and_then(|p| std::fs::metadata(p).ok())
-            .filter(|m| m.is_file())
-            .map(|m| m.len());
-        if wants_huge_pages(size) {
-            huge_pages::enable();
-        } else {
-            #[cfg(all(not(feature = "profile"), target_env = "musl"))]
-            adaptive_heap::arm();
+        // Set the policy before the worker allocates its heap.
+        match heap_pages(size) {
+            HeapPages::Inherited => huge_pages::enable(),
+            HeapPages::Small => {}
+            HeapPages::OnGrowth => {
+                #[cfg(all(not(feature = "profile"), target_env = "musl"))]
+                adaptive_heap::arm();
+            }
         }
     }
     // Diagnostics (`AITP_DIAG`) go to stderr and their own log, never stdout.
@@ -230,12 +288,33 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    #[cfg(all(not(feature = "profile"), target_env = "musl"))]
     #[test]
-    fn huge_pages_only_for_large_or_unknown_inputs() {
-        assert!(!wants_huge_pages(Some(0)));
-        assert!(!wants_huge_pages(Some(1 << 20)));
-        assert!(!wants_huge_pages(Some((16 << 20) - 1)));
-        assert!(wants_huge_pages(Some(16 << 20)));
-        assert!(wants_huge_pages(None));
+    fn mimalloc_purge_delay_matches_the_pinned_version() {
+        use heap_policy::{MI_OPTION_PURGE_DELAY, mi_option_get};
+        // Do not mutate a global allocator setting in a parallel test runner.
+        if std::env::vars_os().any(|(name, _)| {
+            let name = name.to_string_lossy();
+            name.eq_ignore_ascii_case("MIMALLOC_PURGE_DELAY")
+                || name.eq_ignore_ascii_case("MIMALLOC_RESET_DELAY")
+        }) {
+            return;
+        }
+        // SAFETY: read the process-wide default at the v3 option index.
+        assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, 1000);
+    }
+
+    #[test]
+    fn huge_pages_by_input_size() {
+        assert_eq!(heap_pages(Some(0)), HeapPages::OnGrowth);
+        assert_eq!(heap_pages(Some(1 << 20)), HeapPages::OnGrowth);
+        assert_eq!(heap_pages(Some((16 << 20) - 1)), HeapPages::OnGrowth);
+        let large = if cfg!(all(not(feature = "profile"), target_env = "musl")) {
+            HeapPages::Small
+        } else {
+            HeapPages::Inherited
+        };
+        assert_eq!(heap_pages(Some(16 << 20)), large);
+        assert_eq!(heap_pages(None), HeapPages::Inherited);
     }
 }
