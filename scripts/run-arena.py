@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,41 @@ def measure(command, timeout, log_path, env=None, memory_limit=None):
             resource.setrlimit(resource.RLIMIT_AS, (memory_limit, memory_limit))
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    # Prefer GNU time: this process's own RSS would otherwise leak into
+    # wait4's ru_maxrss for the child (the hiwater mark survives fork/exec
+    # in the signal struct), inflating small tests to a ~13 MB floor.
+    # The rlimit path keeps the wait4 route because the limit must be
+    # applied between fork and exec.
+    if memory_limit is None and Path("/usr/bin/time").is_file():
+        time_path = log_path.with_suffix(".time")
+        with log_path.open("wb") as log:
+            start = time.monotonic()
+            cmd = ["/usr/bin/time", "-f", "%e %U %S %M %x", "-o", str(time_path)] + command
+            process = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env,
+                                       start_new_session=True)
+
+            def kill_group():
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+            timer = threading.Timer(timeout, kill_group)
+            timer.start()
+            try:
+                process.wait()
+            finally:
+                timer.cancel()
+            elapsed = time.monotonic() - start
+        timed_out = elapsed >= timeout and process.returncode < 0
+        exit_code, rss = process.returncode, None
+        try:
+            parts = time_path.read_text(encoding="utf-8").strip().splitlines()[-1].split()
+            exit_code, rss = int(parts[4]), int(parts[3]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+        return None if timed_out else exit_code, elapsed, rss
+
     with log_path.open("wb") as log:
         start = time.monotonic()
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env,
@@ -674,7 +710,8 @@ show its log. Local run of scripts/run-arena.py.</footer>
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", type=Path)
-    parser.add_argument("--checker", type=Path, default=Path("target/release/aitp"))
+    parser.add_argument("--checker", type=Path, default=None,
+                        help="checker binary (default: musl build if present, else target/release/aitp)")
     parser.add_argument("--name", default="aitp", help="checker name shown in the report")
     parser.add_argument("--output", type=Path, default=Path("target/arena/results.tsv"))
     parser.add_argument("--html", type=Path, default=Path("target/arena/report.html"))
@@ -701,6 +738,9 @@ def main():
     parser.add_argument("--memory-limit", type=float, metavar="GB",
                         help="address-space limit per run, so a runaway test fails alone")
     args = parser.parse_args()
+    if args.checker is None:
+        musl = Path("target/x86_64-unknown-linux-musl/release/aitp")
+        args.checker = musl if musl.is_file() else Path("target/release/aitp")
     if args.no_large:
         args.arena_repo = None
     previous = load_results(args.output) if args.output.exists() else []

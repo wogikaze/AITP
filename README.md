@@ -2,6 +2,8 @@
 
 Rust で実装した Lean 4 の依存型カーネルです。lean4export の NDJSON（および susz バイナリ形式）を入力として宣言を並列に型検査します。
 
+ビルドは musl 静的リンクが既定です（`.cargo/config.toml` の `build.target`）。小規模入力時のメモリ使用量を抑えるためです。事前に `rustup target add x86_64-unknown-linux-musl` と、Cコンパイラとして `zig`（`scripts/musl-cc` が自動検出します）または musl-tools を用意してください。glibc版が欲しい場合は `--target x86_64-unknown-linux-gnu` を付けてください。
+
 ```sh
 cargo run --release -- declarations.ndjson
 cargo run --release -- - < declarations.ndjson
@@ -70,6 +72,8 @@ cargo build --release
 python3 scripts/run-arena.py target/arena
 ```
 
+`cargo build --release` の成果物は musl バイナリ（`target/x86_64-unknown-linux-musl/release/aitp`）です。実行スクリプトはこのパスを自動で検出します。
+
 配布アーカイブには `mathlib` など 10 MB を超えるケースが含まれません。これらは [lean-kernel-arena](https://github.com/leanprover/lean-kernel-arena) のリポジトリで生成します。AITP と同じ階層に置くと、実行スクリプトが自動で検出します（場所は `--arena-repo` で指定できます）。
 
 ```sh
@@ -92,21 +96,21 @@ Lean Kernel Arena での結果です（2026-12-13 計測、最新コード）。
 | 配布アーカイブ 👍（`good/`） | 140 | 140 | 0 | 0 |
 | 大規模テスト 👍（`large/`、生成済みの 9 件） | 9 | 9 | 0 | 0 |
 
-配布アーカイブの小規模スイート（`good/` と `bad/` の238件）について、実行スクリプトの `--no-large` 実行（`bad/perf/ite-taken-branch-bad` を除く237件、診断オフ）では、受理は合計5.15秒、拒否は合計2.89秒（最大RSSのピークは131.8MB）でした。`ite-taken-branch-bad` はスクリプトの検証対象からは外していますが、個別実行では拒否できていることを確認しています（1.5秒、123MB）。ケース1件あたりの時間の中央値は約5msです。
+配布アーカイブの小規模スイート（`good/` と `bad/` の238件）について、実行スクリプトの `--no-large` 実行（`bad/perf/ite-taken-branch-bad` を除く237件、診断オフ）では、受理は合計3.36秒、拒否は合計2.04秒（最大RSSのピークは163.6MB）でした。`ite-taken-branch-bad` はスクリプトの検証対象からは外していますが、個別実行では拒否できていることを確認しています（1.69秒、144MB）。ケース1件あたりの時間の中央値は約3msです。
 
 大規模テストの内訳は次のとおりです。⏱ は経過時間、🧠 は最大 RSS です。計測は外部 wall-clock と最大 RSS で、同一機械（Intel Core Ultra 7 155H、22スレッド、約12 GiB RAM、WSL2）上で1回ずつ実行しました。並列ローダはスキャン済みのファイルページをその都度手放すため、ピークRSSはロード中のファイル常駐分を含みません（mathlib では 8.0 GB → 3.1 GB）。計測日は同一機械上の他プロセスの影響で時間が変動しました。
 
 | テスト | 宣言数 | 結果 | ⏱ | 🧠 |
 | --- | --- | --- | --- | --- |
-| init-prelude | 1,840 | 👍 | 0.05 s | 15.5 MB |
-| reachability | 4,413 | 👍 | 7.5 s | 419 MB |
-| init | 58,547 | 👍 | 3.0 s | 272 MB |
-| std | 101,146 | 👍 | 4.7 s | 420 MB |
-| con-leche | 36,747 | 👍 | 36.6 s | 3.7 GB |
-| navier-stokes-euler | 126,468 | 👍 | 22.5 s | 920 MB |
-| cslib | 401,985 | 👍 | 27.3 s | 1.2 GB |
-| cedar | 146,058 | 👍 | 6.4 s | 689 MB |
-| mathlib | 721,845 | 👍 | 101 s | 3.1 GB |
+| init-prelude | 1,840 | 👍 | 0.05 s | 12.6 MB |
+| reachability | 4,413 | 👍 | 3.5 s | 445 MB |
+| init | 58,547 | 👍 | 2.9 s | 330 MB |
+| std | 101,146 | 👍 | 6.4 s | 553 MB |
+| con-leche | 36,747 | 👍 | 24.1 s | 3.9 GB |
+| navier-stokes-euler | 126,468 | 👍 | 22.4 s | 1.1 GB |
+| cslib | 401,985 | 👍 | 24.1 s | 1.3 GB |
+| cedar | 146,058 | 👍 | 10.1 s | 872 MB |
+| mathlib | 721,845 | 👍 | 95 s | 3.2 GB |
 
 ## 他カーネルとの比較
 
@@ -116,10 +120,10 @@ Lean Kernel Arena での結果です（2026-12-13 計測、最新コード）。
 
 | テスト | AITP | 公式 | nanoda | lean4lean | con-leche | con-ron |
 | --- | --- | --- | --- | --- | --- | --- |
-| init-prelude | 0.05 s / 15.5 MB | 0.30 s / 106 MB | 0.075 s / 8.4 MB | 0.33 s / 31 MB | 0.27 s / 23 MB | 0.18 s / 60 MB |
-| reachability | 7.5 s / 419 MB | 61 s / 1.7 GB | 16 s / 2.3 GB | 誤って拒否（1.0 s） | 39 s / 4.8 GB | 21 s / 2.9 GB |
-| init | 3.0 s / 272 MB | 117 s / 607 MB | 29 s / 539 MB | 166 s / 531 MB | 54 s / 537 MB | 27 s / 734 MB |
-| cedar | 6.4 s / 689 MB | 256 s / 1.5 GB | 600 s 超でタイムアウト | 未計測 | 未計測 | 17.2 s / 1.0 GB（decline） |
+| init-prelude | 0.05 s / 12.6 MB | 0.30 s / 106 MB | 0.075 s / 8.4 MB | 0.33 s / 31 MB | 0.27 s / 23 MB | 0.18 s / 60 MB |
+| reachability | 3.5 s / 445 MB | 61 s / 1.7 GB | 16 s / 2.3 GB | 誤って拒否（1.0 s） | 39 s / 4.8 GB | 21 s / 2.9 GB |
+| init | 2.9 s / 330 MB | 117 s / 607 MB | 29 s / 539 MB | 166 s / 531 MB | 54 s / 537 MB | 27 s / 734 MB |
+| cedar | 10.1 s / 872 MB | 256 s / 1.5 GB | 600 s 超でタイムアウト | 未計測 | 未計測 | 17.2 s / 1.0 GB（decline） |
 
 init-prelude の RSS では nanoda（8.4MB）に劣りますが、それ以外は計測した全ケースで AITP が最速で、RSSも最小です。
 
