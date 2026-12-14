@@ -2169,6 +2169,10 @@ pub(super) struct Nbe {
     /// Fast-evaluator steps spent in this declaration on speculative
     /// refutations of closed conversion pairs (`v_race_disprove`).
     spec_fast_steps: u64,
+    /// Set while a chain `v_local_spine_tail_eq` could not show equal is
+    /// compared argument by argument, so that the levels below do not walk
+    /// the chain again.
+    spine_fallback: bool,
     /// The refutation racing the outermost long conversion of closed terms.
     race: Option<DisproveRace>,
     step_cap: u64,
@@ -2254,6 +2258,7 @@ impl Nbe {
         }
         self.steps = 0;
         self.spec_fast_steps = 0;
+        self.spine_fallback = false;
         self.race = None;
         let limit = step_limit();
         self.hard_step_limit = limit;
@@ -8683,6 +8688,18 @@ impl Kernel {
                         }
                         return Ok(None);
                     }
+                    if a.tag(&self.nbe.bump) == ValTag::NeuLocal && !self.nbe.spine_fallback {
+                        if self.v_local_spine_tail_eq(a, b)? {
+                            return Ok(Some(true));
+                        }
+                        // Not shown: compare argument by argument as before,
+                        // without walking the rest of the chain again at
+                        // every level below.
+                        self.nbe.spine_fallback = true;
+                        let equal = self.v_args_eq(a, b);
+                        self.nbe.spine_fallback = false;
+                        return Ok(equal?.then_some(true));
+                    }
                     if self.v_args_eq(a, b)? {
                         return Ok(Some(true));
                     }
@@ -8690,6 +8707,58 @@ impl Kernel {
                 Ok(None)
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Congruence for two applications of the same local, iterating (not
+    /// recursing) on the last argument while it is again an application of
+    /// one local on both sides: `s (s (... x))` against `s (s (... y))`, as
+    /// in normal forms of Church numerals, compares in constant stack depth
+    /// instead of one conversion frame per application. The other arguments
+    /// and the innermost pair are compared by `v_conv`.
+    ///
+    /// Only `true` is a result (every argument pair is convertible, so the
+    /// applications are); `false` means "not shown", and the caller's
+    /// argument-by-argument comparison decides as before.
+    fn v_local_spine_tail_eq(&mut self, mut a: VPtr, mut b: VPtr) -> R<bool> {
+        loop {
+            let (Some((Head::Local(i), _, n)), Some((Head::Local(j), _, m))) =
+                (a.neu_parts(&self.nbe.bump), b.neu_parts(&self.nbe.bump))
+            else {
+                return Ok(false);
+            };
+            if i != j || n != m {
+                return Ok(false);
+            }
+            if n == 0 {
+                return Ok(true);
+            }
+            for k in 0..n - 1 {
+                let ak = a.neu_arg(&self.nbe.bump, k);
+                let bk = b.neu_arg(&self.nbe.bump, k);
+                if ak != bk && !self.v_conv(ak, bk)? {
+                    return Ok(false);
+                }
+            }
+            self.v_step()?;
+            let la = a.neu_arg(&self.nbe.bump, n - 1);
+            let lb = b.neu_arg(&self.nbe.bump, n - 1);
+            if la == lb {
+                return Ok(true);
+            }
+            let la = self.v_whnf_core(la)?;
+            let lb = self.v_whnf_core(lb)?;
+            if la == lb {
+                return Ok(true);
+            }
+            if la.tag(&self.nbe.bump) == ValTag::NeuLocal
+                && lb.tag(&self.nbe.bump) == ValTag::NeuLocal
+            {
+                a = la;
+                b = lb;
+                continue;
+            }
+            return self.v_conv(la, lb);
         }
     }
 
@@ -8966,6 +9035,58 @@ mod tests {
         assert_eq!(cache.get(&1), None);
         cache.insert(1, 200);
         assert_eq!(cache.get(&1), Some(200));
+    }
+
+    #[test]
+    fn local_application_chains_compare_in_constant_depth() {
+        // Checker threads have large stacks (`scheduler::WORKER_STACK`): the
+        // refuted case below still recurses up to `DEPTH_LIMIT`.
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(local_application_chains_body)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn local_application_chains_body() {
+        // With `s : T -> T`, compare `s (s (... A1))` against `s (s (... A2))`,
+        // deeper than the NbE recursion limit, where `A1 := o` and `A2 := o`
+        // are different definitions of one value: congruence must not need
+        // a frame per application.
+        let mut k = Kernel::default();
+        k.refuel();
+        let sort = k.intern(Node::Sort(Univ::ONE));
+        let t = Name::new("s1:T");
+        k.register(t, Params::EMPTY, sort, None, false, false);
+        let t = k.intern(Node::Const(t, Levels::empty()));
+        let fun_ty = k.intern(Node::Pi(t, t));
+        let leaf = |k: &mut Kernel, name: &str, value: Option<ExprId>| {
+            let name = Name::new(name);
+            k.register(name, Params::EMPTY, t, value, value.is_some(), false);
+            k.set_height(name, 2);
+            name
+        };
+        let o = leaf(&mut k, "s1:o", None);
+        let o = k.intern(Node::Const(o, Levels::empty()));
+        let (a1, a2) = (leaf(&mut k, "s2:A1", Some(o)), leaf(&mut k, "s2:A2", Some(o)));
+        let (o1, o2) = (leaf(&mut k, "s2:O1", None), leaf(&mut k, "s2:O2", None));
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let fun_ty = k.v_eval(fun_ty, None, 0).unwrap();
+        let s = k.v_with_local(0, fun_ty, |_, s| Ok(s)).unwrap();
+        let local = s.as_neu_local(&k.nbe.bump).local;
+        let chain = |k: &mut Kernel, bottom: Name| {
+            let mut v = k.v_neu(Head::Const(bottom, Levels::empty()), &[]);
+            for _ in 0..5 * DEPTH_LIMIT {
+                v = k.v_neu(Head::Local(local), &[v]);
+            }
+            v
+        };
+        let (a, b) = (chain(&mut k, a1), chain(&mut k, a2));
+        assert!(k.v_conv(a, b).unwrap());
+        // Different opaque bottoms are never shown equal.
+        let (c, d) = (chain(&mut k, o1), chain(&mut k, o2));
+        assert!(!matches!(k.v_conv(c, d), Ok(true)));
     }
 
     #[test]
