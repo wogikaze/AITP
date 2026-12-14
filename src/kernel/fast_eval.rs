@@ -239,6 +239,14 @@ enum DefKind {
     Stuck,
 }
 
+/// Per-node analysis results. The constructor flag fits in the mask's padding.
+#[derive(Default, Clone, Copy)]
+struct IrAnalysis {
+    arity: u16,
+    used_mask: u64,
+    cheap_ctor: bool,
+}
+
 struct Compiler {
     defs: Vec<DefKind>,
     def_names: Vec<Name>,
@@ -249,8 +257,9 @@ struct Compiler {
     opt_cache: HashMap<IrId, IrId>,
     /// Capture depth (`highest_bvar + 1`) for each IR node.
     ir_capture: Vec<u16>,
-    /// Cached `(arity, used_mask)` per closure body `IrId` for O(1) `EtaWrap` checks.
-    clo_used: Vec<(u16, u64)>,
+    // `Bvar(u16::MAX)` needs one more slot than `ir_capture` can represent.
+    capture_overflow: bool,
+    analysis: Vec<IrAnalysis>,
     /// Cached `(depth_plus_1, free_bvar_mask)` per `IrId` for `extract_closed_key`.
     ir_free: Vec<(u16, u64)>,
     /// Active recursive resolutions (prevents caching incomplete optimizations).
@@ -280,7 +289,8 @@ impl Compiler {
             expr_cache: HashMap::default(),
             opt_cache: HashMap::default(),
             ir_capture: Vec::with_capacity(1024),
-            clo_used: Vec::with_capacity(1024),
+            capture_overflow: false,
+            analysis: Vec::with_capacity(1024),
             ir_free: Vec::with_capacity(1024),
             resolving_depth: 0,
             bool_true_def: 0,
@@ -327,7 +337,7 @@ impl Compiler {
         let id = IrId(self.ir.len() as u32);
         self.ir.push(node);
         self.ir_capture.push(capture);
-        self.clo_used.push((0, 0));
+        self.analysis.push(IrAnalysis::default());
         self.ir_free.push((0, 0));
         id
     }
@@ -427,13 +437,14 @@ impl Compiler {
     #[inline(always)]
     fn clo_used_mask(&mut self, body: IrId, arity: u16) -> u64 {
         let idx = body.0 as usize;
-        let (cached_ar, cached_mask) = self.clo_used[idx];
-        if cached_ar == arity {
-            return cached_mask;
+        let cached = self.analysis[idx];
+        if cached.arity == arity {
+            return cached.used_mask;
         }
         let mask = self.used_params(body, arity);
-        if cached_ar == 0 && arity != 0 {
-            self.clo_used[idx] = (arity, mask);
+        if cached.arity == 0 && arity != 0 {
+            self.analysis[idx].arity = arity;
+            self.analysis[idx].used_mask = mask;
         }
         mask
     }
@@ -446,7 +457,10 @@ impl Compiler {
             Ir::Bool(false) => return self.bool_false_ir,
             Ir::Stuck => return self.stuck_ir,
             Ir::SmallNat(_) | Ir::Nat(_) | Ir::Const(_) => 0,
-            Ir::Bvar(idx) => idx.saturating_add(1),
+            Ir::Bvar(idx) => {
+                self.capture_overflow |= idx == u16::MAX;
+                idx.saturating_add(1)
+            }
             Ir::App {
                 head,
                 args_start,
@@ -596,6 +610,10 @@ impl Compiler {
     /// de Bruijn index `arity - 1` at `depth == 0`) are referenced in `ir`.
     fn used_params(&self, ir: IrId, arity: u16) -> u64 {
         fn walk(c: &Compiler, id: IrId, arity: u32, depth: u32, mask: &mut u64) {
+            // All variables below this node are bound by inner binders.
+            if !c.capture_overflow && u32::from(c.ir_capture[id.0 as usize]) <= depth {
+                return;
+            }
             match c.ir[id.0 as usize] {
                 Ir::Bvar(idx) => {
                     let i = u32::from(idx);
@@ -682,7 +700,7 @@ impl Compiler {
     /// True if `ir` is an already-evaluated / zero-work value that can safely be
     /// substituted at multiple occurrences (even inside lambdas) without
     /// duplicating computation.
-    fn is_cheap_value(&self, id: IrId) -> bool {
+    fn is_cheap_value(&mut self, id: IrId) -> bool {
         match self.ir[id.0 as usize] {
             Ir::Erased
             | Ir::Stuck
@@ -696,6 +714,11 @@ impl Compiler {
                 args_start,
                 args_len,
             } => {
+                // IR is immutable. An unresolved definition may later become
+                // a constructor, so only remember successful checks.
+                if self.analysis[id.0 as usize].cheap_ctor {
+                    return true;
+                }
                 if let Ir::Const(def_id) = self.ir[head.0 as usize]
                     && let DefKind::Ctor {
                         num_params,
@@ -711,6 +734,7 @@ impl Compiler {
                             return false;
                         }
                     }
+                    self.analysis[id.0 as usize].cheap_ctor = true;
                     return true;
                 }
                 false
@@ -6192,6 +6216,35 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn used_params_preserves_free_variables_under_binders() {
+        let mut c = Compiler::new();
+        for arity in [2, u16::MAX] {
+            let local = c.push_ir(Ir::Bvar(arity - 1));
+            let free = c.push_ir(Ir::Bvar(arity));
+            let body = c.push_app(local, &[free]);
+            let lam = c.push_ir(Ir::Lam { arity, body, capture: 0 });
+            assert_eq!(c.used_params(lam, 3), 0b100);
+        }
+    }
+
+    #[test]
+    fn cheap_constructor_cache_waits_for_resolution() {
+        let mut c = Compiler::new();
+        let head = c.push_ir(Ir::Const(c.nat_succ_def));
+        let arg = c.push_ir(Ir::Bvar(0));
+        let app = c.push_app(head, &[arg]);
+        assert!(!c.is_cheap_value(app));
+        c.defs[c.nat_succ_def as usize] = DefKind::Ctor {
+            num_params: 0,
+            num_fields: 1,
+            proof_mask: 0,
+        };
+        assert!(c.is_cheap_value(app));
+        assert_eq!(c.clo_used_mask(app, 2), 0b10);
+        assert!(c.analysis[app.0 as usize].cheap_ctor);
+    }
 
     #[test]
     fn tagged_handle_roundtrip() {

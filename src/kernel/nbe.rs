@@ -8498,10 +8498,29 @@ impl Kernel {
                                 }
                             }
                         }
+                        let (name, len) = (c.name, c.len as usize);
+                        let (soft_before, fast_bool_before) =
+                            (self.nbe.soft_bails, self.nbe.fast_bool_uses);
                         if self.v_args_eq(a, b)? {
                             return Ok(Some(true));
                         }
                         if is_inductive {
+                            return Ok(Some(false));
+                        }
+                        // Constructor injectivity: two saturated applications
+                        // of the same constructor that are not proofs are
+                        // equal exactly when their arguments are, so a
+                        // definitive argument mismatch decides them. Structure
+                        // eta (`v_conv_stuck`) would otherwise compare the
+                        // fields again in declaration order, evaluating an
+                        // expensive field that `v_args_eq` skipped because a
+                        // cheap one already refuted. A `false` under a lowered
+                        // soft cap or from the fast-bool evaluator is not
+                        // definitive and keeps the general path.
+                        if self.nbe.soft_bails == soft_before
+                            && self.nbe.fast_bool_uses == fast_bool_before
+                            && self.v_saturated_constructor_not_proof(a, name, len)
+                        {
                             return Ok(Some(false));
                         }
                         return Ok(None);
@@ -8628,6 +8647,19 @@ impl Kernel {
             }
         }
         Ok(self.v_struct_eta(a, b)? || self.v_struct_eta(b, a)?)
+    }
+
+    /// Whether `value`, an application of `name` to `len` arguments, is a
+    /// constructor applied to all its parameters and fields and statically
+    /// known not to be a proof (its inductive type never lives in `Prop`).
+    fn v_saturated_constructor_not_proof(&mut self, value: VPtr, name: Name, len: usize) -> bool {
+        if !self.is_constructor(&name) {
+            return false;
+        }
+        let Some((params, fields, never_prop)) = self.constructor_info(&name) else {
+            return false;
+        };
+        len == params + fields && (never_prop || self.v_not_proof(value))
     }
 
     /// Structure eta: `a` a constructor application of a structure, each of
@@ -8818,6 +8850,24 @@ mod tests {
             let (a, b) = if reverse { (rhs, proj) } else { (proj, rhs) };
             assert!(k.v_conv(a, b).unwrap());
         }
+    }
+
+    #[test]
+    fn constructor_mismatch_decides_before_structure_eta() {
+        // `S.mk T d4096 E.x` against `S.mk T b E.y`: the cheap `E` field
+        // refutes the arguments; structure eta must not then compare the
+        // fields again in order, unfolding the whole definition chain.
+        let mut k = Kernel::default();
+        k.refuel();
+        let fx = crate::kernel::defeq::constructor_fixture(&mut k, 4096);
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        k.nbe.step_cap = 512;
+        let mut c = |name| k.v_neu(Head::Const(name, Levels::empty()), &[]);
+        let (t, x, y) = (c(fx.ty), c(fx.cheap_ctors[0]), c(fx.cheap_ctors[1]));
+        let (expensive, other) = (c(fx.chain_end), c(fx.other));
+        let lhs = k.v_neu(Head::Const(fx.mk, Levels::empty()), &[t, expensive, x]);
+        let rhs = k.v_neu(Head::Const(fx.mk, Levels::empty()), &[t, other, y]);
+        assert!(matches!(k.v_conv(lhs, rhs), Ok(false)));
     }
 
     #[test]

@@ -170,16 +170,21 @@ impl Kernel {
             // a cheap refutation (e.g. a Bool field) avoids evaluating
             // expensive sibling fields. The congruence probe below cannot
             // conclude from a mismatch, so without this the fallthrough
-            // re-evaluates the expensive fields.
+            // re-evaluates the expensive fields. `spine` lists arguments
+            // last-first, so the fields are the first `c_fields` entries.
+            // Proofs (a constructor of a `Prop`) are equal regardless of
+            // their fields, so the refutation needs a non-`Prop` type or
+            // proof irrelevance off.
             if same_head
                 && xs.len() == ys.len()
                 && !xs.is_empty()
                 && let Node::Const(ctor_name, _) = *self.arena.get(f)
                 && self.is_constructor(&ctor_name)
-                && let Some((c_params, c_fields, _)) = self.constructor_info(&ctor_name)
+                && let Some((c_params, c_fields, never_prop)) = self.constructor_info(&ctor_name)
                 && xs.len() == c_params + c_fields
+                && (never_prop || !proofs)
             {
-                for i in c_params..xs.len() {
+                for i in 0..c_fields {
                     let (x, y) = (xs[i], ys[i]);
                     if x == y {
                         continue;
@@ -647,6 +652,90 @@ const CONGRUENCE_FUEL: usize = 1 << 18;
 /// The same when only one argument differs.
 const CONGRUENCE_FUEL_SINGLE: usize = 1 << 22;
 
+/// Names of the constructor-injectivity test environment.
+#[cfg(test)]
+pub(super) struct ConstructorFixture {
+    pub ty: crate::arena::name::Name,
+    pub cheap_ctors: [crate::arena::name::Name; 2],
+    pub mk: crate::arena::name::Name,
+    pub other: crate::arena::name::Name,
+    pub chain_end: crate::arena::name::Name,
+}
+
+/// An environment where two constructor applications differ in a cheap field
+/// and in an expensive one: an opaque `T : Type` with `a b : T`, definitions
+/// `d0 := a` and `d{i+1} := d{i}` up to `d{depth}` (so `d{depth}` against `b`
+/// costs `depth` unfoldings), an enumeration `E` with constructors `E.x E.y`,
+/// and a structure `S (α : Type) : Type` with `S.mk : α → E → S α`: one
+/// parameter and two fields, so argument and field positions differ.
+#[cfg(test)]
+pub(super) fn constructor_fixture(k: &mut Kernel, depth: usize) -> ConstructorFixture {
+    use crate::arena::{level::Levels, name::{Name, Params}};
+    use std::sync::Arc;
+    let constant = |k: &mut Kernel, name: Name| k.intern(Node::Const(name, Levels::empty()));
+    let ty = k.intern(Node::Sort(Univ::ONE));
+    let ty_name = Name::new("s1:T");
+    k.register(ty_name, Params::EMPTY, ty, None, false, false);
+    let t = constant(k, ty_name);
+    let (a, other) = (Name::new("s1:a"), Name::new("s1:b"));
+    k.register(a, Params::EMPTY, t, None, false, false);
+    k.register(other, Params::EMPTY, t, None, false, false);
+    let mut value = constant(k, a);
+    let mut chain_end = a;
+    for i in 0..=depth {
+        let digits = i.to_string();
+        chain_end = Name::new(&format!("s{}:d{digits}", digits.len() + 1));
+        k.register(chain_end, Params::EMPTY, t, Some(value), true, false);
+        k.set_height(chain_end, i as u64 + 1);
+        value = constant(k, chain_end);
+    }
+    let recursor = |rules: Vec<(Name, ExprId, usize)>, params: usize, structure: Option<Name>| {
+        super::recursor::Recursor {
+            structure,
+            structure_sort: None,
+            major_sort_check: false,
+            num_minors: rules.len(),
+            rules,
+            params: Vec::new(),
+            num_params: params,
+            constructor_params: params,
+            num_motives: 1,
+            num_indices: 0,
+            is_recursive: false,
+            k_indices: None,
+        }
+    };
+    // The recursors are never applied: their rules only list constructors.
+    let unused_rhs = ty;
+    let (e, cheap_ctors) = (Name::new("s1:E"), [Name::new("s1:Es1:x"), Name::new("s1:Es1:y")]);
+    k.register(e, Params::EMPTY, ty, None, false, false);
+    let e_ty = constant(k, e);
+    for ctor in cheap_ctors {
+        k.register(ctor, Params::EMPTY, e_ty, None, false, false);
+    }
+    let rules = cheap_ctors.iter().map(|&c| (c, unused_rhs, 0)).collect();
+    Arc::make_mut(&mut k.recursors).insert(Name::new("s1:Es3:rec"), recursor(rules, 0, None));
+    let (structure, mk) = (Name::new("s1:S"), Name::new("s1:Ss2:mk"));
+    let type_to_type = k.intern(Node::Pi(ty, ty));
+    k.register(structure, Params::EMPTY, type_to_type, None, false, false);
+    let s = constant(k, structure);
+    let (alpha, alpha_up) = (k.intern(Node::Bvar(0)), k.intern(Node::Bvar(2)));
+    let s_alpha = k.intern(Node::App(s, alpha_up));
+    let mk_ty = k.intern(Node::Pi(e_ty, s_alpha));
+    let mk_ty = k.intern(Node::Pi(alpha, mk_ty));
+    let mk_ty = k.intern(Node::Pi(ty, mk_ty));
+    k.register(mk, Params::EMPTY, mk_ty, None, false, false);
+    let rules = vec![(mk, unused_rhs, 2)];
+    Arc::make_mut(&mut k.recursors).insert(Name::new("s1:Ss3:rec"), recursor(rules, 1, Some(structure)));
+    Arc::make_mut(&mut k.inductives).extend([e, structure]);
+    Arc::make_mut(&mut k.structures).insert(
+        structure,
+        super::projection::Structure { ctor: mk, num_params: 1, fields: 2, eta: true },
+    );
+    Arc::make_mut(&mut k.ctor_structures).insert(mk, (structure, 1, 2));
+    ConstructorFixture { ty: ty_name, cheap_ctors, mk, other, chain_end }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +793,30 @@ mod tests {
         // Without a cached mismatch, the pairs are compared in order.
         assert!(!k.try_congruence((fa, gb), &pairs, &mut ctx, 1, true, 1 << 10).unwrap());
         assert_eq!(k.cached_defeq(f, g, &ctx, true), Some(false));
+    }
+
+    #[test]
+    fn constructor_refutes_on_cheap_field_before_expensive_one() {
+        let mut k = Kernel::default();
+        k.refuel();
+        let fx = super::constructor_fixture(&mut k, 4096);
+        let c = |k: &mut Kernel, name| k.intern(Node::Const(name, Levels::empty()));
+        let (t, mk) = (c(&mut k, fx.ty), c(&mut k, fx.mk));
+        let (x, y) = (c(&mut k, fx.cheap_ctors[0]), c(&mut k, fx.cheap_ctors[1]));
+        let (expensive, other) = (c(&mut k, fx.chain_end), c(&mut k, fx.other));
+        // `S.mk T d4096 E.x` against `S.mk T b E.y`: the cheap field is the
+        // last argument, which `spine` lists first.
+        let pair = |k: &mut Kernel, value, tag| {
+            let f = k.intern(Node::App(mk, t));
+            let f = k.intern(Node::App(f, value));
+            k.intern(Node::App(f, tag))
+        };
+        let (lhs, rhs) = (pair(&mut k, expensive, x), pair(&mut k, other, y));
+        // Far less fuel than unfolding the definition chain takes: only the
+        // `E` field can decide the comparison within it.
+        k.fuel = 512;
+        let mut ctx = Vec::new();
+        assert!(!k.defeq(lhs, rhs, &mut ctx, 0, true).unwrap());
     }
 
     #[test]
