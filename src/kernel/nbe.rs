@@ -7306,6 +7306,23 @@ impl Kernel {
             }
             let ua = if a_stuck { None } else { self.v_unfold_info(a) };
             let ub = if b_stuck { None } else { self.v_unfold_info(b) };
+            // Like Lean's try_unfold_proj_app, expose a projected field
+            // before unfolding the opposite definition. Otherwise we can
+            // unroll a recursive tail past the point where both sides match.
+            let projection = match (a.tag(&self.nbe.bump), b.tag(&self.nbe.bump)) {
+                (ValTag::NeuProj, ValTag::NeuConst) if !a_stuck && ub.is_some() => Some(&mut a),
+                (ValTag::NeuConst, ValTag::NeuProj) if !b_stuck && ua.is_some() => Some(&mut b),
+                _ => None,
+            };
+            if let Some(proj) = projection
+                && let Some(reduced) = self.v_proj_extract(*proj)?
+            {
+                *proj = self.v_whnf_core(reduced)?;
+                if a == b {
+                    return Ok(true);
+                }
+                continue;
+            }
             match (ua, ub) {
                 (None, None) => return self.v_conv_stuck(a, b),
                 (Some((x, a_nat, ba)), Some((y, b_nat, bb))) => {
@@ -8759,6 +8776,48 @@ mod tests {
         assert_eq!(cache.get(&1), None);
         cache.insert(1, 200);
         assert_eq!(cache.get(&1), Some(200));
+    }
+
+    #[test]
+    fn projection_meets_definition_before_unfolding_its_body() {
+        // Box stores a type. Comparing boxed.field with that very type should
+        // expose the field, not traverse the chain of aliases on either side.
+        for reverse in [false, true] {
+            let mut k = Kernel::default();
+            k.refuel();
+            let ty = k.intern(Node::Sort(Univ::ONE));
+            let mut field = k.intern(Node::Sort(Univ::ZERO));
+            let mut alias = Name::new("s1:A");
+            for i in 0..128 {
+                alias = Name::new(&format!("s4:A{i:03}"));
+                k.register(alias, Params::EMPTY, ty, Some(field), true, false);
+                k.set_height(alias, i + 2);
+                field = k.intern(Node::Const(alias, Levels::empty()));
+            }
+            let name = Name::new("s3:Box");
+            let ctor = Name::new("s3:Boxs2:mk");
+            let boxed = Name::new("s5:boxed");
+            let sort = k.intern(Node::Sort(Univ::succ(Univ::ONE)));
+            k.register(name, Params::EMPTY, sort, None, false, false);
+            let box_ty = k.intern(Node::Const(name, Levels::empty()));
+            let ctor_ty = k.intern(Node::Pi(ty, box_ty));
+            k.register(ctor, Params::EMPTY, ctor_ty, None, false, false);
+            std::sync::Arc::make_mut(&mut k.structures).insert(
+                name,
+                crate::kernel::projection::Structure { ctor, num_params: 0, fields: 1, eta: true },
+            );
+            let mk = k.intern(Node::Const(ctor, Levels::empty()));
+            let value = k.intern(Node::App(mk, field));
+            k.register(boxed, Params::EMPTY, box_ty, Some(value), true, false);
+            k.set_height(boxed, 1);
+            k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+            k.nbe.step_cap = 128;
+            let s = k.v_neu(Head::Const(boxed, Levels::empty()), &[]);
+            let proj = k.v_neu(Head::Proj(name, 0, s), &[]);
+            let rhs = k.v_neu(Head::Const(alias, Levels::empty()), &[]);
+            let (a, b) = if reverse { (rhs, proj) } else { (proj, rhs) };
+            assert!(k.v_conv(a, b).unwrap());
+        }
     }
 
     #[test]
