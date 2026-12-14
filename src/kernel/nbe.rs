@@ -6958,11 +6958,27 @@ impl Kernel {
             || (f.is_some() && (Some(a) == f || Some(b) == f))
     }
 
-    fn v_as_fast_arg(&self, v: VPtr, depth: u32) -> Option<super::fast_eval::FastArg> {
+    /// Whether a constant applied at `levels` can be handed to `fast_eval` by
+    /// name. Evaluation never depends on universe levels: the evaluator's
+    /// compiler maps `Const(name, levels)` to the same definition for any
+    /// levels, refusing only a level count that differs from the constant's
+    /// parameter count, and so does this.
+    fn fast_eval_levels_fit(&self, name: Name, levels: Levels) -> bool {
+        self.nbe_visible_constant(&name)
+            .is_some_and(|constant| constant.params.len() == levels.len())
+    }
+
+    fn v_as_fast_arg(
+        &self,
+        v: VPtr,
+        depth: u32,
+        remaining: &mut u32,
+    ) -> Option<super::fast_eval::FastArg> {
         use super::fast_eval::FastArg;
-        if depth == 0 {
+        if depth == 0 || *remaining == 0 {
             return None;
         }
+        *remaining -= 1;
         match v.tag(&self.nbe.bump) {
             ValTag::Thunk => {
                 let t = v.as_thunk(&self.nbe.bump);
@@ -6970,14 +6986,14 @@ impl Kernel {
                     return Some(FastArg::Expr(t.term));
                 }
                 if let Some(forced) = t.force.get() {
-                    return self.v_as_fast_arg(forced, depth - 1);
+                    return self.v_as_fast_arg(forced, depth - 1, remaining);
                 }
                 None
             }
             ValTag::NatSmall => Some(FastArg::Nat(v.as_nat_small(&self.nbe.bump).n)),
             ValTag::NeuConst => {
                 let c = v.as_neu_const(&self.nbe.bump);
-                if !c.levels.is_empty() {
+                if c.len > *remaining || !self.fast_eval_levels_fit(c.name, c.levels) {
                     return None;
                 }
                 if c.len == 0 {
@@ -6985,7 +7001,7 @@ impl Kernel {
                 }
                 let mut args = Vec::with_capacity(c.len as usize);
                 for i in 0..c.len as usize {
-                    args.push(self.v_as_fast_arg(v.neu_arg(&self.nbe.bump, i), depth - 1)?);
+                    args.push(self.v_as_fast_arg(v.neu_arg(&self.nbe.bump, i), depth - 1, remaining)?);
                 }
                 Some(FastArg::App(c.name, args))
             }
@@ -7122,15 +7138,18 @@ impl Kernel {
         let other = self.v_unwrap_forced(other);
         if other.tag(&self.nbe.bump) == ValTag::NeuConst {
             let c = other.as_neu_const(&self.nbe.bump);
-            if !c.levels.is_empty() {
+            if !forced && c.name != self.nbe.known_names.decide() && self.nbe.steps < 50_000 {
                 return None;
             }
-            if !forced && c.name != self.nbe.known_names.decide() && self.nbe.steps < 50_000 {
+            // FastArg is a tree. Bound the total expansion of shared values,
+            // not just the depth; on exhaustion continue ordinary conversion.
+            let mut remaining = 4096;
+            if c.len > remaining || !self.fast_eval_levels_fit(c.name, c.levels) {
                 return None;
             }
             let mut args = Vec::with_capacity(c.len as usize);
             for i in 0..c.len as usize {
-                args.push(self.v_as_fast_arg(other.neu_arg(&self.nbe.bump, i), 64)?);
+                args.push(self.v_as_fast_arg(other.neu_arg(&self.nbe.bump, i), 64, &mut remaining)?);
             }
             let res = self.fast_eval_bool_app(c.name, &args)?;
             self.nbe.fast_bool_uses += 1;
@@ -9034,6 +9053,76 @@ mod tests {
         let lhs = k.v_neu(Head::Const(fx.mk, Levels::empty()), &[t, expensive, x]);
         let rhs = k.v_neu(Head::Const(fx.mk, Levels::empty()), &[t, other, y]);
         assert!(matches!(k.v_conv(lhs, rhs), Ok(false)));
+    }
+
+    #[test]
+    fn closed_bool_with_universe_polymorphic_argument_uses_fast_eval() {
+        // `pick (id.{1} Bool true)` against `true`, with `pick b := b`: the
+        // argument applies a universe-polymorphic constant, which the fast
+        // evaluator runs like any closed term since levels never affect
+        // evaluation.
+        let mut k = Kernel::default();
+        k.refuel();
+        let ty = k.intern(Node::Sort(Univ::ONE));
+        let bool_name = Name::new("s4:Bool");
+        let (false_name, true_name) = (Name::new("s4:Bools5:false"), Name::new("s4:Bools4:true"));
+        k.register(bool_name, Params::EMPTY, ty, None, false, false);
+        let bool_ty = k.intern(Node::Const(bool_name, Levels::empty()));
+        for ctor in [false_name, true_name] {
+            k.register(ctor, Params::EMPTY, bool_ty, None, false, false);
+        }
+        std::sync::Arc::make_mut(&mut k.recursors).insert(
+            Name::new("s4:Bools3:rec"),
+            crate::kernel::recursor::Recursor {
+                structure: None,
+                structure_sort: None,
+                major_sort_check: false,
+                // Never applied: the rules only list the constructors.
+                rules: vec![(false_name, ty, 0), (true_name, ty, 0)],
+                params: Vec::new(),
+                num_params: 0,
+                constructor_params: 0,
+                num_motives: 1,
+                num_minors: 2,
+                num_indices: 0,
+                is_recursive: false,
+                k_indices: None,
+            },
+        );
+        std::sync::Arc::make_mut(&mut k.inductives).insert(bool_name);
+        assert!(k.is_canonical_bool());
+        // `id.{u} : {α : Sort u} → α → α := fun α x => x`.
+        let u = Name::new("s1:u");
+        let sort_u = k.intern(Node::Sort(Univ::param(u)));
+        let (x0, x1) = (k.intern(Node::Bvar(0)), k.intern(Node::Bvar(1)));
+        let id_ty = k.intern(Node::Pi(x0, x1));
+        let id_ty = k.intern(Node::Pi(sort_u, id_ty));
+        let id_value = k.intern(Node::Lam(x0, x0));
+        let id_value = k.intern(Node::Lam(sort_u, id_value));
+        let id = Name::new("s2:id");
+        k.register(id, Params::from_names(&[u]), id_ty, Some(id_value), true, false);
+        let pick = Name::new("s4:pick");
+        let pick_ty = k.intern(Node::Pi(bool_ty, bool_ty));
+        let pick_value = k.intern(Node::Lam(bool_ty, x0));
+        k.register(pick, Params::EMPTY, pick_ty, Some(pick_value), true, false);
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let bool_val = k.v_neu(Head::Const(bool_name, Levels::empty()), &[]);
+        let true_val = k.v_neu(Head::Const(true_name, Levels::empty()), &[]);
+        let one = Levels::from_univs(&[Univ::ONE]);
+        let arg = k.v_neu(Head::Const(id, one), &[bool_val, true_val]);
+        let picked = k.v_neu(Head::Const(pick, Levels::empty()), &[arg]);
+        assert_eq!(k.v_try_fast_bool(picked, true_val, true), Some(true));
+        // A level count that does not match the constant's parameters is
+        // refused, as the evaluator's compiler refuses it.
+        let two = Levels::from_univs(&[Univ::ONE, Univ::ONE]);
+        for levels in [Levels::empty(), two] {
+            let bad = k.v_neu(Head::Const(id, levels), &[bool_val, true_val]);
+            let picked = k.v_neu(Head::Const(pick, Levels::empty()), &[bad]);
+            assert_eq!(k.v_try_fast_bool(picked, true_val, true), None);
+        }
+        assert_eq!(k.v_try_fast_bool(arg, true_val, true), Some(true));
+        assert!(k.v_as_fast_arg(arg, 64, &mut 2).is_none());
+        assert!(k.v_as_fast_arg(arg, 64, &mut 3).is_some());
     }
 
     #[test]
