@@ -1,5 +1,7 @@
 /target/
 scripts/lean4export-fast/.lake/
+scripts/batch-elab/.lake/
+scripts/merge-ndjson/target/
 
 # 実行時診断のログ
 aitp-diag-*.ndjson
