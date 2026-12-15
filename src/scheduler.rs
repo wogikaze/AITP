@@ -680,7 +680,7 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                     params,
                     ty,
                     value: Some(value),
-                    susz_block: None,
+                    lazy: None,
                     theorem,
                     allow_unsafe,
                     allow_partial,

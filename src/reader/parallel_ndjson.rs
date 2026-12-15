@@ -34,14 +34,15 @@
 use crate::{
     arena::{
         expr::{ExprId, Node},
-        interner::ArenaSeqCursor,
+        interner::{ArenaSeqCursor, TempNodeSlab},
         level::{Levels, Univ},
         lit::{NatLit, StrLit},
+        name::Name,
     },
     diag,
     error::{Error, Result},
     hash::{HashMap, HashSet},
-    kernel::Kernel,
+    kernel::{Kernel, LazyBlock},
     reader::{
         export::{
             Part, Scanned, ScannedDecl, ScannedExpr, ScannedLevel, apply_inductive_value,
@@ -52,6 +53,7 @@ use crate::{
             RawSimpleInductive, precheck_simple_inductive_ro, register_fast_decl,
             register_raw_simple_inductive, resolve_names_parallel,
         },
+        ndjson_blocks::{self, NdjsonBlock, NdjsonProofContext, Segment, SharedRank},
         simd,
     },
 };
@@ -59,7 +61,10 @@ use serde_json::Value;
 use std::{
     fs::File,
     os::unix::fs::FileExt,
-    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -115,6 +120,8 @@ enum DeclPayload {
 
 struct ChunkDecl {
     line_off: usize,
+    /// Absolute file offset of the record line (`u64::MAX` when unknown).
+    byte_start: u64,
     ie_lim: u32,
     in_lim: u32,
     payload: DeclPayload,
@@ -143,6 +150,8 @@ impl WorkerScratch {
 
 struct ChunkScanResult {
     ok: bool,
+    /// Absolute file offset of the line being parsed by the non-pure paths.
+    line_start: u64,
     line_count: usize,
     start_line: usize,
     start_ie: u32,
@@ -324,6 +333,64 @@ fn parse_u32_array_into(bytes: &[u8], pos: &mut usize, out: &mut Vec<u32>) -> bo
         }
         return eat_lit(bytes, pos, b"]");
     }
+}
+
+/// Parse a canonical `app`, `lam` or `forallE` record `line` (without its
+/// newline) into `(ie, node, child0, child1)` with raw export ids, where the
+/// children are `(fn, arg)` or `(type, body)`. `None` for any other shape.
+#[inline]
+pub(crate) fn parse_pure_line(line: &[u8]) -> Option<(u32, Node, u32, u32)> {
+    let mut p = 0usize;
+    let dummy = ExprId::from_raw(1)?;
+    if eat_lit(line, &mut p, b"{\"app\":{\"arg\":") {
+        let a = parse_u32_delim(line, &mut p)?;
+        if !eat_lit(line, &mut p, b",\"fn\":") {
+            return None;
+        }
+        let f = parse_u32_delim(line, &mut p)?;
+        if !eat_lit(line, &mut p, b"},\"ie\":") {
+            return None;
+        }
+        let id = parse_u32_delim(line, &mut p)?;
+        return (line.get(p..) == Some(b"}")).then_some((id, Node::App(dummy, dummy), f, a));
+    }
+    if eat_lit(line, &mut p, b"{\"ie\":") {
+        let id = parse_u32_delim(line, &mut p)?;
+        if !eat_lit(line, &mut p, b",\"lam\":{\"binderInfo\":")
+            || !skip_binder_info(line, &mut p)
+            || !eat_lit(line, &mut p, b",\"body\":")
+        {
+            return None;
+        }
+        let b = parse_u32_delim(line, &mut p)?;
+        if !eat_lit(line, &mut p, b",\"name\":")
+            || !skip_u32_delim(line, &mut p)
+            || !eat_lit(line, &mut p, b",\"type\":")
+        {
+            return None;
+        }
+        let t = parse_u32_delim(line, &mut p)?;
+        return (line.get(p..) == Some(b"}}")).then_some((id, Node::Lam(dummy, dummy), t, b));
+    }
+    if eat_lit(line, &mut p, b"{\"forallE\":{\"binderInfo\":") {
+        if !skip_binder_info(line, &mut p) || !eat_lit(line, &mut p, b",\"body\":") {
+            return None;
+        }
+        let b = parse_u32_delim(line, &mut p)?;
+        if !eat_lit(line, &mut p, b",\"name\":")
+            || !skip_u32_delim(line, &mut p)
+            || !eat_lit(line, &mut p, b",\"type\":")
+        {
+            return None;
+        }
+        let t = parse_u32_delim(line, &mut p)?;
+        if !eat_lit(line, &mut p, b"},\"ie\":") {
+            return None;
+        }
+        let id = parse_u32_delim(line, &mut p)?;
+        return (line.get(p..) == Some(b"}")).then_some((id, Node::Pi(dummy, dummy), t, b));
+    }
+    None
 }
 
 #[inline(always)]
@@ -1300,6 +1367,7 @@ fn parse_non_pure_streaming(
                     {
                         out.decls.push(ChunkDecl {
                             line_off,
+                            byte_start: out.line_start,
                             ie_lim: cursor.index() as u32,
                             in_lim: out.in_cursor,
                             payload: DeclPayload::Fast(ScannedDecl::Thm {
@@ -1364,6 +1432,7 @@ fn parse_non_pure_streaming(
                                     (lp_start as u32) | ((lp_len as u32) << 24) | (safety << 30);
                                 out.decls.push(ChunkDecl {
                                     line_off,
+                                    byte_start: out.line_start,
                                     ie_lim: cursor.index() as u32,
                                     in_lim: out.in_cursor,
                                     payload: DeclPayload::Fast(ScannedDecl::Def {
@@ -1445,6 +1514,7 @@ fn parse_line_fallback(
         };
         out.decls.push(ChunkDecl {
             line_off,
+            byte_start: out.line_start,
             ie_lim: cur_ie_lim,
             in_lim: cur_in_lim,
             payload,
@@ -1718,6 +1788,7 @@ fn parse_line_fallback(
             }
             out.decls.push(ChunkDecl {
                 line_off,
+                byte_start: out.line_start,
                 ie_lim: cur_ie_lim,
                 in_lim: cur_in_lim,
                 payload: DeclPayload::Fast(decl),
@@ -1729,6 +1800,7 @@ fn parse_line_fallback(
 
 fn scan_slice_direct(
     buf: &[u8],
+    base_off: u64,
     u64_pool: &mut Vec<u64>,
     cursor: &mut ArenaSeqCursor,
     raw_names: &RawNameSlab,
@@ -1766,6 +1838,7 @@ fn scan_slice_direct(
             Ok(true) => continue,
             Err(()) => return false,
             Ok(false) => {
+                out.line_start = base_off + pos as u64;
                 if parse_non_pure_streaming(
                     buf,
                     &mut pos,
@@ -1792,6 +1865,7 @@ fn scan_slice_direct(
             Ok(true) => continue,
             Err(()) => return false,
             Ok(false) => {
+                out.line_start = base_off + pos as u64;
                 if parse_non_pure_streaming(
                     buf,
                     &mut pos,
@@ -1815,6 +1889,7 @@ fn scan_slice_direct(
     if safe_end < len {
         let line_off = out.line_count;
         out.line_count += 1;
+        out.line_start = base_off + safe_end as u64;
         if parse_line_fallback(
             &buf[safe_end..len],
             line_off,
@@ -1848,6 +1923,7 @@ fn scan_chunk_direct(
     let ie_start = cursor.index() as u32;
     let mut out = ChunkScanResult {
         ok: true,
+        line_start: u64::MAX,
         line_count: 0,
         start_line: 0,
         start_ie: ie_start,
@@ -1869,6 +1945,7 @@ fn scan_chunk_direct(
         let slice = &mf.as_slice()[start as usize..end as usize];
         if !scan_slice_direct(
             slice,
+            start,
             &mut scratch.u64_pool,
             &mut cursor,
             raw_names,
@@ -2080,6 +2157,19 @@ pub(crate) fn load_parallel_file(
     kernel: &mut Kernel,
     threads: usize,
 ) -> Result<Option<usize>> {
+    let lazy = std::env::var("AITP_NDJSON_LAZY").is_ok_and(|v| v == "1");
+    load_parallel_file_with(file, file_len, kernel, threads, lazy)
+}
+
+/// [`load_parallel_file`], keeping theorem proofs used by nothing else out
+/// of the base arena when `lazy_proofs` (see [`crate::reader::ndjson_blocks`]).
+fn load_parallel_file_with(
+    file: &File,
+    file_len: u64,
+    kernel: &mut Kernel,
+    threads: usize,
+    lazy_proofs: bool,
+) -> Result<Option<usize>> {
     let timing = std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1");
     let use_mmap = std::env::var("AITP_MMAP").map_or(true, |v| v != "0");
     let t0 = Instant::now();
@@ -2211,9 +2301,19 @@ pub(crate) fn load_parallel_file(
         None
     };
 
+    // Lazy proof blocks: scan every node into a temporary table first, then
+    // keep only the nodes shared beyond a single theorem's proof in the arena.
+    let lazy = lazy_proofs && mapped.is_some();
+    let temp = lazy.then(|| TempNodeSlab::new(total_ie));
     // Pre-allocate BOTH `Arena::nodes` (1.71 GB) and `raw_names` (136 MB) as THP slabs!
-    let (arena_start, writer) = kernel.prepare_unindexed_batch(total_ie);
-    debug_assert_eq!(arena_start, 0);
+    let writer = match &temp {
+        Some(t) => t.writer(),
+        None => {
+            let (arena_start, writer) = kernel.prepare_unindexed_batch(total_ie);
+            debug_assert_eq!(arena_start, 0);
+            writer
+        }
+    };
     let Some(raw_names_slab) = RawNameSlab::alloc(total_in) else {
         return Ok(None);
     };
@@ -2317,8 +2417,10 @@ pub(crate) fn load_parallel_file(
         total_decls += res.decls.len();
         all_chunks.push(res);
     }
-    unsafe {
-        kernel.commit_unindexed_batch(total_ie);
+    if temp.is_none() {
+        unsafe {
+            kernel.commit_unindexed_batch(total_ie);
+        }
     }
     let t1 = Instant::now();
 
@@ -2630,7 +2732,10 @@ pub(crate) fn load_parallel_file(
     let t3 = Instant::now();
 
     // Phase 3a: Patch all placeholder nodes (`Const`/`Sort`/`Proj` in parallel).
-    let writer = kernel.patch_unindexed_writer();
+    let writer = match &temp {
+        Some(t) => t.writer(),
+        None => kernel.patch_unindexed_writer(),
+    };
     for c in &all_chunks {
         for p in &c.patches {
             match p.kind {
@@ -2719,8 +2824,134 @@ pub(crate) fn load_parallel_file(
         }
     });
     drop(chunk_us_maps);
-    drop(resolved_levels);
-    drop(single_levels);
+    let kept_levels = if temp.is_some() {
+        Some((resolved_levels, single_levels))
+    } else {
+        drop(resolved_levels);
+        drop(single_levels);
+        None
+    };
+
+    // Phase 3a': decide which nodes only a single theorem's proof uses, and
+    // copy the rest densely into the arena.
+    let t_own = Instant::now();
+    let mut rank: Option<SharedRank> = None;
+    let mut blocks: Vec<(Name, NdjsonBlock)> = Vec::new();
+    if let Some(temp) = temp {
+        let mut segments: Vec<Segment> = Vec::with_capacity(total_decls + 1);
+        let mut roots: Vec<u32> = Vec::with_capacity(total_decls * 2);
+        let mut seg_start = 0u32;
+        let mut prev_byte = data_start;
+        for c in &all_chunks {
+            for d in &c.decls {
+                let end = if d.ie_lim == 0 { c.start_ie } else { d.ie_lim };
+                let mut value = None;
+                match &d.payload {
+                    DeclPayload::Fast(sd) => match *sd {
+                        ScannedDecl::Thm { ty, val, .. } => {
+                            roots.push(ty);
+                            let fits = d.byte_start != u64::MAX
+                                && d.byte_start >= prev_byte
+                                && d.byte_start - prev_byte <= u64::from(u32::MAX);
+                            if fits && val >= seg_start && val < end {
+                                value = Some(val);
+                            } else {
+                                roots.push(val);
+                            }
+                        }
+                        ScannedDecl::Def { ty, val, .. } | ScannedDecl::Opaque { ty, val, .. } => {
+                            roots.push(ty);
+                            roots.push(val);
+                        }
+                        ScannedDecl::Axiom { ty, .. } | ScannedDecl::Quot { ty, .. } => {
+                            roots.push(ty);
+                        }
+                    },
+                    DeclPayload::SimpleInd(raw) => {
+                        roots.push(raw.ty);
+                        roots.push(raw.rec_ty);
+                        roots.extend(raw.constructors.iter().map(|c| c.1));
+                        roots.extend(raw.rec_rules.iter().map(|r| r.1));
+                    }
+                    DeclPayload::Inductive(v) => ndjson_blocks::inductive_expr_refs(v, &mut roots),
+                }
+                if end < seg_start {
+                    return Ok(None);
+                }
+                segments.push(Segment {
+                    start: seg_start,
+                    end,
+                    value,
+                });
+                seg_start = end;
+                prev_byte = d.byte_start;
+            }
+        }
+        segments.push(Segment {
+            start: seg_start,
+            end: total_ie as u32,
+            value: None,
+        });
+        let r = ndjson_blocks::analyze(&temp, total_ie, &segments, &roots, workers);
+        drop(segments);
+        drop(roots);
+        let shared = r.shared_count();
+        let (arena_start, w) = kernel.prepare_unindexed_batch(shared);
+        debug_assert_eq!(arena_start, 0);
+        if !ndjson_blocks::compact(&temp, &r, w, workers) {
+            return Ok(None);
+        }
+        unsafe {
+            kernel.commit_unindexed_batch(shared);
+        }
+        drop(temp);
+        // Renumber the simple inductives' expression references.
+        let renumber = |raw: &mut RawSimpleInductive| -> Option<()> {
+            raw.ty = r.index(raw.ty)?;
+            raw.rec_ty = r.index(raw.rec_ty)?;
+            for c in &mut raw.constructors {
+                c.1 = r.index(c.1)?;
+            }
+            for rule in &mut raw.rec_rules {
+                rule.1 = r.index(rule.1)?;
+            }
+            Some(())
+        };
+        for c in &mut all_chunks {
+            for d in &mut c.decls {
+                if let DeclPayload::SimpleInd(raw) = &mut d.payload
+                    && renumber(raw).is_none()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        // The proof block of every theorem whose value is owned.
+        seg_start = 0;
+        prev_byte = data_start;
+        for c in &all_chunks {
+            for d in &c.decls {
+                let end = if d.ie_lim == 0 { c.start_ie } else { d.ie_lim };
+                if let DeclPayload::Fast(ScannedDecl::Thm { name, val, .. }) = d.payload
+                    && !r.is_shared(val)
+                {
+                    blocks.push((
+                        resolved_names[name as usize],
+                        NdjsonBlock {
+                            offset: prev_byte,
+                            len: (d.byte_start - prev_byte) as u32,
+                            first_ie: seg_start,
+                            value_ie: val,
+                        },
+                    ));
+                }
+                seg_start = end;
+                prev_byte = d.byte_start;
+            }
+        }
+        rank = Some(r);
+    }
+    let t_own_end = Instant::now();
 
     // Phase 3b: Parallel read-only precheck of all `RawSimpleInductive` declarations
     // against the now-complete `Arena` (`telescope` + `mentions` across 22 cores!).
@@ -2761,6 +2992,39 @@ pub(crate) fn load_parallel_file(
     });
     let t4 = Instant::now();
 
+    let mut names_store = resolved_names;
+    let ndjson_ctx: Option<Arc<NdjsonProofContext>> = match rank {
+        Some(r) => {
+            let Some((levels, single)) = kept_levels else {
+                return Ok(None);
+            };
+            let Ok(f) = file.try_clone() else {
+                return Ok(None);
+            };
+            let ctx = Arc::new(NdjsonProofContext::new(
+                f,
+                r,
+                std::mem::take(&mut names_store),
+                levels,
+                single,
+                blocks,
+            ));
+            kernel.set_ndjson_context(ctx.clone());
+            Some(ctx)
+        }
+        None => None,
+    };
+    let resolved_names: &[Name] = match &ndjson_ctx {
+        Some(ctx) => ctx.names(),
+        None => &names_store,
+    };
+    let expr_of = |ie: u32| -> Option<ExprId> {
+        match &ndjson_ctx {
+            Some(ctx) => ctx.rank().expr(ie),
+            None => ExprId::from_raw(ie + 1),
+        }
+    };
+
     // Phase 4: Register declarations in exact file order!
     kernel.reserve_decls(total_decls);
     kernel.reserve_local_fast(max_name_bound);
@@ -2786,6 +3050,28 @@ pub(crate) fn load_parallel_file(
             kernel.set_line(line_no);
 
             let (res, needs_discard): (Result<()>, bool) = match &d.payload {
+                DeclPayload::Fast(ScannedDecl::Thm {
+                    name,
+                    ty,
+                    val,
+                    lp_off,
+                    lp_len,
+                }) if ndjson_ctx
+                    .as_ref()
+                    .is_some_and(|ctx| !ctx.rank().is_shared(*val)) =>
+                {
+                    let ctx = ndjson_ctx.as_ref().unwrap();
+                    let lps = &c.decl_lp_pool[*lp_off as usize..*lp_off as usize + *lp_len as usize];
+                    let params = params_cache.resolve_slice(lps, resolved_names);
+                    let nm = resolved_names[*name as usize];
+                    let (Some(block), Some(ty)) = (ctx.block_for(&nm), expr_of(*ty)) else {
+                        return Ok(None);
+                    };
+                    (
+                        kernel.add_lazy_thm_block(nm, params, ty, LazyBlock::Ndjson(block)),
+                        false,
+                    )
+                }
                 DeclPayload::Fast(sd) => {
                     let (name, lp_off, lp_len, ty, kind) = match *sd {
                         ScannedDecl::Thm {
@@ -2800,7 +3086,10 @@ pub(crate) fn load_parallel_file(
                             u32::from(lp_len),
                             ty,
                             FastDeclKind::Thm {
-                                val: ExprId::from_raw(val + 1).unwrap(),
+                                val: match expr_of(val) {
+                                    Some(v) => v,
+                                    None => return Ok(None),
+                                },
                             },
                         ),
                         ScannedDecl::Def {
@@ -2824,7 +3113,10 @@ pub(crate) fn load_parallel_file(
                                 lp_len,
                                 ty,
                                 FastDeclKind::Def {
-                                    val: ExprId::from_raw(val + 1).unwrap(),
+                                    val: match expr_of(val) {
+                                        Some(v) => v,
+                                        None => return Ok(None),
+                                    },
                                     safety,
                                     height: h,
                                 },
@@ -2855,7 +3147,10 @@ pub(crate) fn load_parallel_file(
                             u32::from(lp_len),
                             ty,
                             FastDeclKind::Opaque {
-                                val: ExprId::from_raw(val + 1).unwrap(),
+                                val: match expr_of(val) {
+                                    Some(v) => v,
+                                    None => return Ok(None),
+                                },
                             },
                         ),
                         ScannedDecl::Quot {
@@ -2872,19 +3167,22 @@ pub(crate) fn load_parallel_file(
                         }
                     };
                     let lps = &c.decl_lp_pool[lp_off as usize..lp_off as usize + lp_len as usize];
-                    let params = params_cache.resolve_slice(lps, &resolved_names);
+                    let params = params_cache.resolve_slice(lps, resolved_names);
+                    let Some(ty) = expr_of(ty) else {
+                        return Ok(None);
+                    };
                     register_fast_decl(
                         kernel,
                         resolved_names[name as usize],
                         params,
-                        ExprId::from_raw(ty + 1).unwrap(),
+                        ty,
                         kind,
                         &nat_names,
                     )
                 }
                 DeclPayload::SimpleInd(raw) => {
                     let ti0 = if timing { Some(Instant::now()) } else { None };
-                    let (r, used_pre) = register_raw_simple_inductive(kernel, raw, &resolved_names);
+                    let (r, used_pre) = register_raw_simple_inductive(kernel, raw, resolved_names);
                     if used_pre {
                         n_ind_pre += 1;
                         if let Some(ti0) = ti0 {
@@ -2913,8 +3211,10 @@ pub(crate) fn load_parallel_file(
                             }
                         },
                         &|id| {
-                            if id < ie_l as usize {
-                                Ok(ExprId::from_raw(id as u32 + 1).unwrap())
+                            if id < ie_l as usize
+                                && let Some(e) = expr_of(id as u32)
+                            {
+                                Ok(e)
                             } else {
                                 Err(Error::new(format!("unknown export index {id}")))
                             }
@@ -2958,7 +3258,7 @@ pub(crate) fn load_parallel_file(
     let t5 = Instant::now();
     if timing {
         eprintln!(
-            "[aitp load_timing] total={:.3}s | probe={:.3}s scan_direct={:.3}s unmap={:.3}s | names={:.3}s | levels+us={:.3}s | patch+ind={:.3}s | decls={:.3}s (ind={:.3}s pre={:.3}s/{n_ind_pre} fall={n_ind_fall} grp={n_ind_grp})",
+            "[aitp load_timing] total={:.3}s | probe={:.3}s scan_direct={:.3}s unmap={:.3}s | names={:.3}s | levels+us={:.3}s | patch+ind={:.3}s (own={:.3}s lazy={}/{}) | decls={:.3}s (ind={:.3}s pre={:.3}s/{n_ind_pre} fall={n_ind_fall} grp={n_ind_grp})",
             (t5 - t0).as_secs_f64(),
             (t_probe - t0).as_secs_f64(),
             (t_unmap0 - t_probe).as_secs_f64(),
@@ -2966,6 +3266,9 @@ pub(crate) fn load_parallel_file(
             (t2 - t1).as_secs_f64(),
             (t3 - t2).as_secs_f64(),
             (t4 - t3).as_secs_f64(),
+            (t_own_end - t_own).as_secs_f64(),
+            ndjson_ctx.as_ref().map_or(0, |c| c.rank().owned_count()),
+            total_ie,
             (t5 - t4).as_secs_f64(),
             dur_ind.as_secs_f64(),
             dur_ind_pre.as_secs_f64(),
@@ -3021,6 +3324,48 @@ mod tests {
         let tasks = kernel.take_tasks();
         assert!(crate::scheduler::check_parallel(&mut kernel, tasks, 2).is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn parallel_loader_decodes_lazy_proof_blocks() {
+        let data = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"idP\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"idP2\"}}\n",
+            "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"bad\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0}}\n",
+            "{\"const\":{\"name\":1,\"us\":[]},\"ie\":1}\n",
+            "{\"forallE\":{\"binderInfo\":\"default\",\"body\":1,\"name\":2,\"type\":1},\"ie\":2}\n",
+            "{\"bvar\":0,\"ie\":3}\n",
+            "{\"ie\":4,\"lam\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":1}}\n",
+            "{\"thm\":{\"all\":[3],\"levelParams\":[],\"name\":3,\"type\":2,\"value\":4}}\n",
+            // A proof sharing `ie 3` with nothing later, and an `app` record.
+            "{\"bvar\":0,\"ie\":5}\n",
+            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":1}}\n",
+            "{\"app\":{\"arg\":2,\"fn\":6},\"ie\":7}\n",
+            "{\"ie\":8,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":1}}\n",
+            "{\"thm\":{\"all\":[4],\"levelParams\":[],\"name\":4,\"type\":2,\"value\":8}}\n",
+        );
+        let bad = data.replace(
+            "\"name\":4,\"type\":2,\"value\":8",
+            "\"name\":4,\"type\":2,\"value\":7",
+        );
+        for (text, ok) in [(data.to_string(), true), (bad, false)] {
+            let (path, file, len) = temp_file_with(&text);
+            let mut kernel = Kernel::default();
+            kernel.disable_arena_index();
+            kernel.defer_checks();
+            let count = load_parallel_file_with(&file, len, &mut kernel, 2, true)
+                .expect("export should load")
+                .expect("export should use parallel fast path");
+            assert_eq!(count, 3);
+            let tasks = kernel.take_tasks();
+            assert_eq!(crate::scheduler::check_parallel(&mut kernel, tasks, 2).is_none(), ok);
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

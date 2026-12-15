@@ -47,6 +47,7 @@ cargo run --release -- - < declarations.ndjson
 | `AITP_FORCE_WORKERS` | 宣言数によらずワーカー数を使います（`1`） |
 | `AITP_SESSION_NODES` | NbEセッションを維持するノード数の上限（既定32768、0でセッション無効） |
 | `AITP_MMAP` | susz/NDJSONの大規模ファイルのmmapを無効化するには `0` |
+| `AITP_NDJSON_LAZY` | 大規模NDJSONで、1つの定理の証明だけが使う式をベースアリーナに置かず、検査時にファイルから読み直します（`1`）。最大RSSは減り、命令数は増えます |
 | `AITP_SUSZ_EAGER_BLOCKS` | suszのproofブロックを遅延デコードせず常時先読みします（`1`） |
 
 ## 実行時診断

@@ -263,6 +263,7 @@ pub struct Seed {
     canonical_nat: bool,
     fuel_limit: Option<usize>,
     susz_ctx: Option<Arc<crate::reader::susz::SuszProofContext>>,
+    ndjson_ctx: Option<Arc<crate::reader::ndjson_blocks::NdjsonProofContext>>,
 }
 
 impl Seed {
@@ -286,13 +287,20 @@ struct SessionCaches {
     checked: HashMap<(ExprId, u32), ExprId>,
 }
 
+/// A theorem proof kept out of the shared arena and decoded when checked.
+#[derive(Clone, Copy)]
+pub(crate) enum LazyBlock {
+    Susz(susz::read::BlockRef),
+    Ndjson(crate::reader::ndjson_blocks::NdjsonBlock),
+}
+
 /// Payload of a deferred declaration check.
 pub(crate) enum TaskKind {
     Constant {
         params: Params,
         ty: ExprId,
         value: Option<ExprId>,
-        susz_block: Option<susz::read::BlockRef>,
+        lazy: Option<LazyBlock>,
         theorem: bool,
         allow_unsafe: bool,
         allow_partial: bool,
@@ -443,6 +451,8 @@ pub struct Kernel {
     local_theorem_values: HashMap<Name, ExprId>,
     /// Shared Susz proof-block context for parallel lazy decoding on workers.
     susz_ctx: Option<Arc<crate::reader::susz::SuszProofContext>>,
+    /// Shared NDJSON proof-block context for parallel lazy decoding on workers.
+    ndjson_ctx: Option<Arc<crate::reader::ndjson_blocks::NdjsonProofContext>>,
     level_param_terms: HashMap<ExprId, bool>,
     fixed_levels: HashMap<(Name, usize), bool>,
     /// The evaluator's own budget for a declaration. Evaluations are cached,
@@ -530,6 +540,11 @@ impl Kernel {
     #[inline]
     pub(crate) fn push_unindexed_expr(&mut self, node: Node) -> ExprId {
         self.arena.push_unindexed(node)
+    }
+
+    /// See [`Arena::push_unshared`].
+    pub(crate) fn push_unshared_expr(&mut self, node: Node) -> ExprId {
+        self.arena.push_unshared(node)
     }
 
     pub(crate) fn intern(&mut self, node: Node) -> ExprId {
@@ -654,7 +669,7 @@ impl Kernel {
                 params,
                 ty,
                 value: Some(val),
-                susz_block: None,
+                lazy: None,
                 theorem: true,
                 allow_unsafe: false,
                 allow_partial: false,
@@ -771,7 +786,7 @@ impl Kernel {
                 params,
                 ty,
                 value: Some(val),
-                susz_block: None,
+                lazy: None,
                 theorem: false,
                 allow_unsafe,
                 allow_partial,
@@ -816,7 +831,7 @@ impl Kernel {
                 params,
                 ty,
                 value,
-                susz_block: None,
+                lazy: None,
                 theorem,
                 allow_unsafe: false,
                 allow_partial: false,
@@ -834,6 +849,17 @@ impl Kernel {
         ty: ExprId,
         block: susz::read::BlockRef,
     ) -> Result<()> {
+        self.add_lazy_thm_block(name, params, ty, LazyBlock::Susz(block))
+    }
+
+    /// Defer a theorem whose proof is decoded from `block` only when checked.
+    pub(crate) fn add_lazy_thm_block(
+        &mut self,
+        name: Name,
+        params: impl Into<Params>,
+        ty: ExprId,
+        block: LazyBlock,
+    ) -> Result<()> {
         let params = params.into();
         debug_assert!(self.defer);
         self.check_new_name(name, &params)?;
@@ -846,7 +872,7 @@ impl Kernel {
                 params,
                 ty,
                 value: None,
-                susz_block: Some(block),
+                lazy: Some(block),
                 theorem: true,
                 allow_unsafe: false,
                 allow_partial: false,
@@ -859,6 +885,33 @@ impl Kernel {
         self.susz_ctx = Some(ctx);
     }
 
+    pub(crate) fn set_ndjson_context(
+        &mut self,
+        ctx: Arc<crate::reader::ndjson_blocks::NdjsonProofContext>,
+    ) {
+        self.ndjson_ctx = Some(ctx);
+    }
+
+    /// Decode a lazily loaded proof block into this kernel's arena.
+    fn decode_lazy(&mut self, block: LazyBlock) -> Result<ExprId> {
+        match block {
+            LazyBlock::Susz(block) => {
+                let ctx = self
+                    .susz_ctx
+                    .clone()
+                    .expect("susz context required for proof block");
+                ctx.decode_block(block, self)
+            }
+            LazyBlock::Ndjson(block) => {
+                let ctx = self
+                    .ndjson_ctx
+                    .clone()
+                    .expect("ndjson context required for proof block");
+                ctx.decode_block(block, self)
+            }
+        }
+    }
+
     /// Resolve a theorem's proof term, lazily decoding its Susz proof block
     /// into the worker's overlay arena if needed.
     pub(super) fn resolve_theorem_value(&mut self, name: &Name) -> Result<Option<ExprId>> {
@@ -869,6 +922,13 @@ impl Kernel {
             return Ok(Some(v));
         }
         if let Some(ctx) = self.susz_ctx.clone()
+            && let Some(block) = ctx.block_for(name)
+        {
+            let v = ctx.decode_block(block, self)?;
+            self.local_theorem_values.insert(*name, v);
+            return Ok(Some(v));
+        }
+        if let Some(ctx) = self.ndjson_ctx.clone()
             && let Some(block) = ctx.block_for(name)
         {
             let v = ctx.decode_block(block, self)?;
@@ -1216,7 +1276,7 @@ impl Kernel {
                     params,
                     ty,
                     value,
-                    susz_block: None,
+                    lazy: None,
                     theorem: false,
                     allow_unsafe: unsafe_definition,
                     allow_partial: true,
@@ -1400,6 +1460,7 @@ impl Kernel {
             canonical_nat: self.canonical_nat,
             fuel_limit: self.fuel_limit,
             susz_ctx: self.susz_ctx.clone(),
+            ndjson_ctx: self.ndjson_ctx.clone(),
         }
     }
 
@@ -1444,6 +1505,7 @@ impl Kernel {
             canonical_nat: seed.canonical_nat,
             fuel_limit: seed.fuel_limit,
             susz_ctx: seed.susz_ctx.clone(),
+            ndjson_ctx: seed.ndjson_ctx.clone(),
             recursion_limit,
             ..Self::default()
         }
@@ -1474,7 +1536,7 @@ impl Kernel {
                 params,
                 ty,
                 value,
-                susz_block,
+                lazy,
                 theorem,
                 allow_unsafe,
                 allow_partial,
@@ -1526,14 +1588,8 @@ impl Kernel {
                 }
                 self.order_limit = Some(task.order);
                 if self.session {
-                    let value = match *susz_block {
-                        Some(block) => {
-                            let ctx = self
-                                .susz_ctx
-                                .clone()
-                                .expect("susz context required for proof block");
-                            Some(ctx.decode_block(block, self)?)
-                        }
+                    let value = match *lazy {
+                        Some(block) => Some(self.decode_lazy(block)?),
                         None => *value,
                     };
                     let result =
@@ -1544,13 +1600,9 @@ impl Kernel {
                     return result;
                 }
                 let checkpoint = self.checkpoint();
-                let value = match *susz_block {
+                let value = match *lazy {
                     Some(block) => {
-                        let ctx = self
-                            .susz_ctx
-                            .clone()
-                            .expect("susz context required for proof block");
-                        match ctx.decode_block(block, self) {
+                        match self.decode_lazy(block) {
                             Ok(v) => Some(v),
                             Err(err) => {
                                 self.discard_temporary(checkpoint);

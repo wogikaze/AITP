@@ -78,6 +78,64 @@ impl Drop for BulkSlab {
     }
 }
 
+/// A temporary node table laid out like `Arena::nodes` (chunks of `CHUNK`
+/// nodes behind a pointer table), so a loader can fill it through an
+/// [`ArenaNodeWriter`] before deciding which nodes the real arena keeps.
+pub(crate) struct TempNodeSlab {
+    _slab: Option<BulkSlab>,
+    _vec: Vec<Node>,
+    ptrs: Vec<*const Node>,
+    len: usize,
+}
+
+// SAFETY: the backing buffer never moves while the slab is alive; writers
+// target disjoint indices and reads happen after all writes are joined.
+unsafe impl Send for TempNodeSlab {}
+unsafe impl Sync for TempNodeSlab {}
+
+impl TempNodeSlab {
+    pub(crate) fn new(len: usize) -> Self {
+        let chunks = len.div_ceil(CHUNK).max(1);
+        let bytes = chunks * CHUNK * std::mem::size_of::<Node>();
+        let (slab, vec, base) = match BulkSlab::alloc(bytes) {
+            Some(slab) => {
+                let base = slab.ptr as *const Node;
+                (Some(slab), Vec::new(), base)
+            }
+            None => {
+                let vec: Vec<Node> = Vec::with_capacity(chunks * CHUNK);
+                let base = vec.as_ptr();
+                (None, vec, base)
+            }
+        };
+        let ptrs = (0..chunks).map(|c| unsafe { base.add(c * CHUNK) }).collect();
+        Self {
+            _slab: slab,
+            _vec: vec,
+            ptrs,
+            len,
+        }
+    }
+
+    /// A writer over all `len` slots.
+    pub(crate) fn writer(&self) -> ArenaNodeWriter {
+        ArenaNodeWriter {
+            ptrs: self.ptrs.as_ptr(),
+            total_cap: self.len,
+        }
+    }
+
+    /// The node at `index`.
+    ///
+    /// # Safety
+    /// Every slot must have been written, and no write may be in progress.
+    #[inline(always)]
+    pub(crate) unsafe fn get(&self, index: usize) -> Node {
+        debug_assert!(index < self.len);
+        unsafe { (*self.ptrs.get_unchecked(index >> CHUNK_BITS)).add(index & (CHUNK - 1)).read() }
+    }
+}
+
 /// A growable array stored in fixed-size chunks: growing never copies, so a
 /// table of hundreds of millions of entries needs no transient second copy,
 /// and truncating gives whole chunks back.
@@ -763,10 +821,6 @@ impl Arena {
     }
 
     /// The slot holding `node`, or the empty slot where it belongs.
-    fn find(&self, node: &Node) -> (usize, Option<ExprId>) {
-        self.find_hashed(node, self.hash(node))
-    }
-
     #[inline]
     fn find_hashed(&self, node: &Node, hash: u64) -> (usize, Option<ExprId>) {
         if self.slots.is_empty() {
@@ -812,6 +866,8 @@ impl Arena {
         let start = self.temp_start;
         let local_len = self.local_len();
         let indexed = local_len.saturating_sub(start);
+        // Nodes pushed unshared are indexed here too: keep the load under 3/4.
+        let capacity = capacity.max((indexed * 4 / 3 + 1).next_power_of_two());
         let mut hashes = vec![0u32; indexed];
         let mut known = self.slots.iter().filter(|&&entry| entry != 0).count() == indexed;
         if known {
@@ -839,6 +895,43 @@ impl Arena {
                 at = (at + 1) & mask;
             }
             self.slots[at] = slot(id, hash);
+        }
+    }
+
+    /// Remove the newest local node `id` from `slots`, if it is indexed.
+    /// Removing nodes newest first keeps every other probe chain intact.
+    fn unslot(&mut self, id: ExprId) {
+        let mask = self.slots.len() - 1;
+        let mut at = self.hash(self.get(id)) as usize & mask;
+        while self.slots[at] != 0 {
+            if slot_id(self.slots[at]) == Some(id) {
+                self.slots[at] = 0;
+                return;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// Append `node` to this layer without indexing it, even when other
+    /// nodes are indexed: an equal node interned later is not shared with
+    /// it. For proof blocks decoded into worker overlays, whose nodes the
+    /// unindexed base would not have shared either.
+    #[inline]
+    pub fn push_unshared(&mut self, node: Node) -> ExprId {
+        if self.unindexed || self.slots.is_empty() {
+            return self.push_unindexed(node);
+        }
+        let meta = self.compute_meta(&node);
+        if self.base.is_some() {
+            let id = ExprId::from_index(self.base_len + self.overlay_nodes.len());
+            self.overlay_nodes.push(node);
+            self.overlay_metas.push(meta);
+            id
+        } else {
+            let id = ExprId::from_index(self.base_len + self.nodes.len);
+            self.nodes.push(node);
+            self.metas.push_ready(meta);
+            id
         }
     }
 
@@ -1268,9 +1361,7 @@ impl Arena {
             } else {
                 while self.overlay_nodes.len() > size && self.overlay_nodes.len() > self.temp_start {
                     let newest = ExprId::from_index(self.base_len + self.overlay_nodes.len() - 1);
-                    let (at, found) = self.find(self.get(newest));
-                    debug_assert_eq!(found, Some(newest));
-                    self.slots[at] = 0;
+                    self.unslot(newest);
                     self.overlay_nodes.pop();
                     self.overlay_metas.pop();
                 }
@@ -1305,9 +1396,7 @@ impl Arena {
         }
         while self.nodes.len > size && self.nodes.len > self.temp_start {
             let newest = ExprId::from_index(self.base_len + self.nodes.len - 1);
-            let (at, found) = self.find(self.get(newest));
-            debug_assert_eq!(found, Some(newest));
-            self.slots[at] = 0;
+            self.unslot(newest);
             self.nodes.pop();
             self.metas.pop();
         }
