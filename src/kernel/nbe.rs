@@ -254,31 +254,30 @@ impl<T: Copy, const N: usize> SmallBuf<T, N> {
 
     #[inline]
     fn push(&mut self, value: T) {
-        if self.heap.is_empty() && self.len < N {
+        if self.len < N {
             self.inline[self.len].write(value);
-            self.len += 1;
         } else {
-            if self.heap.is_empty() {
-                self.heap.reserve(N * 2);
-                let slice = unsafe {
-                    std::slice::from_raw_parts(self.inline.as_ptr() as *const T, self.len)
-                };
-                self.heap.extend_from_slice(slice);
-            }
-            self.heap.push(value);
-            self.len += 1;
+            self.push_overflow(value);
         }
+        self.len += 1;
     }
 
-    #[inline]
-    fn inline_slice(&self) -> &[T] {
-        unsafe { std::slice::from_raw_parts(self.inline.as_ptr() as *const T, self.len) }
+    #[cold]
+    fn push_overflow(&mut self, value: T) {
+        if self.len == N {
+            self.heap.reserve(N * 2);
+            // SAFETY: the first N pushes initialized every inline element.
+            let slice = unsafe { std::slice::from_raw_parts(self.inline.as_ptr().cast::<T>(), N) };
+            self.heap.extend_from_slice(slice);
+        }
+        self.heap.push(value);
     }
 
     #[inline]
     fn as_slice(&self) -> &[T] {
-        if self.heap.is_empty() {
-            self.inline_slice()
+        if self.len <= N {
+            // SAFETY: push initializes the prefix before advancing len.
+            unsafe { std::slice::from_raw_parts(self.inline.as_ptr().cast::<T>(), self.len) }
         } else {
             &self.heap
         }
@@ -6579,6 +6578,9 @@ impl Kernel {
                         self.v_validate_levels(levels)?;
                     }
                     let clo_sub = self.v_sub_for_params(params, levels)?;
+                    // Closed applications stay lazy: reflection can consume
+                    // the original expression directly in the fast evaluator.
+                    let reuse_spine = check && env.is_some();
                     let mut dom_expr = dom0;
                     let mut dummy_val: Option<VPtr> = None;
                     let mut frame = SmallBuf::<VPtr, 16>::new();
@@ -6586,11 +6588,12 @@ impl Kernel {
                     loop {
                         i -= 1;
                         let arg = slice[i];
-                        let body_uses_arg = (self.arena.bvar_mask(body)
-                            & (1 | crate::arena::interner::BVAR_MASK_OVERFLOW))
-                            != 0;
+                        // A reusable spine needs every argument, including
+                        // those that the codomain does not depend on.
+                        let need_value = reuse_spine || (self.arena.bvar_mask(body)
+                            & (1 | crate::arena::interner::BVAR_MASK_OVERFLOW)) != 0;
                         let (arg_node, arg_closed) = self.arena.node_and_closed(arg);
-                        let value = if !body_uses_arg && !check {
+                        let value = if !check && !need_value {
                             *dummy_val.get_or_insert_with(|| self.nbe.alloc_sort(Univ::ZERO))
                         } else if let Node::Bvar(idx) = *arg_node {
                             let v = self.v_lookup(env, idx)?;
@@ -6638,7 +6641,7 @@ impl Kernel {
                                     return Err(Bail(line!()));
                                 }
                             }
-                            if body_uses_arg {
+                            if need_value {
                                 self.v_delay_thinned(arg, arg_env, sub)?
                             } else {
                                 *dummy_val.get_or_insert_with(|| self.nbe.alloc_sort(Univ::ZERO))
@@ -6651,6 +6654,13 @@ impl Kernel {
                             dom_expr = next_dom;
                             body = next_body;
                             continue;
+                        }
+                        // As in v_eval_uncached, a constant with delayed arguments
+                        // is a neutral. Only publish a complete spine; infer-only
+                        // frames may contain dummy values and must not escape.
+                        if i == 0 && reuse_spine {
+                            let value = self.v_neu(Head::Const(name, levels), frame.as_slice());
+                            self.nbe.insert_open_value(term, sub, env, value);
                         }
                         break self.v_eval_in_frame(body, None, frame.as_slice(), clo_sub)?;
                     }
@@ -9390,6 +9400,46 @@ mod tests {
             let (a, b) = if reverse { (rhs, proj) } else { (proj, rhs) };
             assert!(k.v_conv(a, b).unwrap());
         }
+    }
+
+    #[test]
+    fn checked_spine_preserves_non_dependent_arguments() {
+        let mut k = Kernel::default();
+        k.refuel();
+        let fx = crate::kernel::defeq::constructor_fixture(&mut k, 0);
+        let levels = Levels::empty();
+        let t = k.intern(Node::Const(fx.ty, levels));
+        let unary = k.intern(Node::Pi(t, t));
+        let binary = k.intern(Node::Pi(t, unary));
+        let f = Name::new("s1:f");
+        k.register(f, Params::EMPTY, binary, None, false, false);
+        let head = k.intern(Node::Const(f, levels));
+        let arg = k.intern(Node::Const(fx.other, levels));
+        let partial = k.intern(Node::App(head, arg));
+        let var = k.intern(Node::Bvar(0));
+        let open = k.intern(Node::App(partial, var));
+        let closed = k.intern(Node::App(partial, arg));
+        let bad = k.intern(Node::App(partial, t));
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let ty = k.v_eval(t, None, 0).unwrap();
+        let v = k.v_eval(arg, None, 0).unwrap();
+        let local = k.intern_local(0, ty);
+        let env = k.v_push(None, local);
+        for (term, env, last) in [(open, env, local), (closed, None, v)] {
+            let env = k.v_thin_env(term, env);
+            k.v_infer(term, env, 0, false).unwrap();
+            assert_eq!(k.v_infer(term, env, 0, true).unwrap(), ty);
+            let value = k.v_delay_thinned(term, env, 0).unwrap();
+            if env.is_none() {
+                assert_eq!(value.tag(&k.nbe.bump), ValTag::Thunk);
+            } else {
+                assert_eq!(value.tag(&k.nbe.bump), ValTag::NeuConst);
+            }
+            let value = k.v_force(value).unwrap();
+            assert_eq!(value.neu_arg(&k.nbe.bump, 0), v);
+            assert_eq!(value.neu_arg(&k.nbe.bump, 1), last);
+        }
+        assert!(k.v_infer(bad, None, 0, true).is_err());
     }
 
     #[test]
