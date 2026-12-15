@@ -5789,6 +5789,42 @@ impl Kernel {
         }
     }
 
+    // A wrapper can have a lower height than the projection it forwards to.
+    // Unfold it first so both sides can meet before the projection fires.
+    // This only selects a side; ordinary reduction and conversion still check
+    // the head, universe levels and arguments.
+    fn v_forwards_to(&self, from: VPtr, to: VPtr) -> bool {
+        if from.tag(&self.nbe.bump) != ValTag::NeuConst
+            || to.tag(&self.nbe.bump) != ValTag::NeuConst
+        {
+            return false;
+        }
+        let c = from.as_neu_const(&self.nbe.bump);
+        let target = to.as_neu_const(&self.nbe.bump).name;
+        if c.name == target {
+            return false;
+        }
+        let Some(mut body) = self.nbe_fast_const(c.name).and_then(|fc| fc.value) else {
+            return false;
+        };
+        // Bound the lookahead even for arbitrarily long telescopes/spines.
+        const LOOKAHEAD: u32 = 16;
+        for _ in 0..c.len.min(LOOKAHEAD) {
+            let Node::Lam(_, next) = *self.arena.get(body) else {
+                break;
+            };
+            body = next;
+        }
+        for _ in 0..LOOKAHEAD {
+            match *self.arena.get(body) {
+                Node::App(head, _) => body = head,
+                Node::Const(name, _) => return name == target,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Combined unfoldability metadata in a single `fast_const` lookup:
     /// `Some((height, is_native_app, has_closed_branch_scrutinee))`.
     #[inline]
@@ -7559,7 +7595,9 @@ impl Kernel {
                     // When a symbolic native `Nat` op cannot evaluate natively,
                     // prefer unfolding the other side first rather than expanding
                     // `Nat.add`/`Nat.sub`/`Nat.ble` in unary.
-                    if a_nat && !b_nat {
+                    let forward_a = !a_nat && !b_nat && x < y && self.v_forwards_to(a, b);
+                    let forward_b = !a_nat && !b_nat && y < x && self.v_forwards_to(b, a);
+                    if (a_nat && !b_nat) || forward_b {
                         match self.v_try_unfold_core(b)? {
                             Some(next) => {
                                 b = next;
@@ -7567,7 +7605,7 @@ impl Kernel {
                             }
                             None => b_stuck = true,
                         }
-                    } else if b_nat && !a_nat {
+                    } else if (b_nat && !a_nat) || forward_a {
                         match self.v_try_unfold_core(a)? {
                             Some(next) => {
                                 a = next;
@@ -9318,6 +9356,68 @@ mod tests {
         assert_eq!(k.nbe.forcing_steps, 14);
         k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
         assert_eq!(k.nbe.forcing_steps, 0);
+    }
+
+    /// `le x y := P0 x y`, `Pi x y := P(i+1) x y`, ..., `P(n-1) x y := Q x y`,
+    /// `ge x y := le y x` has a lower height than `le`. Unfolding `ge`
+    /// first avoids walking either side of the chain down to `Q`.
+    #[test]
+    fn conversion_unfolds_forwarder_before_taller_head() {
+        let n = 200;
+        let mut k = Kernel::default();
+        k.refuel();
+        let ty = k.intern(Node::Sort(Univ::ONE));
+        let prop = k.intern(Node::Sort(Univ::ZERO));
+        let t = Name::new("s1:T");
+        k.register(t, Params::EMPTY, ty, None, false, false);
+        let t_ty = k.intern(Node::Const(t, Levels::empty()));
+        let rel_ty = k.intern(Node::Pi(t_ty, prop));
+        let rel_ty = k.intern(Node::Pi(t_ty, rel_ty));
+        let (x0, x1) = (k.intern(Node::Bvar(0)), k.intern(Node::Bvar(1)));
+        // `fun x y => f a b` for the given argument order.
+        let lam2 = |k: &mut Kernel, f: Name, swap: bool| {
+            let f = k.intern(Node::Const(f, Levels::empty()));
+            let (p, q) = if swap { (x0, x1) } else { (x1, x0) };
+            let app = k.intern(Node::App(f, p));
+            let app = k.intern(Node::App(app, q));
+            let body = k.intern(Node::Lam(t_ty, app));
+            k.intern(Node::Lam(t_ty, body))
+        };
+        let q = Name::new("s1:Q");
+        k.register(q, Params::EMPTY, rel_ty, None, false, false);
+        let mut next = q;
+        for i in (0..n).rev() {
+            let digits = i.to_string();
+            let p = Name::new(&format!("s{}:P{digits}", digits.len() + 1));
+            let value = lam2(&mut k, next, false);
+            k.register(p, Params::EMPTY, rel_ty, Some(value), true, false);
+            k.set_height(p, (n - i) as u64);
+            next = p;
+        }
+        let (le, ge) = (Name::new("s2:le"), Name::new("s2:ge"));
+        let le_value = lam2(&mut k, next, false);
+        k.register(le, Params::EMPTY, rel_ty, Some(le_value), true, false);
+        k.set_height(le, n as u64 + 100);
+        let ge_value = lam2(&mut k, le, true);
+        k.register(ge, Params::EMPTY, rel_ty, Some(ge_value), true, false);
+        k.set_height(ge, 1);
+        let (a, b) = (Name::new("s1:a"), Name::new("s1:b"));
+        k.register(a, Params::EMPTY, t_ty, None, false, false);
+        k.register(b, Params::EMPTY, t_ty, None, false, false);
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let (va, vb) = (
+            k.v_neu(Head::Const(a, Levels::empty()), &[]),
+            k.v_neu(Head::Const(b, Levels::empty()), &[]),
+        );
+        let lhs = k.v_neu(Head::Const(le, Levels::empty()), &[va, vb]);
+        let rhs = k.v_neu(Head::Const(ge, Levels::empty()), &[vb, va]);
+        for (left, right) in [(lhs, rhs), (rhs, lhs)] {
+            let before = k.nbe.steps;
+            assert!(matches!(k.v_conv(left, right), Ok(true)));
+            assert!(k.nbe.steps - before < 32);
+        }
+        let wrong = k.v_neu(Head::Const(ge, Levels::empty()), &[va, vb]);
+        assert!(matches!(k.v_conv(lhs, wrong), Ok(false)));
     }
 
     #[test]
