@@ -346,3 +346,43 @@ fn too_large_results_fail() {
         Err(NatError::TooLarge(NatOp::Shl))
     ));
 }
+
+/// A worker's arena is an overlay that each session end truncates, while a
+/// store (`fast_eval`'s) outlives sessions. An input literal recorded from
+/// a truncated overlay node must neither be read through its old id when the
+/// same value comes in again (the id may now be past the overlay's end), nor
+/// change value when the id is reused by another literal.
+#[test]
+fn input_literals_outlive_overlay_truncation() {
+    use crate::arena::lit::NatLit;
+    let v = BigUint::one() << 64u32;
+    let w = BigUint::one() << 65u32;
+    let mut base = Arena::default();
+    base.disable_index();
+    let in_base = base.push_unindexed(Node::Nat(NatLit::from_big(v.clone())));
+    let mut overlay = Arena::overlay(std::sync::Arc::new(base));
+    // As on a large export, the base is not indexed: an equal literal built
+    // in the overlay is a node of its own.
+    let mark = overlay.checkpoint();
+    overlay.push_unindexed(Node::Bvar(0));
+    let in_overlay = overlay.push_unindexed(Node::Nat(NatLit::from_big(v.clone())));
+    assert_ne!(in_overlay, in_base);
+    let mut store = NatStore::new(small_config());
+    let a = store.input(in_overlay, &overlay);
+    // The session ends.
+    overlay.truncate(mark);
+    // The same value again, from the base: the old entry is not read through
+    // its dangling id.
+    let b = store.input(in_base, &overlay);
+    assert_eq!(store.value(b, &overlay).unwrap(), v);
+    assert!(store.equal(a, b, &overlay).unwrap());
+    // The id is reused by another literal: the number recorded before keeps
+    // its value.
+    overlay.push_unindexed(Node::Bvar(0));
+    let reused = overlay.push_unindexed(Node::Nat(NatLit::from_big(w.clone())));
+    assert_eq!(reused, in_overlay);
+    assert_eq!(store.value(a, &overlay).unwrap(), v);
+    let c = store.input(reused, &overlay);
+    assert_eq!(store.value(c, &overlay).unwrap(), w);
+    assert!(!store.equal(a, c, &overlay).unwrap());
+}

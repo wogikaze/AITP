@@ -22,6 +22,7 @@ use crate::{
     arena::{
         expr::{ExprId, Node},
         interner::Arena,
+        lit::NatLit,
     },
     hash::HashMap,
 };
@@ -55,8 +56,10 @@ impl NatId {
 enum Lit {
     /// A number below 2^64.
     Small(u64),
-    /// A literal of the input: the digits are those of the node.
-    Input(ExprId),
+    /// A literal of the input, by its interned digits. Not by the node's
+    /// `ExprId`: a store outlives the sessions whose overlay nodes it reads
+    /// (`fast_eval`'s), and a truncated overlay reuses or drops their ids.
+    Input(NatLit),
     Computed {
         value: Box<BigUint>,
         recipe: Recipe,
@@ -283,10 +286,10 @@ impl NatStore {
         }
         let big = value.as_big();
         let hash = hash_big(big);
-        if let Some(id) = self.find(hash, NatRef::Big(big), Some(arena)) {
+        if let Some(id) = self.find(hash, NatRef::Big(big)) {
             return id;
         }
-        self.push(Lit::Input(term), hash, Pool::Kept)
+        self.push(Lit::Input(value), hash, Pool::Kept)
     }
 
     /// A number below 2^64.
@@ -295,22 +298,20 @@ impl NatStore {
             return id;
         }
         let hash = hash_small(value);
-        if let Some(id) = self.find(hash, NatRef::Small(value), None) {
+        if let Some(id) = self.find(hash, NatRef::Small(value)) {
             return id;
         }
         self.push(Lit::Small(value), hash, Pool::Kept)
     }
 
     /// The entry with this hash and value, if it holds its digits.
-    fn find(&mut self, hash: u64, value: NatRef, arena: Option<&Arena>) -> Option<NatId> {
+    fn find(&mut self, hash: u64, value: NatRef) -> Option<NatId> {
         let &index = self.by_hash.get(&hash)?;
         let entry = &self.entries[index as usize];
         let same = match (&entry.lit, value) {
             (Lit::Small(x), NatRef::Small(y)) => *x == y,
             (Lit::Small(_), NatRef::Big(_)) | (_, NatRef::Small(_)) => false,
-            (Lit::Input(term), NatRef::Big(y)) => {
-                arena.is_some_and(|arena| matches!(*arena.get(*term), Node::Nat(x) if x.eq_big(y)))
-            }
+            (Lit::Input(x), NatRef::Big(y)) => x.eq_big(y),
             (Lit::Computed { value, .. }, NatRef::Big(y)) => **value == *y,
             (Lit::Evicted(_), _) => false,
         };
@@ -349,7 +350,7 @@ impl NatStore {
     }
 
     /// A computed number, with its recipe.
-    fn computed(&mut self, value: NatValue, recipe: Recipe, arena: &Arena) -> NatId {
+    fn computed(&mut self, value: NatValue, recipe: Recipe) -> NatId {
         let value = match value {
             NatValue::Small(small) => return self.small(small),
             NatValue::Big(value) => value,
@@ -360,7 +361,7 @@ impl NatStore {
         // skipping full-limb hashing avoids scanning tens of KB per operation.
         let hash = if pool == Pool::Kept {
             let h = hash_big(&value);
-            if let Some(id) = self.find(h, NatRef::Big(&value), Some(arena)) {
+            if let Some(id) = self.find(h, NatRef::Big(&value)) {
                 return id;
             }
             h
@@ -397,11 +398,11 @@ impl NatStore {
 
     /// Make a number's digits available, computing it again if it was
     /// evicted.
-    pub fn ensure(&mut self, id: NatId, arena: &Arena) -> Result<(), NatError> {
-        self.ensure_at(id, arena, 0)
+    pub fn ensure(&mut self, id: NatId, _arena: &Arena) -> Result<(), NatError> {
+        self.ensure_at(id, 0)
     }
 
-    fn ensure_at(&mut self, id: NatId, arena: &Arena, depth: u32) -> Result<(), NatError> {
+    fn ensure_at(&mut self, id: NatId, depth: u32) -> Result<(), NatError> {
         let Some(index) = id.entry() else {
             return Ok(());
         };
@@ -412,13 +413,9 @@ impl NatStore {
         if depth >= self.config.replay_depth {
             return Err(NatError::ReplayDepth);
         }
-        self.ensure_at(recipe.left, arena, depth + 1)?;
-        self.ensure_at(recipe.right, arena, depth + 1)?;
-        let value = arithmetic::compute_ref(
-            recipe.op,
-            self.peek(recipe.left, arena),
-            self.peek(recipe.right, arena),
-        )?;
+        self.ensure_at(recipe.left, depth + 1)?;
+        self.ensure_at(recipe.right, depth + 1)?;
+        let value = arithmetic::compute_ref(recipe.op, self.peek(recipe.left), self.peek(recipe.right))?;
         match value {
             NatValue::Small(small) => {
                 self.entries[index].lit = Lit::Small(small);
@@ -446,16 +443,13 @@ impl NatStore {
     }
 
     /// A number's digits, which must be available (`ensure`).
-    pub fn peek<'a>(&'a self, id: NatId, arena: &'a Arena) -> NatRef<'a> {
+    pub fn peek(&self, id: NatId) -> NatRef<'_> {
         if let Some(value) = id.inline_value() {
             return NatRef::Small(value);
         }
         match &self.entries[id.0 as usize].lit {
             Lit::Small(value) => NatRef::Small(*value),
-            Lit::Input(term) => match *arena.get(*term) {
-                Node::Nat(value) => NatRef::Big(value.as_big()),
-                _ => unreachable!("an input number is a literal"),
-            },
+            Lit::Input(value) => NatRef::Big(value.as_big()),
             Lit::Computed { value, .. } => NatRef::Big(value),
             Lit::Evicted(_) => panic!("an evicted number was read without `ensure`"),
         }
@@ -464,7 +458,7 @@ impl NatStore {
     /// A number as a `BigUint`.
     pub fn value(&mut self, id: NatId, arena: &Arena) -> Result<BigUint, NatError> {
         self.ensure(id, arena)?;
-        Ok(self.peek(id, arena).to_biguint())
+        Ok(self.peek(id).to_biguint())
     }
 
     pub fn is_zero(&self, id: NatId) -> bool {
@@ -482,10 +476,10 @@ impl NatStore {
     ) -> Result<NatOutcome, NatError> {
         self.ensure(left, arena)?;
         self.ensure(right, arena)?;
-        let value = arithmetic::compute_ref(op, self.peek(left, arena), self.peek(right, arena))?;
+        let value = arithmetic::compute_ref(op, self.peek(left), self.peek(right))?;
         let outcome = match value {
             NatValue::Bool(value) => NatOutcome::Bool(value),
-            value => NatOutcome::Nat(self.computed(value, Recipe { op, left, right }, arena)),
+            value => NatOutcome::Nat(self.computed(value, Recipe { op, left, right })),
         };
         let keep = match outcome {
             NatOutcome::Nat(id) => Some(id),
@@ -548,7 +542,7 @@ impl NatStore {
         }
         self.ensure(a, arena)?;
         self.ensure(b, arena)?;
-        let same = match (self.peek(a, arena), self.peek(b, arena)) {
+        let same = match (self.peek(a), self.peek(b)) {
             (NatRef::Small(x), NatRef::Small(y)) => x == y,
             (NatRef::Big(x), NatRef::Big(y)) => x.bits() == y.bits() && x == y,
             _ => false,
