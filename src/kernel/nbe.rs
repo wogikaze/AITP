@@ -56,9 +56,11 @@ const CHUNK_SHIFT: u32 = 18;
 const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 const WORDS_PER_CHUNK_SHIFT: u32 = CHUNK_SHIFT - 3;
 
-/// Maximum retained chunks kept warm across session resets (3 × 256 KiB = 768 KiB,
-/// bounding multi-worker RSS while keeping routine resets allocation-free).
-const RETAIN_CHUNKS: usize = 3;
+/// Maximum retained chunks kept warm across session resets (16 × 256 KiB =
+/// 4 MiB, a large input's whole session): sessions on large inputs fill
+/// several MiB, and unmapping the tail at every reset made the next session
+/// fault the same pages in again (cedar: 0.8M page faults, 4 s system time).
+const RETAIN_CHUNKS: usize = 16;
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
