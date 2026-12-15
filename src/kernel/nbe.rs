@@ -1970,6 +1970,16 @@ fn bump_decl_limit() -> usize {
 /// for racing a conversion with refutation attempts (`v_race_disprove`).
 const DISPROVE_RATIO: u64 = 32;
 
+/// The head of a value compared without reduction (`Kernel::v_rigid_head`):
+/// a constant applied to `arity` arguments, a literal or a sort.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RigidHead {
+    Const(Name, u32),
+    Nat(u64),
+    Str(ExprId),
+    Sort,
+}
+
 /// A refutation attempt racing a conversion of two closed terms that keeps
 /// unfolding (`Kernel::v_race_disprove`, `Kernel::v_race_tick`).
 #[derive(Clone, Copy)]
@@ -7913,41 +7923,10 @@ impl Kernel {
         // inductive heads in the caller (injectivity), inconclusive
         // otherwise.
         if n >= 2 && (unfoldable || self.ctor_structures.contains_key(&name)) {
-            let saved_cap = self.nbe.step_cap;
-            let saved_soft = self.nbe.soft_bails;
-            let probe_cap = self.nbe.steps.saturating_add(128).min(saved_cap);
-            self.nbe.step_cap = probe_cap;
-            let mut refuted = false;
-            for i in (0..n).rev() {
-                if skip(i) {
-                    checked_from = i;
-                    continue;
-                }
-                let (ai, bi) = unsafe { (*a_ptr.add(i), *b_ptr.add(i)) };
-                if ai == bi {
-                    checked_from = i;
-                    continue;
-                }
-                match self.v_conv(ai, bi) {
-                    Ok(false) if self.nbe.soft_bails == saved_soft => {
-                        refuted = true;
-                        break;
-                    }
-                    Ok(true) => {
-                        checked_from = i;
-                        continue;
-                    }
-                    _ => break,
-                }
-            }
-            self.nbe.step_cap = saved_cap;
-            self.nbe.soft_bails = saved_soft;
-            if refuted {
+            let Some(end) = self.v_probe_suffix(a, b, Some(&proofs), discarded) else {
                 return Ok(false);
-            }
-            if checked_from == 0 {
-                return Ok(true);
-            }
+            };
+            checked_from = end;
         }
         for i in 0..checked_from {
             if skip(i) {
@@ -7997,6 +7976,109 @@ impl Kernel {
         false
     }
 
+    /// The head of `value` when comparing it needs no reduction, for argument
+    /// probes: a constant (not a definition still to unfold), a literal or a
+    /// sort, already a value or a delayed atom whose forcing is immediate.
+    fn v_rigid_head(&self, value: VPtr) -> Option<RigidHead> {
+        match value.tag(&self.nbe.bump) {
+            ValTag::Thunk => match *self.arena.get(value.as_thunk(&self.nbe.bump).term) {
+                Node::Const(name, _) if self.v_const_rigid(name) => Some(RigidHead::Const(name, 0)),
+                Node::Nat(n) => n.to_u64().map(RigidHead::Nat),
+                Node::String(_) => Some(RigidHead::Str(value.as_thunk(&self.nbe.bump).term)),
+                Node::Sort(_) => Some(RigidHead::Sort),
+                _ => None,
+            },
+            ValTag::NeuConst => {
+                let c = value.as_neu_const(&self.nbe.bump);
+                self.v_const_rigid(c.name).then_some(RigidHead::Const(c.name, c.len))
+            }
+            ValTag::NatSmall => Some(RigidHead::Nat(value.as_nat_small(&self.nbe.bump).n)),
+            ValTag::Str => Some(RigidHead::Str(value.as_str(&self.nbe.bump).term)),
+            ValTag::Sort => Some(RigidHead::Sort),
+            _ => None,
+        }
+    }
+
+    /// Whether a constant has no definition to unfold.
+    fn v_const_rigid(&self, name: Name) -> bool {
+        self.nbe_fast_const(name).is_some_and(|fc| (fc.flags & FLAG_HAS_VALUE) == 0)
+    }
+
+    /// Whether an argument probe compares `a` and `b`, which can show a
+    /// mismatch without reducing both sides: one side is a rigid atom (a
+    /// constant without arguments, a literal or a sort) and the other is not
+    /// rigid, or both are rigid and differ. Pairs that would unfold on both
+    /// sides, and rigid pairs with one head, are left to the forward
+    /// comparison.
+    fn v_probe_refutable(&self, a: VPtr, b: VPtr) -> bool {
+        // The same constant on both sides is never a pair with differing
+        // heads, nor a rigid atom against a reducible side: no lookups.
+        let (ua, ub) = (self.v_unwrap_forced(a), self.v_unwrap_forced(b));
+        if ua.tag(&self.nbe.bump) == ValTag::NeuConst
+            && ub.tag(&self.nbe.bump) == ValTag::NeuConst
+            && ua.as_neu_const(&self.nbe.bump).name == ub.as_neu_const(&self.nbe.bump).name
+        {
+            return false;
+        }
+        match (self.v_rigid_head(ua), self.v_rigid_head(ub)) {
+            (Some(x), Some(y)) => x != y,
+            (Some(x), None) | (None, Some(x)) => !matches!(x, RigidHead::Const(_, n) if n > 0),
+            (None, None) => false,
+        }
+    }
+
+    /// None refutes the arguments; otherwise the forward pass must check
+    /// the returned prefix. Only a contiguous, proven suffix may be omitted.
+    fn v_probe_suffix(
+        &mut self,
+        a: VPtr,
+        b: VPtr,
+        proofs: Option<&ProofMask>,
+        discarded: u64,
+    ) -> Option<usize> {
+        let (ap, n) = a.neu_args_ptr_len(&self.nbe.bump);
+        let (bp, m) = b.neu_args_ptr_len(&self.nbe.bump);
+        if m != n {
+            return None;
+        }
+        // The forward pass already starts with the first unequal pair.
+        // Probing it cannot avoid any earlier work, and may time out only
+        // to repeat the same comparison under the original budget.
+        let first = (0..n).find(|&i| {
+            // SAFETY: both spines have n entries and stay pinned until reset.
+            unsafe { *ap.add(i) != *bp.add(i) && !arg_skipped(proofs, discarded, i) }
+        });
+        let Some(first) = first else { return Some(0) };
+        let saved_cap = self.nbe.step_cap;
+        let saved_soft = self.nbe.soft_bails;
+        self.nbe.step_cap = self.nbe.steps.saturating_add(128).min(saved_cap);
+        let mut end = n;
+        let mut refuted = false;
+        for i in (first + 1..n).rev() {
+            // SAFETY: both spines have n entries and stay pinned until reset.
+            let (x, y) = unsafe { (*ap.add(i), *bp.add(i)) };
+            if x != y && !arg_skipped(proofs, discarded, i) {
+                if !self.v_probe_refutable(x, y) {
+                    continue;
+                }
+                match self.v_conv(x, y) {
+                    Ok(true) => (),
+                    Ok(false) if self.nbe.soft_bails == saved_soft => {
+                        refuted = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if end == i + 1 {
+                end = i;
+            }
+        }
+        self.nbe.step_cap = saved_cap;
+        self.nbe.soft_bails = saved_soft;
+        (!refuted).then_some(end)
+    }
+
     fn v_args_eq(&mut self, a: VPtr, b: VPtr) -> R<bool> {
         let (Some((ha, a_ptr, n)), Some((_, b_ptr, m))) =
             (a.neu_parts(&self.nbe.bump), b.neu_parts(&self.nbe.bump))
@@ -8025,42 +8107,10 @@ impl Kernel {
             && (self.v_height(a).is_some()
                 || matches!(ha, Head::Const(nm, _) if self.ctor_structures.contains_key(&nm)))
         {
-            let saved_cap = self.nbe.step_cap;
-            let saved_soft = self.nbe.soft_bails;
-            let probe_cap = self.nbe.steps.saturating_add(128).min(saved_cap);
-            self.nbe.step_cap = probe_cap;
-            let mut refuted = false;
-            for i in (0..n).rev() {
-                if skip(i) {
-                    checked_from = i;
-                    continue;
-                }
-                // SAFETY: bump chunks stay pinned for the entire declaration.
-                let (ai, bi) = unsafe { (*a_ptr.add(i), *b_ptr.add(i)) };
-                if ai == bi {
-                    checked_from = i;
-                    continue;
-                }
-                match self.v_conv(ai, bi) {
-                    Ok(false) if self.nbe.soft_bails == saved_soft => {
-                        refuted = true;
-                        break;
-                    }
-                    Ok(true) => {
-                        checked_from = i;
-                        continue;
-                    }
-                    _ => break,
-                }
-            }
-            self.nbe.step_cap = saved_cap;
-            self.nbe.soft_bails = saved_soft;
-            if refuted {
+            let Some(end) = self.v_probe_suffix(a, b, proofs.as_ref(), discarded) else {
                 return Ok(false);
-            }
-            if checked_from == 0 {
-                return Ok(true);
-            }
+            };
+            checked_from = end;
         }
         // A stuck recursor application lists its minor premises (branches)
         // before its major premise and indices, so the forward pass below
@@ -9578,6 +9628,29 @@ mod tests {
         }
         let wrong = k.v_neu(Head::Const(ge, Levels::empty()), &[va, vb]);
         assert!(matches!(k.v_conv(lhs, wrong), Ok(false)));
+    }
+
+    #[test]
+    fn argument_probes_skip_pairs_that_reduce_on_both_sides() {
+        let mut k = Kernel::default();
+        k.refuel();
+        let fx = crate::kernel::defeq::constructor_fixture(&mut k, 2);
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let mut c = |name| k.v_neu(Head::Const(name, Levels::empty()), &[]);
+        let (x, y, b, t) = (c(fx.cheap_ctors[0]), c(fx.cheap_ctors[1]), c(fx.other), c(fx.ty));
+        let (d2, d1) = (c(fx.chain_end), c(Name::new("s2:d1")));
+        let pair = k.v_neu(Head::Const(fx.mk, Levels::empty()), &[t, b, x]);
+        // Distinct rigid atoms, and an atom against a definition: probed.
+        assert!(k.v_probe_refutable(x, y));
+        assert!(k.v_probe_refutable(d2, b));
+        assert!(k.v_probe_refutable(b, d2));
+        // The same head, two definitions, or a rigid application against a
+        // definition: left to the forward comparison.
+        assert!(!k.v_probe_refutable(x, x));
+        assert!(!k.v_probe_refutable(d2, d1));
+        assert!(!k.v_probe_refutable(pair, d2));
+        // A probe still refutes distinct constructors.
+        assert!(matches!(k.v_conv(x, y), Ok(false)));
     }
 
     #[test]
