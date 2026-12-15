@@ -20,6 +20,7 @@ use crate::{
     },
     hash::HashMap,
 };
+use std::rc::Rc;
 
 const BOOL_TRUE: &str = "s4:Bools4:true";
 const BOOL_FALSE: &str = "s4:Bools5:false";
@@ -225,6 +226,9 @@ enum DefKind {
         is_nat_rec: bool,
         is_bool_rec: bool,
         is_list_rec: bool,
+        /// For a K-like recursor (`Eq.rec`): its constructor's indices,
+        /// compiled over the parameters (`Bvar(0)` is the last parameter).
+        k_indices: Option<Rc<[IrId]>>,
         /// Bit `i` (0..64) set iff argument `i` (0..=major_at) is referenced by
         /// any rule or is the major premise.
         used_mask: u64,
@@ -2438,6 +2442,29 @@ impl Compiler {
                 // `finish_rec` never reads `α` (param 0) or `motive` (param 1) of `List.rec`.
                 used_mask &= !3u64;
             }
+            let k_indices = match (&rec.k_indices, rules.as_slice()) {
+                (Some(indices), [(_, 0, _)])
+                    if indices.len() == rec.num_indices && rec.num_params < 64 =>
+                {
+                    let compiled: Rc<[IrId]> = indices
+                        .iter()
+                        .map(|&index| {
+                            let raw = self.compile_expr(kernel, nats, index);
+                            self.opt_ir(kernel, nats, raw, 0)
+                        })
+                        .collect();
+                    // The K check reads the parameters and the indices.
+                    let params = (1u64 << rec.num_params) - 1;
+                    let indices = if major_at >= 64 {
+                        u64::MAX
+                    } else {
+                        ((1u64 << major_at) - 1) & !((1u64 << before.min(63)) - 1)
+                    };
+                    used_mask |= params | indices;
+                    Some(compiled)
+                }
+                _ => None,
+            };
             self.resolving_depth -= 1;
             self.defs[def_id as usize] = DefKind::Rec {
                 before,
@@ -2446,6 +2473,7 @@ impl Compiler {
                 is_nat_rec,
                 is_bool_rec,
                 is_list_rec,
+                k_indices,
                 used_mask,
                 rules,
             };
@@ -2721,7 +2749,8 @@ impl Heap {
                 | Frame::IfBool { .. }
                 | Frame::CaseNat { .. }
                 | Frame::CaseList { .. }
-                | Frame::MemoFinish { .. } => {}
+                | Frame::MemoFinish { .. }
+                | Frame::Stop => {}
             }
         }
 
@@ -3088,6 +3117,8 @@ enum Frame {
     MemoFinish {
         key: MemoKey,
     },
+    /// The bottom of a nested `run_whnf` (`Machine::run_nested`).
+    Stop,
     CloMemoFinish {
         key: CloMemoKey,
         body: IrId,
@@ -4839,6 +4870,7 @@ impl<'a> Machine<'a> {
                             self.heap.nodes[th.0 as usize] = Obj::Ind(target);
                             mode = EvalMode::Return(target);
                         }
+                        Frame::Stop => return Ok(val),
                         Frame::MemoFinish { key } => {
                             if let Some(small) = self.extract_small(val) {
                                 self.memo.insert(key, small);
@@ -5380,11 +5412,17 @@ impl<'a> Machine<'a> {
             &DefKind::Rec {
                 major_at,
                 is_nat_rec,
+                ref k_indices,
                 ..
             } => {
                 if arg_count <= major_at as usize {
                     let app = self.make_app_from_stack(def_id, arg_base);
                     return Ok(EvalMode::Return(app));
+                }
+                if let Some(indices) = k_indices.clone()
+                    && self.k_indices_match(def_id, &indices, arg_base)?
+                {
+                    return self.finish_k_rec(def_id, arg_base, arg_count);
                 }
                 let major = self.heap.deref(self.arg_stack[arg_base + major_at as usize]);
                 // Fast-path when `major` is ALREADY an immediate `SmallNat` / `Bool`
@@ -5945,6 +5983,275 @@ impl<'a> Machine<'a> {
             return Ok(EvalMode::Eval(body));
         }
 
+        self.arg_stack.extend_from_slice(&self.tmp_args);
+        self.frames.push(Frame::Apply {
+            arg_base,
+            arg_count: total,
+        });
+        self.cur_env.clear();
+        Ok(EvalMode::Eval(rule_ir))
+    }
+}
+
+impl Machine<'_> {
+    /// Evaluate `h` to weak-head normal form from inside an evaluation step:
+    /// the frames, argument stack and environment of the step in progress
+    /// are kept. A handle held across this call may be moved by collection,
+    /// so callers keep theirs on `arg_stack`.
+    fn run_nested(&mut self, h: H) -> R<H> {
+        let frames = self.frames.len();
+        let env_mark = self.env_save.len();
+        let env_len = self.cur_env.len();
+        self.env_save.extend_from_slice(&self.cur_env);
+        self.frames.push(Frame::Stop);
+        self.cur_env.clear();
+        let result = self.run_whnf(h);
+        self.frames.truncate(frames);
+        self.cur_env.clear();
+        self.cur_env
+            .extend_from_slice(&self.env_save[env_mark..env_mark + env_len]);
+        self.env_save.truncate(env_mark);
+        result
+    }
+
+    /// Whether the indices of a K-like recursor application (its arguments
+    /// after the minor premises) are its constructor's: then the kernel
+    /// replaces the major premise by the constructor (`toCtorWhenK`), whose
+    /// type it checks against the major premise's by definitional equality.
+    /// Here the indices must evaluate to equal data; otherwise `false`.
+    fn k_indices_match(&mut self, rec_def: u32, indices: &[IrId], arg_base: usize) -> R<bool> {
+        let DefKind::Rec {
+            before,
+            ctor_params,
+            ..
+        } = self.compiler.defs[rec_def as usize]
+        else {
+            return Ok(false);
+        };
+        let (before, num_params) = (before as usize, ctor_params as usize);
+        for (i, &ir) in indices.iter().enumerate() {
+            let (env_start, env_len) = self
+                .heap
+                .push_args(&self.arg_stack[arg_base..arg_base + num_params]);
+            let expected = self.heap.alloc(Obj::Thunk {
+                ir,
+                env_start,
+                env_len,
+            });
+            let actual = self.arg_stack[arg_base + before + i];
+            if !self.prove_equal(expected, actual)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether two values evaluate to the same data: equal literals, or the
+    /// same saturated constructor with equal fields up to proof fields
+    /// (irrelevance). Both are values of one type, so the constructors'
+    /// parameters and universe levels, which that type determines, are not
+    /// compared. `false` when equality cannot be established.
+    fn prove_equal(&mut self, a: H, b: H) -> R<bool> {
+        let has_nat = self.kernel.has_nat();
+        let has_bool = self.kernel.is_canonical_bool();
+        let base = self.arg_stack.len();
+        self.arg_stack.push(a);
+        self.arg_stack.push(b);
+        let result = self.prove_equal_pending(base, has_nat, has_bool);
+        self.arg_stack.truncate(base);
+        result
+    }
+
+    fn prove_equal_pending(&mut self, base: usize, has_nat: bool, has_bool: bool) -> R<bool> {
+        while self.arg_stack.len() > base {
+            let n = self.arg_stack.len();
+            let x = self.heap.deref(self.arg_stack[n - 2]);
+            let y = self.heap.deref(self.arg_stack[n - 1]);
+            if x == y {
+                self.arg_stack.truncate(n - 2);
+                continue;
+            }
+            if x == H::ERASED || x == H::STUCK || y == H::ERASED || y == H::STUCK {
+                return Ok(false);
+            }
+            // Both stay rooted on `arg_stack` while the other is evaluated.
+            let vx = self.run_nested(x)?;
+            self.arg_stack[n - 2] = vx;
+            let y = self.arg_stack[n - 1];
+            let vy = self.run_nested(y)?;
+            let vx = self.heap.deref(self.arg_stack[n - 2]);
+            let vy = self.heap.deref(vy);
+            self.arg_stack.truncate(n - 2);
+            if vx == vy {
+                continue;
+            }
+            if has_nat
+                && let (Some(nx), Some(ny)) = (self.extract_nat_head(vx), self.extract_nat_head(vy))
+            {
+                let pair = match (nx, ny) {
+                    (NatHead::Small(m), NatHead::Small(n)) => {
+                        if m != n {
+                            return Ok(false);
+                        }
+                        None
+                    }
+                    (NatHead::Small(m), NatHead::Big(id))
+                    | (NatHead::Big(id), NatHead::Small(m)) => {
+                        let m_id = self.nats.small(u64::from(m));
+                        if !self
+                            .nats
+                            .equal(m_id, id, &self.kernel.arena)
+                            .unwrap_or(false)
+                        {
+                            return Ok(false);
+                        }
+                        None
+                    }
+                    (NatHead::Big(p), NatHead::Big(q)) => {
+                        if !self.nats.equal(p, q, &self.kernel.arena).unwrap_or(false) {
+                            return Ok(false);
+                        }
+                        None
+                    }
+                    (NatHead::Succ(_), NatHead::Small(0))
+                    | (NatHead::Small(0), NatHead::Succ(_)) => {
+                        return Ok(false);
+                    }
+                    (NatHead::Succ(p), NatHead::Small(n)) => Some((p, H::small_nat(n - 1))),
+                    (NatHead::Small(n), NatHead::Succ(q)) => Some((H::small_nat(n - 1), q)),
+                    (NatHead::Succ(p), NatHead::Succ(q)) => Some((p, q)),
+                    (NatHead::Succ(p), NatHead::Big(id)) | (NatHead::Big(id), NatHead::Succ(p)) => {
+                        if self.nats.is_zero(id) {
+                            return Ok(false);
+                        }
+                        let Ok(pred) = self.nats.pred(id, &self.kernel.arena) else {
+                            return Ok(false);
+                        };
+                        let pred = if let Some(s) = self.nats.as_small(pred)
+                            && s < SMALL_NAT_LIMIT as u64
+                        {
+                            H::small_nat(s as u32)
+                        } else {
+                            self.heap.alloc(Obj::Nat(pred))
+                        };
+                        Some((p, pred))
+                    }
+                };
+                if let Some((p, q)) = pair {
+                    self.arg_stack.push(p);
+                    self.arg_stack.push(q);
+                }
+                continue;
+            }
+            if has_bool
+                && let (Some(bx), Some(by)) =
+                    (self.extract_bool_head(vx), self.extract_bool_head(vy))
+            {
+                if bx != by {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if vx.is_imm() || vy.is_imm() {
+                return Ok(false);
+            }
+            let (
+                Obj::App {
+                    def_id: cx,
+                    args_start: sx,
+                    args_len: lx,
+                },
+                Obj::App {
+                    def_id: cy,
+                    args_start: sy,
+                    args_len: ly,
+                },
+            ) = (
+                self.heap.nodes[vx.0 as usize],
+                self.heap.nodes[vy.0 as usize],
+            )
+            else {
+                return Ok(false);
+            };
+            // `Quot.mk α r a`: values of one type `Quot r` agree on `α` and
+            // `r`, and the kernel compares them by `a`.
+            if cx == self.compiler.quot_mk_def {
+                if cy != cx || lx != 3 || ly != 3 {
+                    return Ok(false);
+                }
+                let p = self.heap.args[sx as usize + 2];
+                let q = self.heap.args[sy as usize + 2];
+                self.arg_stack.push(p);
+                self.arg_stack.push(q);
+                continue;
+            }
+            let DefKind::Ctor {
+                num_params,
+                num_fields,
+                proof_mask,
+            } = self.compiler.defs[cx as usize]
+            else {
+                return Ok(false);
+            };
+            let arity = usize::from(num_params) + usize::from(num_fields);
+            if cx != cy || usize::from(lx) != arity || usize::from(ly) != arity {
+                return Ok(false);
+            }
+            for field in (0..usize::from(num_fields)).rev() {
+                if field < 64 && proof_mask & (1u64 << field) != 0 {
+                    continue;
+                }
+                let at = usize::from(num_params) + field;
+                let p = self.heap.args[sx as usize + at];
+                let q = self.heap.args[sy as usize + at];
+                self.arg_stack.push(p);
+                self.arg_stack.push(q);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Apply the single rule of a K-like recursor to its parameters, motives
+    /// and minor premises (the constructor has no fields), dropping the
+    /// indices and the major premise.
+    fn finish_k_rec(&mut self, rec_def: u32, arg_base: usize, arg_count: usize) -> R<EvalMode> {
+        let DefKind::Rec {
+            before,
+            major_at,
+            ref rules,
+            ..
+        } = self.compiler.defs[rec_def as usize]
+        else {
+            return Err(Stuck);
+        };
+        let (before, major_at, rule_ir) = (before as usize, major_at as usize, rules[0].2);
+        let tail_count = arg_count - (major_at + 1);
+        let total = before + tail_count;
+        self.tmp_args.clear();
+        self.tmp_args
+            .extend_from_slice(&self.arg_stack[arg_base..arg_base + before]);
+        self.tmp_args
+            .extend_from_slice(&self.arg_stack[arg_base + major_at + 1..arg_base + arg_count]);
+        self.arg_stack.truncate(arg_base);
+        if let Ir::Lam {
+            arity,
+            body,
+            capture: 0,
+        } = self.compiler.ir[rule_ir.0 as usize]
+            && total >= arity as usize
+        {
+            let arity = arity as usize;
+            self.cur_env.clear();
+            self.cur_env.extend_from_slice(&self.tmp_args[..arity]);
+            if total > arity {
+                self.arg_stack.extend_from_slice(&self.tmp_args[arity..]);
+                self.frames.push(Frame::Apply {
+                    arg_base,
+                    arg_count: total - arity,
+                });
+            }
+            return Ok(EvalMode::Eval(body));
+        }
         self.arg_stack.extend_from_slice(&self.tmp_args);
         self.frames.push(Frame::Apply {
             arg_base,
