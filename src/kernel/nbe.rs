@@ -49,18 +49,17 @@ type R<T> = Result<T, Bail>;
 // ---------------------------------------------------------------------------
 // Bump arena for values, environments, and inline argument slices
 
-/// Fixed chunk size (256 KiB = 32,768 8-byte words) so every 8-byte-aligned
-/// allocation in `Bump` is addressed by a compact 32-bit `NonZeroU32` handle
-/// `(chunk << 15 | word_off) + 1` (up to 32 GiB per worker).
-const CHUNK_SHIFT: u32 = 18;
-const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
-const WORDS_PER_CHUNK_SHIFT: u32 = CHUNK_SHIFT - 3;
+/// Address space reserved for one `Bump`: every 8-byte word a 32-bit
+/// `NonZeroU32` handle can name (32 GiB), so a handle is an address with one
+/// add. Pages are only committed when touched.
+const RESERVE_BYTES: usize = 1 << 35;
+/// Smallest reservation tried when the system refuses a large one.
+const MIN_RESERVE_BYTES: usize = 1 << 30;
 
-/// Maximum retained chunks kept warm across session resets (16 × 256 KiB =
-/// 4 MiB, a large input's whole session): sessions on large inputs fill
-/// several MiB, and unmapping the tail at every reset made the next session
-/// fault the same pages in again (cedar: 0.8M page faults, 4 s system time).
-const RETAIN_CHUNKS: usize = 16;
+/// Bytes kept committed across session resets (4 MiB, a large input's whole
+/// session): returning them at every reset made the next session fault the
+/// same pages in again (cedar: 0.8M page faults, 4 s system time).
+const RETAIN_BYTES: usize = 4 << 20;
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
@@ -73,78 +72,101 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut std::ffi::c_void;
     fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+    fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
 }
 
-/// Allocate one bump chunk. On Linux this is an anonymous `mmap`, so
-/// `Bump::reset`/`Drop` returning the chunk via `munmap` actually releases
-/// RSS; with the heap allocator, freed chunks stay resident in per-thread
-/// glibc arenas until thread exit (multi-GiB peak RSS on many-worker runs).
-fn bump_chunk_alloc() -> NonNull<u8> {
-    #[cfg(target_os = "linux")]
-    {
-        const PROT_READ: i32 = 1;
-        const PROT_WRITE: i32 = 2;
-        const MAP_PRIVATE: i32 = 2;
-        const MAP_ANONYMOUS: i32 = 0x20;
-        let ptr = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                CHUNK_SIZE,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if !ptr.is_null() && ptr as isize != -1 {
-            return NonNull::new(ptr as *mut u8).unwrap();
+/// Reserve the bump region: an anonymous `MAP_NORESERVE` mapping on Linux,
+/// halving the size while the system refuses it.
+fn bump_reserve() -> (NonNull<u8>, usize) {
+    let mut bytes = RESERVE_BYTES;
+    loop {
+        #[cfg(target_os = "linux")]
+        {
+            const PROT_READ: i32 = 1;
+            const PROT_WRITE: i32 = 2;
+            const MAP_PRIVATE: i32 = 2;
+            const MAP_ANONYMOUS: i32 = 0x20;
+            const MAP_NORESERVE: i32 = 0x4000;
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    bytes,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            if !ptr.is_null() && ptr as isize != -1 {
+                return (NonNull::new(ptr as *mut u8).unwrap(), bytes);
+            }
         }
-        let layout = Layout::from_size_align(CHUNK_SIZE, 8).expect("valid bump chunk layout");
-        std::alloc::handle_alloc_error(layout);
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let layout = Layout::from_size_align(CHUNK_SIZE, 8).expect("valid bump chunk layout");
-        let raw = unsafe { alloc(layout) };
-        NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
+        #[cfg(not(target_os = "linux"))]
+        {
+            let layout = Layout::from_size_align(bytes, 8).expect("valid bump layout");
+            if let Some(ptr) = NonNull::new(unsafe { alloc(layout) }) {
+                return (ptr, bytes);
+            }
+        }
+        if bytes <= MIN_RESERVE_BYTES {
+            let layout = Layout::from_size_align(bytes, 8).expect("valid bump layout");
+            std::alloc::handle_alloc_error(layout);
+        }
+        bytes /= 2;
     }
 }
 
-fn bump_chunk_free(ptr: NonNull<u8>) {
+fn bump_release(ptr: NonNull<u8>, bytes: usize) {
     #[cfg(target_os = "linux")]
     unsafe {
-        let _ = munmap(ptr.as_ptr() as *mut std::ffi::c_void, CHUNK_SIZE);
+        let _ = munmap(ptr.as_ptr() as *mut std::ffi::c_void, bytes);
     }
     #[cfg(not(target_os = "linux"))]
     unsafe {
-        let layout = Layout::from_size_align(CHUNK_SIZE, 8).expect("valid bump chunk layout");
+        let layout = Layout::from_size_align(bytes, 8).expect("valid bump layout");
         dealloc(ptr.as_ptr(), layout);
     }
 }
 
+/// Give the pages of `[ptr, ptr + bytes)` back to the system; they read as
+/// zero when touched again.
+fn bump_discard(ptr: *mut u8, bytes: usize) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        const MADV_DONTNEED: i32 = 4;
+        let _ = madvise(ptr as *mut std::ffi::c_void, bytes, MADV_DONTNEED);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ptr, bytes);
+}
+
 /// Monotonic 8-byte-aligned bump allocator for `Copy` / non-`Drop` NbE objects.
 ///
-/// Chunks never move once allocated, so pointers derived from [`Bump::ptr`]
-/// remain valid and immutable in address until [`Bump::reset`] or drop.
+/// All allocations live in one reserved region that never moves, so
+/// pointers derived from [`Bump::ptr`] stay valid until [`Bump::reset`] or
+/// drop. Handle `id` names the word at byte `(id - 1) * 8` of the region.
 struct Bump {
-    chunks: Vec<NonNull<u8>>,
-    // Address each chunk as if it started at word zero of the entire arena.
-    // These pointers may be outside the allocation until the handle is added.
-    origins: Vec<*mut u8>,
-    cur_origin: *mut u8,
+    /// The region's start minus one word (`None` until the first allocation),
+    /// so that `origin + id * 8` is the handle's address.
+    region: Option<NonNull<u8>>,
+    reserved: usize,
+    origin: *mut u8,
     next_id: u64,
     end_id: u64,
+    /// One past the highest word touched since the region was last trimmed.
+    high_id: u64,
     total_bytes: usize,
 }
 
 impl Default for Bump {
     fn default() -> Self {
         Self {
-            chunks: Vec::new(),
-            origins: Vec::new(),
-            cur_origin: std::ptr::null_mut(),
+            region: None,
+            reserved: 0,
+            origin: std::ptr::null_mut(),
             next_id: 1,
             end_id: 1,
+            high_id: 1,
             total_bytes: 0,
         }
     }
@@ -152,8 +174,8 @@ impl Default for Bump {
 
 impl Drop for Bump {
     fn drop(&mut self) {
-        for ptr in self.chunks.drain(..) {
-            bump_chunk_free(ptr);
+        if let Some(region) = self.region.take() {
+            bump_release(region, self.reserved);
         }
     }
 }
@@ -161,21 +183,9 @@ impl Drop for Bump {
 impl Bump {
     #[inline(always)]
     fn ptr(&self, id: NonZeroU32) -> NonNull<u8> {
-        let raw = (id.get() - 1) as usize;
-        let chunk = raw >> WORDS_PER_CHUNK_SHIFT;
-        // SAFETY: a live handle selects its own chunk. wrapping_add undoes
-        // that chunk's bias and leaves exactly the original within-chunk
-        // offset, preserving provenance without masking the handle on each read.
-        unsafe {
-            let origin = *self.origins.get_unchecked(chunk);
-            NonNull::new_unchecked(origin.wrapping_add((id.get() as usize) << 3))
-        }
-    }
-
-    fn select_chunk(&mut self, chunk: usize) {
-        self.cur_origin = self.origins[chunk];
-        self.next_id = ((chunk as u64) << WORDS_PER_CHUNK_SHIFT) + 1;
-        self.end_id = (self.next_id + (1 << WORDS_PER_CHUNK_SHIFT)).min(u64::from(u32::MAX) + 1);
+        // SAFETY: a live handle names a word inside the region; `origin` is
+        // the region's start minus one word, so the sum lands in bounds.
+        unsafe { NonNull::new_unchecked(self.origin.wrapping_add((id.get() as usize) << 3)) }
     }
 
     #[inline]
@@ -188,8 +198,8 @@ impl Bump {
             self.total_bytes += aligned;
             pcount(PC::BumpBytes, aligned as u64);
             // SAFETY: allocations occupy at least one word. The exclusive
-            // limit guarantees a nonzero u32 and an address inside this chunk.
-            let ptr = self.cur_origin.wrapping_add((id as usize) << 3);
+            // limit guarantees a nonzero u32 and an address inside the region.
+            let ptr = self.origin.wrapping_add((id as usize) << 3);
             return unsafe { (NonZeroU32::new_unchecked(id as u32), NonNull::new_unchecked(ptr)) };
         }
         self.alloc_slow(aligned)
@@ -197,19 +207,19 @@ impl Bump {
 
     #[cold]
     fn alloc_slow(&mut self, aligned: usize) -> (NonZeroU32, NonNull<u8>) {
-        assert!(
-            aligned <= CHUNK_SIZE,
-            "NbE bump allocation ({aligned} B) exceeds chunk size ({CHUNK_SIZE} B)"
-        );
-        let chunk = ((self.end_id - 1) >> WORDS_PER_CHUNK_SHIFT) as usize;
-        assert!(self.end_id + (aligned >> 3) as u64 <= u64::from(u32::MAX) + 1);
-        if chunk == self.chunks.len() {
-            let base = bump_chunk_alloc();
-            self.chunks.push(base);
-            self.origins.push(base.as_ptr().wrapping_sub((chunk << CHUNK_SHIFT) + 8));
+        if self.region.is_none() {
+            let (region, reserved) = bump_reserve();
+            self.region = Some(region);
+            self.reserved = reserved;
+            self.origin = region.as_ptr().wrapping_sub(8);
+            let words = (reserved >> 3) as u64;
+            self.end_id = (words + 1).min(u64::from(u32::MAX) + 1);
+            return self.alloc_raw(aligned);
         }
-        self.select_chunk(chunk);
-        self.alloc_raw(aligned)
+        panic!(
+            "NbE bump allocation ({aligned} B) exceeds the reserved {} B",
+            self.reserved
+        );
     }
 
     #[inline]
@@ -220,16 +230,17 @@ impl Bump {
         id
     }
 
-    /// Reset all allocations in O(1), retaining warm chunks up to `RETAIN_CHUNKS`.
+    /// Reset all allocations in O(1), keeping the first `RETAIN_BYTES`
+    /// committed and returning any pages above them.
     fn reset(&mut self) {
-        let keep = self.chunks.len().min(RETAIN_CHUNKS);
-        self.origins.truncate(keep);
-        for ptr in self.chunks.drain(keep..) {
-            bump_chunk_free(ptr);
+        self.high_id = self.high_id.max(self.next_id);
+        let keep_id = 1 + (RETAIN_BYTES >> 3) as u64;
+        if self.high_id > keep_id {
+            let start = self.origin.wrapping_add((keep_id as usize) << 3);
+            bump_discard(start, ((self.high_id - keep_id) as usize) << 3);
+            self.high_id = keep_id;
         }
-        if keep > 0 {
-            self.select_chunk(0);
-        }
+        self.next_id = 1;
         self.total_bytes = 0;
         pcount(PC::BumpResets, 1);
     }
@@ -9309,15 +9320,16 @@ mod tests {
     }
 
     #[test]
-    fn bump_handles_survive_chunk_transitions_and_reuse() {
+    fn bump_handles_survive_large_allocations_and_reuse() {
         let mut bump = Bump::default();
+        let block = 256 * 1024;
         for round in 0..2 {
             let mut ids = Vec::new();
-            for i in 0..RETAIN_CHUNKS + 2 {
-                let (id, ptr) = bump.alloc_raw(CHUNK_SIZE - 8);
+            for i in 0..(RETAIN_BYTES / block) + 2 {
+                let (id, ptr) = bump.alloc_raw(block - 8);
                 assert_eq!(bump.ptr(id), ptr);
                 let last = bump.alloc_val((round + i) as u64);
-                assert_eq!(bump.ptr(last).as_ptr(), ptr.as_ptr().wrapping_add(CHUNK_SIZE - 8));
+                assert_eq!(bump.ptr(last).as_ptr(), ptr.as_ptr().wrapping_add(block - 8));
                 ids.push(last);
             }
             for (i, id) in ids.into_iter().enumerate() {
@@ -9325,7 +9337,8 @@ mod tests {
                 assert_eq!(unsafe { *bump.ptr(id).cast::<u64>().as_ptr() }, (round + i) as u64);
             }
             bump.reset();
-            assert_eq!(bump.origins.len(), RETAIN_CHUNKS);
+            assert_eq!(bump.total_bytes, 0);
+            assert_eq!(bump.high_id, 1 + (RETAIN_BYTES >> 3) as u64);
         }
     }
 
