@@ -2017,6 +2017,62 @@ fn session_values() -> usize {
 /// probe that misses memory costs more than the allocation it may save.
 const NEU_INTERN_BITS: u32 = 12;
 
+/// A slot of `Nbe::neu_intern`: a recently built neutral and 32 bits of its
+/// key's hash (the bits below those choosing the slot). A lookup whose
+/// fingerprint differs is rejected without loading the candidate, which is
+/// usually out of cache; an equal fingerprint is still checked in full.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct NeuInternSlot {
+    fingerprint: u32,
+    value: Option<VPtr>,
+}
+
+impl NeuInternSlot {
+    const EMPTY: Self = Self { fingerprint: 0, value: None };
+}
+
+/// Copy `n` arguments from `src` to `dst`. Spines are mostly short, where a
+/// constant-length copy is a few moves rather than a `memcpy` call.
+///
+/// # Safety
+///
+/// As `std::ptr::copy_nonoverlapping(src, dst, n)`.
+#[inline(always)]
+unsafe fn copy_args(src: *const VPtr, dst: *mut VPtr, n: usize) {
+    unsafe {
+        match n {
+            0 => {}
+            1 => std::ptr::copy_nonoverlapping(src, dst, 1),
+            2 => std::ptr::copy_nonoverlapping(src, dst, 2),
+            3 => std::ptr::copy_nonoverlapping(src, dst, 3),
+            4 => std::ptr::copy_nonoverlapping(src, dst, 4),
+            5 => std::ptr::copy_nonoverlapping(src, dst, 5),
+            6 => std::ptr::copy_nonoverlapping(src, dst, 6),
+            7 => std::ptr::copy_nonoverlapping(src, dst, 7),
+            8 => std::ptr::copy_nonoverlapping(src, dst, 8),
+            _ => std::ptr::copy_nonoverlapping(src, dst, n),
+        }
+    }
+}
+
+/// Compute the identity hash while extending the spine's local-level bound.
+#[inline(always)]
+fn neu_key(
+    bump: &Bump, name: Name, levels: Levels, mut lvl: u16, olds: &[VPtr], extra: &[VPtr],
+) -> (u64, u16) {
+    const K: u64 = 0x517cc1b727220a95;
+    let mix = |h: u64, a: VPtr| (h.rotate_left(5) ^ u64::from(a.0.get())).wrapping_mul(K);
+    let mut h = (u64::from(name.raw()) << 32 | u64::from(levels.raw())).wrapping_mul(K);
+    for &a in olds {
+        h = mix(h, a);
+    }
+    for &a in extra {
+        h = mix(h, a);
+        lvl = lvl.max(a.next_lvl(bump));
+    }
+    (h, lvl)
+}
+
 const ATOM_FAST_BITS: usize = 10;
 const ATOM_FAST_SIZE: usize = 1 << ATOM_FAST_BITS;
 
@@ -2112,7 +2168,7 @@ pub(super) struct Nbe {
     sparse_envs: SparseEnvIntern,
     /// Recently built constant-headed neutral applications, by hash
     /// (direct-mapped, lossy): an equal one built again is the same value.
-    neu_intern: Vec<Option<VPtr>>,
+    neu_intern: Vec<NeuInternSlot>,
     /// Hash-consed canonical wide sparse environments (`bvar >= 63`).
     wide_sparse_envs: WideSparseEnvIntern,
     /// L1/L2 direct-mapped fast cache for 1-variable sparse environments
@@ -2332,9 +2388,9 @@ impl Nbe {
     fn reset(&mut self, want_dense: bool, full_invalidate: bool) {
         crate::profile_span!("nbe_reset");
         if self.neu_intern.is_empty() {
-            self.neu_intern = vec![None; 1 << NEU_INTERN_BITS];
+            self.neu_intern = vec![NeuInternSlot::EMPTY; 1 << NEU_INTERN_BITS];
         } else {
-            self.neu_intern.fill(None);
+            self.neu_intern.fill(NeuInternSlot::EMPTY);
         }
         self.bump.reset();
         self.val_count = 0;
@@ -2835,10 +2891,10 @@ impl Nbe {
             });
             let dst = raw.as_ptr().add(header_size) as *mut VPtr;
             if old.1 > 0 {
-                std::ptr::copy_nonoverlapping(old.0, dst, old.1);
+                copy_args(old.0, dst, old.1);
             }
             if !extra.is_empty() {
-                std::ptr::copy_nonoverlapping(extra.as_ptr(), dst.add(old.1), extra.len());
+                copy_args(extra.as_ptr(), dst.add(old.1), extra.len());
             }
         }
         VPtr(id)
@@ -2864,16 +2920,12 @@ impl Nbe {
         } else {
             unsafe { std::slice::from_raw_parts(old.0, old.1) }
         };
-        let key = {
-            const K: u64 = 0x517cc1b727220a95;
-            let mut h = (u64::from(name.raw()) << 32 | u64::from(levels.raw())).wrapping_mul(K);
-            for a in olds.iter().chain(extra) {
-                h = (h.rotate_left(5) ^ u64::from(a.0.get())).wrapping_mul(K);
-            }
-            h
-        };
+        let (key, next_lvl) = neu_key(&self.bump, name, levels, base_lvl, olds, extra);
         let slot = (key >> (64 - NEU_INTERN_BITS)) as usize;
-        if let Some(Some(p)) = self.neu_intern.get(slot).copied() {
+        let fingerprint = key as u32;
+        if let Some(NeuInternSlot { fingerprint: f, value: Some(p) }) = self.neu_intern.get(slot).copied()
+            && f == fingerprint
+        {
             let c = p.as_neu_const(&self.bump);
             if c.name == name && c.levels == levels && c.len as usize == total {
                 let (pa, _) = p.neu_args_ptr_len(&self.bump);
@@ -2886,10 +2938,6 @@ impl Nbe {
             }
         }
         let len = u32::try_from(total).expect("spine length limit");
-        let mut next_lvl = base_lvl;
-        for &a in extra {
-            next_lvl = next_lvl.max(a.next_lvl(&self.bump));
-        }
         pcount(PC::ValsAlloc, 1);
         self.val_count += 1;
         let header_size = std::mem::size_of::<NeuConstVal>();
@@ -2910,15 +2958,11 @@ impl Nbe {
                 ty: Cell::new(None),
             });
             let dst = raw.as_ptr().add(header_size) as *mut VPtr;
-            if old.1 > 0 {
-                std::ptr::copy_nonoverlapping(old.0, dst, old.1);
-            }
-            if !extra.is_empty() {
-                std::ptr::copy_nonoverlapping(extra.as_ptr(), dst.add(old.1), extra.len());
-            }
+            copy_args(olds.as_ptr(), dst, olds.len());
+            copy_args(extra.as_ptr(), dst.add(old.1), extra.len());
         }
         if let Some(entry) = self.neu_intern.get_mut(slot) {
-            *entry = Some(VPtr(id));
+            *entry = NeuInternSlot { fingerprint, value: Some(VPtr(id)) };
         }
         VPtr(id)
     }
@@ -2960,10 +3004,10 @@ impl Nbe {
             });
             let dst = raw.as_ptr().add(header_size) as *mut VPtr;
             if old.1 > 0 {
-                std::ptr::copy_nonoverlapping(old.0, dst, old.1);
+                copy_args(old.0, dst, old.1);
             }
             if !extra.is_empty() {
-                std::ptr::copy_nonoverlapping(extra.as_ptr(), dst.add(old.1), extra.len());
+                copy_args(extra.as_ptr(), dst.add(old.1), extra.len());
             }
         }
         VPtr(id)
@@ -3062,7 +3106,7 @@ impl Nbe {
                         .as_ptr()
                         .write(EnvSparseHeader { mask, next_lvl });
                     let dst = raw.as_ptr().add(header_size) as *mut VPtr;
-                    std::ptr::copy_nonoverlapping(vals.as_ptr(), dst, vals.len());
+                    copy_args(vals.as_ptr(), dst, vals.len());
                 }
                 EnvPtr(id)
             })
@@ -3087,7 +3131,7 @@ impl Nbe {
                         next_lvl,
                     });
                     let vdst = raw.as_ptr().add(header_size) as *mut VPtr;
-                    std::ptr::copy_nonoverlapping(vals.as_ptr(), vdst, vals.len());
+                    copy_args(vals.as_ptr(), vdst, vals.len());
                     let idst = raw.as_ptr().add(header_size + vals_bytes) as *mut u16;
                     std::ptr::copy_nonoverlapping(idxs.as_ptr(), idst, idxs.len());
                 }
@@ -9225,8 +9269,14 @@ mod tests {
         let fa = nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a]);
         let (fa_args, fa_len) = fa.neu_args_ptr_len(&nbe.bump);
         assert_eq!(nbe.alloc_neu_const(f, Levels::EMPTY, 0, (fa_args, fa_len), &[b]), fab);
-        // Force a collision with the same head and arity but unequal arguments.
-        nbe.neu_intern.fill(Some(fab));
+        // Memos are those of the shared value.
+        fab.as_neu_const(&nbe.bump).whnf.set(Some(a));
+        let again = nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a, b]);
+        assert_eq!(again.as_neu_const(&nbe.bump).whnf.get(), Some(a));
+        // Force a full collision (slot and fingerprint) with the same head
+        // and arity but unequal arguments.
+        let (key, _) = neu_key(&nbe.bump, f, Levels::EMPTY, 0, &[], &[a, a]);
+        nbe.neu_intern.fill(NeuInternSlot { fingerprint: key as u32, value: Some(fab) });
         assert_ne!(nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a, a]), fab);
         // Anything different is a different value.
         assert_ne!(nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[b, a]), fab);
@@ -9234,13 +9284,9 @@ mod tests {
         assert_ne!(nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a, b, a]), fab);
         let u = Levels::from_univs(&[Univ::ZERO]);
         assert_ne!(nbe.alloc_neu_const(f, u, 0, none, &[a, b]), fab);
-        // Memos are those of the shared value.
-        fab.as_neu_const(&nbe.bump).whnf.set(Some(a));
-        let again = nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a, b]);
-        assert_eq!(again.as_neu_const(&nbe.bump).whnf.get(), Some(a));
         // A reset forgets the table along with the bump memory it points into.
         nbe.reset(false, true);
-        assert!(nbe.neu_intern.iter().all(Option::is_none));
+        assert!(nbe.neu_intern.iter().all(|s| *s == NeuInternSlot::EMPTY));
         let (a2, b2) = (nbe.alloc_nat_small(1000), nbe.alloc_nat_small(1001));
         let fresh = nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a2, b2]);
         assert_eq!(fresh.as_neu_const(&nbe.bump).whnf.get(), None);
