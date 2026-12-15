@@ -8755,7 +8755,14 @@ impl Kernel {
                     .map_err(Self::v_nat_error)?,
             )),
             (ValTag::NatSmall, ValTag::NatBig) | (ValTag::NatBig, ValTag::NatSmall) => {
-                Ok(Some(false))
+                // A big number is usually above 2^64, but a lazily recorded
+                // predecessor (`nats.pred` of 2^64) is not known to be small
+                // until it is computed: compare by value.
+                let (small, big) = if a.tag(&self.nbe.bump) == ValTag::NatSmall { (a, b) } else { (b, a) };
+                let n = small.as_nat_small(&self.nbe.bump).n;
+                let id = big.as_nat_big(&self.nbe.bump).id;
+                self.nbe.nats.ensure(id, &self.arena).map_err(Self::v_nat_error)?;
+                Ok(Some(self.nbe.nats.as_small(id) == Some(n)))
             }
             (ValTag::Str, ValTag::Str) => {
                 let (at, bt) = (a.as_str(&self.nbe.bump).term, b.as_str(&self.nbe.bump).term);
@@ -9502,6 +9509,27 @@ mod tests {
             let rhs = k.v_neu(Head::Const(alias, Levels::empty()), &[]);
             let (a, b) = if reverse { (rhs, proj) } else { (proj, rhs) };
             assert!(k.v_conv(a, b).unwrap());
+        }
+    }
+
+    /// The predecessor of 2^64 is recorded lazily, as a big number, but
+    /// equals the machine-word literal 2^64 - 1 (and only that one).
+    #[test]
+    fn lazy_big_predecessor_equals_small_literal() {
+        let mut k = Kernel::default();
+        k.refuel();
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let two64 = num_bigint::BigUint::from(1u8) << 64u32;
+        for (big, small, equal) in [(two64.clone(), u64::MAX, true), (two64 + 1u8, u64::MAX, false)] {
+            let lit = k.intern(Node::Nat(crate::arena::lit::NatLit::from_big(big)));
+            let big = k.v_eval_atom(lit).unwrap();
+            assert_eq!(big.tag(&k.nbe.bump), ValTag::NatBig);
+            let id = big.as_nat_big(&k.nbe.bump).id;
+            let pred = k.nbe.nats.pred(id, &k.arena).unwrap();
+            let pred = k.v_nat_from_id(pred);
+            let small = k.nbe.alloc_nat_small(small);
+            assert_eq!(k.v_conv(pred, small).unwrap(), equal);
+            assert_eq!(k.v_conv(small, pred).unwrap(), equal);
         }
     }
 
