@@ -899,14 +899,14 @@ impl Export {
 
 fn resolve_name_val(
     v: &Value,
-    resolve_name: &mut impl FnMut(usize) -> Result<Name>,
+    resolve_name: &mut dyn FnMut(usize) -> Result<Name>,
 ) -> Result<Name> {
     resolve_name(index(v)?)
 }
 
 fn resolve_names_val(
     v: &Value,
-    resolve_name: &mut impl FnMut(usize) -> Result<Name>,
+    resolve_name: &mut dyn FnMut(usize) -> Result<Name>,
 ) -> Result<Vec<Name>> {
     v.as_array()
         .ok_or_else(|| invalid("expected an array of export indices"))?
@@ -918,8 +918,8 @@ fn resolve_names_val(
 pub(crate) fn apply_inductive_value(
     kernel: &mut Kernel,
     data: &Value,
-    resolve_name: &mut impl FnMut(usize) -> Result<Name>,
-    resolve_expr: &impl Fn(usize) -> Result<ExprId>,
+    resolve_name: &mut dyn FnMut(usize) -> Result<Name>,
+    resolve_expr: &dyn Fn(usize) -> Result<ExprId>,
 ) -> Result<()> {
     fn array<'a>(data: &'a Value, key: &str) -> Result<&'a [Value]> {
         data[key]
@@ -1012,8 +1012,8 @@ pub(crate) fn apply_inductive_value(
 fn apply_grouped_inductive_value(
     kernel: &mut Kernel,
     data: &Value,
-    resolve_name: &mut impl FnMut(usize) -> Result<Name>,
-    resolve_expr: &impl Fn(usize) -> Result<ExprId>,
+    resolve_name: &mut dyn FnMut(usize) -> Result<Name>,
+    resolve_expr: &dyn Fn(usize) -> Result<ExprId>,
 ) -> Result<()> {
     let array = |key: &str| {
         data[key]

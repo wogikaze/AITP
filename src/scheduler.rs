@@ -112,10 +112,10 @@ pub fn set_size_hint(bytes: u64) {
 /// Bytes of export per expression node, rounded down (mathlib: about 59).
 const BYTES_PER_NODE: u64 = 56;
 
-pub fn check(input: impl BufRead + Send) -> Result<usize> {
+pub fn check(mut input: impl BufRead + Send) -> Result<usize> {
     crate::sampler::start();
     crate::profiler::start();
-    let result = check_inner(input);
+    let result = check_inner(&mut input);
     crate::profiler::finish();
     crate::sampler::finish();
     result
@@ -204,14 +204,16 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
                 }
             }
         }
-        check_inner(BufReader::with_capacity(64 * 1024, file))
+        check_inner(&mut BufReader::with_capacity(64 * 1024, file))
     })();
     crate::profiler::finish();
     crate::sampler::finish();
     result
 }
 
-fn check_inner(mut input: impl BufRead + Send) -> Result<usize> {
+// Share one copy of the loading and checking pipeline across all reader types;
+// I/O happens in buffered blocks, so dynamic dispatch stays off the hot path.
+fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
     {
         let head = input.fill_buf().map_err(|err| Error::new(err.to_string()))?;
         if head.starts_with(b"SUSZ\r\n\x1a\n") {
