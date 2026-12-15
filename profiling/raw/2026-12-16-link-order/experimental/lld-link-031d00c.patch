@@ -1,0 +1,95 @@
+diff --git a/README.md b/README.md
+index 58a351f..3e21d45 100644
+--- a/README.md
++++ b/README.md
+@@ -85,7 +85,7 @@ python3 scripts/run-arena.py target/arena --checker target/layout/aitp --no-larg
+ 
+ 通常のビルド環境に加えて Python 3 と GNU binutils が必要です。`perf` が利用できる場合は標準ライブラリなどの実行箇所もサンプリングします。無効にするには `AITP_LAYOUT_SAMPLES=0` を指定します。出力パスの後に学習用 NDJSON ファイルを列挙すると、既定の入力を置き換えられます。実行ファイルのページキャッシュの状態で RSS が変わるため、比較時には両ビルドを同じ条件で複数回計測してください。
+ 
+-通常の `cargo build --release` は、プロファイルに基づく最適化（PGO）と `-Ctarget-cpu=native` でビルドされます。プロファイルはリポジトリの `pgo/aitp.profdata` で、rustc ラッパー `scripts/rustc-pgo` が `aitp` クレートの最適化ビルドにだけ渡します。プロファイルを作った LLVM と rustc の LLVM が違うとき（`pgo/llvm-version`）は、PGO なしでビルドします。
++通常の `cargo build --release` は、プロファイルに基づく最適化（PGO）と `-Ctarget-cpu=native` でビルドされます。プロファイルはリポジトリの `pgo/aitp.profdata` で、rustc ラッパー `scripts/rustc-pgo` が `aitp` クレートの最適化ビルドにだけ渡します。プロファイルを作った LLVM と rustc の LLVM が違うとき（`pgo/llvm-version`）は、PGO なしでビルドします。PGO が効く x86_64 musl の `aitp` 実行ファイルは、rustup 同梱の lld でリンクします。短い入力で常駐するコードのページが減り、最大 RSS が下がります。同梱の lld がない場合や、リンカーを自分で指定したビルドは、従来どおりリンクします。
+ 
+ ホットなカーネルコードを変えたら、プロファイルを作り直してコミットします。学習には lean-kernel-arena の `init.ndjson` を使います（gruszka のアリーナビルドと同じ入力です）。
+ 
+diff --git a/scripts/pgo-build.sh b/scripts/pgo-build.sh
+index 5dbf87e..3e5941a 100755
+--- a/scripts/pgo-build.sh
++++ b/scripts/pgo-build.sh
+@@ -45,7 +45,8 @@ if [[ $out == --update ]]; then
+     echo "pgo: updated $root/pgo/aitp.profdata" >&2
+     exit 0
+ fi
+-RUSTFLAGS="$flags -Cprofile-use=$work/merged.profdata" build --target-dir "$work/use"
++# Link like the default build (scripts/rustc-pgo), so OUT compares with it.
++RUSTFLAGS="$flags -Cprofile-use=$work/merged.profdata" AITP_LINK_LLD=1 build --target-dir "$work/use"
+ mkdir -p "$(dirname "$out")"
+ cp "$work/use/$target/release/aitp" "$out"
+ echo "pgo: wrote $out" >&2
+diff --git a/scripts/rustc-pgo b/scripts/rustc-pgo
+index e76dc7c..eb36425 100755
+--- a/scripts/rustc-pgo
++++ b/scripts/rustc-pgo
+@@ -3,15 +3,62 @@
+ # use the committed profile pgo/aitp.profdata when this rustc's LLVM made it
+ # (pgo/llvm-version). Everything else, and builds that already ask for a
+ # profile (scripts/pgo-build.sh), compile unchanged.
++#
++# Such an optimized `aitp` binary for x86_64-unknown-linux-musl is also linked
++# with rustup's bundled lld instead of the system linker: its layout keeps
++# fewer executable pages resident on short runs (profiling/
++# 2026-12-16-link-order-rss.md). Builds that pick their own linker (-C linker,
++# -C linker-flavor, -fuse-ld, scripts/layout-build.sh's ordering), other
++# targets, and toolchains without the bundled lld link as before. A build that
++# brings its own profile gets the lld link only with AITP_LINK_LLD=1
++# (scripts/pgo-build.sh sets it, so its binaries link like the default build).
+ rustc=$1
+ shift
+ root=$(cd "$(dirname "$0")/.." && pwd)
+ profile=$root/pgo/aitp.profdata
++
++# Succeeds if "$@" (rustc's arguments) is the optimized aitp binary for the
++# musl target, with the default linker; sets $gccld to the bundled lld's
++# directory.
++lld_link_applies() {
++    crate='' type='' target='' prev=''
++    for a in "$@"; do
++        case $prev in
++        --crate-name) crate=$a ;;
++        --crate-type) type=$a ;;
++        --target) target=$a ;;
++        -C) case $a in linker=* | linker-flavor=* | link-arg=*-fuse-ld* | link-args=*-fuse-ld* | link-arg=*symbol-ordering* | link-args=*symbol-ordering*) return 1 ;; esac ;;
++        esac
++        case $a in
++        -Clinker=* | -Clinker-flavor=* | -Clink-arg=*-fuse-ld* | -Clink-args=*-fuse-ld* | -Clink-arg=*symbol-ordering* | -Clink-args=*symbol-ordering*) return 1 ;;
++        esac
++        prev=$a
++    done
++    [ "$crate" = aitp ] && [ "$type" = bin ] && [ "$target" = x86_64-unknown-linux-musl ] || return 1
++    host=$("$rustc" -vV 2>/dev/null | sed -n 's/^host: //p')
++    sysroot=$("$rustc" --print sysroot 2>/dev/null)
++    [ "$host" = x86_64-unknown-linux-gnu ] && [ -n "$sysroot" ] || return 1
++    gccld=$sysroot/lib/rustlib/$host/bin/gcc-ld
++    [ -x "$gccld/ld.lld" ]
++}
++
+ case " $* " in
+-*profile-generate* | *profile-use*) ;;
++*profile-generate*) ;;
++*profile-use*)
++    case " $* " in
++    *" opt-level=3 "*)
++        if [ "${AITP_LINK_LLD-}" = 1 ] && lld_link_applies "$@"; then
++            exec "$rustc" "$@" "-Clink-arg=-B$gccld" -Clink-arg=-fuse-ld=lld
++        fi
++        ;;
++    esac
++    ;;
+ *" --crate-name aitp "*" opt-level=3 "* | *" opt-level=3 "*" --crate-name aitp "*)
+     llvm=$("$rustc" -vV 2>/dev/null | sed -n 's/^LLVM version: //p')
+     if [ -f "$profile" ] && [ -n "$llvm" ] && [ "$llvm" = "$(cat "$root/pgo/llvm-version" 2>/dev/null)" ]; then
++        if lld_link_applies "$@"; then
++            exec "$rustc" "$@" -Cprofile-use="$profile" "-Clink-arg=-B$gccld" -Clink-arg=-fuse-ld=lld
++        fi
+         exec "$rustc" "$@" -Cprofile-use="$profile"
+     fi
+     ;;

@@ -1,0 +1,11 @@
+case	rep	variant	expected	exit	ok	instructions_u	running_pct	duration_ns	user_s	sys_s	rss_kib	same_output
+good/init-prelude.ndjson	1	base	0	0	1	183807507	100.00	52573847	0.05	0.01	11584	1
+good/init-prelude.ndjson	1	trial	0	0	1	183696610	100.00	50460700	0.04	0.01	11304	1
+good/init-prelude.ndjson	2	base	0	0	1	183833555	100.00	61091343	0.03	0.03	11444	1
+good/init-prelude.ndjson	2	trial	0	0	1	183676699	100.00	49391556	0.04	0.00	11308	1
+good/init-prelude.ndjson	3	base	0	0	1	183855089	100.00	52514181	0.05	0.01	11572	1
+good/init-prelude.ndjson	3	trial	0	0	1	183900175	100.00	48772811	0.04	0.01	11436	1
+good/init-prelude.ndjson	4	base	0	0	1	183808348	100.00	58483368	0.05	0.00	11572	1
+good/init-prelude.ndjson	4	trial	0	0	1	183801916	100.00	63140417	0.06	0.01	11564	1
+good/init-prelude.ndjson	5	base	0	0	1	183822918	100.00	55761017	0.05	0.01	11704	1
+good/init-prelude.ndjson	5	trial	0	0	1	183898851	100.00	55472440	0.04	0.01	11436	1
