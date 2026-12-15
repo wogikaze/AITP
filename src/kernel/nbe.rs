@@ -523,9 +523,9 @@ impl SparseEnvIntern {
         self.slots = new_slots;
     }
 
-    fn clear_or_shrink(&mut self) {
+    fn clear_or_shrink(&mut self, retain: usize) {
         self.len = 0;
-        if self.slots.len() > 16_384 {
+        if self.slots.len() > retain {
             self.slots = Vec::new();
             self.epoch = 1;
             return;
@@ -810,9 +810,9 @@ impl OpenValTable {
         self.slots = new_slots;
     }
 
-    fn clear_or_shrink(&mut self) {
+    fn clear_or_shrink(&mut self, retain: usize) {
         self.len = 0;
-        if self.slots.len() > 16_384 {
+        if self.slots.len() > retain {
             self.slots = Vec::new();
             self.epoch = 1;
             return;
@@ -946,9 +946,9 @@ impl OpenTyTable {
         self.slots = new_slots;
     }
 
-    fn clear_or_shrink(&mut self) {
+    fn clear_or_shrink(&mut self, retain: usize) {
         self.len = 0;
-        if self.slots.len() > 16_384 {
+        if self.slots.len() > retain {
             self.slots = Vec::new();
             self.epoch = 1;
             return;
@@ -2341,7 +2341,7 @@ impl Nbe {
             self.validated_levels.clear();
             self.decl_epoch = self.decl_epoch.wrapping_add(1);
             if self.decl_epoch >= 1024 {
-                self.open_types.clear_or_shrink();
+                self.open_types.clear_or_shrink(16_384);
                 self.dense_open_types.fill(DenseTySlot::EMPTY);
                 self.decl_epoch = 1;
             }
@@ -2472,7 +2472,11 @@ impl Nbe {
         } else {
             self.local_intern.clear();
         }
-        self.sparse_envs.clear_or_shrink();
+        // Large sessions routinely cross the 16K-slot growth boundary.
+        // Keep one warm table up to the next power of two above the 50K
+        // session limit, but still discard oversized single-declaration tables.
+        let retain = if want_dense || full_invalidate { 16_384 } else { 65_536 };
+        self.sparse_envs.clear_or_shrink(retain);
         self.wide_sparse_envs.clear_or_shrink();
         self.single_var_envs.clear();
         self.pair_var_envs.clear();
@@ -2509,8 +2513,8 @@ impl Nbe {
         self.closed_types.clear();
         self.checked_types.clear();
         self.validated_levels.clear();
-        self.open_values.clear_or_shrink();
-        self.open_types.clear_or_shrink();
+        self.open_values.clear_or_shrink(retain);
+        self.open_types.clear_or_shrink(retain);
         self.dense_active = want_dense;
         if !want_dense {
             self.dense_open_values = Vec::new();
@@ -4447,40 +4451,17 @@ impl Kernel {
     /// A term's value, evaluated only when needed.
     #[inline(always)]
     fn v_delay(&mut self, term: ExprId, env: Env, sub: u32) -> R<VPtr> {
-        let (node, closed, has_univ) = self.arena.node_closed_univ(term);
-        let sub = if has_univ { sub } else { 0 };
-        match *node {
-            Node::Bvar(index) => return self.v_lookup(env, index),
-            Node::Sort(univ) => {
-                let univ = self.v_subst_univ(univ, sub);
-                return Ok(self.nbe.alloc_sort(univ));
-            }
-            Node::Const(name, levels) => {
-                let levels = self.v_subst_levels(levels, sub);
-                return Ok(self.nbe.alloc_const_atom(name, levels));
-            }
-            Node::Nat(_) | Node::String(_) => {
-                return self.v_eval_atom(term);
-            }
-            _ => {}
-        }
-        if closed {
-            if let Some(value) = self.nbe.closed_values.get(&(term, sub)) {
-                pcount(PC::ClosedValHit, 1);
-                return Ok(value);
-            }
-            pcount(PC::ClosedValMiss, 1);
-            return Ok(self.nbe.get_or_alloc_thunk(term, sub, None));
-        }
-        let env = self.v_thin_env(term, env);
-        Ok(self.nbe.get_or_alloc_thunk(term, sub, env))
+        self.v_delay_inner::<false>(term, env, sub)
     }
 
     #[inline]
     fn v_delay_thinned(&mut self, term: ExprId, env: Env, sub: u32) -> R<VPtr> {
-        let (node, closed, has_univ) = self.arena.node_closed_univ(term);
-        let sub = if has_univ { sub } else { 0 };
-        match *node {
+        self.v_delay_inner::<true>(term, env, sub)
+    }
+
+    #[inline(always)]
+    fn v_delay_inner<const THINNED: bool>(&mut self, term: ExprId, env: Env, sub: u32) -> R<VPtr> {
+        match *self.arena.get(term) {
             Node::Bvar(index) => return self.v_lookup(env, index),
             Node::Sort(univ) => {
                 let univ = self.v_subst_univ(univ, sub);
@@ -4495,6 +4476,8 @@ impl Kernel {
             }
             _ => {}
         }
+        let (_, closed, has_univ) = self.arena.node_closed_univ(term);
+        let sub = if has_univ { sub } else { 0 };
         if closed {
             if let Some(value) = self.nbe.closed_values.get(&(term, sub)) {
                 pcount(PC::ClosedValHit, 1);
@@ -4503,6 +4486,7 @@ impl Kernel {
             pcount(PC::ClosedValMiss, 1);
             return Ok(self.nbe.get_or_alloc_thunk(term, sub, None));
         }
+        let env = if THINNED { env } else { self.v_thin_env(term, env) };
         Ok(self.nbe.get_or_alloc_thunk(term, sub, env))
     }
 
@@ -4522,10 +4506,8 @@ impl Kernel {
     }
 
     fn v_eval(&mut self, term: ExprId, env: Env, sub: u32) -> R<VPtr> {
-        let (node, closed, has_univ) = self.arena.node_closed_univ(term);
-        let sub = if has_univ { sub } else { 0 };
         // Fast-path trivial leaf nodes before probing any cache table.
-        match *node {
+        match *self.arena.get(term) {
             Node::Bvar(index) => return self.v_lookup(env, index),
             Node::Sort(univ) => {
                 let univ = self.v_subst_univ(univ, sub);
@@ -4538,6 +4520,8 @@ impl Kernel {
             Node::Nat(_) | Node::String(_) => return self.v_eval_atom(term),
             _ => {}
         }
+        let (_, closed, has_univ) = self.arena.node_closed_univ(term);
+        let sub = if has_univ { sub } else { 0 };
         let env = if closed { None } else { self.v_thin_env(term, env) };
         self.v_eval_thinned(term, env, closed, sub)
     }
@@ -4883,9 +4867,8 @@ impl Kernel {
 
     #[inline]
     fn v_eval_in_frame(&mut self, term: ExprId, base: Env, frame: &[VPtr], sub: u32) -> R<VPtr> {
-        let (node, closed, has_univ) = self.arena.node_closed_univ(term);
-        let sub = if has_univ { sub } else { 0 };
-        match *node {
+        let node = *self.arena.get(term);
+        match node {
             Node::Bvar(index) => return self.v_frame_lookup(base, frame, index),
             Node::Sort(univ) => {
                 let univ = self.v_subst_univ(univ, sub);
@@ -4896,6 +4879,11 @@ impl Kernel {
                 return Ok(self.nbe.alloc_const_atom(name, levels));
             }
             Node::Nat(_) | Node::String(_) => return self.v_eval_atom(term),
+            _ => {}
+        }
+        let (_, closed, has_univ) = self.arena.node_closed_univ(term);
+        let sub = if has_univ { sub } else { 0 };
+        match node {
             Node::App(..) if !closed => {
                 // Fast-path application spines whose arguments are leaves or
                 // closed terms (e.g. `Eq (List Nat) xs ys`, `LE.le Nat inst x y`,
@@ -4905,16 +4893,9 @@ impl Kernel {
                 let mut head = term;
                 let mut all_fast = true;
                 while let Node::App(fun, arg) = *self.arena.get(head) {
-                    let (anode, aclosed) = self.arena.node_and_closed(arg);
-                    if !aclosed
-                        && !matches!(
-                            *anode,
-                            Node::Bvar(_)
-                                | Node::Const(..)
-                                | Node::Sort(_)
-                                | Node::Nat(_)
-                                | Node::String(_)
-                        )
+                    // Only a bound variable can be an open leaf.
+                    if !matches!(self.arena.get(arg), Node::Bvar(_))
+                        && !self.arena.node_and_closed(arg).1
                     {
                         all_fast = false;
                         break;
@@ -4928,21 +4909,19 @@ impl Kernel {
                         let head_node = *hnode;
                         let mut values = SmallBuf::<VPtr, 16>::new();
                         for &arg in args.as_slice().iter().rev() {
-                            let (anode, aclosed, a_has_univ) = self.arena.node_closed_univ(arg);
-                            let asub = if a_has_univ { sub } else { 0 };
-                            let v = match *anode {
+                            let v = match *self.arena.get(arg) {
                                 Node::Bvar(idx) => self.v_frame_lookup(base, frame, idx)?,
                                 Node::Sort(univ) => {
-                                    let univ = self.v_subst_univ(univ, asub);
+                                    let univ = self.v_subst_univ(univ, sub);
                                     self.nbe.alloc_sort(univ)
                                 }
                                 Node::Const(name, levels) => {
-                                    let levels = self.v_subst_levels(levels, asub);
+                                    let levels = self.v_subst_levels(levels, sub);
                                     self.nbe.alloc_const_atom(name, levels)
                                 }
                                 Node::Nat(_) | Node::String(_) => self.v_eval_atom(arg)?,
                                 _ => {
-                                    debug_assert!(aclosed);
+                                    let asub = if self.arena.has_univ_param(arg) { sub } else { 0 };
                                     if let Some(cached) = self.nbe.closed_values.get(&(arg, asub)) {
                                         pcount(PC::ClosedValHit, 1);
                                         cached
@@ -6649,7 +6628,7 @@ impl Kernel {
                         // those that the codomain does not depend on.
                         let need_value = reuse_spine || (self.arena.bvar_mask(body)
                             & (1 | crate::arena::interner::BVAR_MASK_OVERFLOW)) != 0;
-                        let (arg_node, arg_closed) = self.arena.node_and_closed(arg);
+                        let arg_node = self.arena.get(arg);
                         let value = if !check && !need_value {
                             *dummy_val.get_or_insert_with(|| self.nbe.alloc_sort(Univ::ZERO))
                         } else if let Node::Bvar(idx) = *arg_node {
@@ -6669,6 +6648,7 @@ impl Kernel {
                             v
                         } else {
                             let arg_is_lam = matches!(arg_node, Node::Lam(..) | Node::Let(..));
+                            let arg_closed = self.arena.node_and_closed(arg).1;
                             let arg_env = if arg_closed {
                                 None
                             } else {
@@ -6993,9 +6973,9 @@ impl Kernel {
         if depth > 32 {
             return Ok(None);
         }
-        let (node, _, has_univ) = self.arena.node_closed_univ(expr);
-        let sub = if has_univ { sub } else { 0 };
-        match *node {
+        // Substitution helpers already bypass parameter-free universes.
+        // Matching syntax alone needs no metadata lookup or normalized key.
+        match *self.arena.get(expr) {
             Node::Bvar(idx) => {
                 let dom = self.v_frame_lookup(base, frame, idx)?;
                 if actual == dom {
@@ -9347,6 +9327,30 @@ mod tests {
             buf.push(i);
         }
         assert_eq!(buf.as_slice(), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn large_session_reuses_storage_not_cached_handles() {
+        let mut nbe = Nbe::default();
+        nbe.reset(false, true);
+        let value = nbe.alloc_nat_small(1);
+        let mut arena = crate::arena::interner::Arena::default();
+        for i in 0..12_000 {
+            let term = arena.intern(Node::Bvar(i));
+            nbe.open_values.insert(term, 0, None, value);
+            nbe.open_types.insert(term, 0, None, value, 1);
+        }
+        let term = arena.intern(Node::Bvar(42));
+        assert_eq!(nbe.open_values.get(term, 0, None), Some(value));
+        assert_eq!(nbe.open_types.get(term, 0, None), Some((value, 1)));
+        nbe.reset(false, false);
+        assert!(nbe.open_values.slots.len() > 16_384);
+        assert!(nbe.open_types.slots.len() > 16_384);
+        assert_eq!(nbe.open_values.get(term, 0, None), None);
+        assert_eq!(nbe.open_types.get(term, 0, None), None);
+        nbe.reset(false, true);
+        assert!(nbe.open_values.slots.is_empty());
+        assert!(nbe.open_types.slots.is_empty());
     }
 
     #[test]
