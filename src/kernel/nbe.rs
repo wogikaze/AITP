@@ -55,7 +55,7 @@ type R<T> = Result<T, Bail>;
 const CHUNK_SHIFT: u32 = 18;
 const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 const WORDS_PER_CHUNK_SHIFT: u32 = CHUNK_SHIFT - 3;
-const WORDS_PER_CHUNK_MASK: usize = (1 << WORDS_PER_CHUNK_SHIFT) - 1;
+
 /// Maximum retained chunks kept warm across session resets (3 × 256 KiB = 768 KiB,
 /// bounding multi-worker RSS while keeping routine resets allocation-free).
 const RETAIN_CHUNKS: usize = 3;
@@ -126,8 +126,12 @@ fn bump_chunk_free(ptr: NonNull<u8>) {
 /// remain valid and immutable in address until [`Bump::reset`] or drop.
 struct Bump {
     chunks: Vec<NonNull<u8>>,
-    cur_chunk: usize,
-    cur_off: usize,
+    // Address each chunk as if it started at word zero of the entire arena.
+    // These pointers may be outside the allocation until the handle is added.
+    origins: Vec<*mut u8>,
+    cur_origin: *mut u8,
+    next_id: u64,
+    end_id: u64,
     total_bytes: usize,
 }
 
@@ -135,8 +139,10 @@ impl Default for Bump {
     fn default() -> Self {
         Self {
             chunks: Vec::new(),
-            cur_chunk: 0,
-            cur_off: CHUNK_SIZE,
+            origins: Vec::new(),
+            cur_origin: std::ptr::null_mut(),
+            next_id: 1,
+            end_id: 1,
             total_bytes: 0,
         }
     }
@@ -155,32 +161,34 @@ impl Bump {
     fn ptr(&self, id: NonZeroU32) -> NonNull<u8> {
         let raw = (id.get() - 1) as usize;
         let chunk = raw >> WORDS_PER_CHUNK_SHIFT;
-        let off = (raw & WORDS_PER_CHUNK_MASK) << 3;
+        // SAFETY: a live handle selects its own chunk. wrapping_add undoes
+        // that chunk's bias and leaves exactly the original within-chunk
+        // offset, preserving provenance without masking the handle on each read.
         unsafe {
-            let base = *self.chunks.get_unchecked(chunk);
-            NonNull::new_unchecked(base.as_ptr().add(off))
+            let origin = *self.origins.get_unchecked(chunk);
+            NonNull::new_unchecked(origin.wrapping_add((id.get() as usize) << 3))
         }
     }
 
-    #[inline(always)]
-    fn make_id(chunk: usize, off: usize) -> NonZeroU32 {
-        let raw = ((chunk as u32) << WORDS_PER_CHUNK_SHIFT) | ((off >> 3) as u32);
-        // SAFETY: `raw < u32::MAX` (32 GiB limit).
-        unsafe { NonZeroU32::new_unchecked(raw + 1) }
+    fn select_chunk(&mut self, chunk: usize) {
+        self.cur_origin = self.origins[chunk];
+        self.next_id = ((chunk as u64) << WORDS_PER_CHUNK_SHIFT) + 1;
+        self.end_id = (self.next_id + (1 << WORDS_PER_CHUNK_SHIFT)).min(u64::from(u32::MAX) + 1);
     }
 
     #[inline]
     fn alloc_raw(&mut self, bytes: usize) -> (NonZeroU32, NonNull<u8>) {
-        let aligned = (bytes + 7) & !7;
-        let off = self.cur_off;
-        if off + aligned <= CHUNK_SIZE {
-            let chunk = self.cur_chunk;
-            self.cur_off = off + aligned;
+        let aligned = bytes.max(1).checked_add(7).expect("bump size overflow") & !7;
+        let id = self.next_id;
+        let next = id + (aligned >> 3) as u64;
+        if next <= self.end_id {
+            self.next_id = next;
             self.total_bytes += aligned;
             pcount(PC::BumpBytes, aligned as u64);
-            let base = unsafe { *self.chunks.get_unchecked(chunk) };
-            let ptr = unsafe { NonNull::new_unchecked(base.as_ptr().add(off)) };
-            return (Self::make_id(chunk, off), ptr);
+            // SAFETY: allocations occupy at least one word. The exclusive
+            // limit guarantees a nonzero u32 and an address inside this chunk.
+            let ptr = self.cur_origin.wrapping_add((id as usize) << 3);
+            return unsafe { (NonZeroU32::new_unchecked(id as u32), NonNull::new_unchecked(ptr)) };
         }
         self.alloc_slow(aligned)
     }
@@ -191,21 +199,15 @@ impl Bump {
             aligned <= CHUNK_SIZE,
             "NbE bump allocation ({aligned} B) exceeds chunk size ({CHUNK_SIZE} B)"
         );
-        let chunk = if self.chunks.is_empty() {
-            self.chunks.push(bump_chunk_alloc());
-            0
-        } else if self.cur_chunk + 1 < self.chunks.len() {
-            self.cur_chunk + 1
-        } else {
-            self.chunks.push(bump_chunk_alloc());
-            self.chunks.len() - 1
-        };
-        self.cur_chunk = chunk;
-        self.cur_off = aligned;
-        self.total_bytes += aligned;
-        pcount(PC::BumpBytes, aligned as u64);
-        let base = unsafe { *self.chunks.get_unchecked(chunk) };
-        (Self::make_id(chunk, 0), base)
+        let chunk = ((self.end_id - 1) >> WORDS_PER_CHUNK_SHIFT) as usize;
+        assert!(self.end_id + (aligned >> 3) as u64 <= u64::from(u32::MAX) + 1);
+        if chunk == self.chunks.len() {
+            let base = bump_chunk_alloc();
+            self.chunks.push(base);
+            self.origins.push(base.as_ptr().wrapping_sub((chunk << CHUNK_SHIFT) + 8));
+        }
+        self.select_chunk(chunk);
+        self.alloc_raw(aligned)
     }
 
     #[inline]
@@ -219,11 +221,13 @@ impl Bump {
     /// Reset all allocations in O(1), retaining warm chunks up to `RETAIN_CHUNKS`.
     fn reset(&mut self) {
         let keep = self.chunks.len().min(RETAIN_CHUNKS);
+        self.origins.truncate(keep);
         for ptr in self.chunks.drain(keep..) {
             bump_chunk_free(ptr);
         }
-        self.cur_chunk = 0;
-        self.cur_off = if self.chunks.is_empty() { CHUNK_SIZE } else { 0 };
+        if keep > 0 {
+            self.select_chunk(0);
+        }
         self.total_bytes = 0;
         pcount(PC::BumpResets, 1);
     }
@@ -4323,6 +4327,7 @@ impl Kernel {
         result
     }
 
+    #[inline(never)]
     fn v_force_slow(&mut self, value: VPtr) -> R<VPtr> {
         pcount(PC::ForceMiss, 1);
         let thunk = value.as_thunk(&self.nbe.bump);
@@ -4339,7 +4344,8 @@ impl Kernel {
             cached
         } else if unthinned != 0
             && env.is_some()
-            && let Some(cached) = self.nbe.get_open_value(term, sub, env)
+            && let Some(entry) = self.nbe.get_open_value(term, sub, env)
+            && let cached = self.v_unwrap_forced(entry)
             && cached.tag(&self.nbe.bump) != ValTag::Thunk
         {
             pcount(PC::OpenValHit, 1);
@@ -4354,7 +4360,9 @@ impl Kernel {
             }
             if env.is_none() {
                 self.nbe.closed_values.insert((term, sub), val);
-            } else {
+            } else if unthinned != 0 {
+                // Regular thunks are already in open_values. Their force cell
+                // is the memo, so replacing the entry would just re-probe it.
                 self.nbe.insert_open_value(term, sub, env, val);
             }
             val
@@ -4510,7 +4518,6 @@ impl Kernel {
                 forced = self.v_force(forced)?;
             }
             thunk.as_thunk(&self.nbe.bump).force.set(Some(forced));
-            self.nbe.insert_open_value(term, sub, env, forced);
             return Ok(forced);
         }
         if closed {
@@ -9201,6 +9208,27 @@ mod tests {
         });
         let p = bump.ptr(id).cast::<NatSmallVal>();
         assert_eq!(unsafe { (*p.as_ptr()).n }, 42);
+    }
+
+    #[test]
+    fn bump_handles_survive_chunk_transitions_and_reuse() {
+        let mut bump = Bump::default();
+        for round in 0..2 {
+            let mut ids = Vec::new();
+            for i in 0..RETAIN_CHUNKS + 2 {
+                let (id, ptr) = bump.alloc_raw(CHUNK_SIZE - 8);
+                assert_eq!(bump.ptr(id), ptr);
+                let last = bump.alloc_val((round + i) as u64);
+                assert_eq!(bump.ptr(last).as_ptr(), ptr.as_ptr().wrapping_add(CHUNK_SIZE - 8));
+                ids.push(last);
+            }
+            for (i, id) in ids.into_iter().enumerate() {
+                // SAFETY: each handle names the u64 written in this round.
+                assert_eq!(unsafe { *bump.ptr(id).cast::<u64>().as_ptr() }, (round + i) as u64);
+            }
+            bump.reset();
+            assert_eq!(bump.origins.len(), RETAIN_CHUNKS);
+        }
     }
 
     #[test]
