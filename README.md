@@ -42,8 +42,8 @@ cargo run --release -- - < declarations.ndjson
 | `AITP_DIAG` | 実行時診断（下記） |
 | `AITP_PROFILE` | SIGPROFサンプリングプロファイラの出力先。呼び出し元を記録するには `RUSTFLAGS="-C force-frame-pointers=yes"` でビルドしてください |
 | `AITP_PROF` / `AITP_PROF_OUT` / `AITP_PROF_JSON` | フェーズ内訳の出力（`table`/`json`/`0`）。`AITP_PERFETTO_TRACE=<path>` で Perfetto/Chrome形式トレースも出力します |
-| `AITP_UNINDEXED_ARENA` | ベースアリーナのハッシュコンシングを無効化するか（`1`=常時無効、`0`=常時有効、それ以外は大規模入力時に自動） |
-| `AITP_FAST_SCAN` | 大規模NDJSONの並列直接ロードを無効化するには `0` |
+| `AITP_UNINDEXED_ARENA` | ベースアリーナのハッシュコンシングを無効化するか（`1`=常時無効、`0`=常時有効、それ以外は並列直接ロード時（1 MiB以上のファイルを2ワーカー以上で検査する場合）と、16 MiB以上の標準入力で自動） |
+| `AITP_FAST_SCAN` | 1 MiB以上のNDJSONファイルの並列直接ロードを無効化するには `0` |
 | `AITP_FORCE_WORKERS` | 宣言数によらずワーカー数を使います（`1`） |
 | `AITP_SESSION_NODES` | NbEセッションを維持するノード数の上限（既定32768、0でセッション無効） |
 | `AITP_MMAP` | susz/NDJSONの大規模ファイルのmmapを無効化するには `0` |

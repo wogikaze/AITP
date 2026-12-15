@@ -109,6 +109,12 @@ pub fn set_size_hint(bytes: u64) {
     SIZE_HINT.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Regular files from this size load through the parallel direct-to-arena
+/// loader (with at least two workers): even a few MB load several times
+/// faster than through the line-by-line reader, which also checks nothing
+/// until the whole export is read.
+const FAST_SCAN_MIN: u64 = 1 << 20;
+
 /// Bytes of export per expression node, rounded down (mathlib: about 59).
 const BYTES_PER_NODE: u64 = 56;
 
@@ -123,7 +129,7 @@ pub fn check(mut input: impl BufRead + Send) -> Result<usize> {
 
 /// Fast path for regular files on Unix:
 /// - Susz 1 binary files (`SUSZ\r\n\x1a\n`): zero-copy `mmap` directly into `check_susz`.
-/// - Large NDJSON files (`>= 16 MiB`): single-pass parallel direct-to-Arena loader.
+/// - NDJSON files of at least `FAST_SCAN_MIN` bytes: single-pass parallel direct-to-Arena loader.
 /// Falls back transparently to [`check_inner`] on any non-standard input.
 #[cfg(unix)]
 pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
@@ -163,19 +169,17 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
                 skip,
             );
         }
-        if file_len >= (16 << 20) {
+        if file_len >= FAST_SCAN_MIN {
             let threads = std::env::var("AITP_THREADS")
                 .ok()
                 .and_then(|value| value.parse().ok())
-                .unwrap_or_else(|| {
-                    std::thread::available_parallelism().map_or(1, |n| n.get().min(24))
-                })
+                .unwrap_or_else(|| default_threads(file_len as usize, load_only()))
                 .max(1);
             let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
             let use_unindexed = match unindexed_override.as_deref() {
                 Some("1") => true,
                 Some("0") => false,
-                _ => unindexed_by_default(threads, file_len >= (16 << 20), load_only()),
+                _ => unindexed_by_default(threads, true, load_only()),
             };
             if fast_scan_enabled() && threads > 1 && use_unindexed {
                 let mut kernel = Kernel::default();
