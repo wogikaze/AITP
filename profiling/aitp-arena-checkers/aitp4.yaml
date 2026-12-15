@@ -6,7 +6,7 @@ description: |
 language: rust
 url: https://github.com/wogikaze/AITP
 ref: main
-rev: d2c1412b13d7884e952e68b4649178c513c50180
+rev: 3dd5bdcd014f6ca7d642c6f4a55c7befcfda62ab
 build: |
   cargo build --release
-run: AITP_THREADS=4 ./target/release/aitp "$IN"
+run: AITP_THREADS=4 ./target/x86_64-unknown-linux-musl/release/aitp "$IN"

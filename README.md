@@ -137,11 +137,12 @@ Lean Kernel Arena での結果です（2026-12-13 計測、最新コード）。
 
 [分野別・全242ケースの時間と最大 RSS の比較表](profiling/arena-table.md) で、各指標の最良の競合と AITP の勝敗を確認できます。
 
-2026-12-14 に、arena 公式ランナー（`lka.py run`、perf による命令列・CPU・wall と GNU time による最大 RSS の計測）で、arena 最新定義の checker 群（ピンの rev からビルド）と AITP を同一条件・同一機械（AMD Ryzen 5 5500、12スレッド）上で比較しました。テストは配布 tarball 238件（sha256 がサイト公式定義と一致）に init / std / reachability と cedar を加えた242件です。詳細と全分野の勝敗・目標は [profiling/2026-12-14-arena-latest-comparison.md](profiling/2026-12-14-arena-latest-comparison.md) にあります（生データは `profiling/raw/arena-local-latest.json` と `arena-site-latest.json`）。
+2026-12-15 に最新ビルド（rev `3dd5bdc`、PGO プロファイル込み）で AITP を再計測しました（arena 公式ランナーの `lka.py run`、perf による命令列・CPU・wall と GNU time による最大 RSS。外部チェッカーの数値は 2026-12-14 の同一機計測のまま）。テストは配布 tarball 238件（sha256 がサイト公式定義と一致）に init / std / reachability と cedar を加えた242件で、AITP/aitp4 は本機で生成済みの mathlib も加えた 243 件を計測し、合計は共通の 242 件で集計しています。**12-15 の AITP 再計測中は同一機上の他プロセスが約 7 コアを使用する高負荷（load average 13 前後）だったため、wall と CPU は上振れを含みます。** 詳細と全分野の勝敗・目標は [profiling/2026-12-15-arena-latest-comparison.md](profiling/2026-12-15-arena-latest-comparison.md) にあります（生データは `profiling/raw/arena-local-latest.json` と `arena-site-latest.json`）。
 
 | checker | 正解 | ⏱ 合計（242件） | CPU合計 | 命令列 | 最大 🧠 |
 | --- | --- | --- | --- | --- | --- |
-| AITP | 242 | **23.7 s** | 119.4 s | 341.8 B | 635 MiB |
+| AITP | 242（mathlib込み243/243） | **20.0 s** | 81.1 s | 144.5 B | 534 MiB |
+| AITP (4 threads) | 242（mathlib込み243/243） | 26.3 s | **67.3 s** | **144.1 B** | **418 MiB** |
 | gruszka 0.3.5 | 242 | 43.3 s | 76.3 s | 252.8 B | 1049 MiB |
 | slean | 242 | 65.4 s | 149.7 s | 224.6 B | 3191 MiB |
 | nano-lean | 242 | 73.3 s | 144.7 s | 202.8 B | 3298 MiB |
@@ -152,7 +153,7 @@ Lean Kernel Arena での結果です（2026-12-13 計測、最新コード）。
 | official-nightly | 242 | 734.0 s | 727.6 s | 2788 B | 7996 MiB |
 | official v4.35.0 | 242 | 787.2 s | 781.5 s | 3474 B | 7978 MiB |
 
-AITP は合計・小規模（237件で7.97 s）・`perf/`（44件で5.22 s）の wall で最速で、正解数は最多タイです。一方、init / std の wall、reachability の wall・命令列（58.8 B、slean は8.7 B）、cedar の RSS・命令列、init-prelude の RSS（12 MiB、nanoda は8 MiB）、合計 CPU と命令列では nano-lean / slean / gruszka に劣る分野があり、これらを目標にしています。
+AITP は合計 wall 最速で、正解数は最多タイ、合計命令列（144.5 B ≤ 190 B 目標）と最大 RSS（534 MiB ≤ 550 MiB 目標）は全チェッカー中最小で目標を達成しました。小規模（237件で10.18 s、aitp4は9.31 s）と `perf/`（44件で5.60 s、aitp4は5.39 s）の wall も外部チェッカー中最速ですが、高負荷の影響で目標（6.5 s / 4.5 s）は未達です。reachability は wall・RSS・命令列すべて目標を達成しました。一方、init / std / cedar / init-prelude の命令列と RSS、init / cedar の wall、mathlib（本機初計測: 34.91 s / 2.64 GiB / 606.9 B）はまだ競合に劣ります。
 
 公式サイト [arena.lean-lang.org](https://arena.lean-lang.org/) の最新ラウンド（2026-12-13/14、42 checker）では、gruszka / slean / nano-lean が全278テスト正解で合計58〜78 s と最速群です（AITP は未登録）。mathlib では gruszka が20.3 s / 1.84 GiB、nano-lean が命令列315.8 B と最少です。
 

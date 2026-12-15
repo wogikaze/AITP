@@ -7,58 +7,69 @@
    "incorrect": 0,
    "declined": 0,
    "error": 0,
+   "measured": 243,
+   "correct_measured": 243,
    "false_accepts": [],
-   "total_wall_s": 23.69,
-   "total_cpu_s": 119.37,
-   "total_instructions": 341795682292,
-   "max_rss_bytes": 665858048,
-   "small_wall_s": 7.97,
-   "perf_wall_s": 5.22,
+   "total_wall_s": 19.98,
+   "total_cpu_s": 81.08,
+   "total_instructions": 144451127897,
+   "max_rss_bytes": 560472064,
+   "small_wall_s": 10.18,
+   "perf_wall_s": 5.6,
    "large": {
     "cedar": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 3.7524264460000003,
-     "cpu_s": 37.104382006,
-     "rss_bytes": 665858048,
-     "instructions": 117030859785
+     "wall_s": 4.806999099,
+     "cpu_s": 37.963878778,
+     "rss_bytes": 560472064,
+     "instructions": 55294498837
     },
     "init-prelude": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.060734492,
-     "cpu_s": 0.066923463,
-     "rss_bytes": 12627968,
-     "instructions": 295075551
+     "wall_s": 0.12298740200000001,
+     "cpu_s": 0.106822227,
+     "rss_bytes": 12062720,
+     "instructions": 184240681
     },
     "init": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 2.35288217,
-     "cpu_s": 20.986650915,
-     "rss_bytes": 227430400,
-     "instructions": 48056149402
+     "wall_s": 1.846844927,
+     "cpu_s": 15.787738724,
+     "rss_bytes": 301383680,
+     "instructions": 21858277114
+    },
+    "mathlib": {
+     "status": "accepted",
+     "correctness": "correct",
+     "exit_code": 0,
+     "wall_s": 34.905284361,
+     "cpu_s": 317.936715419,
+     "rss_bytes": 2832162816,
+     "instructions": 606913242038
     },
     "reachability": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 4.620348933000001,
-     "cpu_s": 13.426380679,
-     "rss_bytes": 413237248,
-     "instructions": 58841927491
+     "wall_s": 0.7439473120000001,
+     "cpu_s": 1.985047841,
+     "rss_bytes": 96489472,
+     "instructions": 5707576995
     },
     "std": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 4.9307797220000005,
-     "cpu_s": 41.329989336,
-     "rss_bytes": 368513024,
-     "instructions": 79933634959
+     "wall_s": 2.2801354380000003,
+     "cpu_s": 17.819369967,
+     "rss_bytes": 402653184,
+     "instructions": 37370684527
     }
    },
    "tests": {
@@ -66,2179 +77,2188 @@
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013929597,
-     "cpu_s": 0.005551892,
-     "rss_bytes": 4513792,
-     "instructions": 1114436
+     "wall_s": 0.126856574,
+     "cpu_s": 0.011643398,
+     "rss_bytes": 3674112,
+     "instructions": 1093850
     },
     "bugs/const-level-arity": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012668423000000002,
-     "cpu_s": 0.004756934,
-     "rss_bytes": 4317184,
-     "instructions": 937159
+     "wall_s": 0.052949949,
+     "cpu_s": 0.017541561,
+     "rss_bytes": 3543040,
+     "instructions": 933323
     },
     "bugs/constlevels": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014494767,
-     "cpu_s": 0.005064469,
-     "rss_bytes": 4775936,
-     "instructions": 1957770
+     "wall_s": 0.028966556,
+     "cpu_s": 0.007572087,
+     "rss_bytes": 3936256,
+     "instructions": 1755957
     },
     "bugs/ctor-num-fields": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.01422142,
-     "cpu_s": 0.005183949,
-     "rss_bytes": 4644864,
-     "instructions": 2146865
+     "wall_s": 0.034111495000000006,
+     "cpu_s": 0.007443397,
+     "rss_bytes": 3936256,
+     "instructions": 1911937
     },
     "bugs/eta-ctor-alias": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016304918,
-     "cpu_s": 0.005794978,
-     "rss_bytes": 4775936,
-     "instructions": 1563541
+     "wall_s": 0.052672995,
+     "cpu_s": 0.010956611000000002,
+     "rss_bytes": 3936256,
+     "instructions": 1445321
     },
     "bugs/inductive-forged-all": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.018696909,
-     "cpu_s": 0.00895004,
-     "rss_bytes": 4513792,
-     "instructions": 1030524
+     "wall_s": 0.052273915000000004,
+     "cpu_s": 0.011796799,
+     "rss_bytes": 3543040,
+     "instructions": 988775
     },
     "bugs/inductive-split-all": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013029718000000001,
-     "cpu_s": 0.004498835,
-     "rss_bytes": 4382720,
-     "instructions": 1169707
+     "wall_s": 0.031170601000000003,
+     "cpu_s": 0.00790153,
+     "rss_bytes": 3543040,
+     "instructions": 1107800
     },
     "bugs/k-rec-conv": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.017297419,
-     "cpu_s": 0.005250507,
-     "rss_bytes": 4841472,
-     "instructions": 2018577
+     "wall_s": 0.039314864000000005,
+     "cpu_s": 0.010234296,
+     "rss_bytes": 3936256,
+     "instructions": 1825878
     },
     "bugs/large-elim-param": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013414285000000001,
-     "cpu_s": 0.0044513420000000005,
-     "rss_bytes": 4513792,
-     "instructions": 1640981
+     "wall_s": 0.11641414900000001,
+     "cpu_s": 0.010330821,
+     "rss_bytes": 3543040,
+     "instructions": 1505194
     },
     "bugs/large-elim-prop-bool": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014819901000000002,
-     "cpu_s": 0.0045944409999999995,
-     "rss_bytes": 4644864,
-     "instructions": 1983781
+     "wall_s": 0.048978417,
+     "cpu_s": 0.016085769,
+     "rss_bytes": 3936256,
+     "instructions": 1779369
     },
     "bugs/level-imax-leq": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013734418000000002,
-     "cpu_s": 0.004193502,
-     "rss_bytes": 4120576,
-     "instructions": 1015027
+     "wall_s": 0.046663583,
+     "cpu_s": 0.005601676000000001,
+     "rss_bytes": 2887680,
+     "instructions": 996930
     },
     "bugs/level-imax-normalization": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012916188,
-     "cpu_s": 0.004058218000000001,
-     "rss_bytes": 4775936,
-     "instructions": 1356083
+     "wall_s": 0.017445507000000002,
+     "cpu_s": 0.005369445,
+     "rss_bytes": 3805184,
+     "instructions": 1271407
     },
     "bugs/loose-bvar-value": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011685759,
-     "cpu_s": 0.003904212,
-     "rss_bytes": 4382720,
-     "instructions": 897456
+     "wall_s": 0.026142869000000003,
+     "cpu_s": 0.006577647,
+     "rss_bytes": 3149824,
+     "instructions": 892765
     },
     "bugs/nat-log2-not-native-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013086291000000002,
-     "cpu_s": 0.0052949469999999995,
-     "rss_bytes": 4907008,
-     "instructions": 7450110
+     "wall_s": 0.025383479,
+     "cpu_s": 0.007391392,
+     "rss_bytes": 4198400,
+     "instructions": 6274798
     },
     "bugs/nat-log2-not-native": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.01262367,
-     "cpu_s": 0.0051855,
-     "rss_bytes": 4677632,
-     "instructions": 7222476
+     "wall_s": 0.020821097,
+     "cpu_s": 0.006760694,
+     "rss_bytes": 3936256,
+     "instructions": 6066305
     },
     "bugs/nat-rec-k-lie": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.010998638000000002,
-     "cpu_s": 0.0036036540000000004,
-     "rss_bytes": 4513792,
-     "instructions": 1165015
+     "wall_s": 0.027115592,
+     "cpu_s": 0.006282019,
+     "rss_bytes": 3543040,
+     "instructions": 1102747
     },
     "bugs/nat-rec-rules": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012231168,
-     "cpu_s": 0.003832248,
-     "rss_bytes": 4382720,
-     "instructions": 1053691
+     "wall_s": 0.017676341,
+     "cpu_s": 0.005164846,
+     "rss_bytes": 2887680,
+     "instructions": 1023937
     },
     "bugs/nat-shift-huge": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016997968000000002,
-     "cpu_s": 0.009868407,
-     "rss_bytes": 5169152,
-     "instructions": 26449787
+     "wall_s": 0.035619108000000003,
+     "cpu_s": 0.017687243,
+     "rss_bytes": 4460544,
+     "instructions": 20141007
     },
     "bugs/nested-name-capture": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013564784000000002,
-     "cpu_s": 0.004963209,
-     "rss_bytes": 4907008,
-     "instructions": 2552306
+     "wall_s": 0.027087964000000003,
+     "cpu_s": 0.006965102,
+     "rss_bytes": 3805184,
+     "instructions": 2228762
     },
     "bugs/nested-rec-hijack": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012523951,
-     "cpu_s": 0.004230813000000001,
-     "rss_bytes": 4644864,
-     "instructions": 1689007
+     "wall_s": 0.028746504000000003,
+     "cpu_s": 0.006777682,
+     "rss_bytes": 3674112,
+     "instructions": 1518177
     },
     "bugs/nested-rec-rule-nfields": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011447036,
-     "cpu_s": 0.004237488,
-     "rss_bytes": 4775936,
-     "instructions": 3080597
+     "wall_s": 0.016719881000000002,
+     "cpu_s": 0.006218768,
+     "rss_bytes": 3805184,
+     "instructions": 2664508
     },
     "bugs/nested-unused-param": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013430019000000001,
-     "cpu_s": 0.005592922,
-     "rss_bytes": 4907008,
-     "instructions": 5007470
+     "wall_s": 0.019356711000000002,
+     "cpu_s": 0.006428447,
+     "rss_bytes": 3936256,
+     "instructions": 4142917
     },
     "bugs/open-term-cache-context": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011254021000000001,
-     "cpu_s": 0.003555171,
-     "rss_bytes": 4513792,
-     "instructions": 1016569
+     "wall_s": 0.017853066,
+     "cpu_s": 0.004904530000000001,
+     "rss_bytes": 3543040,
+     "instructions": 1002119
     },
     "bugs/orphan-rec": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011955203000000001,
-     "cpu_s": 0.00356406,
-     "rss_bytes": 4120576,
-     "instructions": 924513
+     "wall_s": 0.025463406,
+     "cpu_s": 0.005353372,
+     "rss_bytes": 2625536,
+     "instructions": 882874
     },
     "bugs/pi-closure-context": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.010202484000000001,
-     "cpu_s": 0.003600066,
-     "rss_bytes": 4513792,
-     "instructions": 1001749
+     "wall_s": 0.033525931,
+     "cpu_s": 0.012238144000000001,
+     "rss_bytes": 3674112,
+     "instructions": 989806
     },
     "bugs/proj-non-structure": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012412462,
-     "cpu_s": 0.003980201,
-     "rss_bytes": 4513792,
-     "instructions": 1315748
+     "wall_s": 0.019606497,
+     "cpu_s": 0.005760106,
+     "rss_bytes": 3543040,
+     "instructions": 1227694
     },
     "bugs/proj-of-imax-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012942631000000001,
-     "cpu_s": 0.004449392,
-     "rss_bytes": 4775936,
-     "instructions": 2007290
+     "wall_s": 0.031868283000000004,
+     "cpu_s": 0.008353405999999999,
+     "rss_bytes": 3936256,
+     "instructions": 1790871
     },
     "bugs/proj-of-param-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011537514,
-     "cpu_s": 0.003999557,
-     "rss_bytes": 4722688,
-     "instructions": 1661860
+     "wall_s": 0.028755970000000002,
+     "cpu_s": 0.005846116,
+     "rss_bytes": 3543040,
+     "instructions": 1502412
     },
     "bugs/proj-of-stuck-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.018126236,
-     "cpu_s": 0.009834180999999999,
-     "rss_bytes": 5251072,
-     "instructions": 19978371
+     "wall_s": 0.031043747000000003,
+     "cpu_s": 0.011602742,
+     "rss_bytes": 4460544,
+     "instructions": 15593482
     },
     "bugs/proj-of-subst-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.017144921,
-     "cpu_s": 0.008769517000000001,
-     "rss_bytes": 5169152,
-     "instructions": 19743349
+     "wall_s": 0.031417819,
+     "cpu_s": 0.011851008,
+     "rss_bytes": 4460544,
+     "instructions": 15435775
     },
     "bugs/quot-bad-type": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013465771000000001,
-     "cpu_s": 0.004121973,
-     "rss_bytes": 4579328,
-     "instructions": 1233647
+     "wall_s": 0.027839164000000003,
+     "cpu_s": 0.006943291999999999,
+     "rss_bytes": 3543040,
+     "instructions": 1167435
     },
     "bugs/rec-k-lie": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013804111,
-     "cpu_s": 0.004234655,
-     "rss_bytes": 4382720,
-     "instructions": 1015541
+     "wall_s": 0.017869377000000002,
+     "cpu_s": 0.005100079,
+     "rss_bytes": 3280896,
+     "instructions": 982905
     },
     "bugs/rec-missing-ih": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.018830983000000003,
-     "cpu_s": 0.009246864,
-     "rss_bytes": 5038080,
-     "instructions": 20578462
+     "wall_s": 0.043819816000000004,
+     "cpu_s": 0.011609052,
+     "rss_bytes": 4591616,
+     "instructions": 16006091
     },
     "bugs/rec-of-subst-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.01653866,
-     "cpu_s": 0.00829758,
-     "rss_bytes": 5181440,
-     "instructions": 19325959
+     "wall_s": 0.024107101000000002,
+     "cpu_s": 0.0099717,
+     "rss_bytes": 4460544,
+     "instructions": 15089185
     },
     "bugs/rec-rule-proof-irrel-nested": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011969082,
-     "cpu_s": 0.0042840379999999996,
-     "rss_bytes": 4644864,
-     "instructions": 2858853
+     "wall_s": 0.025136226,
+     "cpu_s": 0.0059709870000000005,
+     "rss_bytes": 3805184,
+     "instructions": 2481492
     },
     "bugs/rec-rule-proof-irrel": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012201112,
-     "cpu_s": 0.0046129759999999995,
-     "rss_bytes": 4644864,
-     "instructions": 2472089
+     "wall_s": 0.028103970000000002,
+     "cpu_s": 0.0069558960000000005,
+     "rss_bytes": 3936256,
+     "instructions": 2171024
     },
     "bugs/rec-rule-wrong-arg": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011292374,
-     "cpu_s": 0.003941899,
-     "rss_bytes": 4644864,
-     "instructions": 2077441
+     "wall_s": 0.017501701,
+     "cpu_s": 0.006100858,
+     "rss_bytes": 3805184,
+     "instructions": 1836876
     },
     "bugs/rec-type-proof-irrel": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011315488,
-     "cpu_s": 0.003985066000000001,
-     "rss_bytes": 4907008,
-     "instructions": 2453411
+     "wall_s": 0.018858896,
+     "cpu_s": 0.0072647680000000004,
+     "rss_bytes": 3805184,
+     "instructions": 2157964
     },
     "bugs/str-lit-utf8-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.032574039,
-     "cpu_s": 0.021856874999999998,
-     "rss_bytes": 6610944,
-     "instructions": 88052815
+     "wall_s": 0.049370135,
+     "cpu_s": 0.030800772,
+     "rss_bytes": 6426624,
+     "instructions": 57088900
     },
     "bugs/str-lit-utf8": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.020766152000000003,
-     "cpu_s": 0.012668068999999999,
-     "rss_bytes": 5431296,
-     "instructions": 45086835
+     "wall_s": 0.031684714,
+     "cpu_s": 0.018691937,
+     "rss_bytes": 5246976,
+     "instructions": 35393944
     },
     "bugs/unit-rec-rule": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013129627000000001,
-     "cpu_s": 0.0038280880000000003,
-     "rss_bytes": 4382720,
-     "instructions": 994766
+     "wall_s": 0.01595535,
+     "cpu_s": 0.004798598,
+     "rss_bytes": 3280896,
+     "instructions": 957521
     },
     "cedar": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 3.7524264460000003,
-     "cpu_s": 37.104382006,
-     "rss_bytes": 665858048,
-     "instructions": 117030859785
+     "wall_s": 4.806999099,
+     "cpu_s": 37.963878778,
+     "rss_bytes": 560472064,
+     "instructions": 55294498837
     },
     "corner-cases/proof-param-ok": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013698808000000002,
-     "cpu_s": 0.004383941000000001,
-     "rss_bytes": 4513792,
-     "instructions": 1089940
+     "wall_s": 0.029497318,
+     "cpu_s": 0.01043547,
+     "rss_bytes": 3411968,
+     "instructions": 1033291
     },
     "init-prelude": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.060734492,
-     "cpu_s": 0.066923463,
-     "rss_bytes": 12627968,
-     "instructions": 295075551
+     "wall_s": 0.12298740200000001,
+     "cpu_s": 0.106822227,
+     "rss_bytes": 12062720,
+     "instructions": 184240681
     },
     "init": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 2.35288217,
-     "cpu_s": 20.986650915,
-     "rss_bytes": 227430400,
-     "instructions": 48056149402
+     "wall_s": 1.846844927,
+     "cpu_s": 15.787738724,
+     "rss_bytes": 301383680,
+     "instructions": 21858277114
+    },
+    "mathlib": {
+     "status": "accepted",
+     "correctness": "correct",
+     "exit_code": 0,
+     "wall_s": 34.905284361,
+     "cpu_s": 317.936715419,
+     "rss_bytes": 2832162816,
+     "instructions": 606913242038
     },
     "other/extra-rec": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011659877,
-     "cpu_s": 0.0039092730000000004,
-     "rss_bytes": 4120576,
-     "instructions": 925989
+     "wall_s": 0.019621973,
+     "cpu_s": 0.005295499,
+     "rss_bytes": 2625536,
+     "instructions": 883326
     },
     "other/inductive-undeclared-universe": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011866193,
-     "cpu_s": 0.003771071,
-     "rss_bytes": 4251648,
-     "instructions": 989956
+     "wall_s": 0.018472702,
+     "cpu_s": 0.006599552,
+     "rss_bytes": 3018752,
+     "instructions": 956841
     },
     "other/level-index-out-of-order": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010413445,
-     "cpu_s": 0.0033807,
-     "rss_bytes": 4382720,
-     "instructions": 856725
+     "wall_s": 0.016199083,
+     "cpu_s": 0.004645859,
+     "rss_bytes": 2756608,
+     "instructions": 858100
     },
     "other/nat-lit-add-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012361362,
-     "cpu_s": 0.004419780000000001,
-     "rss_bytes": 4907008,
-     "instructions": 2780885
+     "wall_s": 0.022381480000000002,
+     "cpu_s": 0.008754055,
+     "rss_bytes": 4067328,
+     "instructions": 2467058
     },
     "other/nat-lit-add": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013196173,
-     "cpu_s": 0.004738679,
-     "rss_bytes": 4644864,
-     "instructions": 2667389
+     "wall_s": 0.047034074,
+     "cpu_s": 0.0073520519999999995,
+     "rss_bytes": 3936256,
+     "instructions": 2354389
     },
     "other/nat-lit-ble": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011237234,
-     "cpu_s": 0.003958118,
-     "rss_bytes": 4775936,
-     "instructions": 2877876
+     "wall_s": 0.020259749,
+     "cpu_s": 0.006463914,
+     "rss_bytes": 3805184,
+     "instructions": 2519963
     },
     "other/nat-lit-sub": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011918089000000002,
-     "cpu_s": 0.0046490030000000005,
-     "rss_bytes": 4775936,
-     "instructions": 2840620
+     "wall_s": 0.024630682,
+     "cpu_s": 0.007060915,
+     "rss_bytes": 3805184,
+     "instructions": 2505525
     },
     "other/orphan-ctor": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012361331000000001,
-     "cpu_s": 0.003559592,
-     "rss_bytes": 4120576,
-     "instructions": 922435
+     "wall_s": 0.017589997,
+     "cpu_s": 0.005959169,
+     "rss_bytes": 2625536,
+     "instructions": 881281
     },
     "other/proj-of-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.017106767000000002,
-     "cpu_s": 0.004391314,
-     "rss_bytes": 4775936,
-     "instructions": 1313425
+     "wall_s": 0.016804576,
+     "cpu_s": 0.004788681,
+     "rss_bytes": 3805184,
+     "instructions": 1217853
     },
     "other/sparse-name-index": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011410949,
-     "cpu_s": 0.00357092,
-     "rss_bytes": 4120576,
-     "instructions": 852125
+     "wall_s": 0.021159205,
+     "cpu_s": 0.006984303,
+     "rss_bytes": 2756608,
+     "instructions": 851078
     },
     "perf/app-lam": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.054862432,
-     "cpu_s": 0.047301498000000004,
-     "rss_bytes": 21381120,
-     "instructions": 144307281
+     "wall_s": 0.054191297000000006,
+     "cpu_s": 0.043180554,
+     "rss_bytes": 17534976,
+     "instructions": 78610389
     },
     "perf/args-before-unfold": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015043450000000002,
-     "cpu_s": 0.006130075,
-     "rss_bytes": 5746688,
-     "instructions": 9769520
+     "wall_s": 0.020712237,
+     "cpu_s": 0.009338677,
+     "rss_bytes": 5378048,
+     "instructions": 8135665
     },
     "perf/beta-ladder": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.039775806000000004,
-     "cpu_s": 0.030966682,
-     "rss_bytes": 10936320,
-     "instructions": 106677095
+     "wall_s": 0.041829393,
+     "cpu_s": 0.024430958000000003,
+     "rss_bytes": 12849152,
+     "instructions": 49681162
     },
     "perf/church-numerals": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.039566519,
-     "cpu_s": 0.03059645,
-     "rss_bytes": 17694720,
-     "instructions": 132081143
+     "wall_s": 0.026905201,
+     "cpu_s": 0.012267937999999999,
+     "rss_bytes": 7475200,
+     "instructions": 25968759
     },
     "perf/discarded-argument-match": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013171067000000002,
-     "cpu_s": 0.0049383100000000004,
-     "rss_bytes": 4907008,
-     "instructions": 2870766
+     "wall_s": 0.018861432,
+     "cpu_s": 0.006809992000000001,
+     "rss_bytes": 4067328,
+     "instructions": 2521440
     },
     "perf/discarded-argument": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014053204000000001,
-     "cpu_s": 0.0045145739999999995,
-     "rss_bytes": 4919296,
-     "instructions": 1942589
+     "wall_s": 0.015384323,
+     "cpu_s": 0.0052362089999999995,
+     "rss_bytes": 3936256,
+     "instructions": 1773476
     },
     "perf/folded-constant-first": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.017342907,
-     "cpu_s": 0.0070914279999999994,
-     "rss_bytes": 6086656,
-     "instructions": 15808206
+     "wall_s": 0.027343074000000002,
+     "cpu_s": 0.013463161,
+     "rss_bytes": 5640192,
+     "instructions": 11333315
     },
     "perf/folded-constant-last": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015595224000000001,
-     "cpu_s": 0.007103387,
-     "rss_bytes": 6086656,
-     "instructions": 15802117
+     "wall_s": 0.023803518000000003,
+     "cpu_s": 0.011558076,
+     "rss_bytes": 5640192,
+     "instructions": 11320607
     },
     "perf/fueled-chain": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.035434362000000004,
-     "cpu_s": 0.026551836000000002,
-     "rss_bytes": 8183808,
-     "instructions": 114643876
+     "wall_s": 0.052432450000000005,
+     "cpu_s": 0.038116655,
+     "rss_bytes": 7475200,
+     "instructions": 82892616
     },
     "perf/gf3-matrix-product": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.429713793,
-     "cpu_s": 0.421381645,
-     "rss_bytes": 21311488,
-     "instructions": 4325065227
+     "wall_s": 0.7762285050000001,
+     "cpu_s": 0.759540176,
+     "rss_bytes": 18771968,
+     "instructions": 4252118359
     },
     "perf/grind-field-kernel-cancel": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.435834792,
-     "cpu_s": 0.83128433,
-     "rss_bytes": 32215040,
-     "instructions": 8608721311
+     "wall_s": 0.9059001080000001,
+     "cpu_s": 1.720782501,
+     "rss_bytes": 51666944,
+     "instructions": 8683191871
     },
     "perf/grind-ring-5": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.47442318200000005,
-     "cpu_s": 0.551067119,
-     "rss_bytes": 127385600,
-     "instructions": 2251640123
+     "wall_s": 0.515838864,
+     "cpu_s": 0.6174389210000001,
+     "rss_bytes": 50855936,
+     "instructions": 1837363856
     },
     "perf/identical-nesting": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011001949,
-     "cpu_s": 0.0038493810000000002,
-     "rss_bytes": 4513792,
-     "instructions": 1505768
+     "wall_s": 0.019338926000000003,
+     "cpu_s": 0.006855291,
+     "rss_bytes": 3674112,
+     "instructions": 1400417
     },
     "perf/irrelevance-before-evaluation": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011212537,
-     "cpu_s": 0.003944852,
-     "rss_bytes": 4907008,
-     "instructions": 2071225
+     "wall_s": 0.020064600000000002,
+     "cpu_s": 0.00788553,
+     "rss_bytes": 3936256,
+     "instructions": 1877055
     },
     "perf/irrelevance-refutes": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011955808,
-     "cpu_s": 0.004131868,
-     "rss_bytes": 4644864,
-     "instructions": 1804092
+     "wall_s": 0.020540787,
+     "cpu_s": 0.007101464,
+     "rss_bytes": 3805184,
+     "instructions": 1644789
     },
     "perf/ite-taken-branch-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 1.276044135,
-     "cpu_s": 1.298645386,
-     "rss_bytes": 122527744,
-     "instructions": 8721380812
+     "wall_s": 0.40879791000000004,
+     "cpu_s": 0.43313469600000004,
+     "rss_bytes": 44277760,
+     "instructions": 1451355984
     },
     "perf/ite-taken-branch": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.073425979,
-     "cpu_s": 0.092790995,
-     "rss_bytes": 16613376,
-     "instructions": 458279007
+     "wall_s": 0.12249684100000001,
+     "cpu_s": 0.142271215,
+     "rss_bytes": 15704064,
+     "instructions": 286796472
     },
     "perf/let-fold": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.019040889000000002,
-     "cpu_s": 0.009485617,
-     "rss_bytes": 5136384,
-     "instructions": 26406960
+     "wall_s": 0.029773738,
+     "cpu_s": 0.015554837,
+     "rss_bytes": 4329472,
+     "instructions": 20174295
     },
     "perf/let-ladder": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.035952683,
-     "cpu_s": 0.028164803,
-     "rss_bytes": 10608640,
-     "instructions": 100293682
+     "wall_s": 0.056769519000000004,
+     "cpu_s": 0.027257061,
+     "rss_bytes": 10358784,
+     "instructions": 41492956
     },
     "perf/loop-unfolded-once-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.430552089,
-     "cpu_s": 0.457010063,
-     "rss_bytes": 38486016,
-     "instructions": 2013325383
+     "wall_s": 0.10633363100000001,
+     "cpu_s": 0.094978259,
+     "rss_bytes": 15708160,
+     "instructions": 272585929
     },
     "perf/loop-unfolded-once": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.137230074,
-     "cpu_s": 0.157150866,
-     "rss_bytes": 21225472,
-     "instructions": 975105799
+     "wall_s": 0.091658074,
+     "cpu_s": 0.11661178,
+     "rss_bytes": 15695872,
+     "instructions": 270029105
     },
     "perf/magma-list-deep-n21": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.034016083,
-     "cpu_s": 0.029882205,
-     "rss_bytes": 8933376,
-     "instructions": 164327690
+     "wall_s": 0.043847288000000005,
+     "cpu_s": 0.03792415600000001,
+     "rss_bytes": 9154560,
+     "instructions": 128845414
     },
     "perf/magma-list-deep-n36": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.12116816300000001,
-     "cpu_s": 0.119983109,
-     "rss_bytes": 11485184,
-     "instructions": 1455126993
+     "wall_s": 0.221857661,
+     "cpu_s": 0.215556023,
+     "rss_bytes": 12476416,
+     "instructions": 1348029593
     },
     "perf/magma-list-pair-n21": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.09839434700000001,
-     "cpu_s": 0.089484449,
-     "rss_bytes": 13221888,
-     "instructions": 932180709
+     "wall_s": 0.16464857200000002,
+     "cpu_s": 0.15118018900000002,
+     "rss_bytes": 16621568,
+     "instructions": 869957412
     },
     "perf/magma-list-pair-n7": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.037289729,
-     "cpu_s": 0.028888335,
-     "rss_bytes": 7221248,
-     "instructions": 143005459
+     "wall_s": 0.044301082000000006,
+     "cpu_s": 0.033592456,
+     "rss_bytes": 8523776,
+     "instructions": 124969504
     },
     "perf/proj-app-lazy-delta": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015675015,
-     "cpu_s": 0.006162012,
-     "rss_bytes": 5169152,
-     "instructions": 8899897
+     "wall_s": 0.022051751,
+     "cpu_s": 0.009784252,
+     "rss_bytes": 4067328,
+     "instructions": 7277387
     },
     "perf/proj-applied-struct-arg-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.168828531,
-     "cpu_s": 0.15824715,
-     "rss_bytes": 33845248,
-     "instructions": 670369453
+     "wall_s": 0.247769653,
+     "cpu_s": 0.23462539200000002,
+     "rss_bytes": 36675584,
+     "instructions": 635716997
     },
     "perf/proj-applied-struct-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.12828576900000002,
-     "cpu_s": 0.11891196,
-     "rss_bytes": 33882112,
-     "instructions": 661820914
+     "wall_s": 0.252858189,
+     "cpu_s": 0.238712344,
+     "rss_bytes": 36675584,
+     "instructions": 630161356
     },
     "perf/proj-applied-struct": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015810413000000002,
-     "cpu_s": 0.0065413680000000005,
-     "rss_bytes": 4972544,
-     "instructions": 8171108
+     "wall_s": 0.022435321,
+     "cpu_s": 0.008812628000000001,
+     "rss_bytes": 4067328,
+     "instructions": 6666063
     },
     "perf/proj-cheap-struct": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016834032000000002,
-     "cpu_s": 0.00617575,
-     "rss_bytes": 4775936,
-     "instructions": 6397853
+     "wall_s": 0.022590763,
+     "cpu_s": 0.010346456,
+     "rss_bytes": 3936256,
+     "instructions": 5377310
     },
     "perf/proj-lazy-struct": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013901582000000001,
-     "cpu_s": 0.005154416,
-     "rss_bytes": 4710400,
-     "instructions": 3880830
+     "wall_s": 0.016072126000000003,
+     "cpu_s": 0.005652157,
+     "rss_bytes": 3936256,
+     "instructions": 3343172
     },
     "perf/proj-stuck-struct": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012197251000000001,
-     "cpu_s": 0.004539956,
-     "rss_bytes": 4775936,
-     "instructions": 4179314
+     "wall_s": 0.016529227,
+     "cpu_s": 0.005643832,
+     "rss_bytes": 3936256,
+     "instructions": 3583996
     },
     "perf/prop-struct-projections": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.021243773,
-     "cpu_s": 0.013268897000000002,
-     "rss_bytes": 6770688,
-     "instructions": 62427582
+     "wall_s": 0.033355051000000004,
+     "cpu_s": 0.018309835,
+     "rss_bytes": 6557696,
+     "instructions": 49958529
     },
     "perf/refute-cheap-first": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012653377,
-     "cpu_s": 0.00433136,
-     "rss_bytes": 4907008,
-     "instructions": 2722153
+     "wall_s": 0.025845491,
+     "cpu_s": 0.008554813,
+     "rss_bytes": 4198400,
+     "instructions": 2358444
     },
     "perf/refute-cheap-last": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.040023991,
-     "cpu_s": 0.031426115,
-     "rss_bytes": 5300224,
-     "instructions": 311892610
+     "wall_s": 0.028465163,
+     "cpu_s": 0.00628721,
+     "rss_bytes": 4067328,
+     "instructions": 2354687
     },
     "perf/repeated-subproblem": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013125083000000001,
-     "cpu_s": 0.004551748,
-     "rss_bytes": 4579328,
-     "instructions": 2025304
+     "wall_s": 0.019186846,
+     "cpu_s": 0.006007713,
+     "rss_bytes": 3805184,
+     "instructions": 1818365
     },
     "perf/shared-subterm": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.025520069000000003,
-     "cpu_s": 0.017666387000000002,
-     "rss_bytes": 9682944,
-     "instructions": 124362450
+     "wall_s": 0.040131824,
+     "cpu_s": 0.021767761,
+     "rss_bytes": 7213056,
+     "instructions": 25845587
     },
     "perf/shift-cascade": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.020960007000000003,
-     "cpu_s": 0.012734693,
-     "rss_bytes": 5693440,
-     "instructions": 40281340
+     "wall_s": 0.031896296000000005,
+     "cpu_s": 0.012716765000000001,
+     "rss_bytes": 5378048,
+     "instructions": 17200268
     },
     "perf/short-circuit-and-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.557511383,
-     "cpu_s": 0.574881226,
-     "rss_bytes": 126824448,
-     "instructions": 2523689752
+     "wall_s": 0.7795901110000001,
+     "cpu_s": 0.7972618690000001,
+     "rss_bytes": 117854208,
+     "instructions": 1961094975
     },
     "perf/short-circuit-and": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.086730896,
-     "cpu_s": 0.11509418700000001,
-     "rss_bytes": 14725120,
-     "instructions": 382802739
+     "wall_s": 0.078762632,
+     "cpu_s": 0.095890913,
+     "rss_bytes": 15339520,
+     "instructions": 245672048
     },
     "perf/unfold-before-literal-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.018244888,
-     "cpu_s": 0.010259054000000002,
-     "rss_bytes": 7790592,
-     "instructions": 48553835
+     "wall_s": 0.033931733,
+     "cpu_s": 0.020911389,
+     "rss_bytes": 8523776,
+     "instructions": 38651540
     },
     "perf/unfold-before-literal-fallback": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.14956460900000002,
-     "cpu_s": 0.141906743,
-     "rss_bytes": 10035200,
-     "instructions": 1541964766
+     "wall_s": 0.050173475,
+     "cpu_s": 0.03888034,
+     "rss_bytes": 10358784,
+     "instructions": 109534649
     },
     "perf/unfold-before-literal": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013129276,
-     "cpu_s": 0.005073569,
-     "rss_bytes": 4775936,
-     "instructions": 5654679
+     "wall_s": 0.021760311,
+     "cpu_s": 0.008458116,
+     "rss_bytes": 3936256,
+     "instructions": 4713060
     },
     "perf/unroll-versus-evaluate": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011728365000000001,
-     "cpu_s": 0.004821201000000001,
-     "rss_bytes": 5234688,
-     "instructions": 3698657
+     "wall_s": 0.021925232000000003,
+     "cpu_s": 0.008803369,
+     "rss_bytes": 4984832,
+     "instructions": 3246139
     },
     "reachability": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 4.620348933000001,
-     "cpu_s": 13.426380679,
-     "rss_bytes": 413237248,
-     "instructions": 58841927491
+     "wall_s": 0.7439473120000001,
+     "cpu_s": 1.985047841,
+     "rss_bytes": 96489472,
+     "instructions": 5707576995
     },
     "std": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 4.9307797220000005,
-     "cpu_s": 41.329989336,
-     "rss_bytes": 368513024,
-     "instructions": 79933634959
+     "wall_s": 2.2801354380000003,
+     "cpu_s": 17.819369967,
+     "rss_bytes": 402653184,
+     "instructions": 37370684527
     },
     "tutorial/001_basicDef": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016730205,
-     "cpu_s": 0.004460864,
-     "rss_bytes": 4382720,
-     "instructions": 857423
+     "wall_s": 0.017664374,
+     "cpu_s": 0.005066086,
+     "rss_bytes": 2887680,
+     "instructions": 854617
     },
     "tutorial/002_badDef": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.015146546,
-     "cpu_s": 0.005160274,
-     "rss_bytes": 4251648,
-     "instructions": 901013
+     "wall_s": 0.017896263000000003,
+     "cpu_s": 0.0054782,
+     "rss_bytes": 3018752,
+     "instructions": 898835
     },
     "tutorial/003_arrowType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013892212000000001,
-     "cpu_s": 0.0043276009999999995,
-     "rss_bytes": 4382720,
-     "instructions": 872074
+     "wall_s": 0.020922091,
+     "cpu_s": 0.005734164,
+     "rss_bytes": 3018752,
+     "instructions": 865975
     },
     "tutorial/004_dependentType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016232537000000002,
-     "cpu_s": 0.005232332,
-     "rss_bytes": 4120576,
-     "instructions": 865258
+     "wall_s": 0.018856698,
+     "cpu_s": 0.004843583,
+     "rss_bytes": 3018752,
+     "instructions": 859988
     },
     "tutorial/005_constType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014294234000000001,
-     "cpu_s": 0.004064742,
-     "rss_bytes": 4382720,
-     "instructions": 877961
+     "wall_s": 0.019076679000000003,
+     "cpu_s": 0.006600946000000001,
+     "rss_bytes": 3018752,
+     "instructions": 873055
     },
     "tutorial/006_betaReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016014652,
-     "cpu_s": 0.005174539000000001,
-     "rss_bytes": 4448256,
-     "instructions": 932361
+     "wall_s": 0.018325874000000002,
+     "cpu_s": 0.006017535,
+     "rss_bytes": 3411968,
+     "instructions": 927799
     },
     "tutorial/007_betaReduction2": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.017607664000000002,
-     "cpu_s": 0.005193031000000001,
-     "rss_bytes": 4513792,
-     "instructions": 933937
+     "wall_s": 0.018683493000000002,
+     "cpu_s": 0.006023429,
+     "rss_bytes": 3411968,
+     "instructions": 926624
     },
     "tutorial/008_forallSortWhnf": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.022140186000000003,
-     "cpu_s": 0.005448423,
-     "rss_bytes": 4513792,
-     "instructions": 947786
+     "wall_s": 0.02208956,
+     "cpu_s": 0.0074347300000000005,
+     "rss_bytes": 3411968,
+     "instructions": 949169
     },
     "tutorial/009_forallSortBad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.021801304,
-     "cpu_s": 0.005848002000000001,
-     "rss_bytes": 4448256,
-     "instructions": 974701
+     "wall_s": 0.016641632,
+     "cpu_s": 0.005264327,
+     "rss_bytes": 3543040,
+     "instructions": 966902
     },
     "tutorial/010_nonTypeType": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013380857000000001,
-     "cpu_s": 0.004173627,
-     "rss_bytes": 4382720,
-     "instructions": 914059
+     "wall_s": 0.022301050000000003,
+     "cpu_s": 0.0075432170000000005,
+     "rss_bytes": 3411968,
+     "instructions": 909997
     },
     "tutorial/011_nonTypeAxiom": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012213551000000001,
-     "cpu_s": 0.004460395,
-     "rss_bytes": 4382720,
-     "instructions": 912868
+     "wall_s": 0.014513778000000001,
+     "cpu_s": 0.0045962040000000004,
+     "rss_bytes": 3411968,
+     "instructions": 908567
     },
     "tutorial/012_nonPropThm": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011792649,
-     "cpu_s": 0.0037653120000000003,
-     "rss_bytes": 4251648,
-     "instructions": 860335
+     "wall_s": 0.020571485,
+     "cpu_s": 0.006180305,
+     "rss_bytes": 2887680,
+     "instructions": 854326
     },
     "tutorial/013_thmProof": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012088673000000001,
-     "cpu_s": 0.004121398,
-     "rss_bytes": 4251648,
-     "instructions": 916152
+     "wall_s": 0.022358534000000003,
+     "cpu_s": 0.009813552,
+     "rss_bytes": 3411968,
+     "instructions": 904831
     },
     "tutorial/014_selfProof": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013102467000000001,
-     "cpu_s": 0.003748066,
-     "rss_bytes": 4382720,
-     "instructions": 890540
+     "wall_s": 0.021965872,
+     "cpu_s": 0.006445216,
+     "rss_bytes": 3149824,
+     "instructions": 882451
     },
     "tutorial/015_levelComp1": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011439300000000001,
-     "cpu_s": 0.0036893349999999998,
-     "rss_bytes": 4186112,
-     "instructions": 857497
+     "wall_s": 0.014861185,
+     "cpu_s": 0.003875588,
+     "rss_bytes": 2887680,
+     "instructions": 857888
     },
     "tutorial/016_levelComp2": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012994353,
-     "cpu_s": 0.004226062,
-     "rss_bytes": 4120576,
-     "instructions": 859853
+     "wall_s": 0.017757142,
+     "cpu_s": 0.004877802,
+     "rss_bytes": 2887680,
+     "instructions": 859616
     },
     "tutorial/017_levelComp3": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012954166000000001,
-     "cpu_s": 0.004159418,
-     "rss_bytes": 4251648,
-     "instructions": 868970
+     "wall_s": 0.018167922,
+     "cpu_s": 0.005281335999999999,
+     "rss_bytes": 2887680,
+     "instructions": 865088
     },
     "tutorial/018_levelParams": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.02800228,
-     "cpu_s": 0.0066315540000000004,
-     "rss_bytes": 4382720,
-     "instructions": 955144
+     "wall_s": 0.021232358,
+     "cpu_s": 0.006354146000000001,
+     "rss_bytes": 3411968,
+     "instructions": 950284
     },
     "tutorial/019_tut06_bad01": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016214014000000002,
-     "cpu_s": 0.004328704,
-     "rss_bytes": 4055040,
-     "instructions": 857375
+     "wall_s": 0.01732418,
+     "cpu_s": 0.005404102,
+     "rss_bytes": 2756608,
+     "instructions": 844332
     },
     "tutorial/020_levelComp4": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.022379296,
-     "cpu_s": 0.005600051,
-     "rss_bytes": 4120576,
-     "instructions": 864792
+     "wall_s": 0.019418615,
+     "cpu_s": 0.006356368,
+     "rss_bytes": 2887680,
+     "instructions": 867746
     },
     "tutorial/021_levelComp5": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.07561432,
-     "cpu_s": 0.006073813000000001,
-     "rss_bytes": 4382720,
-     "instructions": 871311
+     "wall_s": 0.018165530000000003,
+     "cpu_s": 0.005319588000000001,
+     "rss_bytes": 3018752,
+     "instructions": 870656
     },
     "tutorial/022_imax1": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.022967405,
-     "cpu_s": 0.00642882,
-     "rss_bytes": 4251648,
-     "instructions": 880340
+     "wall_s": 0.018929666,
+     "cpu_s": 0.005799839,
+     "rss_bytes": 3018752,
+     "instructions": 878897
     },
     "tutorial/023_imax2": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.02440579,
-     "cpu_s": 0.005686898,
-     "rss_bytes": 4382720,
-     "instructions": 891070
+     "wall_s": 0.019454403000000002,
+     "cpu_s": 0.005127142,
+     "rss_bytes": 3149824,
+     "instructions": 885676
     },
     "tutorial/024_levelMaxComm": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014819443000000002,
-     "cpu_s": 0.004652972,
-     "rss_bytes": 4513792,
-     "instructions": 886795
+     "wall_s": 0.021764021,
+     "cpu_s": 0.007028417,
+     "rss_bytes": 3149824,
+     "instructions": 884484
     },
     "tutorial/025_levelMaxAssoc": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016410682,
-     "cpu_s": 0.005280695,
-     "rss_bytes": 4382720,
-     "instructions": 895081
+     "wall_s": 0.01950957,
+     "cpu_s": 0.005481186,
+     "rss_bytes": 3149824,
+     "instructions": 891023
     },
     "tutorial/026_levelMaxIdem": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013089132000000002,
-     "cpu_s": 0.004118083999999999,
-     "rss_bytes": 4186112,
-     "instructions": 872249
+     "wall_s": 0.01746592,
+     "cpu_s": 0.005007946,
+     "rss_bytes": 3018752,
+     "instructions": 873048
     },
     "tutorial/027_levelMaxAbsorb": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015903703,
-     "cpu_s": 0.004693237,
-     "rss_bytes": 4382720,
-     "instructions": 888280
+     "wall_s": 0.014590363,
+     "cpu_s": 0.004639832,
+     "rss_bytes": 3149824,
+     "instructions": 884711
     },
     "tutorial/028_inferVar": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.01614809,
-     "cpu_s": 0.004912269,
-     "rss_bytes": 4382720,
-     "instructions": 873541
+     "wall_s": 0.024187082000000002,
+     "cpu_s": 0.00594044,
+     "rss_bytes": 3018752,
+     "instructions": 868593
     },
     "tutorial/029_defEqLambda": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013704384,
-     "cpu_s": 0.004738264,
-     "rss_bytes": 4251648,
-     "instructions": 940570
+     "wall_s": 0.018403994,
+     "cpu_s": 0.006635533,
+     "rss_bytes": 3280896,
+     "instructions": 932629
     },
     "tutorial/030_peano1": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015359274000000001,
-     "cpu_s": 0.004928762,
-     "rss_bytes": 4513792,
-     "instructions": 1099697
+     "wall_s": 0.01685201,
+     "cpu_s": 0.0055264220000000005,
+     "rss_bytes": 3543040,
+     "instructions": 1075692
     },
     "tutorial/031_peano2": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012726194000000001,
-     "cpu_s": 0.003939666,
-     "rss_bytes": 4579328,
-     "instructions": 1197522
+     "wall_s": 0.017596200000000003,
+     "cpu_s": 0.005962541,
+     "rss_bytes": 3674112,
+     "instructions": 1166465
     },
     "tutorial/032_peano3": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.01293298,
-     "cpu_s": 0.004372336,
-     "rss_bytes": 4448256,
-     "instructions": 1272885
+     "wall_s": 0.023685342,
+     "cpu_s": 0.008008387,
+     "rss_bytes": 3674112,
+     "instructions": 1243783
     },
     "tutorial/033_letType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011361850000000001,
-     "cpu_s": 0.003681088,
-     "rss_bytes": 4382720,
-     "instructions": 886321
+     "wall_s": 0.016483985,
+     "cpu_s": 0.005138721000000001,
+     "rss_bytes": 3018752,
+     "instructions": 883325
     },
     "tutorial/034_letTypeDep": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012365949000000001,
-     "cpu_s": 0.003876203,
-     "rss_bytes": 4382720,
-     "instructions": 931467
+     "wall_s": 0.017297815,
+     "cpu_s": 0.005559549,
+     "rss_bytes": 3280896,
+     "instructions": 930571
     },
     "tutorial/035_letRed": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013002428000000002,
-     "cpu_s": 0.0039089730000000005,
-     "rss_bytes": 4382720,
-     "instructions": 893776
+     "wall_s": 0.01710592,
+     "cpu_s": 0.004990475,
+     "rss_bytes": 3149824,
+     "instructions": 889444
     },
     "tutorial/036_empty": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013273105,
-     "cpu_s": 0.00433926,
-     "rss_bytes": 4448256,
-     "instructions": 1004662
+     "wall_s": 0.020543493000000003,
+     "cpu_s": 0.006450028,
+     "rss_bytes": 3411968,
+     "instructions": 971638
     },
     "tutorial/037_boolType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015346609,
-     "cpu_s": 0.005146336,
-     "rss_bytes": 4513792,
-     "instructions": 1086397
+     "wall_s": 0.019343631,
+     "cpu_s": 0.005756852000000001,
+     "rss_bytes": 3543040,
+     "instructions": 1038355
     },
     "tutorial/038_twoBool": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013680721000000002,
-     "cpu_s": 0.004872545,
-     "rss_bytes": 4513792,
-     "instructions": 1245130
+     "wall_s": 0.019797259,
+     "cpu_s": 0.005748476000000001,
+     "rss_bytes": 3543040,
+     "instructions": 1174710
     },
     "tutorial/039_andType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011606006,
-     "cpu_s": 0.0038980160000000002,
-     "rss_bytes": 4644864,
-     "instructions": 1129017
+     "wall_s": 0.016303862000000002,
+     "cpu_s": 0.005148748000000001,
+     "rss_bytes": 3411968,
+     "instructions": 1068445
     },
     "tutorial/040_prodType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013107812000000002,
-     "cpu_s": 0.004456977,
-     "rss_bytes": 4513792,
-     "instructions": 1199263
+     "wall_s": 0.019353962000000002,
+     "cpu_s": 0.005273039,
+     "rss_bytes": 3674112,
+     "instructions": 1139547
     },
     "tutorial/041_pprodType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011280045,
-     "cpu_s": 0.003883188,
-     "rss_bytes": 4513792,
-     "instructions": 1195103
+     "wall_s": 0.022750846,
+     "cpu_s": 0.0069042800000000005,
+     "rss_bytes": 3674112,
+     "instructions": 1133990
     },
     "tutorial/042_pUnitType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013566142000000002,
-     "cpu_s": 0.004984758000000001,
-     "rss_bytes": 4513792,
-     "instructions": 1071648
+     "wall_s": 0.018584405000000002,
+     "cpu_s": 0.005423104000000001,
+     "rss_bytes": 3543040,
+     "instructions": 1034667
     },
     "tutorial/043_eqType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012391269000000002,
-     "cpu_s": 0.004137451,
-     "rss_bytes": 4513792,
-     "instructions": 1135939
+     "wall_s": 0.019735127,
+     "cpu_s": 0.0065412280000000005,
+     "rss_bytes": 3411968,
+     "instructions": 1082742
     },
     "tutorial/044_natDef": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012885615000000001,
-     "cpu_s": 0.004398567,
-     "rss_bytes": 4710400,
-     "instructions": 1136634
+     "wall_s": 0.032457185,
+     "cpu_s": 0.008400155,
+     "rss_bytes": 3543040,
+     "instructions": 1075877
     },
     "tutorial/045_rbTreeDef": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014328005000000001,
-     "cpu_s": 0.005054359,
-     "rss_bytes": 4907008,
-     "instructions": 2003127
+     "wall_s": 0.027756217000000003,
+     "cpu_s": 0.007456432000000001,
+     "rss_bytes": 3674112,
+     "instructions": 1795813
     },
     "tutorial/046_inductBadNonSort": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012456683000000001,
-     "cpu_s": 0.004139735,
-     "rss_bytes": 4382720,
-     "instructions": 911520
+     "wall_s": 0.024628338000000003,
+     "cpu_s": 0.0072820739999999995,
+     "rss_bytes": 3149824,
+     "instructions": 899038
     },
     "tutorial/047_inductBadNonSort2": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016538949,
-     "cpu_s": 0.006652852000000001,
-     "rss_bytes": 4251648,
-     "instructions": 889690
+     "wall_s": 0.022683612000000002,
+     "cpu_s": 0.007586251,
+     "rss_bytes": 2887680,
+     "instructions": 876144
     },
     "tutorial/048_inductLevelParam": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012094189,
-     "cpu_s": 0.004037542,
-     "rss_bytes": 4120576,
-     "instructions": 880178
+     "wall_s": 0.020693993,
+     "cpu_s": 0.006867304,
+     "rss_bytes": 2625536,
+     "instructions": 856402
     },
     "tutorial/049_inductTooFewParams": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011388124000000001,
-     "cpu_s": 0.00362054,
-     "rss_bytes": 4055040,
-     "instructions": 876360
+     "wall_s": 0.015342773,
+     "cpu_s": 0.004485371,
+     "rss_bytes": 2625536,
+     "instructions": 850870
     },
     "tutorial/050_inductWrongCtorParams": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013095751000000001,
-     "cpu_s": 0.004667196,
-     "rss_bytes": 4251648,
-     "instructions": 928728
+     "wall_s": 0.060065154,
+     "cpu_s": 0.005295183,
+     "rss_bytes": 2887680,
+     "instructions": 900041
     },
     "tutorial/051_inductWrongCtorResParams": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.010316708,
-     "cpu_s": 0.003209856,
-     "rss_bytes": 4120576,
-     "instructions": 923717
+     "wall_s": 0.021842685,
+     "cpu_s": 0.006224638,
+     "rss_bytes": 2625536,
+     "instructions": 883298
     },
     "tutorial/052_inductWrongCtorResLevel": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011251661000000001,
-     "cpu_s": 0.003551974,
-     "rss_bytes": 4120576,
-     "instructions": 937625
+     "wall_s": 0.016959303000000002,
+     "cpu_s": 0.005268561,
+     "rss_bytes": 2756608,
+     "instructions": 899899
     },
     "tutorial/053_inductInIndex": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012330856000000001,
-     "cpu_s": 0.0043287180000000005,
-     "rss_bytes": 4120576,
-     "instructions": 926719
+     "wall_s": 0.019872121,
+     "cpu_s": 0.006483467000000001,
+     "rss_bytes": 2887680,
+     "instructions": 898110
     },
     "tutorial/054_indNeg": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012313819,
-     "cpu_s": 0.00417469,
-     "rss_bytes": 3989504,
-     "instructions": 913756
+     "wall_s": 0.021629983000000002,
+     "cpu_s": 0.005645676,
+     "rss_bytes": 2625536,
+     "instructions": 872523
     },
     "tutorial/055_reduceCtorParam.mk": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013418289000000002,
-     "cpu_s": 0.0045159580000000005,
-     "rss_bytes": 4775936,
-     "instructions": 1226657
+     "wall_s": 0.018801353,
+     "cpu_s": 0.006095906000000001,
+     "rss_bytes": 3674112,
+     "instructions": 1171993
     },
     "tutorial/056_reduceCtorType.mk": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014975053,
-     "cpu_s": 0.0050267540000000005,
-     "rss_bytes": 4382720,
-     "instructions": 967161
+     "wall_s": 0.018694405,
+     "cpu_s": 0.005348956,
+     "rss_bytes": 3149824,
+     "instructions": 938425
     },
     "tutorial/057_indNegReducible": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.010693686,
-     "cpu_s": 0.0035068210000000002,
-     "rss_bytes": 4186112,
-     "instructions": 960258
+     "wall_s": 0.097882511,
+     "cpu_s": 0.0054739509999999995,
+     "rss_bytes": 3280896,
+     "instructions": 932832
     },
     "tutorial/058_predWithTypeField": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011268513,
-     "cpu_s": 0.003972867,
-     "rss_bytes": 4382720,
-     "instructions": 1049698
+     "wall_s": 0.018434291000000002,
+     "cpu_s": 0.006456905,
+     "rss_bytes": 3411968,
+     "instructions": 1012510
     },
     "tutorial/059_typeWithTypeField": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010800393,
-     "cpu_s": 0.003747878,
-     "rss_bytes": 4382720,
-     "instructions": 1068585
+     "wall_s": 0.021149287000000003,
+     "cpu_s": 0.005853833,
+     "rss_bytes": 3543040,
+     "instructions": 1026015
     },
     "tutorial/060_typeWithTypeFieldPoly": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013950429,
-     "cpu_s": 0.005013012,
-     "rss_bytes": 4513792,
-     "instructions": 1083806
+     "wall_s": 0.024117295,
+     "cpu_s": 0.0063782610000000005,
+     "rss_bytes": 3411968,
+     "instructions": 1038936
     },
     "tutorial/061_typeWithTooHighTypeField.mk": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014815975,
-     "cpu_s": 0.0048773900000000005,
-     "rss_bytes": 4120576,
-     "instructions": 912650
+     "wall_s": 0.022846944,
+     "cpu_s": 0.005259909,
+     "rss_bytes": 2756608,
+     "instructions": 874131
     },
     "tutorial/062_emptyRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014650395,
-     "cpu_s": 0.004635948,
-     "rss_bytes": 4513792,
-     "instructions": 1021476
+     "wall_s": 0.044145211000000004,
+     "cpu_s": 0.0068296830000000005,
+     "rss_bytes": 3543040,
+     "instructions": 991244
     },
     "tutorial/063_boolRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013823864000000002,
-     "cpu_s": 0.004350545000000001,
-     "rss_bytes": 4513792,
-     "instructions": 1135766
+     "wall_s": 0.021113785000000003,
+     "cpu_s": 0.005909173,
+     "rss_bytes": 3674112,
+     "instructions": 1085109
     },
     "tutorial/064_twoBoolRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010952782000000001,
-     "cpu_s": 0.0037126389999999998,
-     "rss_bytes": 4513792,
-     "instructions": 1283808
+     "wall_s": 0.021072402,
+     "cpu_s": 0.008077298,
+     "rss_bytes": 3543040,
+     "instructions": 1212056
     },
     "tutorial/065_andRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011401019,
-     "cpu_s": 0.003793046,
-     "rss_bytes": 4513792,
-     "instructions": 1160763
+     "wall_s": 0.020448983,
+     "cpu_s": 0.00658834,
+     "rss_bytes": 3543040,
+     "instructions": 1094630
     },
     "tutorial/066_prodRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010990754,
-     "cpu_s": 0.003952375,
-     "rss_bytes": 4497408,
-     "instructions": 1271945
+     "wall_s": 0.023637849000000002,
+     "cpu_s": 0.005649173,
+     "rss_bytes": 3674112,
+     "instructions": 1202607
     },
     "tutorial/067_pprodRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011102343,
-     "cpu_s": 0.0037426210000000002,
-     "rss_bytes": 4448256,
-     "instructions": 1269828
+     "wall_s": 0.023557081,
+     "cpu_s": 0.005875945,
+     "rss_bytes": 3805184,
+     "instructions": 1200390
     },
     "tutorial/068_punitRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011479938,
-     "cpu_s": 0.003935537,
-     "rss_bytes": 4513792,
-     "instructions": 1120955
+     "wall_s": 0.019871661000000002,
+     "cpu_s": 0.006462645,
+     "rss_bytes": 3674112,
+     "instructions": 1074294
     },
     "tutorial/069_eqRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011145946,
-     "cpu_s": 0.003637089,
-     "rss_bytes": 4382720,
-     "instructions": 1138603
+     "wall_s": 0.021056179,
+     "cpu_s": 0.005117938,
+     "rss_bytes": 3411968,
+     "instructions": 1084993
     },
     "tutorial/070_nRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011163521000000001,
-     "cpu_s": 0.003855426,
-     "rss_bytes": 4497408,
-     "instructions": 1160164
+     "wall_s": 0.022706278,
+     "cpu_s": 0.008008319,
+     "rss_bytes": 3543040,
+     "instructions": 1099404
     },
     "tutorial/071_rbTreeRef": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011226103000000001,
-     "cpu_s": 0.00396872,
-     "rss_bytes": 4644864,
-     "instructions": 2182544
+     "wall_s": 0.017844746,
+     "cpu_s": 0.005557067,
+     "rss_bytes": 3805184,
+     "instructions": 1928406
     },
     "tutorial/072_boolPropRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010789967000000001,
-     "cpu_s": 0.003610445,
-     "rss_bytes": 4415488,
-     "instructions": 1080595
+     "wall_s": 0.018467782000000002,
+     "cpu_s": 0.00633475,
+     "rss_bytes": 3543040,
+     "instructions": 1036998
     },
     "tutorial/073_BogusRecursor": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.01037555,
-     "cpu_s": 0.0034925530000000002,
-     "rss_bytes": 4382720,
-     "instructions": 1054641
+     "wall_s": 0.019640806,
+     "cpu_s": 0.005895554,
+     "rss_bytes": 3411968,
+     "instructions": 1009682
     },
     "tutorial/074_existsRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012885035000000001,
-     "cpu_s": 0.003795346,
-     "rss_bytes": 4513792,
-     "instructions": 1188061
+     "wall_s": 0.020047775,
+     "cpu_s": 0.005740332000000001,
+     "rss_bytes": 3543040,
+     "instructions": 1120260
     },
     "tutorial/075_typeSingletonRecReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011071148000000001,
-     "cpu_s": 0.003747977,
-     "rss_bytes": 4644864,
-     "instructions": 1526393
+     "wall_s": 0.020578289,
+     "cpu_s": 0.006416647,
+     "rss_bytes": 3805184,
+     "instructions": 1418180
     },
     "tutorial/076_sortElimPropRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011027276,
-     "cpu_s": 0.003835649,
-     "rss_bytes": 4513792,
-     "instructions": 1352133
+     "wall_s": 0.021101297,
+     "cpu_s": 0.005463151,
+     "rss_bytes": 3543040,
+     "instructions": 1269704
     },
     "tutorial/077_sortElimProp2Rec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010755538,
-     "cpu_s": 0.003730078,
-     "rss_bytes": 4775936,
-     "instructions": 1419309
+     "wall_s": 0.020637538,
+     "cpu_s": 0.006876911,
+     "rss_bytes": 3805184,
+     "instructions": 1324166
     },
     "tutorial/078_boolRecEqns": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012102206,
-     "cpu_s": 0.0038050600000000003,
-     "rss_bytes": 4644864,
-     "instructions": 1705403
+     "wall_s": 0.016681019000000002,
+     "cpu_s": 0.005411186,
+     "rss_bytes": 3805184,
+     "instructions": 1564461
     },
     "tutorial/079_prodRecEqns": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010899715,
-     "cpu_s": 0.003961169,
-     "rss_bytes": 4644864,
-     "instructions": 1605358
+     "wall_s": 0.025849843,
+     "cpu_s": 0.006728691,
+     "rss_bytes": 3805184,
+     "instructions": 1492008
     },
     "tutorial/080_nRecReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010761454,
-     "cpu_s": 0.003656405,
-     "rss_bytes": 4644864,
-     "instructions": 1822366
+     "wall_s": 0.02038059,
+     "cpu_s": 0.006949258000000001,
+     "rss_bytes": 3805184,
+     "instructions": 1658450
     },
     "tutorial/081_listRecReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010443872,
-     "cpu_s": 0.003809326,
-     "rss_bytes": 4767744,
-     "instructions": 2224786
+     "wall_s": 0.021752998000000003,
+     "cpu_s": 0.006326264,
+     "rss_bytes": 3805184,
+     "instructions": 1919360
     },
     "tutorial/082_RBTree.id_spec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013363517,
-     "cpu_s": 0.004362464,
-     "rss_bytes": 4907008,
-     "instructions": 4540350
+     "wall_s": 0.018071195,
+     "cpu_s": 0.005999232,
+     "rss_bytes": 3936256,
+     "instructions": 3692190
     },
     "tutorial/083_And.right": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010528269,
-     "cpu_s": 0.0034397810000000003,
-     "rss_bytes": 4448256,
-     "instructions": 1188861
+     "wall_s": 0.019772444,
+     "cpu_s": 0.006094226,
+     "rss_bytes": 3543040,
+     "instructions": 1128113
     },
     "tutorial/084_Prod.snd": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012451626,
-     "cpu_s": 0.00379991,
-     "rss_bytes": 4513792,
-     "instructions": 1214321
+     "wall_s": 0.01699381,
+     "cpu_s": 0.005562895,
+     "rss_bytes": 3543040,
+     "instructions": 1146805
     },
     "tutorial/085_PProd.snd": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011194634,
-     "cpu_s": 0.003692565,
-     "rss_bytes": 4710400,
-     "instructions": 1213238
+     "wall_s": 0.022964119,
+     "cpu_s": 0.006196509,
+     "rss_bytes": 3543040,
+     "instructions": 1145837
     },
     "tutorial/086_PSigma.snd": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010660407,
-     "cpu_s": 0.003659576,
-     "rss_bytes": 4644864,
-     "instructions": 1262967
+     "wall_s": 0.018054665,
+     "cpu_s": 0.005677739,
+     "rss_bytes": 3674112,
+     "instructions": 1196175
     },
     "tutorial/087_projOutOfRange": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011854537,
-     "cpu_s": 0.003755675,
-     "rss_bytes": 4644864,
-     "instructions": 1161809
+     "wall_s": 0.023412528000000002,
+     "cpu_s": 0.008164798,
+     "rss_bytes": 3411968,
+     "instructions": 1093040
     },
     "tutorial/088_projNotStruct": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.01115866,
-     "cpu_s": 0.003628434,
-     "rss_bytes": 4644864,
-     "instructions": 1146072
+     "wall_s": 0.015203027000000001,
+     "cpu_s": 0.004488889,
+     "rss_bytes": 3543040,
+     "instructions": 1086074
     },
     "tutorial/089_projProp1": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.010965976,
-     "cpu_s": 0.003817197,
-     "rss_bytes": 4513792,
-     "instructions": 1527518
+     "wall_s": 0.020650877,
+     "cpu_s": 0.007327677,
+     "rss_bytes": 3543040,
+     "instructions": 1412660
     },
     "tutorial/090_projProp2": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.010902456000000001,
-     "cpu_s": 0.0036127950000000002,
-     "rss_bytes": 4513792,
-     "instructions": 1558175
+     "wall_s": 0.021064217,
+     "cpu_s": 0.007397571,
+     "rss_bytes": 3543040,
+     "instructions": 1436258
     },
     "tutorial/091_projProp3": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011874694,
-     "cpu_s": 0.004168994,
-     "rss_bytes": 4775936,
-     "instructions": 1564598
+     "wall_s": 0.01612419,
+     "cpu_s": 0.005542205000000001,
+     "rss_bytes": 3543040,
+     "instructions": 1443870
     },
     "tutorial/092_projProp4": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011863887,
-     "cpu_s": 0.0039575570000000004,
-     "rss_bytes": 4644864,
-     "instructions": 1557681
+     "wall_s": 0.023429285,
+     "cpu_s": 0.008185852,
+     "rss_bytes": 3543040,
+     "instructions": 1438326
     },
     "tutorial/093_projProp5": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013075774,
-     "cpu_s": 0.004395559,
-     "rss_bytes": 4644864,
-     "instructions": 1575142
+     "wall_s": 0.019074777,
+     "cpu_s": 0.005427334,
+     "rss_bytes": 3543040,
+     "instructions": 1451552
     },
     "tutorial/094_projProp6": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012420124000000001,
-     "cpu_s": 0.00437842,
-     "rss_bytes": 4513792,
-     "instructions": 1560243
+     "wall_s": 0.024552781000000003,
+     "cpu_s": 0.006585539,
+     "rss_bytes": 3543040,
+     "instructions": 1438650
     },
     "tutorial/095_projDataIndexRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011455572,
-     "cpu_s": 0.004134451000000001,
-     "rss_bytes": 4513792,
-     "instructions": 1459823
+     "wall_s": 0.020271017000000002,
+     "cpu_s": 0.0057081860000000005,
+     "rss_bytes": 3674112,
+     "instructions": 1340950
     },
     "tutorial/096_projIndexData": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012203427000000001,
-     "cpu_s": 0.0041780030000000004,
-     "rss_bytes": 4513792,
-     "instructions": 1974838
+     "wall_s": 0.021639385,
+     "cpu_s": 0.008290210999999999,
+     "rss_bytes": 3543040,
+     "instructions": 1758575
     },
     "tutorial/097_projIndexData2": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014483531000000001,
-     "cpu_s": 0.004660966,
-     "rss_bytes": 4644864,
-     "instructions": 1976205
+     "wall_s": 0.017439924000000002,
+     "cpu_s": 0.005001295,
+     "rss_bytes": 3543040,
+     "instructions": 1759540
     },
     "tutorial/098_projRed": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014112778000000001,
-     "cpu_s": 0.005263934,
-     "rss_bytes": 4644864,
-     "instructions": 1665482
+     "wall_s": 0.01839156,
+     "cpu_s": 0.005793406,
+     "rss_bytes": 3805184,
+     "instructions": 1528713
     },
     "tutorial/099_ruleK": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015318676000000002,
-     "cpu_s": 0.006022898,
-     "rss_bytes": 4644864,
-     "instructions": 1414688
+     "wall_s": 0.022845156000000002,
+     "cpu_s": 0.007151345,
+     "rss_bytes": 3805184,
+     "instructions": 1322012
     },
     "tutorial/100_ruleKbad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013330732000000001,
-     "cpu_s": 0.004668116999999999,
-     "rss_bytes": 4775936,
-     "instructions": 1635654
+     "wall_s": 0.018319117000000003,
+     "cpu_s": 0.006211503,
+     "rss_bytes": 3805184,
+     "instructions": 1531781
     },
     "tutorial/101_ruleKAcc": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016859242,
-     "cpu_s": 0.006402228,
-     "rss_bytes": 4775936,
-     "instructions": 2452876
+     "wall_s": 0.021252127000000003,
+     "cpu_s": 0.006878894,
+     "rss_bytes": 3805184,
+     "instructions": 2251912
     },
     "tutorial/102_aNatLit": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013712217,
-     "cpu_s": 0.004226479,
-     "rss_bytes": 4513792,
-     "instructions": 1128983
+     "wall_s": 0.015991634,
+     "cpu_s": 0.005174651,
+     "rss_bytes": 3543040,
+     "instructions": 1067593
     },
     "tutorial/103_natLitEq": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013668020000000001,
-     "cpu_s": 0.00466113,
-     "rss_bytes": 4513792,
-     "instructions": 1412650
+     "wall_s": 0.038120299,
+     "cpu_s": 0.0066651689999999994,
+     "rss_bytes": 3805184,
+     "instructions": 1314841
     },
     "tutorial/104_proofIrrelevance": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016253876,
-     "cpu_s": 0.0060962839999999996,
-     "rss_bytes": 4644864,
-     "instructions": 1243183
+     "wall_s": 0.016242442,
+     "cpu_s": 0.005248338000000001,
+     "rss_bytes": 3674112,
+     "instructions": 1187653
     },
     "tutorial/105_proofIrrelevanceBad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.038195527,
-     "cpu_s": 0.006154413,
-     "rss_bytes": 4448256,
-     "instructions": 1366640
+     "wall_s": 0.021549996000000002,
+     "cpu_s": 0.006728459,
+     "rss_bytes": 3674112,
+     "instructions": 1302142
     },
     "tutorial/106_proofIrrelevanceWhnf": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016697946,
-     "cpu_s": 0.004893604,
-     "rss_bytes": 4513792,
-     "instructions": 1292311
+     "wall_s": 0.020419217,
+     "cpu_s": 0.005095125000000001,
+     "rss_bytes": 3674112,
+     "instructions": 1235138
     },
     "tutorial/107_proofIrrelevanceUnderBinder": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016628132,
-     "cpu_s": 0.005285474,
-     "rss_bytes": 4501504,
-     "instructions": 993242
+     "wall_s": 0.022729573000000003,
+     "cpu_s": 0.0074536590000000005,
+     "rss_bytes": 3543040,
+     "instructions": 992028
     },
     "tutorial/108_unitEta1": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016696703,
-     "cpu_s": 0.005628394,
-     "rss_bytes": 4907008,
-     "instructions": 1396397
+     "wall_s": 0.020612382000000002,
+     "cpu_s": 0.0073093839999999995,
+     "rss_bytes": 3805184,
+     "instructions": 1305351
     },
     "tutorial/109_unitEta2": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015772945,
-     "cpu_s": 0.005486001,
-     "rss_bytes": 4775936,
-     "instructions": 1371990
+     "wall_s": 0.017513707,
+     "cpu_s": 0.005559012,
+     "rss_bytes": 3805184,
+     "instructions": 1293153
     },
     "tutorial/110_unitEta3": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012799072000000002,
-     "cpu_s": 0.004138109,
-     "rss_bytes": 4775936,
-     "instructions": 1375953
+     "wall_s": 0.022009957,
+     "cpu_s": 0.006394978,
+     "rss_bytes": 3805184,
+     "instructions": 1296209
     },
     "tutorial/111_indexedUnitEta": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012557516000000001,
-     "cpu_s": 0.0044291,
-     "rss_bytes": 4775936,
-     "instructions": 1576029
+     "wall_s": 0.018630867000000002,
+     "cpu_s": 0.00621759,
+     "rss_bytes": 3805184,
+     "instructions": 1462015
     },
     "tutorial/112_structEta": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012245545,
-     "cpu_s": 0.004540869,
-     "rss_bytes": 4644864,
-     "instructions": 1766471
+     "wall_s": 0.02163152,
+     "cpu_s": 0.006705223000000001,
+     "rss_bytes": 3674112,
+     "instructions": 1602985
     },
     "tutorial/113_indexedStructEta": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012198246000000001,
-     "cpu_s": 0.004209657,
-     "rss_bytes": 4644864,
-     "instructions": 1693538
+     "wall_s": 0.017177647,
+     "cpu_s": 0.006230024000000001,
+     "rss_bytes": 3805184,
+     "instructions": 1554045
     },
     "tutorial/114_funEta": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011741156,
-     "cpu_s": 0.003977419,
-     "rss_bytes": 4448256,
-     "instructions": 1260874
+     "wall_s": 0.024799848000000003,
+     "cpu_s": 0.0068524680000000004,
+     "rss_bytes": 3674112,
+     "instructions": 1197972
     },
     "tutorial/115_funEtaDep": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013761668000000001,
-     "cpu_s": 0.004149346000000001,
-     "rss_bytes": 4513792,
-     "instructions": 1270343
+     "wall_s": 0.017950599,
+     "cpu_s": 0.005229627,
+     "rss_bytes": 3674112,
+     "instructions": 1208252
     },
     "tutorial/116_funEtaBad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013168186,
-     "cpu_s": 0.004270057000000001,
-     "rss_bytes": 4644864,
-     "instructions": 1484346
+     "wall_s": 0.020275429,
+     "cpu_s": 0.007079295,
+     "rss_bytes": 3674112,
+     "instructions": 1405976
     },
     "tutorial/117_reflOccLeft": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012440749000000001,
-     "cpu_s": 0.004565076,
-     "rss_bytes": 4448256,
-     "instructions": 1182311
+     "wall_s": 0.022219071,
+     "cpu_s": 0.007936732,
+     "rss_bytes": 3543040,
+     "instructions": 1110339
     },
     "tutorial/118_reflOccInIndex": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.01310185,
-     "cpu_s": 0.004268931,
-     "rss_bytes": 4513792,
-     "instructions": 1192159
+     "wall_s": 0.0183413,
+     "cpu_s": 0.005439525,
+     "rss_bytes": 3543040,
+     "instructions": 1119295
     },
     "tutorial/119_reduceCtorParamRefl.mk": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011989557000000001,
-     "cpu_s": 0.004237282,
-     "rss_bytes": 4644864,
-     "instructions": 1262037
+     "wall_s": 0.020419792000000003,
+     "cpu_s": 0.006767474,
+     "rss_bytes": 3674112,
+     "instructions": 1197993
     },
     "tutorial/120_reduceCtorParamRefl2.mk": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013517762000000001,
-     "cpu_s": 0.00489266,
-     "rss_bytes": 4775936,
-     "instructions": 1261753
+     "wall_s": 0.015426278000000002,
+     "cpu_s": 0.005052473,
+     "rss_bytes": 3674112,
+     "instructions": 1197900
     },
     "tutorial/121_rTreeRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015638225000000002,
-     "cpu_s": 0.005317003,
-     "rss_bytes": 4513792,
-     "instructions": 1364469
+     "wall_s": 0.02472295,
+     "cpu_s": 0.008666649,
+     "rss_bytes": 3805184,
+     "instructions": 1278045
     },
     "tutorial/122_rtreeRecReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013817217000000001,
-     "cpu_s": 0.005065205,
-     "rss_bytes": 4644864,
-     "instructions": 1683831
+     "wall_s": 0.01520811,
+     "cpu_s": 0.0049686570000000005,
+     "rss_bytes": 3805184,
+     "instructions": 1549064
     },
     "tutorial/123_accRecType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013362276000000001,
-     "cpu_s": 0.00473565,
-     "rss_bytes": 4644864,
-     "instructions": 1492630
+     "wall_s": 0.019772041,
+     "cpu_s": 0.005988591000000001,
+     "rss_bytes": 3674112,
+     "instructions": 1388626
     },
     "tutorial/124_accRecReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015926528000000002,
-     "cpu_s": 0.006034881000000001,
-     "rss_bytes": 4644864,
-     "instructions": 1860976
+     "wall_s": 0.019999025,
+     "cpu_s": 0.006423432,
+     "rss_bytes": 3805184,
+     "instructions": 1686474
     },
     "tutorial/125_accRecNoEta": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014374389000000001,
-     "cpu_s": 0.00525232,
-     "rss_bytes": 4644864,
-     "instructions": 2458478
+     "wall_s": 0.018618033000000003,
+     "cpu_s": 0.007753418,
+     "rss_bytes": 3805184,
+     "instructions": 2260187
     },
     "tutorial/126_quotMkType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014963561,
-     "cpu_s": 0.004589867,
-     "rss_bytes": 4501504,
-     "instructions": 1360658
+     "wall_s": 0.017233305,
+     "cpu_s": 0.005513709,
+     "rss_bytes": 3543040,
+     "instructions": 1282709
     },
     "tutorial/127_quotIndType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013386687000000001,
-     "cpu_s": 0.004976262,
-     "rss_bytes": 4444160,
-     "instructions": 1361798
+     "wall_s": 0.016266826,
+     "cpu_s": 0.005697524,
+     "rss_bytes": 3543040,
+     "instructions": 1283818
     },
     "tutorial/128_quotLiftType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013375174,
-     "cpu_s": 0.00440523,
-     "rss_bytes": 4513792,
-     "instructions": 1363265
+     "wall_s": 0.021493843000000002,
+     "cpu_s": 0.007824872,
+     "rss_bytes": 3543040,
+     "instructions": 1285050
     },
     "tutorial/129_quotSoundType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014764334,
-     "cpu_s": 0.00493044,
-     "rss_bytes": 4513792,
-     "instructions": 1408643
+     "wall_s": 0.016901637,
+     "cpu_s": 0.0058657810000000005,
+     "rss_bytes": 3543040,
+     "instructions": 1322037
     },
     "tutorial/130_quotLiftReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014114960000000001,
-     "cpu_s": 0.0054332339999999995,
-     "rss_bytes": 4513792,
-     "instructions": 1445629
+     "wall_s": 0.019021658,
+     "cpu_s": 0.006932117,
+     "rss_bytes": 3674112,
+     "instructions": 1353055
     },
     "tutorial/131_quotIndReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012898011000000001,
-     "cpu_s": 0.004975557,
-     "rss_bytes": 4513792,
-     "instructions": 1440065
+     "wall_s": 0.020058128,
+     "cpu_s": 0.005248147999999999,
+     "rss_bytes": 3674112,
+     "instructions": 1347764
     },
     "tutorial/132_dup_defs": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014863538,
-     "cpu_s": 0.004211342,
-     "rss_bytes": 4120576,
-     "instructions": 862572
+     "wall_s": 0.020140003,
+     "cpu_s": 0.006436327,
+     "rss_bytes": 3018752,
+     "instructions": 856459
     },
     "tutorial/133_dup_ind_def": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.017786321,
-     "cpu_s": 0.005176343,
-     "rss_bytes": 4251648,
-     "instructions": 962681
+     "wall_s": 0.019961946,
+     "cpu_s": 0.0067607710000000005,
+     "rss_bytes": 3018752,
+     "instructions": 930512
     },
     "tutorial/134_dup_ctor_def": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.015299193,
-     "cpu_s": 0.004736029,
-     "rss_bytes": 4251648,
-     "instructions": 964378
+     "wall_s": 0.016957073,
+     "cpu_s": 0.0056974619999999995,
+     "rss_bytes": 3018752,
+     "instructions": 931938
     },
     "tutorial/135_dup_rec_def": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016814844000000002,
-     "cpu_s": 0.005373863,
-     "rss_bytes": 4382720,
-     "instructions": 986237
+     "wall_s": 0.015571729000000001,
+     "cpu_s": 0.005084799,
+     "rss_bytes": 3280896,
+     "instructions": 950525
     },
     "tutorial/136_misnamed_rec_user": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.017588077,
-     "cpu_s": 0.005943113000000001,
-     "rss_bytes": 4251648,
-     "instructions": 949334
+     "wall_s": 0.012931225000000001,
+     "cpu_s": 0.0039818150000000005,
+     "rss_bytes": 2625536,
+     "instructions": 906357
     },
     "tutorial/137_dup_rec_def2": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.015595753,
-     "cpu_s": 0.005087489,
-     "rss_bytes": 4120576,
-     "instructions": 965511
+     "wall_s": 0.012587729,
+     "cpu_s": 0.004126141,
+     "rss_bytes": 3018752,
+     "instructions": 934374
     },
     "tutorial/138_dup_ctor_rec": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014713609,
-     "cpu_s": 0.004876575,
-     "rss_bytes": 4317184,
-     "instructions": 975954
+     "wall_s": 0.013770235,
+     "cpu_s": 0.004331333,
+     "rss_bytes": 3149824,
+     "instructions": 943586
     },
     "tutorial/139_DupConCon": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012923697000000001,
-     "cpu_s": 0.0042317710000000005,
-     "rss_bytes": 4120576,
-     "instructions": 969751
+     "wall_s": 0.015381314,
+     "cpu_s": 0.00401056,
+     "rss_bytes": 2625536,
+     "instructions": 918413
     },
     "tutorial/140_falseFromUnsafe": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016087382,
-     "cpu_s": 0.0053698949999999995,
-     "rss_bytes": 4448256,
-     "instructions": 1015017
+     "wall_s": 0.01405022,
+     "cpu_s": 0.0050278020000000005,
+     "rss_bytes": 3411968,
+     "instructions": 981236
     },
     "tutorial/141_falseFromPartial": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014028969,
-     "cpu_s": 0.005673303,
-     "rss_bytes": 4382720,
-     "instructions": 1014479
+     "wall_s": 0.015199343,
+     "cpu_s": 0.004670442,
+     "rss_bytes": 3411968,
+     "instructions": 981410
     }
    }
   },
@@ -2248,58 +2268,69 @@
    "incorrect": 0,
    "declined": 0,
    "error": 0,
+   "measured": 243,
+   "correct_measured": 243,
    "false_accepts": [],
-   "total_wall_s": 29.31,
-   "total_cpu_s": 78.48,
-   "total_instructions": 340234344761,
-   "max_rss_bytes": 618881024,
-   "small_wall_s": 9.59,
-   "perf_wall_s": 6.58,
+   "total_wall_s": 26.26,
+   "total_cpu_s": 67.3,
+   "total_instructions": 144099702452,
+   "max_rss_bytes": 438251520,
+   "small_wall_s": 9.31,
+   "perf_wall_s": 5.39,
    "large": {
     "cedar": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 6.851321543,
-     "cpu_s": 26.681415050000002,
-     "rss_bytes": 618881024,
-     "instructions": 115881936621
+     "wall_s": 7.242504962000001,
+     "cpu_s": 28.132728583000002,
+     "rss_bytes": 438251520,
+     "instructions": 55165318761
     },
     "init-prelude": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.052361101,
-     "cpu_s": 0.076217403,
-     "rss_bytes": 15249408,
-     "instructions": 297203934
+     "wall_s": 0.062205790000000004,
+     "cpu_s": 0.07031915600000001,
+     "rss_bytes": 13586432,
+     "instructions": 185959197
     },
     "init": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 2.613936812,
-     "cpu_s": 10.116339283,
-     "rss_bytes": 182849536,
-     "instructions": 47993403399
+     "wall_s": 2.779466767,
+     "cpu_s": 10.511519299,
+     "rss_bytes": 209330176,
+     "instructions": 21743486220
+    },
+    "mathlib": {
+     "status": "accepted",
+     "correctness": "correct",
+     "exit_code": 0,
+     "wall_s": 98.43160408600001,
+     "cpu_s": 368.06872914,
+     "rss_bytes": 2725781504,
+     "instructions": 606462663950
     },
     "reachability": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 4.611246091,
-     "cpu_s": 10.248463516,
-     "rss_bytes": 316276736,
-     "instructions": 58812341029
+     "wall_s": 1.846784164,
+     "cpu_s": 2.112386216,
+     "rss_bytes": 46555136,
+     "instructions": 5663520209
     },
     "std": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 5.588324218,
-     "cpu_s": 21.912906104,
-     "rss_bytes": 339492864,
-     "instructions": 79415093176
+     "wall_s": 5.025136149000001,
+     "cpu_s": 18.776069189999998,
+     "rss_bytes": 320585728,
+     "instructions": 37284023700
     }
    },
    "tests": {
@@ -2307,2179 +2338,2188 @@
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.02262793,
-     "cpu_s": 0.013744141000000001,
-     "rss_bytes": 4513792,
-     "instructions": 1211979
+     "wall_s": 0.017408685,
+     "cpu_s": 0.006350571,
+     "rss_bytes": 3743744,
+     "instructions": 1232367
     },
     "bugs/const-level-arity": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011856274,
-     "cpu_s": 0.004581329,
-     "rss_bytes": 4382720,
-     "instructions": 992240
+     "wall_s": 0.013085395000000001,
+     "cpu_s": 0.004291959000000001,
+     "rss_bytes": 3379200,
+     "instructions": 1015080
     },
     "bugs/constlevels": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014081301000000001,
-     "cpu_s": 0.0058904230000000005,
-     "rss_bytes": 4775936,
-     "instructions": 2023474
+     "wall_s": 0.015573002,
+     "cpu_s": 0.00507346,
+     "rss_bytes": 3903488,
+     "instructions": 1866197
     },
     "bugs/ctor-num-fields": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012106299000000001,
-     "cpu_s": 0.0045612909999999994,
-     "rss_bytes": 4644864,
-     "instructions": 2208809
+     "wall_s": 0.014106091000000001,
+     "cpu_s": 0.005103760000000001,
+     "rss_bytes": 3903488,
+     "instructions": 2001904
     },
     "bugs/eta-ctor-alias": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012920899000000001,
-     "cpu_s": 0.00451574,
-     "rss_bytes": 4644864,
-     "instructions": 1631712
+     "wall_s": 0.013165111,
+     "cpu_s": 0.004934287999999999,
+     "rss_bytes": 3772416,
+     "instructions": 1548289
     },
     "bugs/inductive-forged-all": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012217375,
-     "cpu_s": 0.004131477000000001,
-     "rss_bytes": 4382720,
-     "instructions": 1078120
+     "wall_s": 0.013674122,
+     "cpu_s": 0.004345479,
+     "rss_bytes": 3510272,
+     "instructions": 1075411
     },
     "bugs/inductive-split-all": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012251742000000001,
-     "cpu_s": 0.00414296,
-     "rss_bytes": 4251648,
-     "instructions": 1221094
+     "wall_s": 0.013760283000000002,
+     "cpu_s": 0.004642253000000001,
+     "rss_bytes": 3510272,
+     "instructions": 1195112
     },
     "bugs/k-rec-conv": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012807046,
-     "cpu_s": 0.004590311,
-     "rss_bytes": 4775936,
-     "instructions": 2060650
+     "wall_s": 0.013784119000000001,
+     "cpu_s": 0.0048750239999999995,
+     "rss_bytes": 3772416,
+     "instructions": 1914480
     },
     "bugs/large-elim-param": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011985029000000001,
-     "cpu_s": 0.0042418199999999994,
-     "rss_bytes": 4378624,
-     "instructions": 1737995
+     "wall_s": 0.013441761,
+     "cpu_s": 0.004514449,
+     "rss_bytes": 3543040,
+     "instructions": 1634987
     },
     "bugs/large-elim-prop-bool": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012562885000000001,
-     "cpu_s": 0.0043515490000000006,
-     "rss_bytes": 4513792,
-     "instructions": 2271878
+     "wall_s": 0.013280960000000001,
+     "cpu_s": 0.004719386,
+     "rss_bytes": 3903488,
+     "instructions": 2067199
     },
     "bugs/level-imax-leq": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012506620000000001,
-     "cpu_s": 0.004231599,
-     "rss_bytes": 4513792,
-     "instructions": 1317278
+     "wall_s": 0.014522057000000001,
+     "cpu_s": 0.005057148,
+     "rss_bytes": 3641344,
+     "instructions": 1279696
     },
     "bugs/level-imax-normalization": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012679562,
-     "cpu_s": 0.004436138,
-     "rss_bytes": 4513792,
-     "instructions": 1451313
+     "wall_s": 0.013035546,
+     "cpu_s": 0.0048963900000000005,
+     "rss_bytes": 3772416,
+     "instructions": 1407244
     },
     "bugs/loose-bvar-value": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013781182000000001,
-     "cpu_s": 0.004542607000000001,
-     "rss_bytes": 4382720,
-     "instructions": 1094623
+     "wall_s": 0.014181648000000002,
+     "cpu_s": 0.004933725,
+     "rss_bytes": 3379200,
+     "instructions": 1087469
     },
     "bugs/nat-log2-not-native-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.01356887,
-     "cpu_s": 0.00559063,
-     "rss_bytes": 4907008,
-     "instructions": 7510641
+     "wall_s": 0.015275392,
+     "cpu_s": 0.005760451,
+     "rss_bytes": 4198400,
+     "instructions": 6315644
     },
     "bugs/nat-log2-not-native": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013060116,
-     "cpu_s": 0.005115163,
-     "rss_bytes": 4644864,
-     "instructions": 7270697
+     "wall_s": 0.015881254,
+     "cpu_s": 0.00591639,
+     "rss_bytes": 4067328,
+     "instructions": 6100614
     },
     "bugs/nat-rec-k-lie": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012556920000000001,
-     "cpu_s": 0.004689308,
-     "rss_bytes": 4448256,
-     "instructions": 1229805
+     "wall_s": 0.015264005,
+     "cpu_s": 0.005227596,
+     "rss_bytes": 3641344,
+     "instructions": 1203666
     },
     "bugs/nat-rec-rules": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011852767,
-     "cpu_s": 0.004179385,
-     "rss_bytes": 4382720,
-     "instructions": 1459869
+     "wall_s": 0.013391735,
+     "cpu_s": 0.0043939750000000005,
+     "rss_bytes": 3641344,
+     "instructions": 1394905
     },
     "bugs/nat-shift-huge": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.017013904,
-     "cpu_s": 0.010402053000000001,
-     "rss_bytes": 5824512,
-     "instructions": 26657973
+     "wall_s": 0.017128733,
+     "cpu_s": 0.009156377,
+     "rss_bytes": 5214208,
+     "instructions": 18476775
     },
     "bugs/nested-name-capture": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013701195000000001,
-     "cpu_s": 0.005117856,
-     "rss_bytes": 4644864,
-     "instructions": 2638304
+     "wall_s": 0.013704992000000001,
+     "cpu_s": 0.004904639000000001,
+     "rss_bytes": 3936256,
+     "instructions": 2348020
     },
     "bugs/nested-rec-hijack": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012928503000000001,
-     "cpu_s": 0.004645929,
-     "rss_bytes": 4513792,
-     "instructions": 1755710
+     "wall_s": 0.013742958000000001,
+     "cpu_s": 0.004678437,
+     "rss_bytes": 3641344,
+     "instructions": 1624608
     },
     "bugs/nested-rec-rule-nfields": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012381738000000002,
-     "cpu_s": 0.0046138260000000006,
-     "rss_bytes": 4513792,
-     "instructions": 3161009
+     "wall_s": 0.015156282,
+     "cpu_s": 0.005546372,
+     "rss_bytes": 3903488,
+     "instructions": 2743631
     },
     "bugs/nested-unused-param": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013369250000000001,
-     "cpu_s": 0.0052196790000000005,
-     "rss_bytes": 4907008,
-     "instructions": 5137858
+     "wall_s": 0.015185175,
+     "cpu_s": 0.006570907,
+     "rss_bytes": 4165632,
+     "instructions": 4235646
     },
     "bugs/open-term-cache-context": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011289408,
-     "cpu_s": 0.004094464000000001,
-     "rss_bytes": 4644864,
-     "instructions": 1082285
+     "wall_s": 0.011933681000000002,
+     "cpu_s": 0.004212461000000001,
+     "rss_bytes": 3641344,
+     "instructions": 1092293
     },
     "bugs/orphan-rec": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.010532148,
-     "cpu_s": 0.0033994990000000003,
-     "rss_bytes": 3989504,
-     "instructions": 922931
+     "wall_s": 0.013334439,
+     "cpu_s": 0.0042324630000000005,
+     "rss_bytes": 2686976,
+     "instructions": 882356
     },
     "bugs/pi-closure-context": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013594578000000001,
-     "cpu_s": 0.004831449,
-     "rss_bytes": 4517888,
-     "instructions": 1068232
+     "wall_s": 0.012462358000000002,
+     "cpu_s": 0.004210617,
+     "rss_bytes": 3772416,
+     "instructions": 1092806
     },
     "bugs/proj-non-structure": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016726233,
-     "cpu_s": 0.004398576,
-     "rss_bytes": 4251648,
-     "instructions": 1369583
+     "wall_s": 0.012198578000000002,
+     "cpu_s": 0.004351057,
+     "rss_bytes": 3510272,
+     "instructions": 1323207
     },
     "bugs/proj-of-imax-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014577627000000001,
-     "cpu_s": 0.005558677000000001,
-     "rss_bytes": 5038080,
-     "instructions": 2299926
+     "wall_s": 0.016560319,
+     "cpu_s": 0.006162577,
+     "rss_bytes": 4034560,
+     "instructions": 2101155
     },
     "bugs/proj-of-param-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012792914,
-     "cpu_s": 0.004452018,
-     "rss_bytes": 4513792,
-     "instructions": 1829612
+     "wall_s": 0.016190182,
+     "cpu_s": 0.0061803610000000005,
+     "rss_bytes": 3772416,
+     "instructions": 1705509
     },
     "bugs/proj-of-stuck-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014728096000000001,
-     "cpu_s": 0.008430673000000001,
-     "rss_bytes": 5955584,
-     "instructions": 20215384
+     "wall_s": 0.019073180000000002,
+     "cpu_s": 0.011994082000000001,
+     "rss_bytes": 5607424,
+     "instructions": 15299648
     },
     "bugs/proj-of-subst-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016063416,
-     "cpu_s": 0.009326135000000001,
-     "rss_bytes": 5812224,
-     "instructions": 19830424
+     "wall_s": 0.015669967,
+     "cpu_s": 0.008289811999999999,
+     "rss_bytes": 5345280,
+     "instructions": 14982302
     },
     "bugs/quot-bad-type": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011477553000000001,
-     "cpu_s": 0.003932533,
-     "rss_bytes": 4382720,
-     "instructions": 1285471
+     "wall_s": 0.012565788000000001,
+     "cpu_s": 0.004350766,
+     "rss_bytes": 3510272,
+     "instructions": 1268566
     },
     "bugs/rec-k-lie": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011043429,
-     "cpu_s": 0.003575951,
-     "rss_bytes": 4382720,
-     "instructions": 1015159
+     "wall_s": 0.012936459,
+     "cpu_s": 0.004208783000000001,
+     "rss_bytes": 3248128,
+     "instructions": 983213
     },
     "bugs/rec-missing-ih": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016244438,
-     "cpu_s": 0.009430181,
-     "rss_bytes": 6086656,
-     "instructions": 23077290
+     "wall_s": 0.016625110000000002,
+     "cpu_s": 0.008842939,
+     "rss_bytes": 5214208,
+     "instructions": 17473256
     },
     "bugs/rec-of-subst-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.015009182000000001,
-     "cpu_s": 0.008566976,
-     "rss_bytes": 5816320,
-     "instructions": 19285741
+     "wall_s": 0.01674975,
+     "cpu_s": 0.009384421,
+     "rss_bytes": 5476352,
+     "instructions": 14709381
     },
     "bugs/rec-rule-proof-irrel-nested": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012015411,
-     "cpu_s": 0.004394157,
-     "rss_bytes": 4841472,
-     "instructions": 2989414
+     "wall_s": 0.01461313,
+     "cpu_s": 0.005013318,
+     "rss_bytes": 4067328,
+     "instructions": 2606078
     },
     "bugs/rec-rule-proof-irrel": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014831059,
-     "cpu_s": 0.004809819,
-     "rss_bytes": 4710400,
-     "instructions": 2585691
+     "wall_s": 0.014429301,
+     "cpu_s": 0.005283680000000001,
+     "rss_bytes": 3903488,
+     "instructions": 2292178
     },
     "bugs/rec-rule-wrong-arg": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014386409000000001,
-     "cpu_s": 0.004448319,
-     "rss_bytes": 4513792,
-     "instructions": 2308159
+     "wall_s": 0.013547073000000001,
+     "cpu_s": 0.005053399,
+     "rss_bytes": 3903488,
+     "instructions": 2090984
     },
     "bugs/rec-type-proof-irrel": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.01346367,
-     "cpu_s": 0.004958575,
-     "rss_bytes": 4775936,
-     "instructions": 2642244
+     "wall_s": 0.014715162,
+     "cpu_s": 0.005014073,
+     "rss_bytes": 4165632,
+     "instructions": 2343154
     },
     "bugs/str-lit-utf8-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.022658481,
-     "cpu_s": 0.020743165,
-     "rss_bytes": 8839168,
-     "instructions": 92757934
+     "wall_s": 0.024376605000000003,
+     "cpu_s": 0.022128066000000002,
+     "rss_bytes": 8753152,
+     "instructions": 53673350
     },
     "bugs/str-lit-utf8": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016099669,
-     "cpu_s": 0.014526106,
-     "rss_bytes": 7397376,
-     "instructions": 45845191
+     "wall_s": 0.017972739,
+     "cpu_s": 0.01509569,
+     "rss_bytes": 7442432,
+     "instructions": 32946314
     },
     "bugs/unit-rec-rule": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012221536000000002,
-     "cpu_s": 0.003978389,
-     "rss_bytes": 4644864,
-     "instructions": 1209198
+     "wall_s": 0.012938292,
+     "cpu_s": 0.004476498999999999,
+     "rss_bytes": 3510272,
+     "instructions": 1184523
     },
     "cedar": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 6.851321543,
-     "cpu_s": 26.681415050000002,
-     "rss_bytes": 618881024,
-     "instructions": 115881936621
+     "wall_s": 7.242504962000001,
+     "cpu_s": 28.132728583000002,
+     "rss_bytes": 438251520,
+     "instructions": 55165318761
     },
     "corner-cases/proof-param-ok": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011749639000000001,
-     "cpu_s": 0.003903254,
-     "rss_bytes": 4513792,
-     "instructions": 1145718
+     "wall_s": 0.017126963000000002,
+     "cpu_s": 0.005742617,
+     "rss_bytes": 3641344,
+     "instructions": 1120682
     },
     "init-prelude": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.052361101,
-     "cpu_s": 0.076217403,
-     "rss_bytes": 15249408,
-     "instructions": 297203934
+     "wall_s": 0.062205790000000004,
+     "cpu_s": 0.07031915600000001,
+     "rss_bytes": 13586432,
+     "instructions": 185959197
     },
     "init": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 2.613936812,
-     "cpu_s": 10.116339283,
-     "rss_bytes": 182849536,
-     "instructions": 47993403399
+     "wall_s": 2.779466767,
+     "cpu_s": 10.511519299,
+     "rss_bytes": 209330176,
+     "instructions": 21743486220
+    },
+    "mathlib": {
+     "status": "accepted",
+     "correctness": "correct",
+     "exit_code": 0,
+     "wall_s": 98.43160408600001,
+     "cpu_s": 368.06872914,
+     "rss_bytes": 2725781504,
+     "instructions": 606462663950
     },
     "other/extra-rec": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011261741,
-     "cpu_s": 0.003547271,
-     "rss_bytes": 4120576,
-     "instructions": 924431
+     "wall_s": 0.021999375,
+     "cpu_s": 0.005831546000000001,
+     "rss_bytes": 2592768,
+     "instructions": 882730
     },
     "other/inductive-undeclared-universe": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011725829,
-     "cpu_s": 0.003937688,
-     "rss_bytes": 4120576,
-     "instructions": 1071876
+     "wall_s": 0.01638794,
+     "cpu_s": 0.005021950999999999,
+     "rss_bytes": 3248128,
+     "instructions": 1060806
     },
     "other/level-index-out-of-order": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012173324000000001,
-     "cpu_s": 0.004237271,
-     "rss_bytes": 3989504,
-     "instructions": 908989
+     "wall_s": 0.022860954000000003,
+     "cpu_s": 0.007159281,
+     "rss_bytes": 2854912,
+     "instructions": 929383
     },
     "other/nat-lit-add-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012774140000000002,
-     "cpu_s": 0.0048641940000000005,
-     "rss_bytes": 4775936,
-     "instructions": 2845368
+     "wall_s": 0.017664515000000002,
+     "cpu_s": 0.006530627,
+     "rss_bytes": 4296704,
+     "instructions": 2546853
     },
     "other/nat-lit-add": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016654454000000003,
-     "cpu_s": 0.005853491,
-     "rss_bytes": 4644864,
-     "instructions": 2715136
+     "wall_s": 0.024872564000000003,
+     "cpu_s": 0.008571754000000001,
+     "rss_bytes": 4034560,
+     "instructions": 2428390
     },
     "other/nat-lit-ble": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011972339,
-     "cpu_s": 0.004500865000000001,
-     "rss_bytes": 4579328,
-     "instructions": 2925762
+     "wall_s": 0.026045013000000002,
+     "cpu_s": 0.009436408,
+     "rss_bytes": 4034560,
+     "instructions": 2591219
     },
     "other/nat-lit-sub": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011936381000000001,
-     "cpu_s": 0.004148716,
-     "rss_bytes": 4710400,
-     "instructions": 2884846
+     "wall_s": 0.023488105000000002,
+     "cpu_s": 0.008407797,
+     "rss_bytes": 4034560,
+     "instructions": 2583258
     },
     "other/orphan-ctor": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011437443,
-     "cpu_s": 0.0034209369999999998,
-     "rss_bytes": 3989504,
-     "instructions": 920487
+     "wall_s": 0.015878776,
+     "cpu_s": 0.00501974,
+     "rss_bytes": 2625536,
+     "instructions": 880873
     },
     "other/proj-of-prop": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012435863,
-     "cpu_s": 0.004364645,
-     "rss_bytes": 4513792,
-     "instructions": 1367055
+     "wall_s": 0.025300390000000002,
+     "cpu_s": 0.008347433000000001,
+     "rss_bytes": 3903488,
+     "instructions": 1312322
     },
     "other/sparse-name-index": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011436125,
-     "cpu_s": 0.00382232,
-     "rss_bytes": 4251648,
-     "instructions": 905611
+     "wall_s": 0.02113767,
+     "cpu_s": 0.006832468,
+     "rss_bytes": 2723840,
+     "instructions": 928046
     },
     "perf/app-lam": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.048363205000000006,
-     "cpu_s": 0.040378116,
-     "rss_bytes": 21381120,
-     "instructions": 144306258
+     "wall_s": 0.06550414,
+     "cpu_s": 0.04783917000000001,
+     "rss_bytes": 17510400,
+     "instructions": 78610967
     },
     "perf/args-before-unfold": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013633714000000002,
-     "cpu_s": 0.005507036000000001,
-     "rss_bytes": 5431296,
-     "instructions": 9810209
+     "wall_s": 0.023500149,
+     "cpu_s": 0.010145987,
+     "rss_bytes": 5476352,
+     "instructions": 7674313
     },
     "perf/beta-ladder": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.035675456,
-     "cpu_s": 0.027507097,
-     "rss_bytes": 11247616,
-     "instructions": 104891555
+     "wall_s": 0.055766341000000004,
+     "cpu_s": 0.040347121,
+     "rss_bytes": 13471744,
+     "instructions": 46321420
     },
     "perf/church-numerals": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.034169543000000004,
-     "cpu_s": 0.026623474,
-     "rss_bytes": 17793024,
-     "instructions": 128394634
+     "wall_s": 0.024418217000000002,
+     "cpu_s": 0.011995147,
+     "rss_bytes": 7573504,
+     "instructions": 23763164
     },
     "perf/discarded-argument-match": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013603902000000001,
-     "cpu_s": 0.0051854990000000005,
-     "rss_bytes": 4644864,
-     "instructions": 2957833
+     "wall_s": 0.021654042000000002,
+     "cpu_s": 0.0073414560000000005,
+     "rss_bytes": 4165632,
+     "instructions": 2593590
     },
     "perf/discarded-argument": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012622936000000001,
-     "cpu_s": 0.004498063,
-     "rss_bytes": 4640768,
-     "instructions": 2015427
+     "wall_s": 0.024813144000000002,
+     "cpu_s": 0.008288434,
+     "rss_bytes": 4034560,
+     "instructions": 1854937
     },
     "perf/folded-constant-first": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015842093,
-     "cpu_s": 0.00711491,
-     "rss_bytes": 5955584,
-     "instructions": 15933730
+     "wall_s": 0.033232373,
+     "cpu_s": 0.016106252999999997,
+     "rss_bytes": 5738496,
+     "instructions": 10399540
     },
     "perf/folded-constant-last": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.017155224,
-     "cpu_s": 0.008378568,
-     "rss_bytes": 5955584,
-     "instructions": 15921577
+     "wall_s": 0.028549069000000003,
+     "cpu_s": 0.013246750000000002,
+     "rss_bytes": 5869568,
+     "instructions": 10384412
     },
     "perf/fueled-chain": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.034094899000000005,
-     "cpu_s": 0.029118524,
-     "rss_bytes": 8843264,
-     "instructions": 120022086
+     "wall_s": 0.040113065,
+     "cpu_s": 0.041578849,
+     "rss_bytes": 8491008,
+     "instructions": 78935464
     },
     "perf/gf3-matrix-product": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.683037302,
-     "cpu_s": 0.673144665,
-     "rss_bytes": 23220224,
-     "instructions": 4324892395
+     "wall_s": 0.75421594,
+     "cpu_s": 0.7480177,
+     "rss_bytes": 19447808,
+     "instructions": 4246727570
     },
     "perf/grind-field-kernel-cancel": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.6234336930000001,
-     "cpu_s": 2.186189929,
-     "rss_bytes": 54317056,
-     "instructions": 8638276723
+     "wall_s": 0.681584627,
+     "cpu_s": 1.82828477,
+     "rss_bytes": 82792448,
+     "instructions": 8691430372
     },
     "perf/grind-ring-5": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 1.015760205,
-     "cpu_s": 1.2151887380000002,
-     "rss_bytes": 129302528,
-     "instructions": 2265876228
+     "wall_s": 0.497288516,
+     "cpu_s": 0.609607529,
+     "rss_bytes": 58671104,
+     "instructions": 1846572553
     },
     "perf/identical-nesting": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013207869,
-     "cpu_s": 0.005521041000000001,
-     "rss_bytes": 4775936,
-     "instructions": 1563809
+     "wall_s": 0.024566673,
+     "cpu_s": 0.007740559,
+     "rss_bytes": 3903488,
+     "instructions": 1499148
     },
     "perf/irrelevance-before-evaluation": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015268134000000001,
-     "cpu_s": 0.005211716,
-     "rss_bytes": 4775936,
-     "instructions": 2147485
+     "wall_s": 0.01887797,
+     "cpu_s": 0.006510234,
+     "rss_bytes": 4165632,
+     "instructions": 1964292
     },
     "perf/irrelevance-refutes": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016563329,
-     "cpu_s": 0.006866579,
-     "rss_bytes": 4513792,
-     "instructions": 1853669
+     "wall_s": 0.022089633,
+     "cpu_s": 0.007278497,
+     "rss_bytes": 3772416,
+     "instructions": 1732128
     },
     "perf/ite-taken-branch-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 1.750290026,
-     "cpu_s": 1.855773968,
-     "rss_bytes": 123695104,
-     "instructions": 8726342919
+     "wall_s": 0.40060512200000004,
+     "cpu_s": 0.43390733000000004,
+     "rss_bytes": 47525888,
+     "instructions": 1458424795
     },
     "perf/ite-taken-branch": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.08981683800000001,
-     "cpu_s": 0.18699996500000002,
-     "rss_bytes": 21946368,
-     "instructions": 461374396
+     "wall_s": 0.090837946,
+     "cpu_s": 0.120511644,
+     "rss_bytes": 19009536,
+     "instructions": 292945782
     },
     "perf/let-fold": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016599217,
-     "cpu_s": 0.009992939,
-     "rss_bytes": 5824512,
-     "instructions": 26487112
+     "wall_s": 0.027057774000000003,
+     "cpu_s": 0.015556975,
+     "rss_bytes": 5345280,
+     "instructions": 18581825
     },
     "perf/let-ladder": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.039955629,
-     "cpu_s": 0.031144845,
-     "rss_bytes": 10412032,
-     "instructions": 99361243
+     "wall_s": 0.030234253000000003,
+     "cpu_s": 0.019291491,
+     "rss_bytes": 10326016,
+     "instructions": 39039419
     },
     "perf/loop-unfolded-once-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.40008165,
-     "cpu_s": 0.449773488,
-     "rss_bytes": 39215104,
-     "instructions": 2019773953
+     "wall_s": 0.09173086800000001,
+     "cpu_s": 0.13755829700000002,
+     "rss_bytes": 18087936,
+     "instructions": 275736025
     },
     "perf/loop-unfolded-once": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.144030011,
-     "cpu_s": 0.201045256,
-     "rss_bytes": 22384640,
-     "instructions": 978421456
+     "wall_s": 0.08654576500000001,
+     "cpu_s": 0.114898816,
+     "rss_bytes": 17694720,
+     "instructions": 273648751
     },
     "perf/magma-list-deep-n21": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.027353549,
-     "cpu_s": 0.029864806,
-     "rss_bytes": 10285056,
-     "instructions": 165661647
+     "wall_s": 0.039667067,
+     "cpu_s": 0.03838794,
+     "rss_bytes": 10063872,
+     "instructions": 129691998
     },
     "perf/magma-list-deep-n36": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.10692836,
-     "cpu_s": 0.11066556300000001,
-     "rss_bytes": 13127680,
-     "instructions": 1456370825
+     "wall_s": 0.217870518,
+     "cpu_s": 0.213037655,
+     "rss_bytes": 13148160,
+     "instructions": 1349492440
     },
     "perf/magma-list-pair-n21": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.095037703,
-     "cpu_s": 0.090066746,
-     "rss_bytes": 14540800,
-     "instructions": 932363779
+     "wall_s": 0.147943078,
+     "cpu_s": 0.13812818400000001,
+     "rss_bytes": 17420288,
+     "instructions": 866832092
     },
     "perf/magma-list-pair-n7": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.024441289,
-     "cpu_s": 0.021628035,
-     "rss_bytes": 8830976,
-     "instructions": 143239351
+     "wall_s": 0.038537970000000005,
+     "cpu_s": 0.03250617,
+     "rss_bytes": 9191424,
+     "instructions": 121917231
     },
     "perf/proj-app-lazy-delta": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013112167000000001,
-     "cpu_s": 0.005515051,
-     "rss_bytes": 5169152,
-     "instructions": 8899864
+     "wall_s": 0.026733128000000002,
+     "cpu_s": 0.010413915,
+     "rss_bytes": 4165632,
+     "instructions": 7105452
     },
     "perf/proj-applied-struct-arg-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.14822632900000002,
-     "cpu_s": 0.138694266,
-     "rss_bytes": 33861632,
-     "instructions": 689069974
+     "wall_s": 0.27524300500000004,
+     "cpu_s": 0.257335894,
+     "rss_bytes": 41902080,
+     "instructions": 645035833
     },
     "perf/proj-applied-struct-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.12694302200000002,
-     "cpu_s": 0.11893326000000001,
-     "rss_bytes": 34041856,
-     "instructions": 674220274
+     "wall_s": 0.301929785,
+     "cpu_s": 0.285943941,
+     "rss_bytes": 40439808,
+     "instructions": 631239240
     },
     "perf/proj-applied-struct": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015896859,
-     "cpu_s": 0.006198961,
-     "rss_bytes": 4907008,
-     "instructions": 8191939
+     "wall_s": 0.02044255,
+     "cpu_s": 0.008184374,
+     "rss_bytes": 4165632,
+     "instructions": 6559236
     },
     "perf/proj-cheap-struct": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014183033000000001,
-     "cpu_s": 0.005512816,
-     "rss_bytes": 4907008,
-     "instructions": 6465024
+     "wall_s": 0.020706899,
+     "cpu_s": 0.007699035000000001,
+     "rss_bytes": 4165632,
+     "instructions": 5376211
     },
     "perf/proj-lazy-struct": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013407053,
-     "cpu_s": 0.004948534000000001,
-     "rss_bytes": 4644864,
-     "instructions": 3944331
+     "wall_s": 0.027234259,
+     "cpu_s": 0.009752829999999999,
+     "rss_bytes": 4034560,
+     "instructions": 3388042
     },
     "perf/proj-stuck-struct": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012356202,
-     "cpu_s": 0.004838881,
-     "rss_bytes": 4775936,
-     "instructions": 4258985
+     "wall_s": 0.025273755000000002,
+     "cpu_s": 0.007882925,
+     "rss_bytes": 4165632,
+     "instructions": 3631951
     },
     "perf/prop-struct-projections": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.017211855,
-     "cpu_s": 0.013195109,
-     "rss_bytes": 7528448,
-     "instructions": 64276534
+     "wall_s": 0.035346955,
+     "cpu_s": 0.027274693,
+     "rss_bytes": 7704576,
+     "instructions": 49404505
     },
     "perf/refute-cheap-first": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011711118000000001,
-     "cpu_s": 0.004380851,
-     "rss_bytes": 4775936,
-     "instructions": 2824358
+     "wall_s": 0.023790783000000003,
+     "cpu_s": 0.008034685,
+     "rss_bytes": 4296704,
+     "instructions": 2458317
     },
     "perf/refute-cheap-last": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.038693095000000004,
-     "cpu_s": 0.030515556,
-     "rss_bytes": 5431296,
-     "instructions": 335155265
+     "wall_s": 0.018290956,
+     "cpu_s": 0.006653797,
+     "rss_bytes": 4296704,
+     "instructions": 2453727
     },
     "perf/repeated-subproblem": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014882711000000002,
-     "cpu_s": 0.00506638,
-     "rss_bytes": 4644864,
-     "instructions": 2070034
+     "wall_s": 0.023292682000000002,
+     "cpu_s": 0.008413092,
+     "rss_bytes": 3903488,
+     "instructions": 1877899
     },
     "perf/shared-subterm": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.029011650000000003,
-     "cpu_s": 0.019697707000000002,
-     "rss_bytes": 9887744,
-     "instructions": 124510471
+     "wall_s": 0.024815679,
+     "cpu_s": 0.014699472,
+     "rss_bytes": 7311360,
+     "instructions": 23275530
     },
     "perf/shift-cascade": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.021364059,
-     "cpu_s": 0.012625618,
-     "rss_bytes": 5693440,
-     "instructions": 39899071
+     "wall_s": 0.032150458,
+     "cpu_s": 0.014376094,
+     "rss_bytes": 5345280,
+     "instructions": 16342530
     },
     "perf/short-circuit-and-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.5534195980000001,
-     "cpu_s": 0.5906988599999999,
-     "rss_bytes": 127717376,
-     "instructions": 2525552982
+     "wall_s": 0.830282155,
+     "cpu_s": 0.863399792,
+     "rss_bytes": 115163136,
+     "instructions": 1965041352
     },
     "perf/short-circuit-and": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.049912625,
-     "cpu_s": 0.08635788,
-     "rss_bytes": 18526208,
-     "instructions": 387211940
+     "wall_s": 0.06786328200000001,
+     "cpu_s": 0.103997224,
+     "rss_bytes": 17666048,
+     "instructions": 248058274
     },
     "perf/unfold-before-literal-bad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.026158896,
-     "cpu_s": 0.015095139,
-     "rss_bytes": 7856128,
-     "instructions": 48545167
+     "wall_s": 0.042991622,
+     "cpu_s": 0.021379776,
+     "rss_bytes": 8622080,
+     "instructions": 36074904
     },
     "perf/unfold-before-literal-fallback": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.16221013,
-     "cpu_s": 0.15432368800000001,
-     "rss_bytes": 10051584,
-     "instructions": 1590907420
+     "wall_s": 0.055868914000000006,
+     "cpu_s": 0.040138936,
+     "rss_bytes": 10457088,
+     "instructions": 98364678
     },
     "perf/unfold-before-literal": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015209481,
-     "cpu_s": 0.005853131,
-     "rss_bytes": 4775936,
-     "instructions": 5709974
+     "wall_s": 0.023248202000000003,
+     "cpu_s": 0.008250826,
+     "rss_bytes": 4165632,
+     "instructions": 4709322
     },
     "perf/unroll-versus-evaluate": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012370039000000001,
-     "cpu_s": 0.004819297,
-     "rss_bytes": 5300224,
-     "instructions": 3866914
+     "wall_s": 0.027838230000000002,
+     "cpu_s": 0.010193961,
+     "rss_bytes": 5083136,
+     "instructions": 3299022
     },
     "reachability": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 4.611246091,
-     "cpu_s": 10.248463516,
-     "rss_bytes": 316276736,
-     "instructions": 58812341029
+     "wall_s": 1.846784164,
+     "cpu_s": 2.112386216,
+     "rss_bytes": 46555136,
+     "instructions": 5663520209
     },
     "std": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 5.588324218,
-     "cpu_s": 21.912906104,
-     "rss_bytes": 339492864,
-     "instructions": 79415093176
+     "wall_s": 5.025136149000001,
+     "cpu_s": 18.776069189999998,
+     "rss_bytes": 320585728,
+     "instructions": 37284023700
     },
     "tutorial/001_basicDef": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011188347000000001,
-     "cpu_s": 0.0035373070000000004,
-     "rss_bytes": 4120576,
-     "instructions": 910068
+     "wall_s": 0.02555096,
+     "cpu_s": 0.00864529,
+     "rss_bytes": 2854912,
+     "instructions": 928736
     },
     "tutorial/002_badDef": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.01173993,
-     "cpu_s": 0.004135064,
-     "rss_bytes": 4382720,
-     "instructions": 968259
+     "wall_s": 0.015664091,
+     "cpu_s": 0.005095112000000001,
+     "rss_bytes": 3117056,
+     "instructions": 1001675
     },
     "tutorial/003_arrowType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.01384431,
-     "cpu_s": 0.005143955,
-     "rss_bytes": 4251648,
-     "instructions": 925785
+     "wall_s": 0.017223621,
+     "cpu_s": 0.005739009000000001,
+     "rss_bytes": 3248128,
+     "instructions": 938829
     },
     "tutorial/004_dependentType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011876820000000001,
-     "cpu_s": 0.003861744,
-     "rss_bytes": 4251648,
-     "instructions": 919254
+     "wall_s": 0.023363679000000002,
+     "cpu_s": 0.007373595,
+     "rss_bytes": 3248128,
+     "instructions": 938608
     },
     "tutorial/005_constType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011164617,
-     "cpu_s": 0.003650233,
-     "rss_bytes": 4120576,
-     "instructions": 930220
+     "wall_s": 0.020100699,
+     "cpu_s": 0.007097811,
+     "rss_bytes": 2985984,
+     "instructions": 946316
     },
     "tutorial/006_betaReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012158866,
-     "cpu_s": 0.004208198999999999,
-     "rss_bytes": 4382720,
-     "instructions": 985868
+     "wall_s": 0.015501524000000001,
+     "cpu_s": 0.0051527380000000005,
+     "rss_bytes": 3510272,
+     "instructions": 1002515
     },
     "tutorial/007_betaReduction2": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011730312000000001,
-     "cpu_s": 0.003834532,
-     "rss_bytes": 4284416,
-     "instructions": 987730
+     "wall_s": 0.023919669,
+     "cpu_s": 0.008349882,
+     "rss_bytes": 3510272,
+     "instructions": 1002826
     },
     "tutorial/008_forallSortWhnf": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011581274,
-     "cpu_s": 0.003989459,
-     "rss_bytes": 4251648,
-     "instructions": 997243
+     "wall_s": 0.025644369,
+     "cpu_s": 0.009526831,
+     "rss_bytes": 3379200,
+     "instructions": 1023740
     },
     "tutorial/009_forallSortBad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012983817000000002,
-     "cpu_s": 0.004487918,
-     "rss_bytes": 4251648,
-     "instructions": 1029418
+     "wall_s": 0.014922433,
+     "cpu_s": 0.004741734,
+     "rss_bytes": 3510272,
+     "instructions": 1057069
     },
     "tutorial/010_nonTypeType": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.010744695,
-     "cpu_s": 0.0037772670000000004,
-     "rss_bytes": 4251648,
-     "instructions": 969165
+     "wall_s": 0.021462929000000002,
+     "cpu_s": 0.00746893,
+     "rss_bytes": 3248128,
+     "instructions": 990862
     },
     "tutorial/011_nonTypeAxiom": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.01180309,
-     "cpu_s": 0.004096151,
-     "rss_bytes": 4251648,
-     "instructions": 966935
+     "wall_s": 0.021839281000000002,
+     "cpu_s": 0.007240332,
+     "rss_bytes": 3379200,
+     "instructions": 989300
     },
     "tutorial/012_nonPropThm": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013386184,
-     "cpu_s": 0.005497484,
-     "rss_bytes": 4251648,
-     "instructions": 917566
+     "wall_s": 0.024588055,
+     "cpu_s": 0.005286448,
+     "rss_bytes": 3117056,
+     "instructions": 946619
     },
     "tutorial/013_thmProof": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011132010000000001,
-     "cpu_s": 0.003872642,
-     "rss_bytes": 4382720,
-     "instructions": 971568
+     "wall_s": 0.020579519,
+     "cpu_s": 0.005272053,
+     "rss_bytes": 3379200,
+     "instructions": 982112
     },
     "tutorial/014_selfProof": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011917476000000001,
-     "cpu_s": 0.004189547,
-     "rss_bytes": 4382720,
-     "instructions": 949062
+     "wall_s": 0.022535700000000002,
+     "cpu_s": 0.007207501,
+     "rss_bytes": 3248128,
+     "instructions": 972803
     },
     "tutorial/015_levelComp1": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011451905,
-     "cpu_s": 0.003678622,
-     "rss_bytes": 4120576,
-     "instructions": 910864
+     "wall_s": 0.026452721000000002,
+     "cpu_s": 0.006165306000000001,
+     "rss_bytes": 2854912,
+     "instructions": 930836
     },
     "tutorial/016_levelComp2": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013934834,
-     "cpu_s": 0.004521151,
-     "rss_bytes": 3989504,
-     "instructions": 911378
+     "wall_s": 0.020981331000000002,
+     "cpu_s": 0.007475151,
+     "rss_bytes": 2854912,
+     "instructions": 933000
     },
     "tutorial/017_levelComp3": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012277892,
-     "cpu_s": 0.004351466,
-     "rss_bytes": 4251648,
-     "instructions": 921931
+     "wall_s": 0.021838792000000003,
+     "cpu_s": 0.006236862,
+     "rss_bytes": 3117056,
+     "instructions": 942472
     },
     "tutorial/018_levelParams": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012733047,
-     "cpu_s": 0.004177889000000001,
-     "rss_bytes": 4186112,
-     "instructions": 1002920
+     "wall_s": 0.016447176,
+     "cpu_s": 0.005716789999999999,
+     "rss_bytes": 3641344,
+     "instructions": 1021792
     },
     "tutorial/019_tut06_bad01": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013361386000000001,
-     "cpu_s": 0.004210139,
-     "rss_bytes": 4120576,
-     "instructions": 855515
+     "wall_s": 0.018970649000000003,
+     "cpu_s": 0.006265047,
+     "rss_bytes": 2756608,
+     "instructions": 843936
     },
     "tutorial/020_levelComp4": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013160686000000001,
-     "cpu_s": 0.00447612,
-     "rss_bytes": 4251648,
-     "instructions": 915163
+     "wall_s": 0.021779760000000002,
+     "cpu_s": 0.007387519,
+     "rss_bytes": 2854912,
+     "instructions": 937348
     },
     "tutorial/021_levelComp5": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012888249000000001,
-     "cpu_s": 0.004302346,
-     "rss_bytes": 4120576,
-     "instructions": 921595
+     "wall_s": 0.015201586000000001,
+     "cpu_s": 0.005067351,
+     "rss_bytes": 3117056,
+     "instructions": 942166
     },
     "tutorial/022_imax1": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014366834,
-     "cpu_s": 0.005089239,
-     "rss_bytes": 4251648,
-     "instructions": 933398
+     "wall_s": 0.020096529000000002,
+     "cpu_s": 0.0073203090000000005,
+     "rss_bytes": 3117056,
+     "instructions": 955237
     },
     "tutorial/023_imax2": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013113795000000001,
-     "cpu_s": 0.004184511,
-     "rss_bytes": 3989504,
-     "instructions": 943927
+     "wall_s": 0.023907605000000002,
+     "cpu_s": 0.00689397,
+     "rss_bytes": 3117056,
+     "instructions": 961653
     },
     "tutorial/024_levelMaxComm": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011962095,
-     "cpu_s": 0.003886444,
-     "rss_bytes": 4382720,
-     "instructions": 936302
+     "wall_s": 0.014784415,
+     "cpu_s": 0.00470178,
+     "rss_bytes": 3117056,
+     "instructions": 954757
     },
     "tutorial/025_levelMaxAssoc": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014436013000000001,
-     "cpu_s": 0.0054044290000000005,
-     "rss_bytes": 4317184,
-     "instructions": 944863
+     "wall_s": 0.017657302,
+     "cpu_s": 0.005721899,
+     "rss_bytes": 3117056,
+     "instructions": 963838
     },
     "tutorial/026_levelMaxIdem": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011708842,
-     "cpu_s": 0.003869434,
-     "rss_bytes": 3989504,
-     "instructions": 922942
+     "wall_s": 0.022646241,
+     "cpu_s": 0.007446524,
+     "rss_bytes": 3248128,
+     "instructions": 943291
     },
     "tutorial/027_levelMaxAbsorb": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.01211746,
-     "cpu_s": 0.004150587,
-     "rss_bytes": 4251648,
-     "instructions": 936955
+     "wall_s": 0.015940824,
+     "cpu_s": 0.005292713,
+     "rss_bytes": 3117056,
+     "instructions": 954906
     },
     "tutorial/028_inferVar": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012206024000000001,
-     "cpu_s": 0.004294151,
-     "rss_bytes": 4120576,
-     "instructions": 927077
+     "wall_s": 0.018419112,
+     "cpu_s": 0.005972659,
+     "rss_bytes": 3117056,
+     "instructions": 947250
     },
     "tutorial/029_defEqLambda": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012175113000000001,
-     "cpu_s": 0.00418106,
-     "rss_bytes": 4513792,
-     "instructions": 995024
+     "wall_s": 0.020409589000000002,
+     "cpu_s": 0.006956368,
+     "rss_bytes": 3379200,
+     "instructions": 1011382
     },
     "tutorial/030_peano1": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011480399,
-     "cpu_s": 0.0038462580000000004,
-     "rss_bytes": 4251648,
-     "instructions": 1148194
+     "wall_s": 0.015465325,
+     "cpu_s": 0.004589559000000001,
+     "rss_bytes": 3510272,
+     "instructions": 1149499
     },
     "tutorial/031_peano2": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012967831,
-     "cpu_s": 0.00445652,
-     "rss_bytes": 4513792,
-     "instructions": 1240765
+     "wall_s": 0.022857997,
+     "cpu_s": 0.008132421,
+     "rss_bytes": 3772416,
+     "instructions": 1239665
     },
     "tutorial/032_peano3": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013476644000000001,
-     "cpu_s": 0.004782535,
-     "rss_bytes": 4513792,
-     "instructions": 1313599
+     "wall_s": 0.023625686,
+     "cpu_s": 0.007858355000000001,
+     "rss_bytes": 3772416,
+     "instructions": 1316547
     },
     "tutorial/033_letType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013079921000000001,
-     "cpu_s": 0.004628658,
-     "rss_bytes": 4120576,
-     "instructions": 938925
+     "wall_s": 0.025403941000000003,
+     "cpu_s": 0.005885442,
+     "rss_bytes": 3248128,
+     "instructions": 956063
     },
     "tutorial/034_letTypeDep": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014550695,
-     "cpu_s": 0.004303004,
-     "rss_bytes": 4268032,
-     "instructions": 985670
+     "wall_s": 0.021157095,
+     "cpu_s": 0.006111566,
+     "rss_bytes": 3248128,
+     "instructions": 1002935
     },
     "tutorial/035_letRed": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.01473311,
-     "cpu_s": 0.004566487,
-     "rss_bytes": 4120576,
-     "instructions": 946848
+     "wall_s": 0.023336218000000002,
+     "cpu_s": 0.007257795,
+     "rss_bytes": 3379200,
+     "instructions": 962597
     },
     "tutorial/036_empty": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013290803,
-     "cpu_s": 0.004807115,
-     "rss_bytes": 4382720,
-     "instructions": 1052065
+     "wall_s": 0.0182151,
+     "cpu_s": 0.0060251409999999995,
+     "rss_bytes": 3510272,
+     "instructions": 1059739
     },
     "tutorial/037_boolType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014151866,
-     "cpu_s": 0.004661109,
-     "rss_bytes": 4382720,
-     "instructions": 1143652
+     "wall_s": 0.018583661,
+     "cpu_s": 0.006214872,
+     "rss_bytes": 3641344,
+     "instructions": 1123721
     },
     "tutorial/038_twoBool": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012393787000000002,
-     "cpu_s": 0.0041100139999999995,
-     "rss_bytes": 4251648,
-     "instructions": 1303984
+     "wall_s": 0.024868107,
+     "cpu_s": 0.009631686,
+     "rss_bytes": 3641344,
+     "instructions": 1270438
     },
     "tutorial/039_andType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013366149,
-     "cpu_s": 0.004405572,
-     "rss_bytes": 4382720,
-     "instructions": 1182254
+     "wall_s": 0.022052150000000003,
+     "cpu_s": 0.007619586,
+     "rss_bytes": 3510272,
+     "instructions": 1162803
     },
     "tutorial/040_prodType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011944563,
-     "cpu_s": 0.003961865,
-     "rss_bytes": 4382720,
-     "instructions": 1252990
+     "wall_s": 0.019553037000000002,
+     "cpu_s": 0.0061345010000000005,
+     "rss_bytes": 3641344,
+     "instructions": 1232785
     },
     "tutorial/041_pprodType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012134396,
-     "cpu_s": 0.004334898,
-     "rss_bytes": 4644864,
-     "instructions": 1249916
+     "wall_s": 0.028737216000000003,
+     "cpu_s": 0.008710509,
+     "rss_bytes": 3772416,
+     "instructions": 1230603
     },
     "tutorial/042_pUnitType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012499283,
-     "cpu_s": 0.004097321,
-     "rss_bytes": 4251648,
-     "instructions": 1127931
+     "wall_s": 0.021795810000000002,
+     "cpu_s": 0.008125232999999999,
+     "rss_bytes": 3510272,
+     "instructions": 1118361
     },
     "tutorial/043_eqType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011581952000000001,
-     "cpu_s": 0.003919759,
-     "rss_bytes": 4644864,
-     "instructions": 1197479
+     "wall_s": 0.022852445000000002,
+     "cpu_s": 0.006141733999999999,
+     "rss_bytes": 3641344,
+     "instructions": 1182660
     },
     "tutorial/044_natDef": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012828694000000002,
-     "cpu_s": 0.0042917699999999994,
-     "rss_bytes": 4382720,
-     "instructions": 1191591
+     "wall_s": 0.023037723000000003,
+     "cpu_s": 0.008285078999999999,
+     "rss_bytes": 3641344,
+     "instructions": 1168083
     },
     "tutorial/045_rbTreeDef": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014524370000000002,
-     "cpu_s": 0.004924826,
-     "rss_bytes": 4644864,
-     "instructions": 2084026
+     "wall_s": 0.02282831,
+     "cpu_s": 0.008237,
+     "rss_bytes": 3772416,
+     "instructions": 1912578
     },
     "tutorial/046_inductBadNonSort": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012276965,
-     "cpu_s": 0.00409532,
-     "rss_bytes": 4382720,
-     "instructions": 964157
+     "wall_s": 0.019210752,
+     "cpu_s": 0.005654236,
+     "rss_bytes": 3248128,
+     "instructions": 972074
     },
     "tutorial/047_inductBadNonSort2": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012157299000000002,
-     "cpu_s": 0.004193487,
-     "rss_bytes": 4251648,
-     "instructions": 942276
+     "wall_s": 0.020013981,
+     "cpu_s": 0.007249399,
+     "rss_bytes": 2985984,
+     "instructions": 949276
     },
     "tutorial/048_inductLevelParam": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011743567,
-     "cpu_s": 0.0036172689999999998,
-     "rss_bytes": 4120576,
-     "instructions": 879754
+     "wall_s": 0.023813172,
+     "cpu_s": 0.0068577740000000005,
+     "rss_bytes": 2592768,
+     "instructions": 858968
     },
     "tutorial/049_inductTooFewParams": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013021553,
-     "cpu_s": 0.003906082,
-     "rss_bytes": 4120576,
-     "instructions": 875278
+     "wall_s": 0.021110037,
+     "cpu_s": 0.004957235,
+     "rss_bytes": 2592768,
+     "instructions": 853213
     },
     "tutorial/050_inductWrongCtorParams": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.012831999,
-     "cpu_s": 0.004507847,
-     "rss_bytes": 4251648,
-     "instructions": 983628
+     "wall_s": 0.023744999000000003,
+     "cpu_s": 0.009471857,
+     "rss_bytes": 2985984,
+     "instructions": 975531
     },
     "tutorial/051_inductWrongCtorResParams": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013114145,
-     "cpu_s": 0.003807926,
-     "rss_bytes": 3989504,
-     "instructions": 922011
+     "wall_s": 0.022140613,
+     "cpu_s": 0.006329843999999999,
+     "rss_bytes": 2592768,
+     "instructions": 883240
     },
     "tutorial/052_inductWrongCtorResLevel": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013222573000000001,
-     "cpu_s": 0.00402122,
-     "rss_bytes": 4120576,
-     "instructions": 936118
+     "wall_s": 0.021949301,
+     "cpu_s": 0.0049405970000000006,
+     "rss_bytes": 2756608,
+     "instructions": 899832
     },
     "tutorial/053_inductInIndex": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013099751000000001,
-     "cpu_s": 0.004213988,
-     "rss_bytes": 4382720,
-     "instructions": 981885
+     "wall_s": 0.035983643,
+     "cpu_s": 0.013097193000000002,
+     "rss_bytes": 2985984,
+     "instructions": 973397
     },
     "tutorial/054_indNeg": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.011200841000000001,
-     "cpu_s": 0.003797554,
-     "rss_bytes": 3989504,
-     "instructions": 912610
+     "wall_s": 0.019441767000000002,
+     "cpu_s": 0.00584476,
+     "rss_bytes": 2592768,
+     "instructions": 872747
     },
     "tutorial/055_reduceCtorParam.mk": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014291905,
-     "cpu_s": 0.004879059,
-     "rss_bytes": 4644864,
-     "instructions": 1291691
+     "wall_s": 0.021949933,
+     "cpu_s": 0.006117836,
+     "rss_bytes": 4034560,
+     "instructions": 1259033
     },
     "tutorial/056_reduceCtorType.mk": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016972946000000003,
-     "cpu_s": 0.004710495,
-     "rss_bytes": 4055040,
-     "instructions": 1017363
+     "wall_s": 0.022389068,
+     "cpu_s": 0.007057416,
+     "rss_bytes": 3379200,
+     "instructions": 1011641
     },
     "tutorial/057_indNegReducible": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013162339,
-     "cpu_s": 0.004451872,
-     "rss_bytes": 4251648,
-     "instructions": 1012675
+     "wall_s": 0.023310835000000002,
+     "cpu_s": 0.007381963,
+     "rss_bytes": 3248128,
+     "instructions": 1005865
     },
     "tutorial/058_predWithTypeField": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014373100000000001,
-     "cpu_s": 0.004958884,
-     "rss_bytes": 4382720,
-     "instructions": 1107268
+     "wall_s": 0.018888338,
+     "cpu_s": 0.006620325000000001,
+     "rss_bytes": 3641344,
+     "instructions": 1099512
     },
     "tutorial/059_typeWithTypeField": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013683427000000001,
-     "cpu_s": 0.004683972,
-     "rss_bytes": 4513792,
-     "instructions": 1122170
+     "wall_s": 0.019399428,
+     "cpu_s": 0.0070827450000000005,
+     "rss_bytes": 3641344,
+     "instructions": 1120710
     },
     "tutorial/060_typeWithTypeFieldPoly": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012218616000000002,
-     "cpu_s": 0.003864306,
-     "rss_bytes": 4251648,
-     "instructions": 1137881
+     "wall_s": 0.022533006,
+     "cpu_s": 0.007902285,
+     "rss_bytes": 3510272,
+     "instructions": 1129931
     },
     "tutorial/061_typeWithTooHighTypeField.mk": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014785411000000002,
-     "cpu_s": 0.004362352,
-     "rss_bytes": 4120576,
-     "instructions": 911554
+     "wall_s": 0.022012114000000003,
+     "cpu_s": 0.004896810000000001,
+     "rss_bytes": 2592768,
+     "instructions": 874073
     },
     "tutorial/062_emptyRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013095733,
-     "cpu_s": 0.00433219,
-     "rss_bytes": 4382720,
-     "instructions": 1056847
+     "wall_s": 0.022496406,
+     "cpu_s": 0.007068615,
+     "rss_bytes": 3641344,
+     "instructions": 1065101
     },
     "tutorial/063_boolRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013038255,
-     "cpu_s": 0.004672508,
-     "rss_bytes": 4382720,
-     "instructions": 1185722
+     "wall_s": 0.020806089,
+     "cpu_s": 0.0077962330000000005,
+     "rss_bytes": 3641344,
+     "instructions": 1164768
     },
     "tutorial/064_twoBoolRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012267793,
-     "cpu_s": 0.004092808,
-     "rss_bytes": 4382720,
-     "instructions": 1340565
+     "wall_s": 0.016669052,
+     "cpu_s": 0.006025420000000001,
+     "rss_bytes": 3641344,
+     "instructions": 1305795
     },
     "tutorial/065_andRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014276392,
-     "cpu_s": 0.004605103,
-     "rss_bytes": 4382720,
-     "instructions": 1209274
+     "wall_s": 0.029969003,
+     "cpu_s": 0.010095038,
+     "rss_bytes": 3641344,
+     "instructions": 1185996
     },
     "tutorial/066_prodRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.011884998,
-     "cpu_s": 0.00420054,
-     "rss_bytes": 4382720,
-     "instructions": 1321814
+     "wall_s": 0.022369289,
+     "cpu_s": 0.006827455,
+     "rss_bytes": 3772416,
+     "instructions": 1300271
     },
     "tutorial/067_pprodRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.01211477,
-     "cpu_s": 0.004100244,
-     "rss_bytes": 4513792,
-     "instructions": 1323314
+     "wall_s": 0.035906068,
+     "cpu_s": 0.006272377,
+     "rss_bytes": 3641344,
+     "instructions": 1298217
     },
     "tutorial/068_punitRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012600824,
-     "cpu_s": 0.004247321,
-     "rss_bytes": 4382720,
-     "instructions": 1174586
+     "wall_s": 0.024751009,
+     "cpu_s": 0.008594829000000002,
+     "rss_bytes": 3772416,
+     "instructions": 1164011
     },
     "tutorial/069_eqRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.01385041,
-     "cpu_s": 0.004185452,
-     "rss_bytes": 4251648,
-     "instructions": 1215141
+     "wall_s": 0.021381837,
+     "cpu_s": 0.006308397,
+     "rss_bytes": 3510272,
+     "instructions": 1197437
     },
     "tutorial/070_nRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013113217000000002,
-     "cpu_s": 0.004273104,
-     "rss_bytes": 4382720,
-     "instructions": 1211284
+     "wall_s": 0.023102050000000002,
+     "cpu_s": 0.005918393,
+     "rss_bytes": 3510272,
+     "instructions": 1186930
     },
     "tutorial/071_rbTreeRef": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013035280000000002,
-     "cpu_s": 0.0046946589999999995,
-     "rss_bytes": 4644864,
-     "instructions": 2263232
+     "wall_s": 0.026614485,
+     "cpu_s": 0.009024627,
+     "rss_bytes": 3772416,
+     "instructions": 2035417
     },
     "tutorial/072_boolPropRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013001623,
-     "cpu_s": 0.004407858,
-     "rss_bytes": 4382720,
-     "instructions": 1140328
+     "wall_s": 0.01667826,
+     "cpu_s": 0.006460065,
+     "rss_bytes": 3510272,
+     "instructions": 1128332
     },
     "tutorial/073_BogusRecursor": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014098165000000001,
-     "cpu_s": 0.004356566,
-     "rss_bytes": 4382720,
-     "instructions": 1104441
+     "wall_s": 0.028506605,
+     "cpu_s": 0.007233783,
+     "rss_bytes": 3510272,
+     "instructions": 1096821
     },
     "tutorial/074_existsRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013402268,
-     "cpu_s": 0.004539302,
-     "rss_bytes": 4448256,
-     "instructions": 1242026
+     "wall_s": 0.024494817000000002,
+     "cpu_s": 0.007134589,
+     "rss_bytes": 3510272,
+     "instructions": 1212372
     },
     "tutorial/075_typeSingletonRecReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013196014,
-     "cpu_s": 0.004772859000000001,
-     "rss_bytes": 4644864,
-     "instructions": 1586339
+     "wall_s": 0.016149609000000002,
+     "cpu_s": 0.005411826,
+     "rss_bytes": 3903488,
+     "instructions": 1510876
     },
     "tutorial/076_sortElimPropRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016113677,
-     "cpu_s": 0.004262127,
-     "rss_bytes": 4497408,
-     "instructions": 1407776
+     "wall_s": 0.022383763,
+     "cpu_s": 0.008073803,
+     "rss_bytes": 3641344,
+     "instructions": 1356970
     },
     "tutorial/077_sortElimProp2Rec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013534953,
-     "cpu_s": 0.004727401000000001,
-     "rss_bytes": 4644864,
-     "instructions": 1478919
+     "wall_s": 0.025280461,
+     "cpu_s": 0.007744933,
+     "rss_bytes": 3903488,
+     "instructions": 1407478
     },
     "tutorial/078_boolRecEqns": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012642878000000001,
-     "cpu_s": 0.004518674,
-     "rss_bytes": 4763648,
-     "instructions": 1767270
+     "wall_s": 0.016287145,
+     "cpu_s": 0.005971911000000001,
+     "rss_bytes": 3772416,
+     "instructions": 1656262
     },
     "tutorial/079_prodRecEqns": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013504351000000001,
-     "cpu_s": 0.004768267,
-     "rss_bytes": 4775936,
-     "instructions": 1653309
+     "wall_s": 0.023500871000000003,
+     "cpu_s": 0.007503102,
+     "rss_bytes": 3772416,
+     "instructions": 1589617
     },
     "tutorial/080_nRecReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.019723610000000003,
-     "cpu_s": 0.0054793279999999995,
-     "rss_bytes": 4644864,
-     "instructions": 1879894
+     "wall_s": 0.024170179,
+     "cpu_s": 0.008679687,
+     "rss_bytes": 3903488,
+     "instructions": 1739548
     },
     "tutorial/081_listRecReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013198243,
-     "cpu_s": 0.004472656,
-     "rss_bytes": 4775936,
-     "instructions": 2265355
+     "wall_s": 0.019794607000000002,
+     "cpu_s": 0.006778953,
+     "rss_bytes": 4034560,
+     "instructions": 1980771
     },
     "tutorial/082_RBTree.id_spec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016009093000000002,
-     "cpu_s": 0.0064063869999999995,
-     "rss_bytes": 4775936,
-     "instructions": 4586265
+     "wall_s": 0.017965364,
+     "cpu_s": 0.006610099,
+     "rss_bytes": 4165632,
+     "instructions": 3650841
     },
     "tutorial/083_And.right": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013282537,
-     "cpu_s": 0.004171584,
-     "rss_bytes": 4382720,
-     "instructions": 1238065
+     "wall_s": 0.021154993,
+     "cpu_s": 0.007782016,
+     "rss_bytes": 3510272,
+     "instructions": 1217129
     },
     "tutorial/084_Prod.snd": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013639774,
-     "cpu_s": 0.004232296,
-     "rss_bytes": 4382720,
-     "instructions": 1263865
+     "wall_s": 0.017730243,
+     "cpu_s": 0.00543032,
+     "rss_bytes": 3641344,
+     "instructions": 1246350
     },
     "tutorial/085_PProd.snd": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012862734,
-     "cpu_s": 0.004326809,
-     "rss_bytes": 4251648,
-     "instructions": 1263602
+     "wall_s": 0.018285457,
+     "cpu_s": 0.006437839999999999,
+     "rss_bytes": 3641344,
+     "instructions": 1245329
     },
     "tutorial/086_PSigma.snd": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013605518,
-     "cpu_s": 0.004576435,
-     "rss_bytes": 4251648,
-     "instructions": 1312919
+     "wall_s": 0.021908271,
+     "cpu_s": 0.006413066,
+     "rss_bytes": 3772416,
+     "instructions": 1292994
     },
     "tutorial/087_projOutOfRange": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.01458504,
-     "cpu_s": 0.004648127,
-     "rss_bytes": 4382720,
-     "instructions": 1213694
+     "wall_s": 0.019114824000000002,
+     "cpu_s": 0.005487164,
+     "rss_bytes": 3510272,
+     "instructions": 1186723
     },
     "tutorial/088_projNotStruct": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013142764000000001,
-     "cpu_s": 0.004341587,
-     "rss_bytes": 4382720,
-     "instructions": 1208221
+     "wall_s": 0.01665239,
+     "cpu_s": 0.005201161,
+     "rss_bytes": 3641344,
+     "instructions": 1181583
     },
     "tutorial/089_projProp1": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013541184000000001,
-     "cpu_s": 0.005029807,
-     "rss_bytes": 4513792,
-     "instructions": 1590633
+     "wall_s": 0.021987574000000003,
+     "cpu_s": 0.007750409000000001,
+     "rss_bytes": 3641344,
+     "instructions": 1512317
     },
     "tutorial/090_projProp2": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.018551604000000003,
-     "cpu_s": 0.006135026,
-     "rss_bytes": 4513792,
-     "instructions": 1625935
+     "wall_s": 0.021012384000000002,
+     "cpu_s": 0.00726726,
+     "rss_bytes": 3772416,
+     "instructions": 1540034
     },
     "tutorial/091_projProp3": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.023470209000000002,
-     "cpu_s": 0.007312471000000001,
-     "rss_bytes": 4513792,
-     "instructions": 1624177
+     "wall_s": 0.018981954000000002,
+     "cpu_s": 0.006096535,
+     "rss_bytes": 3772416,
+     "instructions": 1541546
     },
     "tutorial/092_projProp4": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014975933,
-     "cpu_s": 0.005255849999999999,
-     "rss_bytes": 4382720,
-     "instructions": 1625874
+     "wall_s": 0.022939428,
+     "cpu_s": 0.0075366650000000006,
+     "rss_bytes": 3772416,
+     "instructions": 1542327
     },
     "tutorial/093_projProp5": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013766383,
-     "cpu_s": 0.004982868,
-     "rss_bytes": 4513792,
-     "instructions": 1641825
+     "wall_s": 0.021586942,
+     "cpu_s": 0.0074519880000000005,
+     "rss_bytes": 3772416,
+     "instructions": 1557209
     },
     "tutorial/094_projProp6": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.015547267000000002,
-     "cpu_s": 0.005687308,
-     "rss_bytes": 4382720,
-     "instructions": 1628719
+     "wall_s": 0.029007522,
+     "cpu_s": 0.007273759,
+     "rss_bytes": 3772416,
+     "instructions": 1543554
     },
     "tutorial/095_projDataIndexRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016982503,
-     "cpu_s": 0.006037104000000001,
-     "rss_bytes": 4644864,
-     "instructions": 1520122
+     "wall_s": 0.026674002000000002,
+     "cpu_s": 0.008284188000000001,
+     "rss_bytes": 3903488,
+     "instructions": 1446203
     },
     "tutorial/096_projIndexData": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.018605984000000002,
-     "cpu_s": 0.006968625000000001,
-     "rss_bytes": 4640768,
-     "instructions": 2053597
+     "wall_s": 0.021460947,
+     "cpu_s": 0.008174132,
+     "rss_bytes": 3641344,
+     "instructions": 1883173
     },
     "tutorial/097_projIndexData2": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.028477662,
-     "cpu_s": 0.009296744000000001,
-     "rss_bytes": 4513792,
-     "instructions": 2055360
+     "wall_s": 0.018243184000000003,
+     "cpu_s": 0.006946193,
+     "rss_bytes": 3772416,
+     "instructions": 1884427
     },
     "tutorial/098_projRed": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.06740634300000001,
-     "cpu_s": 0.007270666,
-     "rss_bytes": 4775936,
-     "instructions": 1714975
+     "wall_s": 0.020970575,
+     "cpu_s": 0.007018926000000001,
+     "rss_bytes": 3903488,
+     "instructions": 1622126
     },
     "tutorial/099_ruleK": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.020377114,
-     "cpu_s": 0.006427338,
-     "rss_bytes": 4710400,
-     "instructions": 1462681
+     "wall_s": 0.022833105000000003,
+     "cpu_s": 0.007198773,
+     "rss_bytes": 3641344,
+     "instructions": 1411167
     },
     "tutorial/100_ruleKbad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.020422559,
-     "cpu_s": 0.00670348,
-     "rss_bytes": 4857856,
-     "instructions": 1695080
+     "wall_s": 0.018856159,
+     "cpu_s": 0.006586588,
+     "rss_bytes": 3772416,
+     "instructions": 1626103
     },
     "tutorial/101_ruleKAcc": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.021539062,
-     "cpu_s": 0.007984473,
-     "rss_bytes": 4644864,
-     "instructions": 2509242
+     "wall_s": 0.023946565000000003,
+     "cpu_s": 0.008587042999999999,
+     "rss_bytes": 3772416,
+     "instructions": 2327012
     },
     "tutorial/102_aNatLit": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.126044756,
-     "cpu_s": 0.00731792,
-     "rss_bytes": 4317184,
-     "instructions": 1184439
+     "wall_s": 0.024849121000000002,
+     "cpu_s": 0.007172379,
+     "rss_bytes": 3510272,
+     "instructions": 1161924
     },
     "tutorial/103_natLitEq": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.060094262,
-     "cpu_s": 0.0074847659999999995,
-     "rss_bytes": 4513792,
-     "instructions": 1450160
+     "wall_s": 0.018865181,
+     "cpu_s": 0.005997942,
+     "rss_bytes": 3641344,
+     "instructions": 1405297
     },
     "tutorial/104_proofIrrelevance": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.019609829000000002,
-     "cpu_s": 0.006097952,
-     "rss_bytes": 4382720,
-     "instructions": 1283713
+     "wall_s": 0.022745154,
+     "cpu_s": 0.007274646,
+     "rss_bytes": 3772416,
+     "instructions": 1268966
     },
     "tutorial/105_proofIrrelevanceBad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.024587684000000002,
-     "cpu_s": 0.006203794,
-     "rss_bytes": 4513792,
-     "instructions": 1406788
+     "wall_s": 0.028607186000000003,
+     "cpu_s": 0.008861937,
+     "rss_bytes": 3903488,
+     "instructions": 1377884
     },
     "tutorial/106_proofIrrelevanceWhnf": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.056511909000000006,
-     "cpu_s": 0.006728232000000001,
-     "rss_bytes": 4382720,
-     "instructions": 1336385
+     "wall_s": 0.017411158,
+     "cpu_s": 0.005736593,
+     "rss_bytes": 3772416,
+     "instructions": 1322692
     },
     "tutorial/107_proofIrrelevanceUnderBinder": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.024488122,
-     "cpu_s": 0.006942917,
-     "rss_bytes": 4513792,
-     "instructions": 1033309
+     "wall_s": 0.024533133000000002,
+     "cpu_s": 0.007903837,
+     "rss_bytes": 3510272,
+     "instructions": 1051327
     },
     "tutorial/108_unitEta1": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.018726081000000002,
-     "cpu_s": 0.006164289,
-     "rss_bytes": 4513792,
-     "instructions": 1441589
+     "wall_s": 0.020644752000000002,
+     "cpu_s": 0.005884174,
+     "rss_bytes": 3772416,
+     "instructions": 1394041
     },
     "tutorial/109_unitEta2": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.019534756,
-     "cpu_s": 0.006320503000000001,
-     "rss_bytes": 4644864,
-     "instructions": 1422954
+     "wall_s": 0.018448689,
+     "cpu_s": 0.0062854650000000005,
+     "rss_bytes": 3903488,
+     "instructions": 1378001
     },
     "tutorial/110_unitEta3": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016661305,
-     "cpu_s": 0.005211693999999999,
-     "rss_bytes": 4775936,
-     "instructions": 1426510
+     "wall_s": 0.037287469000000004,
+     "cpu_s": 0.009666644,
+     "rss_bytes": 3772416,
+     "instructions": 1382033
     },
     "tutorial/111_indexedUnitEta": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016342432,
-     "cpu_s": 0.005593397999999999,
-     "rss_bytes": 4710400,
-     "instructions": 1643709
+     "wall_s": 0.023438864,
+     "cpu_s": 0.00834243,
+     "rss_bytes": 3641344,
+     "instructions": 1565139
     },
     "tutorial/112_structEta": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014323958000000001,
-     "cpu_s": 0.0053388640000000005,
-     "rss_bytes": 4644864,
-     "instructions": 1815406
+     "wall_s": 0.018415405000000003,
+     "cpu_s": 0.006416483000000001,
+     "rss_bytes": 3903488,
+     "instructions": 1691813
     },
     "tutorial/113_indexedStructEta": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014775710000000001,
-     "cpu_s": 0.005664627,
-     "rss_bytes": 4579328,
-     "instructions": 1764609
+     "wall_s": 0.023775537000000003,
+     "cpu_s": 0.007182555,
+     "rss_bytes": 3641344,
+     "instructions": 1659800
     },
     "tutorial/114_funEta": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.024148454000000003,
-     "cpu_s": 0.00587655,
-     "rss_bytes": 4513792,
-     "instructions": 1301616
+     "wall_s": 0.024769091,
+     "cpu_s": 0.008049873,
+     "rss_bytes": 3641344,
+     "instructions": 1279643
     },
     "tutorial/115_funEtaDep": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.022583798000000002,
-     "cpu_s": 0.006322968000000001,
-     "rss_bytes": 4644864,
-     "instructions": 1311871
+     "wall_s": 0.022658704,
+     "cpu_s": 0.007489123,
+     "rss_bytes": 3772416,
+     "instructions": 1292258
     },
     "tutorial/116_funEtaBad": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.019465080000000003,
-     "cpu_s": 0.006647615,
-     "rss_bytes": 4513792,
-     "instructions": 1530183
+     "wall_s": 0.023238954000000003,
+     "cpu_s": 0.006038272,
+     "rss_bytes": 3772416,
+     "instructions": 1492983
     },
     "tutorial/117_reflOccLeft": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.020121416,
-     "cpu_s": 0.006801761,
-     "rss_bytes": 4251648,
-     "instructions": 1239872
+     "wall_s": 0.023325073,
+     "cpu_s": 0.007709962,
+     "rss_bytes": 3641344,
+     "instructions": 1208195
     },
     "tutorial/118_reflOccInIndex": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.021055865,
-     "cpu_s": 0.00706054,
-     "rss_bytes": 4382720,
-     "instructions": 1248405
+     "wall_s": 0.01875288,
+     "cpu_s": 0.0057553330000000005,
+     "rss_bytes": 3510272,
+     "instructions": 1216361
     },
     "tutorial/119_reduceCtorParamRefl.mk": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014731728000000001,
-     "cpu_s": 0.005205762,
-     "rss_bytes": 4382720,
-     "instructions": 1327268
+     "wall_s": 0.019319288,
+     "cpu_s": 0.006520344,
+     "rss_bytes": 4034560,
+     "instructions": 1284051
     },
     "tutorial/120_reduceCtorParamRefl2.mk": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.012889945000000002,
-     "cpu_s": 0.004593282000000001,
-     "rss_bytes": 4382720,
-     "instructions": 1327918
+     "wall_s": 0.027212485,
+     "cpu_s": 0.008497000999999999,
+     "rss_bytes": 4034560,
+     "instructions": 1284264
     },
     "tutorial/121_rTreeRec": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013924286000000001,
-     "cpu_s": 0.004941387,
-     "rss_bytes": 4644864,
-     "instructions": 1441608
+     "wall_s": 0.020962737000000002,
+     "cpu_s": 0.005817229,
+     "rss_bytes": 3903488,
+     "instructions": 1389960
     },
     "tutorial/122_rtreeRecReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015062393,
-     "cpu_s": 0.005229406,
-     "rss_bytes": 4644864,
-     "instructions": 1752661
+     "wall_s": 0.018299104,
+     "cpu_s": 0.006362841,
+     "rss_bytes": 3903488,
+     "instructions": 1651676
     },
     "tutorial/123_accRecType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.014129939000000001,
-     "cpu_s": 0.0046602810000000005,
-     "rss_bytes": 4710400,
-     "instructions": 1552722
+     "wall_s": 0.027950589,
+     "cpu_s": 0.00984812,
+     "rss_bytes": 3903488,
+     "instructions": 1487237
     },
     "tutorial/124_accRecReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016345489,
-     "cpu_s": 0.005880397000000001,
-     "rss_bytes": 4644864,
-     "instructions": 1931290
+     "wall_s": 0.022386815,
+     "cpu_s": 0.007676143,
+     "rss_bytes": 3772416,
+     "instructions": 1784208
     },
     "tutorial/125_accRecNoEta": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.015356127,
-     "cpu_s": 0.005559507,
-     "rss_bytes": 4644864,
-     "instructions": 2512338
+     "wall_s": 0.020683439,
+     "cpu_s": 0.00639873,
+     "rss_bytes": 3772416,
+     "instructions": 2333242
     },
     "tutorial/126_quotMkType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013884425,
-     "cpu_s": 0.004884437,
-     "rss_bytes": 4775936,
-     "instructions": 1454694
+     "wall_s": 0.022240371000000002,
+     "cpu_s": 0.007891305,
+     "rss_bytes": 3903488,
+     "instructions": 1418407
     },
     "tutorial/127_quotIndType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013414046,
-     "cpu_s": 0.004742601,
-     "rss_bytes": 4644864,
-     "instructions": 1475482
+     "wall_s": 0.019964876000000003,
+     "cpu_s": 0.006915066,
+     "rss_bytes": 3772416,
+     "instructions": 1426731
     },
     "tutorial/128_quotLiftType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.013477299000000002,
-     "cpu_s": 0.005066623,
-     "rss_bytes": 4448256,
-     "instructions": 1482482
+     "wall_s": 0.017682289,
+     "cpu_s": 0.0061563090000000004,
+     "rss_bytes": 3903488,
+     "instructions": 1447265
     },
     "tutorial/129_quotSoundType": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015523826000000001,
-     "cpu_s": 0.005222842,
-     "rss_bytes": 4775936,
-     "instructions": 1508332
+     "wall_s": 0.028093080000000003,
+     "cpu_s": 0.008781258,
+     "rss_bytes": 3772416,
+     "instructions": 1454616
     },
     "tutorial/130_quotLiftReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.015721020000000002,
-     "cpu_s": 0.005833682,
-     "rss_bytes": 4644864,
-     "instructions": 1537554
+     "wall_s": 0.022040555,
+     "cpu_s": 0.00786291,
+     "rss_bytes": 3772416,
+     "instructions": 1476591
     },
     "tutorial/131_quotIndReduction": {
      "status": "accepted",
      "correctness": "correct",
      "exit_code": 0,
-     "wall_s": 0.016063366000000003,
-     "cpu_s": 0.005595914,
-     "rss_bytes": 4775936,
-     "instructions": 1539652
+     "wall_s": 0.017707443,
+     "cpu_s": 0.0060070769999999996,
+     "rss_bytes": 3903488,
+     "instructions": 1475539
     },
     "tutorial/132_dup_defs": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013091311000000001,
-     "cpu_s": 0.004250485,
-     "rss_bytes": 4120576,
-     "instructions": 915911
+     "wall_s": 0.021084932,
+     "cpu_s": 0.007168835,
+     "rss_bytes": 3117056,
+     "instructions": 929301
     },
     "tutorial/133_dup_ind_def": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013133696,
-     "cpu_s": 0.0045701280000000006,
-     "rss_bytes": 4382720,
-     "instructions": 1014414
+     "wall_s": 0.023072789,
+     "cpu_s": 0.006840663,
+     "rss_bytes": 3117056,
+     "instructions": 1004898
     },
     "tutorial/134_dup_ctor_def": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.015310798,
-     "cpu_s": 0.00496498,
-     "rss_bytes": 4382720,
-     "instructions": 1014777
+     "wall_s": 0.016489552,
+     "cpu_s": 0.00520872,
+     "rss_bytes": 2985984,
+     "instructions": 1001955
     },
     "tutorial/135_dup_rec_def": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.017747001000000002,
-     "cpu_s": 0.005922827,
-     "rss_bytes": 4251648,
-     "instructions": 1025033
+     "wall_s": 0.023403645,
+     "cpu_s": 0.007908425,
+     "rss_bytes": 3248128,
+     "instructions": 1011517
     },
     "tutorial/136_misnamed_rec_user": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.01599831,
-     "cpu_s": 0.00523661,
-     "rss_bytes": 4251648,
-     "instructions": 948913
+     "wall_s": 0.020633515,
+     "cpu_s": 0.006878382000000001,
+     "rss_bytes": 2592768,
+     "instructions": 910366
     },
     "tutorial/137_dup_rec_def2": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.018277924,
-     "cpu_s": 0.006046864000000001,
-     "rss_bytes": 4382720,
-     "instructions": 1016892
+     "wall_s": 0.017644514,
+     "cpu_s": 0.005170716,
+     "rss_bytes": 2985984,
+     "instructions": 1004792
     },
     "tutorial/138_dup_ctor_rec": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014203849000000001,
-     "cpu_s": 0.0048917710000000005,
-     "rss_bytes": 4251648,
-     "instructions": 1015855
+     "wall_s": 0.029074013000000003,
+     "cpu_s": 0.007236154,
+     "rss_bytes": 3248128,
+     "instructions": 1004269
     },
     "tutorial/139_DupConCon": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.013930587000000001,
-     "cpu_s": 0.003856162,
-     "rss_bytes": 3989504,
-     "instructions": 968333
+     "wall_s": 0.016686322,
+     "cpu_s": 0.005576488,
+     "rss_bytes": 2625536,
+     "instructions": 917223
     },
     "tutorial/140_falseFromUnsafe": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.016478646,
-     "cpu_s": 0.00486491,
-     "rss_bytes": 4382720,
-     "instructions": 1066463
+     "wall_s": 0.031720008,
+     "cpu_s": 0.007077862,
+     "rss_bytes": 3641344,
+     "instructions": 1079284
     },
     "tutorial/141_falseFromPartial": {
      "status": "rejected",
      "correctness": "correct",
      "exit_code": 1,
-     "wall_s": 0.014803298000000001,
-     "cpu_s": 0.004971285,
-     "rss_bytes": 4337664,
-     "instructions": 1067003
+     "wall_s": 0.017147567000000002,
+     "cpu_s": 0.005641121,
+     "rss_bytes": 3641344,
+     "instructions": 1079453
     }
    }
   },
@@ -4489,6 +4529,8 @@
    "incorrect": 0,
    "declined": 9,
    "error": 0,
+   "measured": 242,
+   "correct_measured": 233,
    "false_accepts": [],
    "total_wall_s": 302.4,
    "total_cpu_s": 602.54,
@@ -6730,6 +6772,8 @@
    "incorrect": 0,
    "declined": 9,
    "error": 0,
+   "measured": 242,
+   "correct_measured": 233,
    "false_accepts": [],
    "total_wall_s": 331.8,
    "total_cpu_s": 559.41,
@@ -8971,6 +9015,8 @@
    "incorrect": 0,
    "declined": 0,
    "error": 0,
+   "measured": 242,
+   "correct_measured": 242,
    "false_accepts": [],
    "total_wall_s": 43.31,
    "total_cpu_s": 76.26,
@@ -11212,6 +11258,8 @@
    "incorrect": 6,
    "declined": 0,
    "error": 0,
+   "measured": 242,
+   "correct_measured": 236,
    "false_accepts": [],
    "total_wall_s": 840.89,
    "total_cpu_s": 836.16,
@@ -13453,6 +13501,8 @@
    "incorrect": 0,
    "declined": 0,
    "error": 0,
+   "measured": 242,
+   "correct_measured": 242,
    "false_accepts": [],
    "total_wall_s": 73.32,
    "total_cpu_s": 144.67,
@@ -15694,6 +15744,8 @@
    "incorrect": 0,
    "declined": 4,
    "error": 0,
+   "measured": 242,
+   "correct_measured": 238,
    "false_accepts": [],
    "total_wall_s": 364.06,
    "total_cpu_s": 692.17,
@@ -17935,6 +17987,8 @@
    "incorrect": 0,
    "declined": 0,
    "error": 0,
+   "measured": 242,
+   "correct_measured": 242,
    "false_accepts": [],
    "total_wall_s": 787.2,
    "total_cpu_s": 781.53,
@@ -20176,6 +20230,8 @@
    "incorrect": 0,
    "declined": 0,
    "error": 0,
+   "measured": 242,
+   "correct_measured": 242,
    "false_accepts": [],
    "total_wall_s": 734.03,
    "total_cpu_s": 727.55,
@@ -22417,6 +22473,8 @@
    "incorrect": 0,
    "declined": 0,
    "error": 0,
+   "measured": 242,
+   "correct_measured": 242,
    "false_accepts": [],
    "total_wall_s": 65.42,
    "total_cpu_s": 149.73,

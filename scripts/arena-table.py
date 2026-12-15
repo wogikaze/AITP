@@ -4,8 +4,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 data = json.loads((ROOT / "profiling/raw/arena-local-latest.json").read_text())["checkers"]
-large = list(data["aitp"]["large"])
-tests = list(data["aitp"]["tests"])
+tests = [t for t in data["aitp"]["tests"] if all(t in data[c]["tests"] for c in data)]
+large = [t for t in data["aitp"]["large"] if t in tests]
 small = [t for t in tests if t not in large]
 competitors = sorted(set(data) - {"aitp", "aitp4"})
 
@@ -38,7 +38,7 @@ def header():
 
 print("""# Arena の時間と最大 RSS
 
-[2026-12-14 の同一機での計測](2026-12-14-arena-latest-comparison.md)を使用。AITP比は **AITP ÷ 他チェッカーの最小値**。✅ は AITP の方が小さく、❌ は大きい。＝ は同値。判定には丸め前の値を使う。
+[2026-12-15 の同一機での計測](2026-12-15-arena-latest-comparison.md)を使用。AITP は 2026-12-15 の再計測（同一機上の他プロセスが約7コアを使用する高負荷込み）、外部チェッカーは 2026-12-14 計測。AITP比は **AITP ÷ 他チェッカーの最小値**。✅ は AITP の方が小さく、❌ は大きい。＝ は同値。判定には丸め前の値を使う。
 
 各行の全ケースに正解した外部チェッカーから、時間と RSS の最小値を別々に選んだ。AITP の4スレッド版は比較対象外。分野別の時間は経過時間の合計、RSS はピークの最大値。各ケースの計測は1回。
 

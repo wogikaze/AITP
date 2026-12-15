@@ -28,21 +28,29 @@ def main():
         r = json.load(open(f))
         by_checker[r["checker"]].append(r)
 
+    # Aggregate totals use the tests measured for every checker, so a test
+    # added for only some checkers (e.g. mathlib for aitp/aitp4) is kept in
+    # "tests"/"large" but does not skew the comparison totals.
+    common_tests = set.intersection(*(set(r["test"] for r in rows) for rows in by_checker.values())) if by_checker else set()
+
     summary = {}
     for name, rows in sorted(by_checker.items()):
+        common_rows = [r for r in rows if r["test"] in common_tests]
         def tot(key, pred=lambda r: True):
-            return sum((r.get(key) or 0) for r in rows if pred(r))
+            return sum((r.get(key) or 0) for r in rows if r["test"] in common_tests and pred(r))
         s = {
-            "n": len(rows),
-            "correct": sum(1 for r in rows if r.get("correctness") == "correct"),
-            "incorrect": sum(1 for r in rows if r.get("correctness") == "incorrect"),
-            "declined": sum(1 for r in rows if r.get("correctness") == "declined"),
-            "error": sum(1 for r in rows if r.get("correctness") == "error"),
+            "n": len(common_rows),
+            "correct": sum(1 for r in common_rows if r.get("correctness") == "correct"),
+            "incorrect": sum(1 for r in common_rows if r.get("correctness") == "incorrect"),
+            "declined": sum(1 for r in common_rows if r.get("correctness") == "declined"),
+            "error": sum(1 for r in common_rows if r.get("correctness") == "error"),
+            "measured": len(rows),
+            "correct_measured": sum(1 for r in rows if r.get("correctness") == "correct"),
             "false_accepts": [r["test"] for r in rows if r.get("status") == "accepted" and r.get("correctness") == "incorrect"],
             "total_wall_s": round(tot("wall_time"), 2),
             "total_cpu_s": round(tot("cpu_time"), 2),
             "total_instructions": int(tot("instructions")),
-            "max_rss_bytes": max((r.get("max_rss") or 0) for r in rows) if rows else 0,
+            "max_rss_bytes": max((r.get("max_rss") or 0) for r in common_rows) if common_rows else 0,
             "small_wall_s": round(tot("wall_time", lambda r: r["test"] not in BIG), 2),
             "perf_wall_s": round(tot("wall_time", lambda r: r["test"].startswith("perf/")), 2),
             "large": {},
@@ -76,7 +84,7 @@ def main():
     print("=== field winners (lower is better unless noted) ===")
     for label, fn in [
         ("correct (higher)", lambda s: -s.get("correct", 0)),
-        ("total wall_s (241 tests)", lambda s: s.get("total_wall_s")),
+        (f"total wall_s ({len(common_tests)} common tests)", lambda s: s.get("total_wall_s")),
         ("small wall_s (excl large)", lambda s: s.get("small_wall_s")),
         ("perf/* wall_s", lambda s: s.get("perf_wall_s")),
         ("total cpu_s", lambda s: s.get("total_cpu_s")),
