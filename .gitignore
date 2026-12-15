@@ -9,3 +9,4 @@ aitp-diag-*.ndjson
 # ローカルのツール設定
 /.claude/settings.local.json
 /.freebuff/
+.pi/
