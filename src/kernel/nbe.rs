@@ -2255,10 +2255,13 @@ impl Nbe {
         }
         let want_dense = arena_nodes <= MAX_DENSE_EXPRS;
         self.dense_target = arena_nodes.min(MAX_DENSE_EXPRS);
-        let bump_limit = if want_dense {
-            1536 * 1024
+        // Large inputs keep a worker's values across more declarations, so
+        // related ones (siblings of one proof, repeated auxiliary lemmas)
+        // reuse each other's work; small inputs keep their low peak RSS.
+        let (bump_limit, table_limit) = if want_dense {
+            (1536 * 1024, 10_500)
         } else {
-            2 * 1024 * 1024
+            (4 * 1024 * 1024, 50_000)
         };
         let order_regressed = match order_limit {
             Some(cur) => {
@@ -2270,8 +2273,8 @@ impl Nbe {
         if order_regressed
             || self.val_count > session_values()
             || self.bump.total_bytes + self.nats.bytes() > bump_limit
-            || self.open_values.len > 10_500
-            || self.sparse_envs.len() > 10_500
+            || self.open_values.len > table_limit
+            || self.sparse_envs.len() > table_limit
             || self.subs.is_empty()
             || (self.dense_active && !want_dense)
         {
