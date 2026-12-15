@@ -1133,6 +1133,8 @@ struct NeuConstVal {
     name: Name,
     levels: Levels,
     core: Cell<Option<VPtr>>,
+    // One delta step, distinct from both core reduction and full WHNF.
+    unfolded: Cell<Option<VPtr>>,
     whnf: Cell<Option<VPtr>>,
     ty: Cell<Option<VPtr>>,
     // Followed immediately by `len` `VPtr` arguments.
@@ -1161,7 +1163,7 @@ const _: () = assert!(std::mem::size_of::<StrVal>() == 8);
 const _: () = assert!(std::mem::size_of::<BinderVal>() == 24);
 const _: () = assert!(std::mem::size_of::<ThunkVal>() == 24);
 const _: () = assert!(std::mem::size_of::<NeuLocalVal>() == 16);
-const _: () = assert!(std::mem::size_of::<NeuConstVal>() == 28);
+const _: () = assert!(std::mem::size_of::<NeuConstVal>() == 32);
 const _: () = assert!(std::mem::size_of::<NeuProjVal>() == 32);
 
 #[derive(Clone, Copy)]
@@ -2741,6 +2743,7 @@ impl Nbe {
                 name,
                 levels,
                 core: Cell::new(None),
+                unfolded: Cell::new(None),
                 whnf: Cell::new(None),
                 ty: Cell::new(None),
             });
@@ -2846,6 +2849,7 @@ impl Nbe {
                 name,
                 levels,
                 core: Cell::new(None),
+                unfolded: Cell::new(None),
                 whnf: Cell::new(None),
                 ty: Cell::new(None),
             });
@@ -5342,7 +5346,23 @@ impl Kernel {
         Ok(None)
     }
 
+    #[inline]
     fn v_unfold(&mut self, value: VPtr) -> R<Option<VPtr>> {
+        if value.tag(&self.nbe.bump) != ValTag::NeuConst {
+            return self.v_unfold_uncached(value);
+        }
+        // The value fixes the head, levels and complete argument spine. Its
+        // memo dies with the session, including on a visibility regression.
+        let slot = &value.as_neu_const(&self.nbe.bump).unfolded;
+        if let Some(result) = slot.get() {
+            return Ok(Some(result));
+        }
+        let result = self.v_unfold_uncached(value)?;
+        slot.set(result);
+        Ok(result)
+    }
+
+    fn v_unfold_uncached(&mut self, value: VPtr) -> R<Option<VPtr>> {
         match value.tag(&self.nbe.bump) {
             ValTag::NeuConst => {
                 pcount(PC::UnfoldCalls, 1);
@@ -9222,6 +9242,36 @@ mod tests {
             let (a, b) = if reverse { (rhs, proj) } else { (proj, rhs) };
             assert!(k.v_conv(a, b).unwrap());
         }
+    }
+
+    #[test]
+    fn delta_memo_is_per_application_and_respects_visibility() {
+        let mut k = Kernel::default();
+        k.refuel();
+        let fx = crate::kernel::defeq::constructor_fixture(&mut k, 1);
+        let ty = k.intern(Node::Const(fx.ty, Levels::empty()));
+        let unary = k.intern(Node::Pi(ty, ty));
+        let g = Name::new("s1:g");
+        k.register(g, Params::EMPTY, unary, None, false, false);
+        let head = k.intern(Node::Const(g, Levels::empty()));
+        let x = k.intern(Node::Bvar(0));
+        let app = k.intern(Node::App(head, x));
+        let body = k.intern(Node::Lam(ty, app));
+        let f = Name::new("s1:f");
+        let order = k.register(f, Params::EMPTY, unary, Some(body), true, false);
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        for arg in [fx.chain_end, fx.other] {
+            let v = k.v_neu(Head::Const(arg, Levels::empty()), &[]);
+            let fv = k.v_neu(Head::Const(f, Levels::empty()), &[v]);
+            let once = k.v_unfold(fv).unwrap().unwrap();
+            assert_eq!(once.as_neu_const(&k.nbe.bump).name, g);
+            assert!(once.neu_arg(&k.nbe.bump, 0) == v);
+            assert!(k.v_unfold(fv).unwrap() == Some(once));
+        }
+        k.order_limit = Some(order);
+        k.nbe.start_declaration(k.arena.checkpoint(), k.order_limit, Params::EMPTY);
+        let hidden = k.v_neu(Head::Const(f, Levels::empty()), &[]);
+        assert!(k.v_unfold(hidden).is_err());
     }
 
     #[test]
