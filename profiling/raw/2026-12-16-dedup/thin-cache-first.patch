@@ -1,0 +1,39 @@
+diff --git a/src/kernel/nbe.rs b/src/kernel/nbe.rs
+index d3d2eec..8399eca 100644
+--- a/src/kernel/nbe.rs
++++ b/src/kernel/nbe.rs
+@@ -3940,6 +3940,18 @@ impl Kernel {
+             return env;
+         }
+-        // Fast-path 1-variable and 2-variable masks without touching
+-        // `thin_cache` or walking `v_thin_env_slow`.
++        if let Ok(m32) = u32::try_from(mask) {
++            if let Some(cached) = self.nbe.thin_cache.get(ep, m32) {
++                return cached;
++            }
++            let out = self.v_project_env(ep, cmask, mask);
++            self.nbe.thin_cache.insert(ep, m32, out);
++            return out;
++        }
++        self.v_project_env(ep, cmask, mask)
++    }
++
++    #[inline]
++    fn v_project_env(&mut self, ep: EnvPtr, cmask: u64, mask: u64) -> Env {
++        // Fast-path 1-variable and 2-variable projections on a cache miss.
+         if cmask == 0 {
+             if mask == 1 {
+@@ -4016,13 +4028,4 @@ impl Kernel {
+             }
+         }
+-        if mask <= u64::from(u32::MAX) {
+-            let m32 = mask as u32;
+-            if let Some(cached) = self.nbe.thin_cache.get(ep, m32) {
+-                return cached;
+-            }
+-            let out = self.v_thin_env_slow(ep, mask);
+-            self.nbe.thin_cache.insert(ep, m32, out);
+-            return out;
+-        }
+         self.v_thin_env_slow(ep, mask)
+     }
