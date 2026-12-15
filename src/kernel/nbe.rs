@@ -2000,6 +2000,10 @@ fn session_values() -> usize {
     })
 }
 
+/// Slots of `Nbe::neu_intern` (log2): small enough to stay in cache, as a
+/// probe that misses memory costs more than the allocation it may save.
+const NEU_INTERN_BITS: u32 = 12;
+
 const ATOM_FAST_BITS: usize = 10;
 const ATOM_FAST_SIZE: usize = 1 << ATOM_FAST_BITS;
 
@@ -2093,6 +2097,9 @@ pub(super) struct Nbe {
     local_intern: HashMap<(u16, VPtr), VPtr>,
     /// Hash-consed canonical sparse environments `(mask, values) -> EnvPtr`.
     sparse_envs: SparseEnvIntern,
+    /// Recently built constant-headed neutral applications, by hash
+    /// (direct-mapped, lossy): an equal one built again is the same value.
+    neu_intern: Vec<Option<VPtr>>,
     /// Hash-consed canonical wide sparse environments (`bvar >= 63`).
     wide_sparse_envs: WideSparseEnvIntern,
     /// L1/L2 direct-mapped fast cache for 1-variable sparse environments
@@ -2308,6 +2315,11 @@ impl Nbe {
 
     fn reset(&mut self, want_dense: bool, full_invalidate: bool) {
         crate::profile_span!("nbe_reset");
+        if self.neu_intern.is_empty() {
+            self.neu_intern = vec![None; 1 << NEU_INTERN_BITS];
+        } else {
+            self.neu_intern.fill(None);
+        }
         self.bump.reset();
         self.val_count = 0;
         for slot in &mut self.const_atom_fast {
@@ -2829,6 +2841,34 @@ impl Nbe {
         if total == 0 {
             return self.alloc_const_atom(name, levels);
         }
+        // SAFETY: `old` is a live spine of `old.1` arguments (or empty, with
+        // a possibly null pointer, which `from_raw_parts` must not see).
+        let olds: &[VPtr] = if old.1 == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(old.0, old.1) }
+        };
+        let key = {
+            const K: u64 = 0x517cc1b727220a95;
+            let mut h = (u64::from(name.raw()) << 32 | u64::from(levels.raw())).wrapping_mul(K);
+            for a in olds.iter().chain(extra) {
+                h = (h.rotate_left(5) ^ u64::from(a.0.get())).wrapping_mul(K);
+            }
+            h
+        };
+        let slot = (key >> (64 - NEU_INTERN_BITS)) as usize;
+        if let Some(Some(p)) = self.neu_intern.get(slot).copied() {
+            let c = p.as_neu_const(&self.bump);
+            if c.name == name && c.levels == levels && c.len as usize == total {
+                let (pa, _) = p.neu_args_ptr_len(&self.bump);
+                // SAFETY: this session's pinned neutral has exactly `total`
+                // initialized arguments. A hash hit alone never implies equality.
+                let same = unsafe { std::slice::from_raw_parts(pa, total) };
+                if &same[..old.1] == olds && &same[old.1..] == extra {
+                    return p;
+                }
+            }
+        }
         let len = u32::try_from(total).expect("spine length limit");
         let mut next_lvl = base_lvl;
         for &a in extra {
@@ -2860,6 +2900,9 @@ impl Nbe {
             if !extra.is_empty() {
                 std::ptr::copy_nonoverlapping(extra.as_ptr(), dst.add(old.1), extra.len());
             }
+        }
+        if let Some(entry) = self.neu_intern.get_mut(slot) {
+            *entry = Some(VPtr(id));
         }
         VPtr(id)
     }
@@ -9093,6 +9136,45 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Constant-headed neutral applications are hash-consed per session:
+    /// equal heads, universe levels and argument values give one value (and
+    /// one set of memos), anything else a distinct one, and a session reset
+    /// forgets them with the values they point to.
+    #[test]
+    fn neutral_applications_are_shared_within_a_session() {
+        let mut nbe = Nbe::default();
+        nbe.reset(false, true);
+        let f = Name::new("s1:f");
+        let g = Name::new("s1:g");
+        let (a, b) = (nbe.alloc_nat_small(1000), nbe.alloc_nat_small(1001));
+        let none = (std::ptr::null(), 0);
+        let fab = nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a, b]);
+        assert_eq!(nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a, b]), fab);
+        // The same spine built by extending a shorter one.
+        let fa = nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a]);
+        let (fa_args, fa_len) = fa.neu_args_ptr_len(&nbe.bump);
+        assert_eq!(nbe.alloc_neu_const(f, Levels::EMPTY, 0, (fa_args, fa_len), &[b]), fab);
+        // Force a collision with the same head and arity but unequal arguments.
+        nbe.neu_intern.fill(Some(fab));
+        assert_ne!(nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a, a]), fab);
+        // Anything different is a different value.
+        assert_ne!(nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[b, a]), fab);
+        assert_ne!(nbe.alloc_neu_const(g, Levels::EMPTY, 0, none, &[a, b]), fab);
+        assert_ne!(nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a, b, a]), fab);
+        let u = Levels::from_univs(&[Univ::ZERO]);
+        assert_ne!(nbe.alloc_neu_const(f, u, 0, none, &[a, b]), fab);
+        // Memos are those of the shared value.
+        fab.as_neu_const(&nbe.bump).whnf.set(Some(a));
+        let again = nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a, b]);
+        assert_eq!(again.as_neu_const(&nbe.bump).whnf.get(), Some(a));
+        // A reset forgets the table along with the bump memory it points into.
+        nbe.reset(false, true);
+        assert!(nbe.neu_intern.iter().all(Option::is_none));
+        let (a2, b2) = (nbe.alloc_nat_small(1000), nbe.alloc_nat_small(1001));
+        let fresh = nbe.alloc_neu_const(f, Levels::EMPTY, 0, none, &[a2, b2]);
+        assert_eq!(fresh.as_neu_const(&nbe.bump).whnf.get(), None);
+    }
 
     #[test]
     fn bump_alloc_and_reset_preserves_alignment() {
