@@ -38,7 +38,7 @@ def header():
 
 print("""# Arena の時間と最大 RSS
 
-[2026-12-15 の同一機での計測](2026-12-15-arena-latest-comparison.md)を使用。AITP は 2026-12-15 の再計測（同一機上の他プロセスが約7コアを使用する高負荷込み）、外部チェッカーは 2026-12-14 計測。AITP比は **AITP ÷ 他チェッカーの最小値**。✅ は AITP の方が小さく、❌ は大きい。＝ は同値。判定には丸め前の値を使う。
+[2026-12-16 に同一機で、全チェッカーをテストごとに交互に実行した計測](2026-12-16-arena-interleaved.md)（`scripts/arena-interleaved.py`、計測自体は lka.py の `run_checker_on_test`）を使用。AITP は rev `73b3b13`。計測中は同一機上の他プロセスで load average が約 30（終盤は 8 前後）あり、絶対値は上振れを含むが、各テストは全チェッカーが続けて測られるので同じ条件で比較できる。lean4lean / official / official-nightly は遅く、どの行でも最小にならないため、テスト一覧の先頭 65 件（bugs・corner-cases・cedar・init・init-prelude・other と perf の先頭 10 件）のみ交互計測に含め、残りは 2026-12-14 の値のまま。AITP比は **AITP ÷ 他チェッカーの最小値**。✅ は AITP の方が小さく、❌ は大きい。＝ は同値。判定には丸め前の値を使う。
 
 各行の全ケースに正解した外部チェッカーから、時間と RSS の最小値を別々に選んだ。AITP の4スレッド版は比較対象外。分野別の時間は経過時間の合計、RSS はピークの最大値。各ケースの計測は1回。
 
