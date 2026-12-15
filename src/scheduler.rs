@@ -660,7 +660,35 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
     } else {
         (0..tasks.len()).collect()
     };
-    let next = AtomicUsize::new(0);
+    // Each worker checks a contiguous part of `order`, so related
+    // declarations meet the same session and their order only moves
+    // forward (a session ends when it goes back). A worker that runs out
+    // takes the second half of the largest part left.
+    let parts: Mutex<Vec<std::ops::Range<usize>>> = Mutex::new(Vec::new());
+    let worker_ids = AtomicUsize::new(0);
+    // A declaration identical to an earlier one (kind, universe parameters,
+    // type and value) is well typed if that one is, as the environment only
+    // grows; if that one fails, it is the earlier failure and decides the
+    // verdict. Such repeats (Lean's `_proof_N` and matcher auxiliaries are
+    // often generated more than once) are not checked again.
+    let repeated: Vec<bool> = {
+        let mut seen = crate::hash::HashSet::default();
+        tasks
+            .iter()
+            .map(|task| match task.kind {
+                crate::kernel::TaskKind::Constant {
+                    params,
+                    ty,
+                    value: Some(value),
+                    susz_block: None,
+                    theorem,
+                    allow_unsafe,
+                    allow_partial,
+                } => !seen.insert((params, ty, value, theorem, allow_unsafe, allow_partial)),
+                _ => false,
+            })
+            .collect()
+    };
     let done = AtomicUsize::new(0);
     // Lock-free earliest failing original task index (`usize::MAX` = none).
     let first_fail_idx = AtomicUsize::new(usize::MAX);
@@ -685,6 +713,30 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
         threads.min(tasks.len().max(1))
     } else {
         threads.min(tasks.len().div_ceil(128).max(1))
+    };
+    *parts.lock().unwrap() = (0..worker_count)
+        .map(|w| order.len() * w / worker_count..order.len() * (w + 1) / worker_count)
+        .collect();
+    let claim = |worker: usize, size: usize| -> Option<std::ops::Range<usize>> {
+        let mut parts = parts.lock().unwrap();
+        if parts[worker].is_empty() {
+            let (victim, len) = parts
+                .iter()
+                .map(|part| part.len())
+                .enumerate()
+                .max_by_key(|&(_, len)| len)?;
+            if len == 0 {
+                return None;
+            }
+            let part = parts[victim].clone();
+            let mid = part.start + len / 2;
+            parts[victim] = part.start..mid;
+            parts[worker] = mid..part.end;
+        }
+        let part = parts[worker].clone();
+        let end = part.start + size.min(part.len());
+        parts[worker] = end..part.end;
+        Some(part.start..end)
     };
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -738,7 +790,8 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                         // Each worker takes runs of consecutive declarations,
                         // which share the most work (`Kernel::session`),
                         // shrinking dynamically near the tail to avoid stragglers.
-                        let fixed_chunk = chunk_override().or_else(|| force.then_some(1));
+                        let worker = worker_ids.fetch_add(1, Relaxed);
+                        let chunk = chunk_override().or_else(|| force.then_some(1)).unwrap_or(16);
                         let mut claimed = 0..0;
                         let mut local_done = 0usize;
                         loop {
@@ -750,12 +803,7 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                                     done.fetch_add(local_done, Relaxed);
                                     local_done = 0;
                                 }
-                                let chunk = fixed_chunk.unwrap_or_else(|| {
-                                    let rem = order.len().saturating_sub(next.load(Relaxed));
-                                    (rem / (worker_count * 16)).clamp(1, 32)
-                                });
-                                let start = next.fetch_add(chunk, Relaxed);
-                                claimed = start..(start + chunk).min(order.len());
+                                claimed = claim(worker, chunk).unwrap_or(0..0);
                             }
                             let Some(pos) = claimed.next() else {
                                 break;
@@ -788,7 +836,7 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                                 kernel = Some(Kernel::from_seed(&seed, Some(WORKER_RECURSION)));
                             }
                             let kernel = kernel.as_mut().expect("worker kernel");
-                            if index < first_fail_idx.load(Relaxed) {
+                            if index < first_fail_idx.load(Relaxed) && !repeated[index] {
                                 match kernel.check_task(&tasks[index]) {
                                     Ok(()) => {}
                                     Err(err) if err.message == "kernel recursion limit exceeded" => {
