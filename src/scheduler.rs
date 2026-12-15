@@ -695,6 +695,7 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
             malloc_trim(0);
         }
     }
+    let next_slice = AtomicUsize::new(0);
     let finished = (Mutex::new(0usize), std::sync::Condvar::new());
     let panicked = std::sync::atomic::AtomicBool::new(false);
     struct FinishGuard<'a> {
@@ -728,6 +729,10 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                             total: worker_count,
                         };
                         diag::worker_thread();
+                        // Each worker first computes its share of the node
+                        // metadata loading left for later; other workers
+                        // compute what they need before then on demand.
+                        seed.fill_arena_metas(next_slice.fetch_add(1, Relaxed), worker_count);
                         let mut kernel = Some(Kernel::from_seed(&seed, Some(WORKER_RECURSION)));
                         let mut since_renewal = 0;
                         // Each worker takes runs of consecutive declarations,

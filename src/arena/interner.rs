@@ -955,6 +955,38 @@ impl Arena {
         }
     }
 
+    /// A node's metadata from its children's, if they are all computed
+    /// (always for leaves); `None` otherwise.
+    #[inline(always)]
+    fn ready_meta(&self, node: &Node) -> Option<u32> {
+        if let Some(m) = Self::leaf_meta(node) {
+            return Some(m);
+        }
+        let meta = |id: ExprId| self.metas.slot(id.index()).load(Ordering::Relaxed);
+        match *node {
+            Node::App(a, b) => {
+                let (ma, mb) = (meta(a), meta(b));
+                (((ma & mb) & META_READY_BIT) != 0).then(|| Self::combine_meta(ma, mb))
+            }
+            Node::Lam(a, b) | Node::Pi(a, b) => {
+                let (ma, mb) = (meta(a), meta(b));
+                (((ma & mb) & META_READY_BIT) != 0)
+                    .then(|| Self::combine_meta(ma, Self::under_binder_meta(mb)))
+            }
+            Node::Let(a, b, c) => {
+                let (ma, mb, mc) = (meta(a), meta(b), meta(c));
+                (((ma & mb & mc) & META_READY_BIT) != 0).then(|| {
+                    Self::combine_meta(Self::combine_meta(ma, mb), Self::under_binder_meta(mc))
+                })
+            }
+            Node::Proj(_, _, a) => {
+                let ma = meta(a);
+                ((ma & META_READY_BIT) != 0).then_some(ma)
+            }
+            _ => unreachable!(),
+        }
+    }
+
     /// Lazily compute and memoize metadata for `root` inside a base arena
     /// (`self.base.is_none()`). Thread-safe under concurrent readers: every
     /// thread computes the exact same deterministic `u32` and stores it with
@@ -964,52 +996,10 @@ impl Arena {
     fn ensure_base_meta(&self, root: ExprId) -> u32 {
         debug_assert!(self.base.is_none());
         let root_idx = root.index();
-        let node = self.nodes.get(root_idx);
-        if let Some(m) = Self::leaf_meta(node) {
+        // Fast path when immediate children are already computed (no stack push).
+        if let Some(m) = self.ready_meta(self.nodes.get(root_idx)) {
             self.metas.slot(root_idx).store(m, Ordering::Relaxed);
             return m;
-        }
-        // Fast path when immediate children are already computed (no stack push).
-        match *node {
-            Node::App(a, b) => {
-                let ma = self.metas.slot(a.index()).load(Ordering::Relaxed);
-                let mb = self.metas.slot(b.index()).load(Ordering::Relaxed);
-                if ((ma & mb) & META_READY_BIT) != 0 {
-                    let m = Self::combine_meta(ma, mb);
-                    self.metas.slot(root_idx).store(m, Ordering::Relaxed);
-                    return m;
-                }
-            }
-            Node::Lam(a, b) | Node::Pi(a, b) => {
-                let ma = self.metas.slot(a.index()).load(Ordering::Relaxed);
-                let mb = self.metas.slot(b.index()).load(Ordering::Relaxed);
-                if ((ma & mb) & META_READY_BIT) != 0 {
-                    let m = Self::combine_meta(ma, Self::under_binder_meta(mb));
-                    self.metas.slot(root_idx).store(m, Ordering::Relaxed);
-                    return m;
-                }
-            }
-            Node::Let(a, b, c) => {
-                let ma = self.metas.slot(a.index()).load(Ordering::Relaxed);
-                let mb = self.metas.slot(b.index()).load(Ordering::Relaxed);
-                let mc = self.metas.slot(c.index()).load(Ordering::Relaxed);
-                if ((ma & mb & mc) & META_READY_BIT) != 0 {
-                    let m = Self::combine_meta(
-                        Self::combine_meta(ma, mb),
-                        Self::under_binder_meta(mc),
-                    );
-                    self.metas.slot(root_idx).store(m, Ordering::Relaxed);
-                    return m;
-                }
-            }
-            Node::Proj(_, _, a) => {
-                let ma = self.metas.slot(a.index()).load(Ordering::Relaxed);
-                if (ma & META_READY_BIT) != 0 {
-                    self.metas.slot(root_idx).store(ma, Ordering::Relaxed);
-                    return ma;
-                }
-            }
-            _ => unreachable!(),
         }
         META_STACK.with(|cell| {
             let mut stack = cell.borrow_mut();
@@ -1097,6 +1087,37 @@ impl Arena {
             }
         });
         self.metas.slot(root_idx).load(Ordering::Relaxed)
+    }
+
+    /// Computes the metadata that a lazily loaded base arena left for later,
+    /// for the `slice`-th of `slices` equal index ranges, in index order.
+    /// Checking reads it for nearly every node; in this order a node's
+    /// children are almost always ready, so each node takes the cheap path
+    /// ([`Self::ready_meta`]) instead of the explicit walk of
+    /// [`Self::ensure_base_meta`]. Metadata depends only on the node, so
+    /// threads filling slices, or computing it on demand, store the same
+    /// values in any order.
+    pub(crate) fn fill_base_metas(&self, slice: usize, slices: usize) {
+        // Only unindexed loading leaves metadata uncomputed.
+        if self.base.is_some() || !self.unindexed || slice >= slices {
+            return;
+        }
+        let len = self.metas.len;
+        let (width, extra) = (len / slices, len % slices);
+        let start = width * slice + slice.min(extra);
+        let end = start + width + usize::from(slice < extra);
+        for index in start..end {
+            let meta = self.metas.slot(index);
+            if (meta.load(Ordering::Relaxed) & META_READY_BIT) != 0 {
+                continue;
+            }
+            match self.ready_meta(self.nodes.get(index)) {
+                Some(m) => meta.store(m, Ordering::Relaxed),
+                None => {
+                    self.ensure_base_meta(ExprId::from_index(index));
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -1378,5 +1399,63 @@ impl Arena {
             }
         };
         self.intern(node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An unindexed arena of a pseudo-random DAG; metadata stays uncomputed.
+    fn lazy_arena() -> Arena {
+        let mut arena = Arena::default();
+        arena.disable_index();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let mut ids = Vec::new();
+        for i in 0..4000 {
+            let node = if ids.len() < 8 || next(5) == 0 {
+                match next(3) {
+                    0 => Node::Bvar(next(30)),
+                    1 => Node::Local(i),
+                    _ => Node::ErasedProof,
+                }
+            } else {
+                let kind = next(4);
+                let n = ids.len();
+                let (a, b, c) = (ids[next(n)], ids[next(n)], ids[next(n)]);
+                match kind {
+                    0 => Node::App(a, b),
+                    1 => Node::Lam(a, b),
+                    2 => Node::Pi(a, b),
+                    _ => Node::Let(a, b, c),
+                }
+            };
+            ids.push(arena.intern(node));
+        }
+        arena
+    }
+
+    #[test]
+    fn filled_metadata_matches_lazily_computed() {
+        let filled = lazy_arena();
+        let lazy = lazy_arena();
+        let len = filled.metas.len;
+        assert!(len > 0 && (0..len).all(|i| filled.metas.slot(i).load(Ordering::Relaxed) == 0));
+        // Later slices first, so nodes there find their children uncomputed.
+        for slice in [2, 0, 1] {
+            filled.fill_base_metas(slice, 3);
+        }
+        for index in (0..len).rev() {
+            let id = ExprId::from_index(index);
+            let meta = filled.metas.slot(index).load(Ordering::Relaxed);
+            assert_ne!(meta & META_READY_BIT, 0);
+            assert_eq!(meta, lazy.meta_of(id), "node {index}");
+        }
     }
 }

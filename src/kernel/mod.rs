@@ -265,6 +265,13 @@ pub struct Seed {
     susz_ctx: Option<Arc<crate::reader::susz::SuszProofContext>>,
 }
 
+impl Seed {
+    /// See [`Arena::fill_base_metas`].
+    pub(crate) fn fill_arena_metas(&self, slice: usize, slices: usize) {
+        self.arena.fill_base_metas(slice, slices);
+    }
+}
+
 /// Results about closed terms kept across the declarations of a session.
 /// They hold for any declaration checked later: the environment only grows,
 /// and a worker checks its declarations in increasing order.
