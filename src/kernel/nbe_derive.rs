@@ -12,8 +12,8 @@
 //! - Only consults constants, recursors, and structures strictly earlier than
 //!   `f` (`order < f.order`), so rules are order-independent and survive
 //!   routine session resets.
-//! - Never inlines arbitrary helper definitions past their unfolding heights
-//!   (only direct recursor/projection wrappers, depth 1) and never duplicates
+//! - Only inlines eliminator wrappers (a direct recursor call or a matcher
+//!   calling such a wrapper, at most two levels) and never duplicates
 //!   compound subexpressions via `Let`/β-substitution.
 //! - Firing a rule only performs exact β, constructor-ι, and constructor-
 //!   projection steps; any non-constructor scrutinee returns `None` and falls
@@ -30,8 +30,9 @@ pub(super) const HOT_THRESHOLD: u16 = 8;
 const MAX_ARITY: usize = 24;
 pub(super) const MAX_SLOTS: usize = 32;
 const MAX_SPLITS: u8 = 2;
-const MAX_STEPS: usize = 96;
-const MAX_UNFOLD_DEPTH: u8 = 1;
+// Two binary matches can require four symbolic branch reductions.
+const MAX_STEPS: usize = 4 * 96;
+const MAX_UNFOLD_DEPTH: u8 = 2;
 const MAX_CASES: usize = 8;
 const MAX_OUT_NODES: usize = 16;
 
@@ -99,7 +100,9 @@ enum SVal {
     Proj(Name, u32, Box<SVal>),
     Lam {
         body: ExprId,
-        env: Vec<SVal>,
+        // Cloned branches share their captures. Deep-copying every closure's
+        // environment can expand a chain of nested let-bound lambdas exponentially.
+        env: std::rc::Rc<[SVal]>,
         sub: Option<(Params, Levels)>,
     },
     /// Unsupported subexpression (e.g. `Pi`, `String`, huge `Nat`); allowed in
@@ -282,7 +285,7 @@ impl<'a> DeriveCtx<'a> {
             Node::Nat(lit) => Some(lit.to_u64().map_or(SVal::Opaque, SVal::Nat)),
             Node::Lam(_, body) => Some(SVal::Lam {
                 body,
-                env: env.to_vec(),
+                env: env.into(),
                 sub,
             }),
             Node::Let(_, val, body) => {
@@ -357,10 +360,11 @@ impl<'a> DeriveCtx<'a> {
         }
         if let SVal::Lam {
             mut body,
-            mut env,
+            env,
             sub,
         } = fun
         {
+            let mut env = env.to_vec();
             let mut idx = 0usize;
             while idx < args.len() {
                 if !args[idx].is_cheap_to_copy() {
@@ -449,9 +453,8 @@ impl<'a> DeriveCtx<'a> {
                 }
             }
         }
-        // Only inline direct `casesOn`/`recOn`/recursor wrappers (depth 1) —
-        // never skip over regular user definitions that `v_conv` might match
-        // structurally by height!
+        // A generated matcher can call a casesOn wrapper rather than the
+        // recursor itself. Do not follow arbitrary definition chains.
         if unfold_depth < MAX_UNFOLD_DEPTH
             && let SVal::Const(gname, glevels) = fun
             && let Some(fc) = self.const_before(gname)
@@ -471,7 +474,7 @@ impl<'a> DeriveCtx<'a> {
             }
             if peeled > 0
                 && peeled <= args.len()
-                && self.is_eliminator_wrapper(gname, inner)
+                && self.is_eliminator_wrapper(inner, unfold_depth)
             {
                 let gsub = if glevels.is_empty() {
                     None
@@ -491,18 +494,35 @@ impl<'a> DeriveCtx<'a> {
         Some(SVal::App(Box::new(fun), args))
     }
 
-    /// True ONLY when `expr` directly applies a kernel recursor (like
-    /// `T.casesOn` / `T.recOn` wrapping `T.rec`), so inlining it never skips a
-    /// user definition's unfolding height.
-    fn is_eliminator_wrapper(&self, _gname: Name, expr: ExprId) -> bool {
-        if !matches!(*self.kernel.arena.get(expr), Node::App(..)) {
+    fn is_eliminator_wrapper(&self, expr: ExprId, depth: u8) -> bool {
+        let (head, argc) = self.kernel.arena.application_shape(expr);
+        let Node::Const(name, _) = *self.kernel.arena.get(head) else {
+            return false;
+        };
+        if argc == 0 || self.kernel.recursors.contains_key(&name) {
+            return argc != 0;
+        }
+        if depth + 1 >= MAX_UNFOLD_DEPTH {
             return false;
         }
-        let (head, _) = self.kernel.arena.application_shape(expr);
-        matches!(
-            *self.kernel.arena.get(head),
-            Node::Const(name, _) if self.kernel.recursors.contains_key(&name)
-        )
+        let Some(fc) = self.const_before(name) else {
+            return false;
+        };
+        if fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL | FLAG_NATIVE) != 0 {
+            return false;
+        }
+        let Some(mut body) = fc.value else {
+            return false;
+        };
+        let mut arity = 0;
+        while let Node::Lam(_, next) = *self.kernel.arena.get(body) {
+            arity += 1;
+            if arity > argc || arity > MAX_ARITY {
+                return false;
+            }
+            body = next;
+        }
+        arity > 0 && self.is_eliminator_wrapper(body, depth + 1)
     }
 
     fn compile(

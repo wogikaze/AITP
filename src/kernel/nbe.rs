@@ -9366,6 +9366,63 @@ mod tests {
     }
 
     #[test]
+    fn nested_matcher_dispatches_both_arguments_or_falls_back() {
+        let mut k = Kernel::default();
+        k.refuel();
+        let fx = crate::kernel::defeq::constructor_fixture(&mut k, 0);
+        let levels = Levels::empty();
+        let e = k.intern(Node::Const(Name::new("s1:E"), levels));
+        let rec = Name::new("s1:Es3:rec");
+        let cases = Name::new("s5:cases");
+        let matcher = Name::new("s5:match");
+        let f = Name::new("s1:f");
+        let x = k.intern(Node::Const(fx.cheap_ctors[0], levels));
+        let y = k.intern(Node::Const(fx.cheap_ctors[1], levels));
+        let a = k.intern(Node::Bvar(0));
+        let b = k.intern(Node::Bvar(1));
+        let c = k.intern(Node::Bvar(2));
+        let lam = |k: &mut Kernel, n: usize, body| {
+            (0..n).fold(body, |body, _| k.intern(Node::Lam(e, body)))
+        };
+        let app = |k: &mut Kernel, name, args: &[ExprId]| {
+            let head = k.intern(Node::Const(name, levels));
+            args.iter().fold(head, |h, &arg| k.intern(Node::App(h, arg)))
+        };
+        // Give the fixture's two nullary constructors actual iota rules.
+        let rules = [lam(&mut k, 3, b), lam(&mut k, 3, a)];
+        let r = std::sync::Arc::make_mut(&mut k.recursors).get_mut(&rec).unwrap();
+        for (rule, rhs) in r.rules.iter_mut().zip(rules) {
+            rule.1 = rhs;
+        }
+        k.register(rec, Params::EMPTY, e, None, false, false);
+        let body = app(&mut k, rec, &[e, b, a, c]);
+        let body = lam(&mut k, 3, body);
+        k.register(cases, Params::EMPTY, e, Some(body), true, false);
+        // match u v := cases u (cases v x y) (cases v y x)
+        let left = app(&mut k, cases, &[a, x, y]);
+        let right = app(&mut k, cases, &[a, y, x]);
+        let body = app(&mut k, cases, &[b, left, right]);
+        let body = lam(&mut k, 2, body);
+        k.register(matcher, Params::EMPTY, e, Some(body), true, false);
+        let body = app(&mut k, matcher, &[b, a]);
+        let body = lam(&mut k, 2, body);
+        let order = k.register(f, Params::EMPTY, e, Some(body), true, false);
+        let names = &k.nbe.known_names;
+        let rule = derive_rule(&k, body, order, names.nat_rec(), names.nat_zero(), names.nat_succ()).unwrap();
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let [x, y] = fx.cheap_ctors.map(|n| k.v_neu(Head::Const(n, levels), &[]));
+        let dom = k.v_eval(e, None, 0).unwrap();
+        let local = k.intern_local(0, dom);
+        for (u, v, expected) in [
+            (x, x, Some(x)), (x, y, Some(y)), (y, x, Some(y)), (y, y, Some(x)),
+            (local, x, None), (x, local, None),
+        ] {
+            let value = k.v_neu(Head::Const(f, levels), &[u, v]);
+            assert_eq!(k.v_fire_rule(&rule, levels, Params::EMPTY, value, 2).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn closed_bool_with_universe_polymorphic_argument_uses_fast_eval() {
         // `pick (id.{1} Bool true)` against `true`, with `pick b := b`: the
         // argument applies a universe-polymorphic constant, which the fast
