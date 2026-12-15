@@ -2174,6 +2174,10 @@ pub(super) struct Nbe {
     /// Fast-evaluator steps spent in this declaration on speculative
     /// refutations of closed conversion pairs (`v_race_disprove`).
     spec_fast_steps: u64,
+    /// Steps of the declaration spent forcing values to (weak-head) normal
+    /// form whose results are memoized (`Kernel::v_forcing`), each counted
+    /// once however deeply forcing nests.
+    forcing_steps: u64,
     /// Set while a chain `v_local_spine_tail_eq` could not show equal is
     /// compared argument by argument, so that the levels below do not walk
     /// the chain again.
@@ -2263,6 +2267,7 @@ impl Nbe {
         }
         self.steps = 0;
         self.spec_fast_steps = 0;
+        self.forcing_steps = 0;
         self.spine_fallback = false;
         self.race = None;
         let limit = step_limit();
@@ -4252,6 +4257,25 @@ impl Kernel {
         self.v_force_slow(value)
     }
 
+    /// Only for scheduling speculative work. `v_step` still charges every step
+    /// against the declaration and conversion limits.
+    #[inline]
+    fn v_conversion_steps(&self) -> u64 {
+        self.nbe.steps - self.nbe.forcing_steps
+    }
+
+    /// Run `f`, a computation whose result is memoized (forcing a thunk, or
+    /// a value to weak-head normal form), counting its steps as forcing.
+    /// Conversions do not count forcing towards their own work: it makes
+    /// progress that every later use shares.
+    #[inline(always)]
+    fn v_forcing<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let (steps, forcing) = (self.nbe.steps, self.nbe.forcing_steps);
+        let result = f(self);
+        self.nbe.forcing_steps = forcing + (self.nbe.steps - steps);
+        result
+    }
+
     fn v_force_slow(&mut self, value: VPtr) -> R<VPtr> {
         pcount(PC::ForceMiss, 1);
         let thunk = value.as_thunk(&self.nbe.bump);
@@ -4275,7 +4299,7 @@ impl Kernel {
             cached
         } else {
             self.v_enter()?;
-            let res = self.v_eval_uncached(term, env, sub);
+            let res = self.v_forcing(|this| this.v_eval_uncached(term, env, sub));
             self.v_leave();
             let mut val = res?;
             while val.tag(&self.nbe.bump) == ValTag::Thunk {
@@ -5920,7 +5944,7 @@ impl Kernel {
         }
         pcount(PC::WhnfMiss, 1);
         self.v_enter()?;
-        let result = self.v_whnf_uncached(value);
+        let result = self.v_forcing(|this| this.v_whnf_uncached(value));
         self.v_leave();
         let result = result?;
         cell.set(Some(result));
@@ -7365,7 +7389,7 @@ impl Kernel {
 
     fn v_conv_uncached_body_inner(&mut self, a: VPtr, b: VPtr) -> R<bool> {
         let (orig_a, orig_b) = (a, b);
-        let start_steps = self.nbe.steps;
+        let start_steps = self.v_conversion_steps();
         let mut tried_fast_bool = false;
         let (fa, fb) = (self.v_force(a)?, self.v_force(b)?);
         if fa == fb {
@@ -7454,7 +7478,7 @@ impl Kernel {
                     return Ok(true);
                 }
             }
-            if !tried_fast_bool && self.nbe.steps.saturating_sub(start_steps) >= 4_000 {
+            if !tried_fast_bool && self.v_conversion_steps() - start_steps >= 4_000 {
                 tried_fast_bool = true;
                 if let Some(equal) = self
                     .v_try_fast_bool(orig_a, orig_b, true)
@@ -9198,6 +9222,52 @@ mod tests {
             let (a, b) = if reverse { (rhs, proj) } else { (proj, rhs) };
             assert!(k.v_conv(a, b).unwrap());
         }
+    }
+
+    #[test]
+    fn shared_whnf_work_does_not_trigger_speculation() {
+        let mut k = Kernel::default();
+        k.refuel();
+        let fx = crate::kernel::defeq::constructor_fixture(&mut k, 4096);
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let shared = k.v_neu(Head::Const(fx.chain_end, Levels::empty()), &[]);
+        let start = k.v_conversion_steps();
+        let reduced = k.v_whnf(shared).unwrap();
+        let spent = k.nbe.steps;
+        assert!(spent >= 4_000);
+        assert_eq!(k.v_conversion_steps(), start);
+        assert!(k.v_whnf(shared).unwrap() == reduced);
+        assert_eq!(k.nbe.steps, spent);
+    }
+
+    #[test]
+    fn forcing_steps_count_nested_and_failed_forcing_once() {
+        let mut k = Kernel::default();
+        k.refuel();
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        let outer: R<()> = k.v_forcing(|k| {
+            k.nbe.steps += 5;
+            k.v_forcing(|k| {
+                k.nbe.steps += 3;
+                Ok(())
+            })?;
+            k.nbe.steps += 2;
+            Ok(())
+        });
+        assert!(outer.is_ok());
+        assert_eq!(k.nbe.forcing_steps, 10);
+        // Work outside forcing is a conversion's own.
+        k.nbe.steps += 7;
+        assert_eq!(k.nbe.forcing_steps, 10);
+        // A forcing that bails still counts the steps it spent.
+        let failed: R<()> = k.v_forcing(|k| {
+            k.nbe.steps += 4;
+            Err(Bail(line!()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(k.nbe.forcing_steps, 14);
+        k.nbe.start_declaration(k.arena.checkpoint(), None, Params::EMPTY);
+        assert_eq!(k.nbe.forcing_steps, 0);
     }
 
     #[test]
