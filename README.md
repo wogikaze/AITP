@@ -84,15 +84,16 @@ python3 scripts/run-arena.py target/arena --checker target/layout/aitp --no-larg
 
 通常のビルド環境に加えて Python 3 と GNU binutils が必要です。`perf` が利用できる場合は標準ライブラリなどの実行箇所もサンプリングします。無効にするには `AITP_LAYOUT_SAMPLES=0` を指定します。出力パスの後に学習用 NDJSON ファイルを列挙すると、既定の入力を置き換えられます。実行ファイルのページキャッシュの状態で RSS が変わるため、比較時には両ビルドを同じ条件で複数回計測してください。
 
-大規模入力の命令数を減らすには、プロファイルに基づく最適化（PGO）の任意ビルドを使えます。こちらも通常のビルドを上書きしません。学習には、ベンチマークの入力ではない代表的なエクスポートを渡します。たとえば lean4export で書き出した Lean ライブラリ（`import Lean` の閉包）を使います。
+通常の `cargo build --release` は、プロファイルに基づく最適化（PGO）と `-Ctarget-cpu=native` でビルドされます。プロファイルはリポジトリの `pgo/aitp.profdata` で、rustc ラッパー `scripts/rustc-pgo` が `aitp` クレートの最適化ビルドにだけ渡します。プロファイルを作った LLVM と rustc の LLVM が違うとき（`pgo/llvm-version`）は、PGO なしでビルドします。
+
+ホットなカーネルコードを変えたら、プロファイルを作り直してコミットします。学習には lean-kernel-arena の `init.ndjson` を使います（gruszka のアリーナビルドと同じ入力です）。
 
 ```sh
 rustup component add llvm-tools
-PATH=$TOOLCHAIN/bin:$PATH LEAN_PATH=$TOOLCHAIN/lib/lean lean4export Lean > lean.ndjson
-scripts/pgo-build.sh target/pgo/aitp lean.ndjson
+scripts/pgo-build.sh --update ../lean-kernel-arena/_build/tests/init.ndjson
 ```
 
-`$TOOLCHAIN` は lean4export をビルドした Lean ツールチェーンのディレクトリです。プロファイルは同じ rustc フラグのビルドにしか合わないため、`-Ctarget-cpu` などを加えるときは `FLAGS` で学習用と最終ビルドの両方に渡します。
+作り直さなくてもビルドはできますが、変更した関数には PGO が効きません。`scripts/pgo-build.sh OUT INPUT...` は、コミット済みのプロファイルを変えずに、指定した入力で学習した実行ファイルを `OUT` に書き出します。どちらも `FLAGS` で学習用と最終ビルドの rustc フラグを置き換えられます（既定は `-Ctarget-cpu=native`）。
 
 配布アーカイブには `mathlib` など 10 MB を超えるケースが含まれません。これらは [lean-kernel-arena](https://github.com/leanprover/lean-kernel-arena) のリポジトリで生成します。AITP と同じ階層に置くと、実行スクリプトが自動で検出します（場所は `--arena-repo` で指定できます）。
 

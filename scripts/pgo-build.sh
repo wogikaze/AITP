@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Build AITP guided by an LLVM profile (PGO). The ordinary `cargo build
-# --release` is unchanged; this script only adds -Cprofile-use to one build.
+# Build AITP guided by an LLVM profile (PGO), trained on the given exports.
 # Usage: scripts/pgo-build.sh OUT TRAINING_INPUT...
+#        scripts/pgo-build.sh --update TRAINING_INPUT...
 #
-# Train on representative exports that are not benchmark inputs. A good
-# corpus is the Lean library itself, exported with lean4export:
-#   PATH=$TOOLCHAIN/bin:$PATH LEAN_PATH=$TOOLCHAIN/lib/lean lean4export Lean > lean.ndjson
+# With --update, the profile replaces the committed pgo/aitp.profdata that
+# every optimized `cargo build` uses (scripts/rustc-pgo); refresh it after
+# changing hot kernel code, with the arena's init.ndjson as the input.
 # Requires Linux and rustup's llvm-tools component.
-# FLAGS adds rustc flags to both builds (a profile only fits a build with the
-# same flags, e.g. the same -Ctarget-cpu).
+# FLAGS replaces the rustc flags of both builds (default -Ctarget-cpu=native,
+# as .cargo/config.toml; a profile only fits a build with the same flags).
 set -euo pipefail
-(($# >= 2)) || { echo "Usage: $0 OUT TRAINING_INPUT..." >&2; exit 2; }
+(($# >= 2)) || { echo "Usage: $0 OUT|--update TRAINING_INPUT..." >&2; exit 2; }
 out=$1; shift
 root=$(cd "$(dirname "$0")/.." && pwd)
 for input in "$@"; do
@@ -22,7 +22,7 @@ profdata=$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata
 work=$(mktemp -d "${TMPDIR:-/tmp}/aitp-pgo-build.XXXXXXXX")
 work=$(cd "$work" && pwd)
 trap 'rm -rf -- "$work"' EXIT
-flags=${FLAGS:-}
+flags=${FLAGS--Ctarget-cpu=native}
 target=x86_64-unknown-linux-musl
 build() { (cd "$root" && cargo build --release --locked --target "$target" --bin aitp "$@"); }
 
@@ -38,6 +38,13 @@ for input in "$@"; do
         || [[ $? == 1 ]]
 done
 "$profdata" merge -o "$work/merged.profdata" "$work/raw"/*.profraw
+if [[ $out == --update ]]; then
+    mkdir -p "$root/pgo"
+    cp "$work/merged.profdata" "$root/pgo/aitp.profdata"
+    rustc -vV | sed -n 's/^LLVM version: //p' > "$root/pgo/llvm-version"
+    echo "pgo: updated $root/pgo/aitp.profdata" >&2
+    exit 0
+fi
 RUSTFLAGS="$flags -Cprofile-use=$work/merged.profdata" build --target-dir "$work/use"
 mkdir -p "$(dirname "$out")"
 cp "$work/use/$target/release/aitp" "$out"
