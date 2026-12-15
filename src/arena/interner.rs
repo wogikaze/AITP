@@ -484,6 +484,19 @@ impl ChunkedMeta {
     }
 }
 
+/// How many of the first `len` elements of a chunked array lie contiguously
+/// from its first chunk (whole chunks, as one bulk slab lays them out).
+fn contiguous_prefix<T>(ptrs: &[*const T], len: usize) -> usize {
+    let Some(&first) = ptrs.first() else {
+        return 0;
+    };
+    let mut chunks = 1;
+    while chunks < ptrs.len() && ptrs[chunks] == first.wrapping_add(chunks * CHUNK) {
+        chunks += 1;
+    }
+    (chunks * CHUNK).min(len)
+}
+
 /// Hash-consed expression nodes with per-node metadata (SoA: 16B `Node` array +
 /// 4B `AtomicU32` metadata array, computed lazily on unindexed base arenas).
 pub struct Arena {
@@ -496,6 +509,11 @@ pub struct Arena {
     /// Cached pointer to `base.metas.ptrs.as_ptr()` for 1-load base meta lookups.
     base_meta_ptrs: *const *const AtomicU32,
     base_len: usize,
+    /// The base's first `base_flat_len` nodes and metadata words, when they
+    /// lie contiguously (one bulk slab): read with one add, no chunk table.
+    base_flat: *const Node,
+    base_meta_flat: *const AtomicU32,
+    base_flat_len: usize,
     /// Expression nodes (16 bytes each) for base arenas (`base.is_none()`).
     nodes: Chunked<Node>,
     /// Packed per-node metadata (4 bytes each, bit 30 = `META_READY_BIT`).
@@ -533,6 +551,9 @@ impl Default for Arena {
             base_ptrs: std::ptr::null(),
             base_meta_ptrs: std::ptr::null(),
             base_len: 0,
+            base_flat: std::ptr::null(),
+            base_meta_flat: std::ptr::null(),
+            base_flat_len: 0,
             nodes: Chunked::default(),
             metas: ChunkedMeta::default(),
             overlay_nodes: Vec::new(),
@@ -630,10 +651,20 @@ impl Arena {
         let base_ptrs = base.nodes.ptrs.as_ptr();
         let base_meta_ptrs = base.metas.ptrs.as_ptr();
         let base_len = base.checkpoint();
+        let base_flat_len = contiguous_prefix(&base.nodes.ptrs, base_len)
+            .min(contiguous_prefix(&base.metas.ptrs, base_len));
+        let (base_flat, base_meta_flat) = if base_flat_len > 0 {
+            (base.nodes.ptrs[0], base.metas.ptrs[0])
+        } else {
+            (std::ptr::null(), std::ptr::null())
+        };
         Self {
             base_ptrs,
             base_meta_ptrs,
             base_len,
+            base_flat,
+            base_meta_flat,
+            base_flat_len,
             base: Some(base),
             ..Self::default()
         }
@@ -1125,8 +1156,12 @@ impl Arena {
         let index = id.index();
         if index < self.base_len {
             let m = unsafe {
-                let chunk = *self.base_meta_ptrs.add(index >> CHUNK_BITS);
-                (*chunk.add(index & (CHUNK - 1))).load(Ordering::Relaxed)
+                if index < self.base_flat_len {
+                    (*self.base_meta_flat.add(index)).load(Ordering::Relaxed)
+                } else {
+                    let chunk = *self.base_meta_ptrs.add(index >> CHUNK_BITS);
+                    (*chunk.add(index & (CHUNK - 1))).load(Ordering::Relaxed)
+                }
             };
             if (m & META_READY_BIT) != 0 {
                 return m;
@@ -1295,7 +1330,11 @@ impl Arena {
     #[inline(always)]
     pub fn get(&self, id: ExprId) -> &Node {
         let index = id.index();
-        if index < self.base_len {
+        if index < self.base_flat_len {
+            // SAFETY: the first `base_flat_len` base nodes are initialized
+            // and contiguous from `base_flat`.
+            unsafe { &*self.base_flat.add(index) }
+        } else if index < self.base_len {
             // SAFETY: `index < self.base_len` guarantees `base` is `Some` and
             // `base.nodes.ptrs[index >> CHUNK_BITS][index & (CHUNK - 1)]` is initialized.
             unsafe {
