@@ -108,6 +108,25 @@ python3 scripts/run-arena.py target/arena --only 'large/*'
 
 結果は [arena.lean-lang.org](https://arena.lean-lang.org/) と同じ形式で表示されます。端末には、チェッカー行（✋ と 👍 それぞれの ✅ ❌ 🚫、合計時間 ⏱、最大メモリ 🧠）と、グループ別のテスト表（Expected、Result、⏱、🧠）が出ます。`perf/` と不一致のケースは個別に表示し、`--details` を付けるとすべてのケースを表示します。ケース別の判定、実行時間、最大メモリ使用量（最大 RSS）、診断は `target/arena/results.tsv` に保存され、同じ内容の HTML レポートが `target/arena/report.html` に出力されます。`--render-only` を付けると、テストを実行せずに既存の TSV から表示だけを作り直します。期待結果との不一致や判定保留がある場合、実行スクリプトは終了コード 1 を返します。
 
+### Compute Engine での計測
+
+性能は、負荷のない Compute Engine の VM（`c4-standard-8`、PMU 有効、Ubuntu 22.04）で計測します。arena 公式の計測は 8 vCPU の専用ランナーで、perf による命令数・CPU 時間・wall と、GNU time による最大 RSS を取ります。手元の機械では他プロセスの負荷やコア数の違いで、10% 未満の差を判定できません。VM は計測のたびにイメージから作り、終わったら削除します。計測していない間にかかるのは、イメージ 1 つの保存料だけです。
+
+**プルリクエストの CI**（`.github/workflows/bench.yml`）は、その PR だけのための VM を作り、1 ジョブ限りの self-hosted runner として登録します。この VM で base と head を arena と同じ手順でビルドし、`scripts/ci-bench.py` で比べたあと、VM を削除します。比較では、配布アーカイブの小規模テストと大規模テスト（mathlib を除く）について、各テストで両ビルドを交互に 7 回ずつ実行し、中央値を使います。分野（bugs、corner-cases、other、perf、tutorial と大規模テストの各件）ごとに、wall と命令数は合計、最大 RSS は最大値をとり、±5% 以内は変化なしとします。いずれかの指標が 10% を超えて悪化するか、head が誤判定・エラー・判定保留を出すと、CI は失敗します。結果は PR のコメントとジョブのサマリーに出ます。`workflow_dispatch` では、任意のブランチを `base` と比べられます。
+
+**他カーネルとの比較**には `scripts/gcp-bench.sh` を使います。
+
+```sh
+gcloud config set project <PROJECT>
+scripts/gcp-bench.sh create --fresh   # Ubuntu から VM を作成（イメージを作り直すときのみ）
+scripts/gcp-bench.sh setup            # nix・rustup・arena（upstream master）・テスト・競合チェッカーを用意
+scripts/gcp-bench.sh bake             # runner を入れ、ディスクをイメージにして VM を削除
+scripts/gcp-bench.sh run              # イメージから VM を作り、HEAD をビルドして全チェッカーと交互に計測、結果を取得して VM を削除
+python3 scripts/parse-arena-results.py --results-dir target/gcp/<時刻>-<rev>/_results
+```
+
+`run REV -- ARGS` で、計測するコミットと `arena-interleaved.py` の引数（既定は `--exclude mathlib`）を指定できます。リポジトリが非公開なので、コミットは git bundle で VM に送ります（push は不要です）。AITP は、PGO プロファイルを作ったときと同じ LLVM の rustup ツールチェーン（1.90.0、LLVM 20.1.8）でビルドします。ログの `== PGO: on/OFF` で、プロファイルが効いたかを確認できます。VM は遅くとも 8 時間（CI では 3 時間）で自動的に削除されます。`scripts/gcp-bench.sh tests mathlib` で mathlib のテストも追加できます。
+
 ## テスト結果
 
 Lean Kernel Arena での結果です（2026-12-13 計測、最新コード）。✋ は拒否が期待されるケース、👍 は受理が期待されるケースです。

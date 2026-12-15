@@ -1,0 +1,143 @@
+# Benchmark a pull request against its base on a Compute Engine VM made for
+# this run only (c4-standard-8, PMU on, from the image scripts/gcp-bench.sh
+# bakes): a one-job GitHub runner on it builds both commits as the arena
+# does and runs scripts/ci-bench.py; the VM is deleted afterwards.
+#
+# Needs: the secret RUNNER_ADMIN_TOKEN (a fine-grained token for this
+# repository with "Administration: read and write", to register the runner),
+# and the workload identity provider below, allowed to act as the service
+# account (compute.instanceAdmin.v1) for this repository only.
+name: Benchmark
+
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "pgo/**"
+      - "scripts/ci-bench.py"
+      - ".github/workflows/bench.yml"
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Commit or branch to compare against
+        default: main
+      reps:
+        description: Runs per test and build (the median is kept)
+        default: "7"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GCP_PROJECT: shomei-aitp
+  GCP_ZONE: asia-northeast1-b
+  WIF_PROVIDER: projects/239599738010/locations/global/workloadIdentityPools/github/providers/aitp
+  WIF_SERVICE_ACCOUNT: aitp-bench-ci@shomei-aitp.iam.gserviceaccount.com
+  VM: aitp-bench-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  start:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Register a one-job runner and start its VM
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
+        run: |
+          jit=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runners/generate-jitconfig" \
+            -f name="$VM" -F runner_group_id=1 -f work_folder=_work \
+            -f 'labels[]=self-hosted' -f "labels[]=$VM" --jq .encoded_jit_config)
+          # Deleted after 3 hours at the latest, even if the stop job never runs
+          gcloud compute instances create "$VM" --project "$GCP_PROJECT" --zone "$GCP_ZONE" \
+            --machine-type c4-standard-8 --performance-monitoring-unit architectural \
+            --image-family aitp-bench --boot-disk-type hyperdisk-balanced --boot-disk-size 200GB \
+            --no-service-account --no-scopes \
+            --max-run-duration 3h --instance-termination-action DELETE \
+            --metadata "jitconfig=$jit"
+
+  bench:
+    needs: start
+    runs-on: [self-hosted, "aitp-bench-${{ github.run_id }}-${{ github.run_attempt }}"]
+    timeout-minutes: 170
+    env:
+      ARENA_DIR: /home/wogikaze/lean-kernel-arena
+      BASE: ${{ github.event.pull_request.base.sha || inputs.base }}
+      REPS: ${{ inputs.reps || '7' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build head and base
+        run: |
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          base=$(git rev-parse --verify -q "$BASE^{commit}" || git rev-parse "origin/$BASE^{commit}")
+          git worktree add --detach ../base "$base"
+          # As the arena builds AITP, with the toolchain of the PGO profile
+          for dir in . ../base; do
+            (cd "$dir" && nix develop "$ARENA_DIR" -c bash -c \
+              'PATH=$HOME/.cargo/bin:$PATH RUSTUP_TOOLCHAIN=1.90.0 cargo build --release --locked')
+            llvm=$(RUSTUP_TOOLCHAIN=1.90.0 ~/.cargo/bin/rustc -vV | sed -n 's/^LLVM version: //p')
+            echo "$dir: PGO $([ "$llvm" = "$(cat "$dir/pgo/llvm-version")" ] && echo on || echo "OFF (LLVM $llvm)")"
+          done
+          echo "head $(git rev-parse HEAD), base $base, load $(cat /proc/loadavg)"
+      - name: Compare
+        run: |
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          bin=target/x86_64-unknown-linux-musl/release/aitp
+          nix develop "$ARENA_DIR" -c python3 scripts/ci-bench.py \
+            --base "../base/$bin" --head "$bin" --reps "$REPS" --out bench-out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench
+          path: bench-out
+
+  report:
+    needs: bench
+    if: always() && github.event_name == 'pull_request' && needs.bench.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench
+      - uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: bench
+          path: summary.md
+
+  stop:
+    needs: [start, bench]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Delete the VM and its runner
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
+        run: |
+          gcloud compute instances delete "$VM" --project "$GCP_PROJECT" --zone "$GCP_ZONE" --quiet || true
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runners" --jq ".runners[] | select(.name == \"$VM\") | .id")
+          [ -z "$id" ] || gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runners/$id"
