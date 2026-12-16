@@ -383,8 +383,6 @@ fn step_report() -> u64 {
     })
 }
 
-/// Values after which the heap is cleared between declarations
-/// (`AITP_HC_HEAP`).
 /// A table of `n` zeros, written rather than allocated zeroed. Reading
 /// zeroed (untouched) memory maps the shared zero page, and the first write
 /// after it then copies the page and flushes every worker's TLB; writing
@@ -402,13 +400,17 @@ fn zeroed_table<T: Copy + Default>(n: usize) -> Vec<T> {
     v
 }
 
+/// Values after which the heap is cleared between declarations
+/// (`AITP_HC_HEAP`). A larger heap serves more later declarations (a
+/// million values save 6 to 14% of the instructions of 350 thousand on
+/// init, navier-stokes-euler and mathlib) for more memory.
 fn heap_limit() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("AITP_HC_HEAP")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(350_000)
+            .unwrap_or(1_000_000)
     })
 }
 
