@@ -844,6 +844,7 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                             let kernel = kernel.as_mut().expect("worker kernel");
                             if index < first_fail_idx.load(Relaxed) && !repeated[index] {
                                 let before = cost.as_ref().map(|c| c.read());
+                                kernel.set_line(tasks[index].line);
                                 let result = kernel.check_task(&tasks[index]);
                                 if let (Some(c), Some(before)) = (&cost, before) {
                                     let task = &tasks[index];
