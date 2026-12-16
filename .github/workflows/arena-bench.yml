@@ -102,7 +102,16 @@ jobs:
             sed -e "s/^rev: .*/rev: $rev/" -e "s|^url: .*|url: $GITHUB_WORKSPACE|" \
               "$GITHUB_WORKSPACE/profiling/aitp-arena-checkers/$c.yaml" > "checkers/$c.yaml"
             rm -rf "_build/checkers/$c"
-            nix develop -c bash -c "PATH=\$HOME/.cargo/bin:\$PATH RUSTUP_TOOLCHAIN=1.90.0 ./lka.py build-checker $c"
+            if [ -f "$GITHUB_WORKSPACE/scripts/arena-build.sh" ]; then
+              # Current commits: the checker yaml runs scripts/arena-build.sh
+              # with the arena's nix rustc and PGO trained on Init during the
+              # build. Do not put rustup first on PATH.
+              nix develop -c ./lka.py build-checker "$c"
+            else
+              # Older commits: musl build with the committed PGO profile,
+              # which needs rustup's matching toolchain.
+              nix develop -c bash -c "PATH=\$HOME/.cargo/bin:\$PATH RUSTUP_TOOLCHAIN=1.90.0 ./lka.py build-checker $c"
+            fi
           done
           # The image has the six fastest competitors; add the two verified
           # con-leche checkers when the image predates them. A failed build
