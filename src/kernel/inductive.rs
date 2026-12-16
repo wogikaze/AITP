@@ -394,7 +394,10 @@ impl Kernel {
             Arc::make_mut(&mut self.ctor_structures)
                 .insert(*cname, (decl.name, p, *cfields));
             structure = Some(decl.name);
-            if !positive(level) {
+            // A structure that may be a proposition is eta-expanded as a major
+            // premise only where it is not one, unless it eliminates into every
+            // sort (like `And`): then its fields are proofs and have projections.
+            if !positive(level) && rec_params.len() <= decl.params.len() {
                 structure_sort = Some(level);
             }
         }
@@ -480,7 +483,10 @@ impl Kernel {
             Arc::make_mut(&mut self.ctor_structures)
                 .insert(*cname, (decl.name, p, *cfields));
             structure = Some(decl.name);
-            if !positive(level) {
+            // A structure that may be a proposition is eta-expanded as a major
+            // premise only where it is not one, unless it eliminates into every
+            // sort (like `And`): then its fields are proofs and have projections.
+            if !positive(level) && rec_params.len() <= decl.params.len() {
                 structure_sort = Some(level);
             }
         }
@@ -591,7 +597,17 @@ impl Kernel {
                     if let Some(args) =
                         self.inductive_indices(reduced, target, p, i + binders.len(), n)?
                     {
-                        for &arg in binders.iter().chain(&args) {
+                        // As in Lean's `check_positivity`, a recursive occurrence in the
+                        // domain of a field's (reduced) telescope is negative.
+                        for &domain in &binders {
+                            if self.mentions(domain, &decl.name)? {
+                                return Err(Error::kinded(
+                                    ErrKind::NonPositive,
+                                    "negative recursive occurrence in constructor field",
+                                ));
+                            }
+                        }
+                        for &arg in &args {
                             if self.mentions(arg, &decl.name)? {
                                 return Err(Error::new(
                                     "unsupported: nested recursive field argument".into(),
@@ -854,7 +870,17 @@ impl Kernel {
                     if let Some(args) =
                         self.inductive_indices(reduced, target, p, i + binders.len(), n)?
                     {
-                        for &arg in binders.iter().chain(&args) {
+                        // As in Lean's `check_positivity`, a recursive occurrence in the
+                        // domain of a field's (reduced) telescope is negative.
+                        for &domain in &binders {
+                            if self.mentions(domain, &decl.name)? {
+                                return Err(Error::kinded(
+                                    ErrKind::NonPositive,
+                                    "negative recursive occurrence in constructor field",
+                                ));
+                            }
+                        }
+                        for &arg in &args {
                             if self.mentions(arg, &decl.name)? {
                                 return Err(Error::new(
                                     "unsupported: nested recursive field argument".into(),
@@ -1062,7 +1088,10 @@ impl Kernel {
             && ctor.recursive.is_empty()
         {
             structure = Some(decl.name);
-            if !positive(level) {
+            // A structure that may be a proposition is eta-expanded as a major
+            // premise only where it is not one, unless it eliminates into every
+            // sort (like `And`): then its fields are proofs and have projections.
+            if !positive(level) && rec.params.len() <= decl.params.len() {
                 structure_sort = Some(level);
             }
         }
