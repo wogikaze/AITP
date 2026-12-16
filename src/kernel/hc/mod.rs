@@ -93,6 +93,9 @@ struct Memo {
     delta: V,
     /// The free locals (`locals`).
     top: u32,
+    /// A closed, universe-free base expression this value is the value
+    /// of (0 if none recorded), whose check other kernels may share.
+    origin: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -349,6 +352,7 @@ struct Ctor {
 /// Declarations checked and left to the NbE checker, for the diagnostics.
 pub(super) static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 pub(super) static STOPPED: AtomicU64 = AtomicU64::new(0);
+pub(super) static SHARED_HITS: AtomicU64 = AtomicU64::new(0);
 pub(super) static STEPS: AtomicU64 = AtomicU64::new(0);
 pub(super) static CLEARS: AtomicU64 = AtomicU64::new(0);
 pub(super) static CLEAR_ORDER: AtomicU64 = AtomicU64::new(0);
@@ -1210,7 +1214,23 @@ impl Kernel {
         let v = self.h_eval_call(f, a, env)?;
         self.h_finish();
         self.hc.eval.put(e.raw(), key, v);
+        if key == 0 {
+            self.h_note_origin(e, v);
+        }
         Ok(v)
+    }
+
+    /// Remember that `v` is the value of `e` when `e` is a closed,
+    /// universe-free base expression: its check is then a fact about `e`.
+    #[inline(never)]
+    fn h_note_origin(&mut self, e: ExprId, v: V) {
+        let m = &mut self.hc.memo[v as usize];
+        if m.origin != 0 || e.raw() as usize > self.arena.base_len() {
+            return;
+        }
+        if self.arena.bvar_mask(e) == 0 && !self.arena.has_univ_param(e) {
+            self.hc.memo[v as usize].origin = e.raw();
+        }
     }
 
     /// `f` applied to its arguments, from the last one back to the head,
@@ -1316,6 +1336,9 @@ impl Kernel {
         };
         self.h_finish();
         self.hc.eval.put(e.raw(), key, v);
+        if key == 0 && matches!(node, Node::Lam(..) | Node::Pi(..) | Node::Let(..) | Node::Proj(..)) {
+            self.h_note_origin(e, v);
+        }
         Ok(v)
     }
 

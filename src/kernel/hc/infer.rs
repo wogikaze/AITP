@@ -233,6 +233,39 @@ impl Kernel {
         if m != 0 && m & ABS == 0 {
             return Ok(m);
         }
+        let origin = self.hc.memo[v as usize].origin;
+        if origin != 0 {
+            return self.h_infer_shared(v, origin);
+        }
+        self.h_infer_here(v)
+    }
+
+    /// The type of the value of a closed base expression: a check another
+    /// kernel already made of the expression stands, under any visibility
+    /// limit at least the one it was made under.
+    #[inline(never)]
+    fn h_infer_shared(&mut self, v: V, origin: u32) -> R<V> {
+        let e = expr(origin);
+        let shared = self.shared_nbe_meta.clone();
+        if let Some(shared) = &shared
+            && shared.is_checked_closed(e, self.order_limit).is_some()
+        {
+            SHARED_HITS.fetch_add(1, Relaxed);
+            let ty = self.h_known_type(v)?;
+            self.hc.memo[v as usize].ty = ty;
+            return Ok(ty);
+        }
+        let ty = self.h_infer_here(v)?;
+        if let Some(shared) = &shared
+            && let Some(limit) = self.order_limit
+            && !matches!(self.h_node(v), Const(..) | Sort(_) | Local(..) | Nat(_) | Str(_))
+        {
+            shared.mark_checked_closed(e, limit);
+        }
+        Ok(ty)
+    }
+
+    fn h_infer_here(&mut self, v: V) -> R<V> {
         self.h_start()?;
         let ty = match self.h_node(v) {
             Local(_, ty) => ty,

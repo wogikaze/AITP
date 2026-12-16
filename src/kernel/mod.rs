@@ -1797,12 +1797,13 @@ const fn skip_checks() -> bool {
 pub(crate) fn hc_statistics() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     format!(
-        "hc accepted {}, left to nbe {}, steps {}, heap clears {} (order {}, size {})",
+        "hc accepted {}, left to nbe {}, steps {}, heap clears {} (order {}, size {}), shared checks {}",
         hc::ACCEPTED.load(Relaxed),
         hc::STOPPED.load(Relaxed),
         hc::STEPS.load(Relaxed),
         hc::CLEARS.load(Relaxed),
         hc::CLEAR_ORDER.load(Relaxed),
-        hc::CLEAR_SIZE.load(Relaxed)
+        hc::CLEAR_SIZE.load(Relaxed),
+        hc::SHARED_HITS.load(Relaxed)
     )
 }
