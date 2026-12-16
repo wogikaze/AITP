@@ -72,11 +72,20 @@ jobs:
       ARENA_DIR: /home/wogikaze/lean-kernel-arena
       TESTS: ${{ github.event.inputs.tests }}
       CHECKERS: ${{ github.event.inputs.checkers }}
+      REF: ${{ github.event.inputs.ref }}
     steps:
+      # actions/checkout resolves `ref` as a branch or tag, not as an
+      # arbitrary commit; check out main first, then the requested commit.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.ref }}
+          ref: main
           fetch-depth: 0
+      - name: Check out the requested AITP commit
+        run: |
+          set -euo pipefail
+          target=$(git rev-parse --verify -q "$REF^{commit}" || git rev-parse "origin/$REF^{commit}")
+          git checkout --detach "$target"
+          echo "== AITP $target"
       - name: Build AITP and the missing checkers as the arena does
         run: |
           set -euo pipefail
