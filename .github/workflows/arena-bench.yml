@@ -150,34 +150,90 @@ jobs:
           path: arena-out/without-mathlib
           if-no-files-found: warn
       # The arena does not distribute .ndjson files larger than 10 MiB, so
-      # mathlib (6.3 GB) is never in the image or the test tarball; it has to
-      # be exported from mathlib4. Cache the export so only the first run pays
-      # for it.
+      # mathlib (6.3 GB) is never in the image or the test tarball. Building
+      # the export from mathlib4 takes ~50 minutes, so keep the exact export
+      # and its stats as release assets (split under GitHub's 2 GiB asset
+      # limit) and put them in the arena's own test cache instead.
       - name: Hash the mathlib test definition
         id: mathlib-key
-        run: echo "key=mathlib-export-$(sha256sum "$ARENA_DIR/tests/mathlib.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        if: contains(github.event.inputs.tests, 'mathlib')
+        run: |
+          set -euo pipefail
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          cd "$ARENA_DIR"
+          key=$(nix develop -c python3 -c '
+          import lka
+          tests = {t["name"]: t for t in lka.load_test_descriptions()}
+          print(lka.test_cache_key(tests["mathlib"]))
+          ')
+          echo "key=mathlib-export-$key" >> "$GITHUB_OUTPUT"
+          echo "export_key=$key" >> "$GITHUB_OUTPUT"
       - name: Restore the mathlib export
         id: mathlib-cache
         if: contains(github.event.inputs.tests, 'mathlib')
         uses: actions/cache/restore@v4
         with:
-          path: ${{ env.ARENA_DIR }}/_build/tests/mathlib.ndjson
+          path: ~/.cache/lean-kernel-arena/tests/mathlib
           key: ${{ steps.mathlib-key.outputs.key }}
-      - name: Build the mathlib export
+      - name: Download the mathlib export
         if: contains(github.event.inputs.tests, 'mathlib') && steps.mathlib-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.mathlib-key.outputs.export_key }}
+        run: |
+          set -euo pipefail
+          # The repository is private, so the VM authenticates to the asset
+          # API with the job's token (contents: read) instead of the plain
+          # release download URL.
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/mathlib-export-fc4f59e"
+          dir=$HOME/.cache/lean-kernel-arena/tests/mathlib
+          mkdir -p "$dir"
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$api" > "$dir/release.json"
+          asset_id() {
+            python3 -c 'import json, sys; print({a["name"]: a["id"] for a in json.load(open(sys.argv[1]))["assets"]}[sys.argv[2]])' \
+              "$dir/release.json" "$1"
+          }
+          download() {
+            curl -fL --http1.1 --retry 5 --retry-all-errors --retry-delay 5 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+              -o "$2" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$(asset_id "$1")"
+          }
+          pids=()
+          for i in 00 01 02 03; do
+            echo "== part $i"
+            download "mathlib.ndjson.$i.part" "$dir/$KEY.ndjson.$i.part" &
+            pids+=($!)
+          done
+          for p in "${pids[@]}"; do wait "$p"; done
+          cat "$dir/$KEY.ndjson.0"{0,1,2,3}.part > "$dir/$KEY.ndjson"
+          rm -f "$dir"/"$KEY".ndjson.0?.part "$dir/release.json"
+          # The sha256 of the export of mathlib4 v4.36.0 (fc4f59e), as
+          # recorded in the stats file that was built with it.
+          echo "f749dfd084fc0727d107c7aaded7d492cebfc0b517cfaa7337d8a7578a6c0dec  $dir/$KEY.ndjson" |
+            sha256sum -c -
+          download mathlib.stats.json "$dir/$KEY.stats.json"
+          stat -c '%s bytes' "$dir/$KEY.ndjson"
+      - name: Link the mathlib export
+        if: contains(github.event.inputs.tests, 'mathlib')
+        env:
+          KEY: ${{ steps.mathlib-key.outputs.export_key }}
         run: |
           set -euo pipefail
           . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
           cd "$ARENA_DIR"
-          echo "== building mathlib (not in the image)"
+          dir=$HOME/.cache/lean-kernel-arena/tests/mathlib
+          test -s "$dir/$KEY.ndjson"
+          test -s "$dir/$KEY.stats.json"
+          # A cache hit restores the cache directory only; this links
+          # _build/tests/mathlib.ndjson to it and writes the stats file that
+          # load_tests() reads.
           nix develop -c ./lka.py build-test --cache mathlib
       - name: Save the mathlib export
         if: contains(github.event.inputs.tests, 'mathlib') && steps.mathlib-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: ${{ env.ARENA_DIR }}/_build/tests/mathlib.ndjson
+          path: ~/.cache/lean-kernel-arena/tests/mathlib
           key: ${{ steps.mathlib-key.outputs.key }}
       - name: Run mathlib
         if: contains(github.event.inputs.tests, 'mathlib')
