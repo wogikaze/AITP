@@ -360,6 +360,18 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("AITP_HC").map_or(true, |v| v != "0"))
 }
 
+/// `AITP_HC_STEPS=N` prints the steps of every declaration that takes at
+/// least N, in leck-kernel's `ST` format, to compare the two.
+fn step_report() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("AITP_HC_STEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(u64::MAX)
+    })
+}
+
 /// Values after which the heap is cleared between declarations
 /// (`AITP_HC_HEAP`).
 fn heap_limit() -> usize {
@@ -549,6 +561,7 @@ impl Kernel {
     /// it to the NbE checker.
     pub(super) fn hc_check(
         &mut self,
+        name: Name,
         params: &[Name],
         ty: ExprId,
         value: Option<ExprId>,
@@ -588,6 +601,9 @@ impl Kernel {
         let steps = self.hc.steps;
         if crate::diag::level() >= crate::diag::BASIC {
             STEPS.fetch_add(steps, Relaxed);
+        }
+        if steps >= step_report() {
+            eprintln!("ST {steps} {} {name}", self.hc.val.len());
         }
         match result {
             Ok(()) => {

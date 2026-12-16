@@ -1046,7 +1046,7 @@ impl Kernel {
         if hc::enabled()
             && !self.allow_unsafe
             && !self.allow_partial
-            && self.hc_check(params, ty, value, theorem)
+            && self.hc_check(name, params, ty, value, theorem)
         {
             #[cfg(feature = "profile")]
             if let Some(start) = decl_start {
