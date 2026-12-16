@@ -7,5 +7,5 @@ language: rust
 url: https://github.com/wogikaze/AITP
 ref: main
 rev: 73b3b13278feb0cdefc85d974e183c3704187908
-build: scripts/arena-build.sh
+build: bash scripts/arena-build.sh
 run: AITP_THREADS=4 ./target/arena-build/aitp "$IN"

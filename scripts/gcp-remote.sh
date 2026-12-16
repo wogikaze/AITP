@@ -124,7 +124,7 @@ run() {
     for c in aitp aitp4; do
         sed -e "s/^rev: .*/rev: $rev/" -e "s|^url: .*|url: $aitp|" "$aitp/profiling/aitp-arena-checkers/$c.yaml" > "$arena/checkers/$c.yaml"
         rm -rf "$arena/_build/checkers/$c"
-        if [[ -x $aitp/scripts/arena-build.sh ]]; then
+        if [[ -f $aitp/scripts/arena-build.sh ]]; then
             # As the arena does: its nix rustc, PGO trained during the build
             in_arena ./lka.py build-checker "$c"
         else

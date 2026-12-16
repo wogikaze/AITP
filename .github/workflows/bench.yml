@@ -90,10 +90,10 @@ jobs:
           llvm=$(nix develop "$ARENA_DIR" -c rustc -vV | sed -n 's/^LLVM version: //p')
           for side in head base; do
             dir=.; [ $side = base ] && dir=../base
-            if [ -x "$dir/scripts/arena-build.sh" ]; then
+            if [ -f "$dir/scripts/arena-build.sh" ]; then
               # As the arena builds AITP (profiling/aitp-arena-checkers): its
               # nix rustc, PGO trained on Init during the build
-              (cd "$dir" && nix develop "$ARENA_DIR" -c scripts/arena-build.sh)
+              (cd "$dir" && nix develop "$ARENA_DIR" -c bash scripts/arena-build.sh)
               bin=$(cd "$dir" && pwd)/target/arena-build/aitp
               how="scripts/arena-build.sh, rustc $rustc (LLVM $llvm) from the arena's nix shell, PGO trained on Init during the build"
             else
