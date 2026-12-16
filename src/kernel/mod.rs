@@ -2,6 +2,7 @@ mod defeq;
 mod diagnostics;
 mod eval;
 mod fast_eval;
+mod hc;
 pub(crate) mod inductive;
 mod infer;
 mod literal;
@@ -421,6 +422,8 @@ pub struct Kernel {
     param_lists: HashMap<Vec<Name>, u32>,
     /// The first attempt at checking declarations (`nbe`).
     nbe: nbe::Nbe,
+    /// The attempt before that, on hash-consed values (`hc`).
+    hc: hc::Hc,
     /// Persistent per-worker compiled IR & reusable buffers for `fast_eval`.
     fast_eval: Option<Box<fast_eval::FastEvalState>>,
     /// Whether types are inferred without checking (`infer_type`), with
@@ -1040,6 +1043,17 @@ impl Kernel {
         self.params.extend(params.iter().copied());
         self.refuel();
         reset(&mut self.refuted_closed);
+        if hc::enabled()
+            && !self.allow_unsafe
+            && !self.allow_partial
+            && self.hc_check(params, ty, value, theorem)
+        {
+            #[cfg(feature = "profile")]
+            if let Some(start) = decl_start {
+                crate::profiler::record_decl_ns(start.elapsed().as_nanos() as u64);
+            }
+            return Ok(());
+        }
         if nbe::enabled()
             && !self.allow_unsafe
             && !self.allow_partial
@@ -1477,6 +1491,7 @@ impl Kernel {
         if self.arena.checkpoint() > self.session_start {
             self.arena.truncate(self.session_start);
             self.nbe.invalidate_arena_only();
+            self.hc.clear();
         }
     }
 
@@ -1628,6 +1643,7 @@ impl Kernel {
             self.arena.truncate(floor);
             reset(&mut self.local_theorem_values);
             self.nbe.invalidate();
+            self.hc.clear();
         }
     }
 
@@ -1761,4 +1777,16 @@ fn skip_checks() -> bool {
 #[inline(always)]
 const fn skip_checks() -> bool {
     false
+}
+
+/// The hash-consed checker's counts, for the diagnostics.
+pub(crate) fn hc_statistics() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!(
+        "hc accepted {}, left to nbe {}, steps {}, heap clears {}",
+        hc::ACCEPTED.load(Relaxed),
+        hc::STOPPED.load(Relaxed),
+        hc::STEPS.load(Relaxed),
+        hc::CLEARS.load(Relaxed)
+    )
 }

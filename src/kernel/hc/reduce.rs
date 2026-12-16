@@ -1,0 +1,444 @@
+//! Weak-head reduction: beta, iota, quotients, delta and literals.
+
+use super::*;
+use crate::kernel::natural::arithmetic::{self, NatOp, NatResult, NatValue};
+
+impl Kernel {
+    /// Apply the source body `e` (under `env`) to arguments, passing over
+    /// its leading binders without building closures.
+    fn h_apply_source(&mut self, mut e: ExprId, mut env: Env, args: &[V]) -> R<V> {
+        let mut i = 0;
+        while i < args.len() {
+            let Node::Lam(_, body) = *self.arena.get(e) else {
+                break;
+            };
+            env = self.h_extend(env, args[i], body);
+            e = body;
+            i += 1;
+        }
+        let body = self.h_eval(e, env)?;
+        Ok(self.h_apps(body, &args[i..]))
+    }
+
+    fn h_apply_rule(
+        &mut self,
+        rhs: ExprId,
+        root: Env,
+        prefix: &[V],
+        fields: &[V],
+        tail: &[V],
+    ) -> R<V> {
+        let mut env = root;
+        let mut rhs = rhs;
+        for &arg in prefix.iter().chain(fields) {
+            let Node::Lam(_, body) = *self.arena.get(rhs) else {
+                stop!()
+            };
+            env = self.h_extend(env, arg, body);
+            rhs = body;
+        }
+        let result = self.h_apply_source(rhs, env, tail)?;
+        self.h_core(result)
+    }
+
+    /// The weak-head form without unfolding definitions: equality checks
+    /// can then stop at common heads without expanding large terms.
+    pub(super) fn h_core(&mut self, t: V) -> R<V> {
+        let cached = self.hc.memo[t as usize].core;
+        if cached != 0 {
+            return Ok(cached);
+        }
+        self.h_start()?;
+        let v = match self.h_node(t) {
+            Let(_, _, b) => self.h_core(b)?,
+            Proj(_, i, x) => {
+                let a = self.h_whnf(x)?;
+                let a = self.h_expand_literal(a)?;
+                match self.h_node(self.h_head(a)) {
+                    Const(k, _) => match self.h_ctor(k) {
+                        Some(c) => {
+                            let Some(&field) = self.h_slice(a).get((c.params + i) as usize) else {
+                                stop!()
+                            };
+                            self.h_core(field)?
+                        }
+                        None => t,
+                    },
+                    _ => t,
+                }
+            }
+            App(..) => self.h_reduce_app(t)?,
+            _ => t,
+        };
+        self.h_finish();
+        self.hc.memo[t as usize].core = v;
+        Ok(v)
+    }
+
+    fn h_reduce_app(&mut self, t: V) -> R<V> {
+        let head = self.h_head(t);
+        match self.h_node(head) {
+            Const(n, us) => {
+                let Some(fc) = self.fast_const(n) else {
+                    return Ok(t);
+                };
+                if fc.flags & FLAG_RECURSOR != 0 {
+                    return self.h_iota(t, n, us);
+                }
+                if fc.flags & FLAG_QUOTIENT != 0 {
+                    return self.h_quotient(t, n);
+                }
+                Ok(t)
+            }
+            Lam(..) | Let(..) | Proj(..) => {
+                let xs = self.h_args_of(t);
+                let xs = xs.as_slice();
+                let mut f = head;
+                for (i, &x) in xs.iter().enumerate() {
+                    f = self.h_core(f)?;
+                    match self.h_node(f) {
+                        Lam(_, s) if s.0 & ABS == 0 => {
+                            let body = expr(s.0);
+                            let env = self.h_extend(s.1, x, body);
+                            let y = self.h_apply_source(body, env, &xs[i + 1..])?;
+                            return self.h_core(y);
+                        }
+                        Lam(_, s) => f = self.h_inst(s, x)?,
+                        _ => {
+                            let r = self.h_apps(f, &xs[i..]);
+                            if r == t {
+                                return Ok(t);
+                            }
+                            return self.h_core(r);
+                        }
+                    }
+                }
+                self.h_core(f)
+            }
+            _ => Ok(t),
+        }
+    }
+
+    fn h_quotient(&mut self, t: V, n: Name) -> R<V> {
+        let names = self.hc_names();
+        let (arity, function) = if n == names.quot_lift {
+            (6, 3)
+        } else if n == names.quot_ind {
+            (5, 3)
+        } else {
+            return Ok(t);
+        };
+        let xs = self.h_args_of(t);
+        let xs = xs.as_slice();
+        if xs.len() < arity {
+            return Ok(t);
+        }
+        let q = self.h_whnf(xs[arity - 1])?;
+        if let Const(name, _) = self.h_node(self.h_head(q))
+            && name == names.quot_mk
+            && self
+                .fast_const(name)
+                .is_some_and(|fc| fc.flags & FLAG_QUOTIENT != 0)
+            && let [_, _, a] = *self.h_slice(q)
+        {
+            let f = self.h_app(xs[function], a);
+            let r = self.h_apps(f, &xs[arity..]);
+            return self.h_core(r);
+        }
+        Ok(t)
+    }
+
+    fn h_iota(&mut self, t: V, name: Name, us: Levels) -> R<V> {
+        let Some(rec) = self.recursors.get(&name) else {
+            return Ok(t);
+        };
+        let before = rec.num_params + rec.num_motives + rec.num_minors;
+        let pos = before + rec.num_indices;
+        let constructor_params = rec.constructor_params;
+        let xs = self.h_args_of(t);
+        let xs = xs.as_slice();
+        if pos >= xs.len() || rec.rules.is_empty() {
+            return Ok(t);
+        }
+        let Some(fc) = self.fast_const(name) else {
+            return Ok(t);
+        };
+        if fc.params.len() != us.len() {
+            stop!();
+        }
+        let root = self.h_root(fc.params, us);
+        let major = self.h_whnf(xs[pos])?;
+        let major = self.h_expand_literal(major)?;
+        if let Const(k, _) = self.h_node(self.h_head(major)) {
+            let rec = &self.recursors[&name];
+            let found = rec
+                .rules
+                .iter()
+                .find(|(n, _, _)| *n == k)
+                .map(|&(_, rhs, arity)| (rhs, arity));
+            if let Some((rhs, arity)) = found {
+                let fields = self.h_args_of(major);
+                let fields = fields.as_slice();
+                if fields.len() != arity + constructor_params {
+                    return Ok(t);
+                }
+                return self.h_apply_rule(
+                    rhs,
+                    root,
+                    &xs[..before],
+                    &fields[constructor_params..],
+                    &xs[pos + 1..],
+                );
+            }
+        }
+        // A major premise that is not a constructor: K-like recursors and
+        // structures, as the NbE checker's `v_iota_without_constructor`.
+        let rec = &self.recursors[&name];
+        if let Some(k_indices) = rec.k_indices.clone() {
+            let [(_, rhs, 0)] = rec.rules[..] else {
+                return Ok(t);
+            };
+            let (np, ni) = (rec.num_params, rec.num_indices);
+            let mut env = root;
+            for &p in &xs[..np] {
+                env = self.h_push(env, p);
+            }
+            for (offset, &index) in k_indices.iter().take(ni).enumerate() {
+                let expected = self.h_eval(index, env)?;
+                if !self.h_eq(expected, xs[before + offset])? {
+                    return Ok(t);
+                }
+            }
+            return self.h_apply_rule(rhs, root, &xs[..before], &[], &xs[pos + 1..]);
+        }
+        let Some(structure) = rec.structure else {
+            return Ok(t);
+        };
+        let (major_sort_check, structure_sort) = (rec.major_sort_check, rec.structure_sort);
+        let (_, rhs, arity) = rec.rules[0];
+        if major_sort_check {
+            let ty = self.h_known_type(major)?;
+            let ty = self.h_whnf(ty)?;
+            if !matches!(self.h_node(self.h_head(ty)), Const(s, _) if s == structure) {
+                return Ok(t);
+            }
+            if self.h_prop(ty)? {
+                return Ok(t);
+            }
+        }
+        if let Some(sort) = structure_sort {
+            let sub = self.hc.env[root as usize].sub;
+            let u = self.h_univ(sort, sub)?;
+            if self.h_zero(u)? {
+                return Ok(t);
+            }
+        }
+        let mut fields = Args::new();
+        for i in 0..arity {
+            fields.push(self.h_v(Proj(structure, i as u32, major)));
+        }
+        self.h_apply_rule(rhs, root, &xs[..before], fields.as_slice(), &xs[pos + 1..])
+    }
+
+    pub(super) fn h_delta_height(&self, t: V) -> Option<u32> {
+        let Const(n, _) = self.h_node(self.h_head(t)) else {
+            return None;
+        };
+        self.h_unfoldable(n).map(|(_, _, h)| h)
+    }
+
+    pub(super) fn h_delta(&mut self, t: V) -> R<V> {
+        let cached = self.hc.memo[t as usize].delta;
+        if cached != 0 {
+            return Ok(cached);
+        }
+        let Const(n, us) = self.h_node(self.h_head(t)) else {
+            return Ok(t);
+        };
+        let Some((value, params, _)) = self.h_unfoldable(n) else {
+            return Ok(t);
+        };
+        if params.len() != us.len() {
+            stop!();
+        }
+        let root = self.h_root(params, us);
+        let args = self.h_args_of(t);
+        let r = self.h_apply_source(value, root, args.as_slice())?;
+        self.hc.memo[t as usize].delta = r;
+        Ok(r)
+    }
+
+    pub(super) fn h_whnf(&mut self, t: V) -> R<V> {
+        let cached = self.hc.memo[t as usize].wh;
+        if cached != 0 {
+            return Ok(cached);
+        }
+        self.h_start()?;
+        let mut v = self.h_core(t)?;
+        // A well-typed term can loop under reduction: detect exact cycles
+        // (Brent's algorithm on interned values). A repeated head is stuck.
+        let mut anchor = v;
+        let mut steps = 0u64;
+        loop {
+            let prev = self.hc.memo[v as usize].wh;
+            if prev != 0 {
+                v = prev;
+                break;
+            }
+            if let Some(n) = self.h_reduce_nat(v)? {
+                v = n;
+                break;
+            }
+            let next = self.h_delta(v)?;
+            if next == v {
+                break;
+            }
+            v = self.h_core(next)?;
+            if v == anchor {
+                break;
+            }
+            steps += 1;
+            if steps.is_power_of_two() {
+                anchor = v;
+            }
+        }
+        self.h_finish();
+        self.hc.memo[t as usize].wh = v;
+        Ok(v)
+    }
+
+    // -----------------------------------------------------------------------
+    // Natural number literals
+
+    fn h_number(&mut self, x: V) -> R<Option<NatLit>> {
+        let n = self.h_whnf(x)?;
+        Ok(match self.h_node(n) {
+            Nat(k) => Some(k),
+            Const(k, _) if k == self.hc_names().zero => Some(NatLit::ZERO),
+            _ => None,
+        })
+    }
+
+    /// Whether `v` is a natural number operation applied to its operands.
+    pub(super) fn h_numeric(&self, v: V) -> bool {
+        let App(f, _, n) = self.h_node(v) else {
+            return false;
+        };
+        let Const(k, ls) = self.h_node(f) else {
+            return false;
+        };
+        ls.is_empty()
+            && ((n == 1 && k == self.hc_names().succ)
+                || (n == 2 && self.fast_const(k).is_some_and(|fc| fc.native_op.is_some())))
+    }
+
+    pub(super) fn h_reduce_nat(&mut self, v: V) -> R<Option<V>> {
+        let App(f, _, len) = self.h_node(v) else {
+            return Ok(None);
+        };
+        let Const(n, ls) = self.h_node(f) else {
+            return Ok(None);
+        };
+        if !ls.is_empty() || !self.has_nat() {
+            return Ok(None);
+        }
+        let names = self.hc_names();
+        if len == 1 && n == names.succ {
+            let b = self.h_slice(v)[0];
+            let Some(y) = self.h_number(b)? else {
+                return Ok(None);
+            };
+            let r = match y.to_u64() {
+                Some(k) if k < u64::MAX => NatLit::from_u64(k + 1),
+                _ => NatLit::from_big(y.to_biguint() + 1u32),
+            };
+            return Ok(Some(self.h_v(Nat(r))));
+        }
+        if len != 2 {
+            return Ok(None);
+        }
+        let Some(op) = self.fast_const(n).and_then(|fc| fc.native_op) else {
+            return Ok(None);
+        };
+        let (a, b) = (self.h_slice(v)[0], self.h_slice(v)[1]);
+        let Some(x) = self.h_number(a)? else {
+            return Ok(None);
+        };
+        let Some(y) = self.h_number(b)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.h_nat_op(op, x, y)?))
+    }
+
+    fn h_nat_op(&mut self, op: NatOp, x: NatLit, y: NatLit) -> R<V> {
+        if let (Some(a), Some(b)) = (x.to_u64(), y.to_u64())
+            && let Some(r) = arithmetic::compute_small(op, a, b)
+        {
+            return Ok(match r {
+                NatValue::Small(n) => self.h_v(Nat(NatLit::from_u64(n))),
+                NatValue::Big(n) => self.h_v(Nat(NatLit::from_big(n))),
+                NatValue::Bool(b) => self.h_boolean(b)?,
+            });
+        }
+        let Ok(r) = arithmetic::compute(op, &x.to_biguint(), &y.to_biguint()) else {
+            stop!()
+        };
+        Ok(match r {
+            NatResult::Nat(n) => self.h_v(Nat(NatLit::from_big(n))),
+            NatResult::Bool(b) => self.h_boolean(b)?,
+        })
+    }
+
+    fn h_boolean(&mut self, b: bool) -> R<V> {
+        let names = self.hc_names();
+        let n = if b { names.yes } else { names.no };
+        if self.fast_const(n).is_none() {
+            stop!();
+        }
+        Ok(self.h_v(Const(n, Levels::EMPTY)))
+    }
+
+    /// A literal as a constructor application.
+    pub(super) fn h_expand_literal(&mut self, v: V) -> R<V> {
+        let Nat(n) = self.h_node(v) else {
+            if let Str(s) = self.h_node(v) {
+                return self.h_expand_string(s);
+            }
+            return Ok(v);
+        };
+        if !self.has_nat() {
+            stop!();
+        }
+        let names = self.hc_names();
+        if n.is_zero() {
+            return Ok(self.h_v(Const(names.zero, Levels::EMPTY)));
+        }
+        let pred = self.h_v(Nat(n.pred()));
+        let succ = self.h_v(Const(names.succ, Levels::EMPTY));
+        Ok(self.h_app(succ, pred))
+    }
+
+    /// A string literal as `String.ofList` of its characters.
+    fn h_expand_string(&mut self, s: StrLit) -> R<V> {
+        let of_list = Name::new("s6:Strings6:ofList");
+        if self.fast_const(of_list).is_none() {
+            stop!();
+        }
+        let of_list = self.h_v(Const(of_list, Levels::EMPTY));
+        let ch = self.h_v(Const(Name::new("s4:Char"), Levels::EMPTY));
+        let of_nat = self.h_v(Const(Name::new("s4:Chars5:ofNat"), Levels::EMPTY));
+        let u0 = Levels::from_univs(&[Univ::ZERO]);
+        let nil = self.h_v(Const(Name::new("s4:Lists3:nil"), u0));
+        let cons = self.h_v(Const(Name::new("s4:Lists4:cons"), u0));
+        let mut tail = self.h_app(nil, ch);
+        for c in s.as_str().chars().rev() {
+            self.h_start()?;
+            self.h_finish();
+            let code = self.h_v(Nat(NatLit::from_u64(u64::from(u32::from(c)))));
+            let value = self.h_app(of_nat, code);
+            tail = self.h_apps(cons, &[ch, value, tail]);
+        }
+        let s = self.h_app(of_list, tail);
+        self.h_whnf(s)
+    }
+}

@@ -918,6 +918,7 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
         let (accepted, bailed) = crate::kernel::nbe::statistics();
         eprintln!("[aitp] nbe accepted {accepted}, left to the kernel {bailed}, steps {}", crate::kernel::nbe::STEPS.load(std::sync::atomic::Ordering::Relaxed));
         eprintln!("[aitp] nbe gave up at lines {:?}", &crate::kernel::nbe::bail_lines()[..crate::kernel::nbe::bail_lines().len().min(12)]);
+        eprintln!("[aitp] {}", crate::kernel::hc_statistics());
     }
     failure.into_inner().unwrap().map(|(_, err)| err)
 }

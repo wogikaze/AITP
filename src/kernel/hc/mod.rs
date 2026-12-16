@@ -1,0 +1,1420 @@
+//! A first attempt at checking a definition or theorem on hash-consed
+//! values, as `leck-kernel` (Apache-2.0) does.
+//!
+//! Every value is interned in a per-worker heap, and carries a memo of its
+//! type, its weak-head forms and its delta step. Environments are interned
+//! too, so evaluating the same expression in the same environment gives the
+//! same value, whichever declaration asks. The heap survives from one
+//! declaration to the next until it grows too large, so the facts it holds
+//! (types, normal forms, equalities) are shared by consecutive declarations.
+//!
+//! Like the NbE checker, it only ever accepts: whenever it cannot establish
+//! that a declaration is well typed, it stops (`Stop`) and the declaration is
+//! left to the NbE checker, and then to the substitution kernel, which
+//! decide it. So it must be sound, but need not be complete.
+
+use super::{
+    FLAG_HAS_VALUE, FLAG_INDUCTIVE, FLAG_PARTIAL, FLAG_QUOTIENT, FLAG_RECURSOR, FLAG_UNSAFE, Kernel,
+};
+use crate::{
+    arena::{
+        expr::{ExprId, Node},
+        level::{LevelNode, Levels, Univ},
+        lit::{NatLit, StrLit},
+        name::{Name, Params},
+    },
+    hash::HashMap,
+};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+mod eq;
+mod infer;
+mod reduce;
+
+/// Giving up: the declaration is left to the NbE checker.
+#[derive(Debug)]
+pub(super) struct Stop(pub u32);
+
+type R<T> = Result<T, Stop>;
+
+macro_rules! stop {
+    () => {
+        return Err(Stop(line!()))
+    };
+}
+pub(super) use stop;
+
+/// A value: an index into the heap. Zero is never a value (it marks an
+/// absent memo entry).
+type V = u32;
+/// An environment: an index into the heap's environment rows.
+type Env = u32;
+
+/// The tag of a local identifier that is unique in the heap, and of a
+/// binder scope that abstracts a value over such a local.
+const ABS: u32 = 1 << 31;
+/// A closed value put in the environment slots a body never reads.
+const PLACEHOLDER: V = 1;
+
+/// Steps after which a declaration is left to the NbE checker.
+const STEP_LIMIT: u64 = 8_000_000;
+/// Recursion depth after which a declaration is left to the NbE checker.
+const DEPTH_LIMIT: u32 = 20_000;
+
+/// A binder body: either a source expression with its environment
+/// (`Scope(expr, env)`), or a value abstracted over a unique local
+/// (`Scope(ABS | local, body)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scope(u32, u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Val {
+    Sort(Univ),
+    Local(u32, V),
+    Const(Name, Levels),
+    /// Head, first argument in `args`, number of arguments.
+    App(V, u32, u32),
+    Pi(V, Scope),
+    Lam(V, Scope),
+    Let(V, V, V),
+    Proj(Name, u32, V),
+    Nat(NatLit),
+    Str(StrLit),
+}
+use Val::*;
+
+#[derive(Clone, Copy, Default)]
+struct Memo {
+    /// The type; with `ABS` set, a type computed for conversion only, which
+    /// never stands for a check.
+    ty: V,
+    core: V,
+    wh: V,
+    delta: V,
+    /// The free locals (`locals`).
+    top: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Binding {
+    slot: V,
+    sub: u32,
+    /// `jump[0]` is this row, `jump[k]` its `k`th ancestor. A root links to
+    /// itself at every distance.
+    jump: [Env; 9],
+    /// The child of this row whose slot is the placeholder.
+    pad: Env,
+    top: u32,
+}
+
+/// Arguments kept on the stack when there are few.
+struct Args {
+    inline: [V; 12],
+    len: usize,
+    heap: Vec<V>,
+}
+
+impl Args {
+    fn new() -> Self {
+        Self {
+            inline: [0; 12],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+    fn from_slice(xs: &[V]) -> Self {
+        let mut a = Self::new();
+        if xs.len() <= 12 {
+            a.inline[..xs.len()].copy_from_slice(xs);
+        } else {
+            a.heap.extend_from_slice(xs);
+        }
+        a.len = xs.len();
+        a
+    }
+    fn push(&mut self, x: V) {
+        if self.len < 12 {
+            self.inline[self.len] = x;
+        } else {
+            if self.len == 12 {
+                self.heap.extend_from_slice(&self.inline);
+            }
+            self.heap.push(x);
+        }
+        self.len += 1;
+    }
+    fn as_slice(&self) -> &[V] {
+        if self.len <= 12 {
+            &self.inline[..self.len]
+        } else {
+            &self.heap
+        }
+    }
+    fn as_mut_slice(&mut self) -> &mut [V] {
+        if self.len <= 12 {
+            &mut self.inline[..self.len]
+        } else {
+            &mut self.heap
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free locals: a conservative set of local identifiers (`leck-kernel`'s
+// `locals`). Small sets record identifiers 0..31; above that, a tagged
+// maximum stands for every identifier up to it.
+
+#[inline(always)]
+fn merge(a: u32, b: u32) -> u32 {
+    let both = a | b;
+    if both >= ABS { a.max(b) } else { both }
+}
+
+#[inline(always)]
+fn mark(i: u32) -> u32 {
+    if i & ABS != 0 {
+        return 1 << (i & 15);
+    }
+    if i < 31 { 1 << i } else { ABS + (i - 31) }
+}
+
+#[inline]
+fn absent(m: u32, i: u32) -> bool {
+    if m >= ABS {
+        return i < ABS && i > m - ABS + 31;
+    }
+    mark(i) & m == 0
+}
+
+/// An identifier not in `used`, starting from a hint.
+#[inline]
+fn fresh(used: u32, domain: u32) -> u32 {
+    if used >= ABS - 1 {
+        used - (ABS - 1) + 31
+    } else {
+        let off = domain & 31;
+        (off + (used | ABS).rotate_right(off).trailing_ones()) & 31
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hash tables
+
+#[inline(always)]
+fn fold(x: u32, y: u32) -> u32 {
+    x.wrapping_mul(0x9e37_79b1).rotate_left(11) ^ y
+}
+
+#[inline(always)]
+fn mix(x: u32, y: u32) -> u32 {
+    fold(x, y).wrapping_mul(0x85eb_ca6b)
+}
+
+fn fingerprint(t: Val) -> u32 {
+    let (x, y) = match t {
+        App(..) => unreachable!(),
+        Pi(d, s) => (fold(d, s.0) ^ 0x172d_7111, s.1),
+        Lam(d, s) => (fold(d, s.0) ^ 0x537a_dc47, s.1),
+        Let(d, x, b) => (fold(d, x) ^ 0xed4e_7789, b),
+        Proj(n, i, x) => (fold(n.raw(), i) ^ 0xfb77_836d, x),
+        Const(n, l) => (n.raw() ^ 0x615b_e7ab, l.raw()),
+        Local(i, t) => (i ^ 0x3972_5e09, t),
+        Nat(n) => ((n.raw() >> 32) as u32 ^ 0x1423_3e5d, n.raw() as u32),
+        Str(s) => (3, s.raw()),
+        Sort(u) => (4, u.raw()),
+    };
+    mix(x, y)
+}
+
+/// Open addressing over indices into a backing vector. A hash is only a
+/// hint: a hit always compares the whole key.
+#[derive(Default)]
+struct Index {
+    entries: Vec<u64>,
+    shift: u32,
+}
+
+impl Index {
+    #[cold]
+    fn grow(&mut self) {
+        let n = (self.entries.len() * 2).max(16384);
+        let mut dest = vec![0; n];
+        let shift = n.leading_zeros() + 1 - (usize::BITS - 32);
+        for &slot in &self.entries {
+            if slot == 0 {
+                continue;
+            }
+            let mut j = ((slot as u32) >> shift) as usize;
+            while dest[j] != 0 {
+                j = (j + 1) & (n - 1);
+            }
+            dest[j] = slot;
+        }
+        self.entries = dest;
+        self.shift = shift;
+    }
+
+    fn clear(&mut self) {
+        self.entries.fill(0);
+    }
+
+    /// The index of an existing key, or `None` after recording `len` as
+    /// the index of a new one.
+    #[inline]
+    fn register(&mut self, len: usize, hash: u32, same: impl Fn(usize) -> bool) -> Option<u32> {
+        if len * 4 >= self.entries.len() * 3 {
+            self.grow();
+        }
+        let mut pos = (hash >> self.shift) as usize;
+        loop {
+            let slot = self.entries[pos];
+            if slot == 0 {
+                self.entries[pos] = u64::from(hash) | ((len as u64) << 32);
+                return None;
+            }
+            if slot as u32 == hash && same((slot >> 32) as usize) {
+                return Some((slot >> 32) as u32);
+            }
+            pos = (pos + 1) & (self.entries.len() - 1);
+        }
+    }
+}
+
+/// A direct-mapped cache of evaluations by expression and environment.
+struct ValueCache {
+    slots: Box<[(u64, V)]>,
+    writes: usize,
+}
+
+impl ValueCache {
+    const BITS: u32 = 18;
+
+    fn new() -> Self {
+        Self {
+            slots: Box::new([]),
+            writes: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn pos(a: u32, b: u32) -> usize {
+        ((u64::from(a) << 32 | u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            >> (64 - Self::BITS)) as usize
+    }
+
+    #[inline(always)]
+    fn get(&self, a: u32, b: u32) -> V {
+        let Some(&(k, v)) = self.slots.get(Self::pos(a, b)) else {
+            return 0;
+        };
+        if u64::from(a) << 32 | u64::from(b) == k { v } else { 0 }
+    }
+
+    #[inline(always)]
+    fn put(&mut self, a: u32, b: u32, v: V) {
+        if self.slots.is_empty() {
+            self.slots = vec![(0, 0); 1 << Self::BITS].into_boxed_slice();
+        }
+        self.writes += 1;
+        self.slots[Self::pos(a, b)] = (u64::from(a) << 32 | u64::from(b), v);
+    }
+
+    fn clear(&mut self) {
+        if self.writes != 0 {
+            self.slots.fill((0, 0));
+            self.writes = 0;
+        }
+    }
+}
+
+/// What a constructor is: its inductive type and its numbers of parameters
+/// and fields.
+#[derive(Clone, Copy)]
+struct Ctor {
+    induct: Name,
+    params: u32,
+    fields: u32,
+}
+
+/// Declarations checked and left to the NbE checker, for the diagnostics.
+pub(super) static ACCEPTED: AtomicU64 = AtomicU64::new(0);
+pub(super) static STOPPED: AtomicU64 = AtomicU64::new(0);
+pub(super) static STEPS: AtomicU64 = AtomicU64::new(0);
+pub(super) static CLEARS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the hash-consed checker runs (`AITP_HC=0` turns it off).
+pub(super) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AITP_HC").map_or(true, |v| v != "0"))
+}
+
+fn debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AITP_HC_DEBUG").is_some())
+}
+
+/// The per-worker heap of the hash-consed checker.
+pub(super) struct Hc {
+    val: Vec<Val>,
+    args: Vec<V>,
+    memo: Vec<Memo>,
+    ids: Index,
+    env: Vec<Binding>,
+    /// The root environment of each universe substitution (0 if none yet).
+    roots: Vec<Env>,
+    /// Free bound-variable masks by expression, direct-mapped.
+    free: Vec<(u32, u128)>,
+    free_budget: u32,
+    eids: Index,
+    eval: ValueCache,
+    replaced: HashMap<(V, V, V), V>,
+    equal: HashMap<(V, V), bool>,
+    checked_binders: HashMap<V, V>,
+    unique: u32,
+    /// Universe substitutions: parameters and their values.
+    subs: Vec<(Params, Levels)>,
+    subs_map: HashMap<(Params, Levels), u32>,
+    univ_done: HashMap<(Univ, u32), Univ>,
+    levels_done: HashMap<(Levels, u32), Levels>,
+    univ_eq: HashMap<(Univ, Univ), bool>,
+    /// Canonical universe parameters for a declaration's own.
+    canon: Vec<Univ>,
+    ctors: HashMap<Name, Option<Ctor>>,
+    names: Option<Names>,
+    steps: u64,
+    budget: u64,
+    depth: u32,
+    /// The visibility limit of the declarations the heap has served.
+    limit: u32,
+}
+
+/// Constants the checker treats specially.
+#[derive(Clone, Copy)]
+struct Names {
+    nat: Name,
+    zero: Name,
+    succ: Name,
+    string: Name,
+    yes: Name,
+    no: Name,
+    quot_mk: Name,
+    quot_lift: Name,
+    quot_ind: Name,
+}
+
+impl Default for Hc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Hc {
+    pub(super) fn new() -> Self {
+        let mut h = Self {
+            val: Vec::new(),
+            args: Vec::new(),
+            memo: Vec::new(),
+            ids: Index::default(),
+            env: Vec::new(),
+            roots: Vec::new(),
+            free: Vec::new(),
+            free_budget: 0,
+            eids: Index::default(),
+            eval: ValueCache::new(),
+            replaced: HashMap::default(),
+            equal: HashMap::default(),
+            checked_binders: HashMap::default(),
+            unique: 0,
+            subs: Vec::new(),
+            subs_map: HashMap::default(),
+            univ_done: HashMap::default(),
+            levels_done: HashMap::default(),
+            univ_eq: HashMap::default(),
+            canon: Vec::new(),
+            ctors: HashMap::default(),
+            names: None,
+            steps: 0,
+            budget: u64::MAX,
+            depth: 0,
+            limit: 0,
+        };
+        h.init();
+        h
+    }
+
+    fn init(&mut self) {
+        // Value 0 marks an absent memo; value 1 is the interned `Sort 0`,
+        // also the placeholder of unread environment slots.
+        self.val.push(Sort(Univ::ZERO));
+        self.memo.push(Memo::default());
+        self.ids.register(1, fingerprint(Sort(Univ::ZERO)), |_| false);
+        self.val.push(Sort(Univ::ZERO));
+        self.memo.push(Memo::default());
+        self.env.push(Binding {
+            slot: 0,
+            sub: 0,
+            jump: [0; 9],
+            pad: 0,
+            top: 0,
+        });
+        self.roots.push(0);
+        if self.subs.is_empty() {
+            self.subs.push((Params::EMPTY, Levels::EMPTY));
+            self.subs_map.insert((Params::EMPTY, Levels::EMPTY), 0);
+        }
+    }
+
+    /// Forget every value. Needed whenever the arena is truncated (values
+    /// refer to expressions), and to bound the heap.
+    pub(super) fn clear(&mut self) {
+        if self.val.len() <= 2 && self.env.len() <= 1 {
+            return;
+        }
+        CLEARS.fetch_add(1, Relaxed);
+        if self.val.len() > 1_400_000 || self.env.len() > 2_800_000 {
+            let subs = std::mem::take(&mut self.subs);
+            let subs_map = std::mem::take(&mut self.subs_map);
+            let canon = std::mem::take(&mut self.canon);
+            let univ_done = std::mem::take(&mut self.univ_done);
+            let levels_done = std::mem::take(&mut self.levels_done);
+            let univ_eq = std::mem::take(&mut self.univ_eq);
+            let ctors = std::mem::take(&mut self.ctors);
+            let names = self.names;
+            *self = Self::new();
+            self.subs = subs;
+            self.subs_map = subs_map;
+            self.canon = canon;
+            self.univ_done = univ_done;
+            self.levels_done = levels_done;
+            self.univ_eq = univ_eq;
+            self.ctors = ctors;
+            self.names = names;
+            return;
+        }
+        self.val.clear();
+        self.args.clear();
+        self.memo.clear();
+        self.ids.clear();
+        self.env.clear();
+        self.roots.clear();
+        if !self.free.is_empty() {
+            self.free.fill((0, 0));
+        }
+        self.eids.clear();
+        self.eval.clear();
+        self.replaced.clear();
+        self.equal.clear();
+        self.checked_binders.clear();
+        self.unique = 0;
+        self.limit = 0;
+        self.init();
+    }
+
+    fn too_large(&self) -> bool {
+        self.val.len() > 350_000 || self.eval.writes > 700_000 || self.env.len() > 700_000
+    }
+}
+
+impl Kernel {
+    /// Check a definition or theorem on hash-consed values; `false` leaves
+    /// it to the NbE checker.
+    pub(super) fn hc_check(
+        &mut self,
+        params: &[Name],
+        ty: ExprId,
+        value: Option<ExprId>,
+        theorem: bool,
+    ) -> bool {
+        crate::profile_span!("hc_check");
+        let limit = self.order_limit.unwrap_or(u32::MAX);
+        if limit < self.hc.limit || self.hc.too_large() {
+            // A memo made under a later visibility limit could vouch for a
+            // constant this declaration cannot see.
+            self.hc.clear();
+        }
+        self.hc.limit = limit;
+        if self.hc.names.is_none() {
+            self.hc.names = Some(Names {
+                nat: Name::new(super::literal::NAT),
+                zero: Name::new(super::literal::NAT_ZERO),
+                succ: Name::new(super::literal::NAT_SUCC),
+                string: Name::new(super::literal::STRING),
+                yes: Name::new("s4:Bools4:true"),
+                no: Name::new("s4:Bools5:false"),
+                quot_mk: Name::new("s4:Quots2:mk"),
+                quot_lift: Name::new("s4:Quots4:lift"),
+                quot_ind: Name::new("s4:Quots3:ind"),
+            });
+        }
+        self.hc.steps = 0;
+        self.hc.depth = 0;
+        self.hc.budget = u64::MAX;
+        let result = self.hc_declaration(params, ty, value, theorem);
+        let steps = self.hc.steps;
+        if crate::diag::level() >= crate::diag::BASIC {
+            STEPS.fetch_add(steps, Relaxed);
+        }
+        match result {
+            Ok(()) => {
+                ACCEPTED.fetch_add(1, Relaxed);
+                true
+            }
+            Err(Stop(line)) => {
+                STOPPED.fetch_add(1, Relaxed);
+                if debug() {
+                    eprintln!("HC STOP line {} at {line} after {steps} steps", self.line);
+                }
+                // An interrupted computation can leave the depth counter and
+                // a speculation budget behind, never a wrong memo.
+                self.hc.depth = 0;
+                self.hc.budget = u64::MAX;
+                false
+            }
+        }
+    }
+
+    #[inline]
+    fn hc_names(&self) -> Names {
+        self.hc.names.expect("names set at the start of a check")
+    }
+
+    // -----------------------------------------------------------------------
+    // Values
+
+    #[inline(always)]
+    fn h_node(&self, v: V) -> Val {
+        self.hc.val[v as usize]
+    }
+
+    #[inline]
+    fn h_v(&mut self, t: Val) -> V {
+        let h = &mut self.hc;
+        let vals = &h.val;
+        let id = vals.len();
+        if let Some(v) = h.ids.register(id, fingerprint(t), |j| vals[j] == t) {
+            return v;
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let top = match t {
+            Local(i, ty) => merge(h.memo[ty as usize].top, mark(i)),
+            App(..) => unreachable!(),
+            Proj(_, _, x) => h.memo[x as usize].top,
+            Pi(d, s) | Lam(d, s) => merge(h.memo[d as usize].top, self.h_scope_top(s)),
+            Let(d, x, b) => merge(
+                merge(h.memo[d as usize].top, h.memo[x as usize].top),
+                h.memo[b as usize].top,
+            ),
+            _ => 0,
+        };
+        let h = &mut self.hc;
+        h.memo.push(Memo {
+            top,
+            ..Memo::default()
+        });
+        h.val.push(t);
+        id as V
+    }
+
+    #[inline]
+    fn h_app(&mut self, f: V, x: V) -> V {
+        self.h_apps(f, &[x])
+    }
+
+    fn h_apps(&mut self, f: V, xs: &[V]) -> V {
+        if xs.is_empty() {
+            return f;
+        }
+        if let App(g, ..) = self.h_node(f) {
+            let mut args = Args::from_slice(self.h_slice(f));
+            for &x in xs {
+                args.push(x);
+            }
+            return self.h_reg(g, args.as_slice());
+        }
+        self.h_reg(f, xs)
+    }
+
+    /// Intern an application of a non-application head.
+    fn h_reg(&mut self, f: V, xs: &[V]) -> V {
+        let mut hash = f;
+        for &x in xs {
+            hash = fold(hash, x);
+        }
+        let n = u32::try_from(xs.len()).expect("application arity");
+        let h = &mut self.hc;
+        let vals = &h.val;
+        let args = &h.args;
+        let id = vals.len();
+        if let Some(v) = h.ids.register(id, mix(hash, n), |j| {
+            matches!(vals[j], App(g, start, k)
+                if f == g && n == k && *xs == args[start as usize..][..k as usize])
+        }) {
+            return v;
+        }
+        let mut top = h.memo[f as usize].top;
+        for &x in xs {
+            top = merge(top, h.memo[x as usize].top);
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(h.args.len()).expect("argument offset");
+        h.args.extend_from_slice(xs);
+        h.val.push(App(f, start, n));
+        h.memo.push(Memo {
+            top,
+            ..Memo::default()
+        });
+        id as V
+    }
+
+    /// A local that occurs nowhere else in the heap.
+    fn h_local(&mut self, ty: V) -> R<V> {
+        self.hc.unique = self.hc.unique.checked_add(1).ok_or(Stop(line!()))?;
+        if self.hc.unique >= ABS {
+            stop!();
+        }
+        Ok(self.h_v(Local(ABS | self.hc.unique, ty)))
+    }
+
+    #[inline(always)]
+    fn h_top(&self, v: V) -> u32 {
+        self.hc.memo[v as usize].top
+    }
+
+    #[inline]
+    fn h_scope_top(&self, s: Scope) -> u32 {
+        if s.0 & ABS != 0 {
+            merge(self.h_top(s.1), self.h_top(s.0 & !ABS))
+        } else {
+            self.hc.env[s.1 as usize].top
+        }
+    }
+
+    /// A local of type `domain` that does not occur in `top`: the same one
+    /// every time, so that opening the same binder gives the same body.
+    #[inline]
+    fn h_eigen(&mut self, domain: V, top: u32) -> V {
+        let used = merge(top, self.h_top(domain));
+        self.h_v(Local(fresh(used, domain), domain))
+    }
+
+    fn h_abstract_pi(&mut self, x: V, b: V) -> V {
+        let Local(_, ty) = self.h_node(x) else {
+            unreachable!()
+        };
+        self.h_v(Pi(ty, Scope(ABS | x, b)))
+    }
+
+    #[inline(always)]
+    fn h_head(&self, v: V) -> V {
+        if let App(f, ..) = self.h_node(v) { f } else { v }
+    }
+
+    #[inline]
+    fn h_slice(&self, v: V) -> &[V] {
+        if let App(_, start, n) = self.h_node(v) {
+            &self.hc.args[start as usize..][..n as usize]
+        } else {
+            &[]
+        }
+    }
+
+    #[inline]
+    fn h_args_of(&self, v: V) -> Args {
+        Args::from_slice(self.h_slice(v))
+    }
+
+    #[inline]
+    fn h_start(&mut self) -> R<()> {
+        self.hc.steps += 1;
+        if self.hc.steps >= self.hc.budget || self.hc.steps >= STEP_LIMIT {
+            stop!();
+        }
+        if self.hc.depth >= DEPTH_LIMIT {
+            stop!();
+        }
+        self.hc.depth += 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn h_finish(&mut self) {
+        self.hc.depth -= 1;
+    }
+
+    // -----------------------------------------------------------------------
+    // Universes
+
+    /// The substitution of `levels` for `params`.
+    fn h_bind(&mut self, params: Params, levels: Levels) -> u32 {
+        if params.is_empty() && levels.is_empty() {
+            return 0;
+        }
+        if let Some(&s) = self.hc.subs_map.get(&(params, levels)) {
+            return s;
+        }
+        let s = self.hc.subs.len() as u32;
+        self.hc.subs.push((params, levels));
+        self.hc.subs_map.insert((params, levels), s);
+        s
+    }
+
+    fn h_univ(&mut self, u: Univ, sub: u32) -> R<Univ> {
+        if !u.has_param() {
+            return Ok(u);
+        }
+        if let Some(&r) = self.hc.univ_done.get(&(u, sub)) {
+            return Ok(r);
+        }
+        let (params, levels) = self.hc.subs[sub as usize];
+        let Some(r) = subst_univ(u, params.as_slice(), levels.as_slice()) else {
+            stop!();
+        };
+        self.hc.univ_done.insert((u, sub), r);
+        Ok(r)
+    }
+
+    fn h_levels(&mut self, ls: Levels, sub: u32) -> R<Levels> {
+        if !ls.has_param() {
+            return Ok(ls);
+        }
+        if let Some(&r) = self.hc.levels_done.get(&(ls, sub)) {
+            return Ok(r);
+        }
+        let mut out = Vec::with_capacity(ls.len());
+        for &u in ls.as_slice() {
+            out.push(self.h_univ(u, sub)?);
+        }
+        let r = Levels::from_univs(&out);
+        self.hc.levels_done.insert((ls, sub), r);
+        Ok(r)
+    }
+
+    fn h_univ_eq(&mut self, a: Univ, b: Univ) -> R<bool> {
+        if a == b {
+            return Ok(true);
+        }
+        let key = if a.raw() < b.raw() { (a, b) } else { (b, a) };
+        if let Some(&r) = self.hc.univ_eq.get(&key) {
+            return Ok(r);
+        }
+        let r = self.level_eq(a, b).map_err(|_| Stop(line!()))?;
+        self.hc.univ_eq.insert(key, r);
+        Ok(r)
+    }
+
+    fn h_same_levels(&mut self, a: Levels, b: Levels) -> R<bool> {
+        if a == b {
+            return Ok(true);
+        }
+        let (x, y) = (a.as_slice(), b.as_slice());
+        if x.len() != y.len() {
+            return Ok(false);
+        }
+        for i in 0..x.len() {
+            if !self.h_univ_eq(x[i], y[i])? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether a level is zero for every value of its parameters.
+    fn h_zero(&mut self, u: Univ) -> R<bool> {
+        if u.is_zero() {
+            return Ok(true);
+        }
+        self.h_univ_eq(u, Univ::ZERO)
+    }
+
+    /// The canonical universe parameters of a declaration with `n`.
+    fn h_canonical(&mut self, n: usize) -> Levels {
+        while self.hc.canon.len() < n {
+            let s = format!("_hc{}", self.hc.canon.len());
+            let name = Name::new(&format!("s{}:{s}", s.len()));
+            self.hc.canon.push(Univ::param(name));
+        }
+        Levels::from_univs(&self.hc.canon[..n])
+    }
+
+    // -----------------------------------------------------------------------
+    // Environments
+
+    #[inline]
+    fn h_binding(&mut self, b: Binding) -> Env {
+        let id = Env::try_from(self.hc.env.len()).expect("environment ID");
+        self.hc.env.push(b);
+        id
+    }
+
+    fn h_root(&mut self, params: Params, levels: Levels) -> Env {
+        let sub = self.h_bind(params, levels);
+        self.h_root_of(sub)
+    }
+
+    fn h_root_of(&mut self, sub: u32) -> Env {
+        if sub == 0 {
+            return 0;
+        }
+        if let Some(&env) = self.hc.roots.get(sub as usize)
+            && env != 0
+        {
+            return env;
+        }
+        let id = self.hc.env.len() as Env;
+        let env = self.h_binding(Binding {
+            slot: 0,
+            sub,
+            jump: [id; 9],
+            pad: 0,
+            top: 0,
+        });
+        if self.hc.roots.len() <= sub as usize {
+            self.hc.roots.resize(sub as usize + 1, 0);
+        }
+        self.hc.roots[sub as usize] = env;
+        env
+    }
+
+    #[inline]
+    fn h_push(&mut self, env: Env, x: V) -> Env {
+        if x == PLACEHOLDER {
+            let v = self.hc.env[env as usize].pad;
+            if v != 0 {
+                return v;
+            }
+        } else {
+            let key = u64::from(x) | (u64::from(env) << 32);
+            let hash = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
+            let nodes = &self.hc.env;
+            if let Some(id) = self
+                .hc
+                .eids
+                .register(nodes.len(), hash, |i| nodes[i].jump[1] == env && nodes[i].slot == x)
+            {
+                return id;
+            }
+        }
+        let rows = &self.hc.env;
+        let parent = rows[env as usize];
+        let jump = [
+            rows.len() as u32,
+            env,
+            parent.jump[1],
+            parent.jump[2],
+            parent.jump[3],
+            parent.jump[4],
+            parent.jump[5],
+            parent.jump[6],
+            parent.jump[7],
+        ];
+        let b = Binding {
+            slot: x,
+            sub: parent.sub,
+            jump,
+            pad: 0,
+            top: merge(parent.top, self.h_top(x)),
+        };
+        if x == PLACEHOLDER {
+            let len = self.hc.env.len() as u32;
+            self.hc.env[env as usize].pad = len;
+        }
+        self.h_binding(b)
+    }
+
+    /// The environment of `body` under a binder bound to `x`.
+    #[inline]
+    fn h_extend(&mut self, env: Env, x: V, body: ExprId) -> Env {
+        match self.arena.bvar_mask(body) {
+            0 => {
+                let sub = self.hc.env[env as usize].sub;
+                self.h_root_of(sub)
+            }
+            mask if mask & 1 == 0 => self.h_push(env, PLACEHOLDER),
+            _ => self.h_push(env, x),
+        }
+    }
+
+    fn h_inst(&mut self, s: Scope, arg: V) -> R<V> {
+        if s.0 & ABS != 0 {
+            return self.h_replace(s.1, s.0 & !ABS, arg);
+        }
+        let body = expr(s.0);
+        let env = self.h_extend(s.1, arg, body);
+        self.h_eval(body, env)
+    }
+
+    #[inline]
+    fn h_outer(&self, mut env: Env, i: u32) -> Env {
+        let mut n = i;
+        while n >= 8 {
+            env = self.hc.env[env as usize].jump[8];
+            n -= 8;
+        }
+        self.hc.env[env as usize].jump[(n & 7) as usize]
+    }
+
+    #[inline(always)]
+    fn h_slot(&self, env: Env, i: u32) -> R<V> {
+        if i >= env {
+            stop!();
+        }
+        let env = self.h_outer(env, i);
+        let v = self.hc.env[env as usize].slot;
+        if v == 0 {
+            stop!();
+        }
+        Ok(v)
+    }
+
+    /// The exact free bound variables of `e` below 127 (all of them, if
+    /// any is above or the search gives up).
+    fn h_free_mask(&mut self, e: ExprId, depth: u16) -> u128 {
+        let small = self.arena.bvar_mask(e);
+        if small & crate::arena::interner::BVAR_MASK_OVERFLOW == 0 {
+            return u128::from(small);
+        }
+        if depth == 0 || self.hc.free_budget == 0 {
+            return u128::MAX;
+        }
+        self.hc.free_budget -= 1;
+        if self.hc.free.is_empty() {
+            self.hc.free = vec![(0, 0); 1 << 15];
+        }
+        let bucket = (e.raw() & 32767) as usize;
+        let (prior, m) = self.hc.free[bucket];
+        if prior == e.raw() {
+            return m;
+        }
+        let outer = |m: u128| if m == u128::MAX { m } else { m >> 1 };
+        let mask = match *self.arena.get(e) {
+            Node::Bvar(b) => {
+                if b < 127 {
+                    1 << b
+                } else {
+                    u128::MAX
+                }
+            }
+            Node::App(f, a) => self.h_free_mask(f, depth - 1) | self.h_free_mask(a, depth - 1),
+            Node::Pi(d, b) | Node::Lam(d, b) => {
+                self.h_free_mask(d, depth - 1) | outer(self.h_free_mask(b, depth - 1))
+            }
+            Node::Proj(_, _, x) => self.h_free_mask(x, depth - 1),
+            Node::Let(t, x, b) => {
+                self.h_free_mask(t, depth - 1)
+                    | self.h_free_mask(x, depth - 1)
+                    | outer(self.h_free_mask(b, depth - 1))
+            }
+            _ => 0,
+        };
+        self.hc.free[bucket] = (e.raw(), mask);
+        mask
+    }
+
+    /// The closure of a binder body: the environment cut down to the slots
+    /// the body reads, so that equal closures are the same value.
+    fn h_capture(&mut self, b: ExprId, env: Env) -> R<Scope> {
+        if b.raw() >= ABS {
+            stop!();
+        }
+        if env == 0 {
+            return Ok(Scope(b.raw(), 0));
+        }
+        let needs = self.arena.bvar_mask(b);
+        let open = self.arena.has_univ_param(b);
+        let top = self.hc.env[env as usize];
+        let sub = if open { top.sub } else { 0 };
+        let scope = self.h_root_of(sub);
+        if top.slot == 0 || needs < 2 {
+            return Ok(Scope(b.raw(), scope));
+        }
+        let mask = if needs & crate::arena::interner::BVAR_MASK_OVERFLOW != 0 {
+            self.hc.free_budget = 4096;
+            self.h_free_mask(b, 192)
+        } else {
+            u128::from(needs)
+        };
+        if mask == u128::MAX {
+            return Ok(Scope(b.raw(), env));
+        }
+        self.h_capture_mask(b, env, scope, mask >> 1)
+    }
+
+    fn h_capture_mask(&mut self, e: ExprId, env: Env, root: Env, mut fields: u128) -> R<Scope> {
+        let mut scope = root;
+        let mut old = env;
+        let mut xs = [0u32; 128];
+        let mut len = 0;
+        let mut last = 0;
+        while fields != 0 {
+            let row = self.hc.env[old as usize];
+            if row.slot == 0 {
+                stop!();
+            }
+            let slot = if fields & 1 == 0 { PLACEHOLDER } else { row.slot };
+            xs[len] = slot;
+            len += 1;
+            if slot != row.slot {
+                last = len;
+                scope = row.jump[1];
+            }
+            old = row.jump[1];
+            fields >>= 1;
+        }
+        if old != root {
+            last = len;
+            scope = root;
+        } else if last == 0 {
+            return Ok(Scope(e.raw(), env));
+        }
+        for &x in xs[..last].iter().rev() {
+            scope = self.h_push(scope, x);
+        }
+        Ok(Scope(e.raw(), scope))
+    }
+
+    // -----------------------------------------------------------------------
+    // Evaluation
+
+    #[inline]
+    fn h_eval(&mut self, e: ExprId, env: Env) -> R<V> {
+        let node = *self.arena.get(e);
+        if let Node::Bvar(i) = node {
+            return self.h_slot(env, u32::try_from(i).map_err(|_| Stop(line!()))?);
+        }
+        let mask = self.arena.bvar_mask(e);
+        let key = if mask != 0 {
+            if mask & 1 != 0 {
+                env
+            } else {
+                self.h_outer(env, mask.trailing_zeros())
+            }
+        } else if !self.arena.has_univ_param(e) {
+            0
+        } else {
+            self.hc.env[env as usize].sub
+        };
+        let cached = self.hc.eval.get(e.raw(), key);
+        if cached != 0 {
+            return Ok(cached);
+        }
+        self.h_start()?;
+        let v = match node {
+            Node::App(..) => self.h_eval_app(e, env)?,
+            Node::Const(n, ls) => {
+                let sub = self.hc.env[env as usize].sub;
+                let ls = self.h_levels(ls, sub)?;
+                self.h_v(Const(n, ls))
+            }
+            Node::Sort(u) => {
+                let sub = self.hc.env[env as usize].sub;
+                let u = self.h_univ(u, sub)?;
+                self.h_v(Sort(u))
+            }
+            Node::Lam(d, b) => {
+                let d = self.h_eval(d, env)?;
+                let s = self.h_capture(b, env)?;
+                self.h_v(Lam(d, s))
+            }
+            Node::Pi(d, b) => {
+                let d = self.h_eval(d, env)?;
+                let s = self.h_capture(b, env)?;
+                self.h_v(Pi(d, s))
+            }
+            Node::Let(t, x, b) => {
+                let t = self.h_eval(t, env)?;
+                let x = self.h_eval(x, env)?;
+                let env2 = self.h_push(env, x);
+                let b = self.h_eval(b, env2)?;
+                self.h_v(Let(t, x, b))
+            }
+            Node::Nat(n) => self.h_v(Nat(n)),
+            Node::String(s) => self.h_v(Str(s)),
+            Node::Proj(n, i, x) => {
+                let x = self.h_eval(x, env)?;
+                self.h_v(Proj(n, i, x))
+            }
+            Node::Bvar(_) | Node::Local(_) | Node::ErasedProof => stop!(),
+        };
+        self.h_finish();
+        self.hc.eval.put(e.raw(), key, v);
+        Ok(v)
+    }
+
+    fn h_eval_app(&mut self, e: ExprId, env: Env) -> R<V> {
+        let mut spine = [None::<ExprId>; 16];
+        let mut n = 0;
+        let mut extra = Vec::new();
+        let mut f = e;
+        while let Node::App(g, a) = *self.arena.get(f) {
+            if n < 16 {
+                spine[n] = Some(a);
+            } else {
+                extra.push(a);
+            }
+            n += 1;
+            f = g;
+        }
+        let head = self.h_eval(f, env)?;
+        let mut args = Args::new();
+        for i in (0..n).rev() {
+            let a = if i < 16 {
+                spine[i].expect("spine argument")
+            } else {
+                extra[i - 16]
+            };
+            args.push(self.h_eval(a, env)?);
+        }
+        Ok(self.h_apps(head, args.as_slice()))
+    }
+
+    // -----------------------------------------------------------------------
+    // Substitution of a value for a local
+
+    /// `v` with `arg` for `local`. Locals are fresh within the heap, so a
+    /// value older than `local` cannot contain it.
+    fn h_replace(&mut self, v: V, local: V, arg: V) -> R<V> {
+        if v == local {
+            return Ok(arg);
+        }
+        if v < local || arg == local {
+            return Ok(v);
+        }
+        if let Local(i, _) = self.h_node(local)
+            && absent(self.h_top(v), i)
+        {
+            return Ok(v);
+        }
+        if let Some(&r) = self.hc.replaced.get(&(v, local, arg)) {
+            return Ok(r);
+        }
+        self.h_start()?;
+        let t = match self.h_node(v) {
+            App(f, ..) => {
+                let mut xs = self.h_args_of(v);
+                let g = self.h_replace(f, local, arg)?;
+                for x in xs.as_mut_slice() {
+                    *x = self.h_replace(*x, local, arg)?;
+                }
+                let r = self.h_apps(g, xs.as_slice());
+                self.h_finish();
+                self.hc.replaced.insert((v, local, arg), r);
+                return Ok(r);
+            }
+            Proj(n, i, x) => Proj(n, i, self.h_replace(x, local, arg)?),
+            Lam(d, s) => Lam(
+                self.h_replace(d, local, arg)?,
+                self.h_replace_scope(s, local, arg)?,
+            ),
+            Pi(d, s) => Pi(
+                self.h_replace(d, local, arg)?,
+                self.h_replace_scope(s, local, arg)?,
+            ),
+            Let(d, x, b) => Let(
+                self.h_replace(d, local, arg)?,
+                self.h_replace(x, local, arg)?,
+                self.h_replace(b, local, arg)?,
+            ),
+            // A local here is the token of a binder: its domain is on the
+            // binder, and it is replaced before the body is looked at.
+            t => t,
+        };
+        self.h_finish();
+        let r = self.h_v(t);
+        self.hc.replaced.insert((v, local, arg), r);
+        Ok(r)
+    }
+
+    /// Whether `y` (a local) may occur in `v`.
+    fn h_captures(&self, v: V, y: V) -> bool {
+        if v <= y {
+            return v == y;
+        }
+        let Local(i, _) = self.h_node(y) else {
+            unreachable!()
+        };
+        if absent(self.h_top(v), i) {
+            return false;
+        }
+        let mut todo = vec![v];
+        let mut seen = crate::hash::HashSet::default();
+        while let Some(t) = todo.pop() {
+            if t == y {
+                return true;
+            }
+            if t < y || !seen.insert(t) {
+                continue;
+            }
+            match self.h_node(t) {
+                App(f, ..) => {
+                    todo.push(f);
+                    todo.extend_from_slice(self.h_slice(t));
+                }
+                Proj(_, _, a) => todo.push(a),
+                Let(d, x, b) => todo.extend([d, x, b]),
+                Lam(d, s) | Pi(d, s) => {
+                    todo.push(d);
+                    if s.0 & ABS != 0 {
+                        if s.0 & !ABS != y {
+                            todo.push(s.1);
+                        }
+                    } else {
+                        let mut env = s.1;
+                        while self.hc.env[env as usize].slot != 0 {
+                            let e = self.hc.env[env as usize];
+                            todo.push(e.slot);
+                            env = e.jump[1];
+                        }
+                    }
+                }
+                Local(_, ty) => todo.push(ty),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn h_replace_scope(&mut self, s: Scope, x: V, a: V) -> R<Scope> {
+        if s.0 & ABS != 0 {
+            let y = s.0 & !ABS;
+            if x == y {
+                return Ok(s);
+            }
+            if !self.h_captures(a, y) {
+                return Ok(Scope(s.0, self.h_replace(s.1, x, a)?));
+            }
+            // Rename the bound local, so that `a` is not captured.
+            let Local(_, ty) = self.h_node(y) else {
+                unreachable!()
+            };
+            let d = self.h_replace(ty, x, a)?;
+            let z = self.h_local(d)?;
+            let t = self.h_replace(s.1, y, z)?;
+            return Ok(Scope(ABS | z, self.h_replace(t, x, a)?));
+        }
+        let mut env = s.1;
+        let mut args = Args::new();
+        while self.hc.env[env as usize].slot != 0 {
+            let e = self.hc.env[env as usize];
+            args.push(self.h_replace(e.slot, x, a)?);
+            env = e.jump[1];
+        }
+        for &k in args.as_slice().iter().rev() {
+            env = self.h_push(env, k);
+        }
+        Ok(Scope(s.0, env))
+    }
+
+    // -----------------------------------------------------------------------
+    // Declarations
+
+    fn h_ctor(&mut self, n: Name) -> Option<Ctor> {
+        if let Some(&c) = self.hc.ctors.get(&n) {
+            return c;
+        }
+        let c = self.h_ctor_uncached(n);
+        self.hc.ctors.insert(n, c);
+        c
+    }
+
+    fn h_ctor_uncached(&self, n: Name) -> Option<Ctor> {
+        let fc = self.fast_const(n)?;
+        if fc.flags & (FLAG_HAS_VALUE | FLAG_INDUCTIVE) != 0 {
+            return None;
+        }
+        let mut ty = fc.ty?;
+        while let Node::Pi(_, body) = *self.arena.get(ty) {
+            ty = body;
+        }
+        let (head, _) = self.arena.application_shape(ty);
+        let Node::Const(induct, _) = *self.arena.get(head) else {
+            return None;
+        };
+        if !self.inductives.contains(&induct) {
+            return None;
+        }
+        let rec = self
+            .recursors
+            .get(&Name::new(&format!("{}s3:rec", induct.as_str())))?;
+        let &(_, _, fields) = rec.rules.iter().find(|(name, _, _)| *name == n)?;
+        Some(Ctor {
+            induct,
+            params: u32::try_from(rec.constructor_params).ok()?,
+            fields: u32::try_from(fields).ok()?,
+        })
+    }
+
+    /// The constructor and number of fields of a structure that has eta.
+    fn h_structure(&self, n: Name) -> Option<(Name, u32)> {
+        let s = self.structures.get(&n)?;
+        if !s.eta {
+            return None;
+        }
+        Some((s.ctor, u32::try_from(s.fields).ok()?))
+    }
+
+    #[inline]
+    fn h_unfoldable(&self, n: Name) -> Option<(ExprId, Params, u32)> {
+        let fc = self.fast_const(n)?;
+        if fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) != 0 {
+            return None;
+        }
+        Some((fc.value?, fc.params, fc.height))
+    }
+
+    /// Diagnostics: a short rendering of a value.
+    #[allow(dead_code)]
+    fn h_show(&self, v: V, depth: u8) -> String {
+        if depth == 0 {
+            return format!("#{v}");
+        }
+        match self.h_node(v) {
+            Const(n, _) => n.as_str().to_string(),
+            App(f, ..) => format!(
+                "({} {})",
+                self.h_show(f, depth - 1),
+                self.h_slice(v)
+                    .iter()
+                    .take(8)
+                    .map(|&x| self.h_show(x, depth - 1))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            Local(i, _) => format!("x{}", i & !ABS),
+            Proj(n, i, x) => format!("{}.{} {}", n.as_str(), i, self.h_show(x, depth - 1)),
+            Let(_, _, b) => self.h_show(b, depth - 1),
+            Sort(u) => format!("Sort {u:?}"),
+            Pi(..) => "Pi".into(),
+            Lam(..) => "Lam".into(),
+            Nat(n) => format!("{:?}", n.to_u64()),
+            Str(_) => "str".into(),
+        }
+    }
+}
+
+#[inline(always)]
+fn expr(raw: u32) -> ExprId {
+    // SAFETY: scope bodies are recorded from `ExprId::raw`, never zero.
+    unsafe { ExprId::from_raw_unchecked(raw) }
+}
+
+fn subst_univ(u: Univ, params: &[Name], levels: &[Univ]) -> Option<Univ> {
+    if !u.has_param() {
+        return Some(u);
+    }
+    Some(match u.node() {
+        LevelNode::Zero => u,
+        LevelNode::Param(n) => {
+            let i = params.iter().position(|&p| p == n)?;
+            *levels.get(i)?
+        }
+        LevelNode::Succ(a) => Univ::succ(subst_univ(a, params, levels)?),
+        LevelNode::Max(a, b) => Univ::max(
+            subst_univ(a, params, levels)?,
+            subst_univ(b, params, levels)?,
+        ),
+        LevelNode::Imax(a, b) => Univ::imax(
+            subst_univ(a, params, levels)?,
+            subst_univ(b, params, levels)?,
+        ),
+    })
+}

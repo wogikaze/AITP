@@ -1,0 +1,320 @@
+//! Type inference and checking on values.
+
+use super::*;
+
+impl Kernel {
+    pub(super) fn hc_declaration(
+        &mut self,
+        params: &[Name],
+        ty: ExprId,
+        value: Option<ExprId>,
+        theorem: bool,
+    ) -> R<()> {
+        // Disjoint declarations share canonical universe parameters, so
+        // that they share values.
+        let canon = self.h_canonical(params.len());
+        let ctx = self.h_root(Params::from_names(params), canon);
+        let tyv = self.h_eval(ty, ctx)?;
+        let level = self.h_sort(tyv)?;
+        if theorem && !self.h_zero(level)? {
+            stop!();
+        }
+        if let Some(value) = value {
+            let rhs = self.h_eval(value, ctx)?;
+            self.h_check(rhs, tyv)?;
+        }
+        Ok(())
+    }
+
+    fn h_sort(&mut self, t: V) -> R<Univ> {
+        let ty = self.h_infer(t)?;
+        if let Sort(l) = self.h_node(ty) {
+            return Ok(l);
+        }
+        let w = self.h_whnf(ty)?;
+        match self.h_node(w) {
+            Sort(l) => Ok(l),
+            _ => stop!(),
+        }
+    }
+
+    /// The type of a value already known to be well typed: for conversion
+    /// only, never as evidence that a part of a declaration is well typed.
+    pub(super) fn h_known_type(&mut self, v: V) -> R<V> {
+        let ty = self.hc.memo[v as usize].ty;
+        if ty != 0 {
+            return Ok(ty & !ABS);
+        }
+        self.h_start()?;
+        let t = match self.h_node(v) {
+            Local(_, ty) => ty,
+            Sort(l) => self.h_v(Sort(Univ::succ(l))),
+            Const(n, us) => self.h_const_type(n, us)?,
+            App(..) => self.h_infer_app::<false>(v)?,
+            Pi(d, s) => {
+                let x = self.h_eigen(d, self.h_top(v));
+                let b = self.h_inst(s, x)?;
+                let u = self.h_known_sort(d)?;
+                let w = self.h_known_sort(b)?;
+                self.h_v(Sort(Univ::imax(u, w)))
+            }
+            Lam(d, s) => {
+                let x = self.h_eigen(d, self.h_top(v));
+                let b = self.h_inst(s, x)?;
+                let ty = self.h_known_type(b)?;
+                self.h_abstract_pi(x, ty)
+            }
+            Let(_, _, b) => self.h_known_type(b)?,
+            Proj(n, i, x) => self.h_project_type(n, i, x, true)?,
+            Nat(_) => self.h_nat_type()?,
+            Str(_) => self.h_string_type()?,
+        };
+        self.h_finish();
+        if self.hc.memo[v as usize].ty == 0 {
+            self.hc.memo[v as usize].ty = t | ABS;
+        }
+        Ok(t)
+    }
+
+    fn h_known_sort(&mut self, v: V) -> R<Univ> {
+        let t = self.h_known_type(v)?;
+        if let Sort(l) = self.h_node(t) {
+            return Ok(l);
+        }
+        let t = self.h_whnf(t)?;
+        let Sort(l) = self.h_node(t) else { stop!() };
+        Ok(l)
+    }
+
+    /// Whether `t` (a type) is a proposition.
+    pub(super) fn h_prop(&mut self, t: V) -> R<bool> {
+        let l = self.h_known_sort(t)?;
+        self.h_zero(l)
+    }
+
+    pub(super) fn h_check(&mut self, v: V, t: V) -> R<()> {
+        let known = self.hc.memo[v as usize].ty;
+        if t == known {
+            return Ok(());
+        }
+        if !matches!(known, 1..ABS) {
+            if matches!(self.h_node(v), Lam(..) | Let(..))
+                && let Some(&prev) = self.hc.checked_binders.get(&v)
+                && self.h_eq(prev, t)?
+            {
+                return Ok(());
+            }
+            match self.h_node(v) {
+                Lam(d, s) => {
+                    let (e, r) = self.h_pi(t)?;
+                    if d != e {
+                        self.h_sort(d)?;
+                        if !self.h_eq(d, e)? {
+                            stop!();
+                        }
+                    }
+                    let x = self.h_eigen(d, merge(self.h_top(v), self.h_top(t)));
+                    let rhs = self.h_inst(s, x)?;
+                    let out = self.h_inst(r, x)?;
+                    self.h_start()?;
+                    self.h_check(rhs, out)?;
+                    self.h_finish();
+                    self.hc.checked_binders.insert(v, t);
+                    return Ok(());
+                }
+                Let(d, x, b) => {
+                    self.h_sort(d)?;
+                    self.h_check(x, d)?;
+                    self.h_start()?;
+                    self.h_check(b, t)?;
+                    self.h_finish();
+                    self.hc.checked_binders.insert(v, t);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let ty = self.h_infer(v)?;
+        if !self.h_eq(ty, t)? {
+            if super::debug() {
+                eprintln!(
+                    "HC MISMATCH {} : {} vs {}",
+                    self.h_show(v, 4),
+                    self.h_show(ty, 5),
+                    self.h_show(t, 5)
+                );
+            }
+            stop!();
+        }
+        Ok(())
+    }
+
+    pub(super) fn h_pi(&mut self, t: V) -> R<(V, Scope)> {
+        if let Pi(d, s) = self.h_node(t) {
+            return Ok((d, s));
+        }
+        let ty = self.h_whnf(t)?;
+        let Pi(d, s) = self.h_node(ty) else { stop!() };
+        Ok((d, s))
+    }
+
+    pub(super) fn h_const_type(&mut self, n: Name, us: Levels) -> R<V> {
+        let Some(fc) = self.fast_const(n) else { stop!() };
+        if fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) != 0 || fc.params.len() != us.len() {
+            stop!();
+        }
+        let (params, Some(ty)) = (fc.params, fc.ty) else { stop!() };
+        let root = self.h_root(params, us);
+        self.h_eval(ty, root)
+    }
+
+    fn h_nat_type(&mut self) -> R<V> {
+        let nat = self.hc_names().nat;
+        if !self.has_nat() || self.fast_const(nat).is_none() {
+            stop!();
+        }
+        Ok(self.h_v(Const(nat, Levels::EMPTY)))
+    }
+
+    fn h_string_type(&mut self) -> R<V> {
+        let string = self.hc_names().string;
+        if self.fast_const(string).is_none() {
+            stop!();
+        }
+        Ok(self.h_v(Const(string, Levels::EMPTY)))
+    }
+
+    /// The type of an application, carrying the function's telescope as
+    /// syntax and an environment so that only its result is built.
+    fn h_infer_app<const VERIFY: bool>(&mut self, v: V) -> R<V> {
+        let App(f, start, n) = self.h_node(v) else {
+            unreachable!()
+        };
+        let mut i = start as usize;
+        let end = i + n as usize;
+        let mut ty = if VERIFY {
+            self.h_infer(f)?
+        } else {
+            self.h_known_type(f)?
+        };
+        while i < end {
+            let arg = self.hc.args[i];
+            i += 1;
+            let (domain, scope) = self.h_pi(ty)?;
+            if VERIFY {
+                self.h_check(arg, domain)?;
+            }
+            if scope.0 & ABS != 0 {
+                ty = self.h_inst(scope, arg)?;
+                continue;
+            }
+            let mut e = expr(scope.0);
+            let mut env = self.h_extend(scope.1, arg, e);
+            while i < end {
+                let Node::Pi(d, b) = *self.arena.get(e) else {
+                    break;
+                };
+                let x = self.hc.args[i];
+                i += 1;
+                if VERIFY {
+                    let d = self.h_eval(d, env)?;
+                    self.h_check(x, d)?;
+                }
+                e = b;
+                env = self.h_extend(env, x, e);
+            }
+            ty = self.h_eval(e, env)?;
+        }
+        Ok(ty)
+    }
+
+    pub(super) fn h_infer(&mut self, v: V) -> R<V> {
+        let m = self.hc.memo[v as usize].ty;
+        if m != 0 && m & ABS == 0 {
+            return Ok(m);
+        }
+        self.h_start()?;
+        let ty = match self.h_node(v) {
+            Local(_, ty) => ty,
+            Sort(l) => self.h_v(Sort(Univ::succ(l))),
+            Const(n, us) => self.h_const_type(n, us)?,
+            App(..) => self.h_infer_app::<true>(v)?,
+            Pi(domain, s) => {
+                let u = self.h_sort(domain)?;
+                let x = self.h_eigen(domain, self.h_top(v));
+                let body = self.h_inst(s, x)?;
+                let w = self.h_sort(body)?;
+                self.h_v(Sort(Univ::imax(u, w)))
+            }
+            Lam(domain, s) => {
+                self.h_sort(domain)?;
+                let x = self.h_eigen(domain, self.h_top(v));
+                let body = self.h_inst(s, x)?;
+                let ty = self.h_infer(body)?;
+                self.h_abstract_pi(x, ty)
+            }
+            Let(t, x, b) => {
+                self.h_sort(t)?;
+                self.h_check(x, t)?;
+                self.h_infer(b)?
+            }
+            Proj(n, i, x) => self.h_project_type(n, i, x, false)?,
+            Nat(_) => self.h_nat_type()?,
+            Str(_) => self.h_string_type()?,
+        };
+        self.h_finish();
+        self.hc.memo[v as usize].ty = ty;
+        Ok(ty)
+    }
+
+    fn h_project_type(&mut self, n: Name, idx: u32, x: V, known: bool) -> R<V> {
+        let ty = if known {
+            self.h_known_type(x)?
+        } else {
+            self.h_infer(x)?
+        };
+        let ty = self.h_whnf(ty)?;
+        let Const(owner, levels) = self.h_node(self.h_head(ty)) else {
+            stop!()
+        };
+        if owner != n {
+            stop!();
+        }
+        let Some(s) = self.structures.get(&n) else { stop!() };
+        let (ctor, params, fields) = (s.ctor, s.num_params, s.fields);
+        if idx as usize >= fields {
+            stop!();
+        }
+        let args = self.h_args_of(ty);
+        if args.as_slice().len() != params {
+            stop!();
+        }
+        let mut r = self.h_const_type(ctor, levels)?;
+        for &p in args.as_slice() {
+            let (_, s) = self.h_pi(r)?;
+            r = self.h_inst(s, p)?;
+        }
+        let proof = self.h_prop(ty)?;
+        for j in 0..=idx {
+            let (field, s) = self.h_pi(r)?;
+            if j == idx {
+                if proof && !self.h_prop(field)? {
+                    stop!();
+                }
+                return Ok(field);
+            }
+            let p = self.h_v(Proj(n, j, x));
+            let body = self.h_inst(s, p)?;
+            if proof && !self.h_prop(field)? {
+                // A later field of a proposition may not depend on data.
+                let y = self.h_local(field)?;
+                let alternate = self.h_inst(s, y)?;
+                if !self.h_same_syntax(body, alternate)? {
+                    stop!();
+                }
+            }
+            r = body;
+        }
+        unreachable!()
+    }
+}
