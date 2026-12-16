@@ -1154,14 +1154,89 @@ impl Kernel {
         if cached != 0 {
             return Ok(cached);
         }
+        if let Node::App(f, a) = node {
+            return self.h_eval_app(e, f, a, env, key);
+        }
         self.h_evaluate(e, node, env, key)
+    }
+
+    /// An application, kept apart from the larger evaluator frame: it is
+    /// the most frequent cache miss.
+    #[inline(never)]
+    fn h_eval_app(&mut self, e: ExprId, f: ExprId, a: ExprId, env: Env, key: Env) -> R<V> {
+        self.h_start()?;
+        let v = self.h_eval_call(f, a, env)?;
+        self.h_finish();
+        self.hc.eval.put(e.raw(), key, v);
+        Ok(v)
+    }
+
+    /// `f` applied to its arguments, from the last one back to the head,
+    /// without collecting the spine first.
+    #[inline(always)]
+    fn h_eval_call(&mut self, f: ExprId, a: ExprId, env: Env) -> R<V> {
+        let last = self.h_eval(a, env)?;
+        let Node::App(f, a) = *self.arena.get(f) else {
+            let head = self.h_eval(f, env)?;
+            return Ok(self.h_fixed(head, &[last]));
+        };
+        let b = self.h_eval(a, env)?;
+        let Node::App(f, a) = *self.arena.get(f) else {
+            let head = self.h_eval(f, env)?;
+            return Ok(self.h_fixed(head, &[b, last]));
+        };
+        let c = self.h_eval(a, env)?;
+        let Node::App(f, a) = *self.arena.get(f) else {
+            let head = self.h_eval(f, env)?;
+            return Ok(self.h_fixed(head, &[c, b, last]));
+        };
+        let d = self.h_eval(a, env)?;
+        let Node::App(mut f, mut a) = *self.arena.get(f) else {
+            let head = self.h_eval(f, env)?;
+            return Ok(self.h_fixed(head, &[d, c, b, last]));
+        };
+        let mut stack = [0u32; 16];
+        stack[15] = last;
+        stack[14] = b;
+        stack[13] = c;
+        stack[12] = d;
+        for at in (0..12).rev() {
+            stack[at] = self.h_eval(a, env)?;
+            match *self.arena.get(f) {
+                Node::App(g, x) => (f, a) = (g, x),
+                _ => {
+                    let head = self.h_eval(f, env)?;
+                    return Ok(self.h_apps(head, &stack[at..]));
+                }
+            }
+        }
+        let mut tail: Vec<V> = stack.iter().rev().copied().collect();
+        loop {
+            tail.push(self.h_eval(a, env)?);
+            match *self.arena.get(f) {
+                Node::App(g, x) => (f, a) = (g, x),
+                _ => {
+                    let head = self.h_eval(f, env)?;
+                    tail.reverse();
+                    return Ok(self.h_apps(head, &tail));
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn h_fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> V {
+        if let App(..) = self.h_node(f) {
+            return self.h_apps(f, xs);
+        }
+        self.h_reg(f, xs)
     }
 
     #[inline(never)]
     fn h_evaluate(&mut self, e: ExprId, node: Node, env: Env, key: Env) -> R<V> {
         self.h_start()?;
         let v = match node {
-            Node::App(f, a) => self.h_eval_app(f, a, env)?,
+            Node::App(f, a) => self.h_eval_call(f, a, env)?,
             Node::Const(n, ls) => {
                 let sub = self.hc.env[env as usize].sub;
                 let ls = self.h_levels(ls, sub)?;
@@ -1202,30 +1277,6 @@ impl Kernel {
         Ok(v)
     }
 
-    #[inline(never)]
-    fn h_eval_app(&mut self, f: ExprId, a: ExprId, env: Env) -> R<V> {
-        let mut spine = [0u32; 16];
-        spine[0] = a.raw();
-        let mut n = 1;
-        let mut extra = Vec::new();
-        let mut f = f;
-        while let Node::App(g, a) = *self.arena.get(f) {
-            if n < 16 {
-                spine[n] = a.raw();
-            } else {
-                extra.push(a);
-            }
-            n += 1;
-            f = g;
-        }
-        let head = self.h_eval(f, env)?;
-        let mut args = Args::new();
-        for i in (0..n).rev() {
-            let a = if i < 16 { expr(spine[i]) } else { extra[i - 16] };
-            args.push(self.h_eval(a, env)?);
-        }
-        Ok(self.h_apps(head, args.as_slice()))
-    }
 
     // -----------------------------------------------------------------------
     // Substitution of a value for a local
