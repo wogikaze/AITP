@@ -153,7 +153,8 @@ jobs:
       # mathlib (6.3 GB) is never in the image or the test tarball. Building
       # the export from mathlib4 takes ~50 minutes, so keep the exact export
       # and its stats as release assets (split under GitHub's 2 GiB asset
-      # limit) and put them in the arena's own test cache instead.
+      # limit) and download them into the arena's own test cache; a cache hit
+      # there makes `build-test` link the file without building anything.
       - name: Hash the mathlib test definition
         id: mathlib-key
         if: contains(github.event.inputs.tests, 'mathlib')
@@ -168,15 +169,8 @@ jobs:
           ')
           echo "key=mathlib-export-$key" >> "$GITHUB_OUTPUT"
           echo "export_key=$key" >> "$GITHUB_OUTPUT"
-      - name: Restore the mathlib export
-        id: mathlib-cache
-        if: contains(github.event.inputs.tests, 'mathlib')
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/lean-kernel-arena/tests/mathlib
-          key: ${{ steps.mathlib-key.outputs.key }}
       - name: Download the mathlib export
-        if: contains(github.event.inputs.tests, 'mathlib') && steps.mathlib-cache.outputs.cache-hit != 'true'
+        if: contains(github.event.inputs.tests, 'mathlib')
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.mathlib-key.outputs.export_key }}
@@ -224,17 +218,9 @@ jobs:
           dir=$HOME/.cache/lean-kernel-arena/tests/mathlib
           test -s "$dir/$KEY.ndjson"
           test -s "$dir/$KEY.stats.json"
-          # A cache hit restores the cache directory only; this links
-          # _build/tests/mathlib.ndjson to it and writes the stats file that
-          # load_tests() reads.
+          # This links _build/tests/mathlib.ndjson to the downloaded cache
+          # entry and writes the stats file that load_tests() reads.
           nix develop -c ./lka.py build-test --cache mathlib
-      - name: Save the mathlib export
-        if: contains(github.event.inputs.tests, 'mathlib') && steps.mathlib-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/lean-kernel-arena/tests/mathlib
-          key: ${{ steps.mathlib-key.outputs.key }}
       - name: Run mathlib
         if: contains(github.event.inputs.tests, 'mathlib')
         continue-on-error: true
