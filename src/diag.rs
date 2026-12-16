@@ -667,7 +667,7 @@ pub fn start(input: Option<&std::path::Path>) -> Option<std::thread::JoinHandle<
     }
     // SAFETY: the handler only stores to an atomic. SIGUSR1 is 10 on Linux.
     unsafe {
-        signal(10, on_signal as usize);
+        signal(10, on_signal as *const () as usize);
     }
     std::thread::Builder::new()
         .name("aitp-diag".into())

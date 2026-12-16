@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compare two AITP builds on the Lean Kernel Arena tests, the arena's way.
 
-Runs both binaries on every built test, alternating which goes first, REPS
-times; each run is measured by lka.py's `run_checker_on_test` (perf stat for
+Runs both binaries on every built test, alternating which goes first; large
+datasets (names without a `/`) run LARGE_REPS times and microbenchmarks REPS
+times. Each run is measured by lka.py's `run_checker_on_test` (perf stat for
 instructions and CPU time, GNU time for max RSS, the test's timeout, see
 below). Per test the median of the runs is kept; per group (the arena's
 fields: bugs, corner-cases, other, perf, tutorial, and each large test)
@@ -173,12 +174,15 @@ def render(d: dict) -> str:
         notes.append("Faster: " + ", ".join(faster))
 
     md = ["## Benchmark", "", status, ""]
+    for warning in d.get("warnings") or []:
+        md += ["> [!WARNING]", f"> {warning}", ""]
     if notes:
         md += ["<br>".join(notes), ""]
     if d.get("base_rev") and d.get("base_rev") == d.get("head_rev"):
         md += ["_Base and head are the same commit: this run checks measurement stability,"
                " and every difference is noise._", ""]
-    md += [f"{d['machine']} · {d['cpus']} vCPU · {d['reps']} repetitions · median", ""]
+    md += [f"{d['machine']} · {d['cpus']} vCPU · {d['reps']} reps"
+           f" ({d.get('large_reps', d['reps'])} large) · median", ""]
 
     t = d["totals"]
     if t:
@@ -244,12 +248,14 @@ def render(d: dict) -> str:
     md += [
         "<details><summary>Measurement conditions</summary>", "",
         f"- Base {short(d.get('base_rev'))} · Head {short(d.get('head_rev'))}",
-        f"- Each test runs {d['reps']} times per build, alternating which build goes first; the report uses the median.",
+        f"- Large datasets run {d.get('large_reps', d['reps'])} times and microbenchmarks {d['reps']} times"
+        " per build, alternating which build goes first; the report uses the median.",
         "- Instructions are user-space `instructions:u` from `perf stat`; peak memory is the max RSS from GNU time.",
         "- Groups sum time and instructions and take the largest RSS, over the tests that both builds pass.",
         f"- A change within ±{d['noise']:.0%} (or under {d['wall_floor'] * 1000:.0f} ms of wall time) counts as no change;"
         f" a group more than {d['threshold']:.0%} worse fails the check, as does a new failure.",
         f"- Excluded: {', '.join(d['exclude']) or 'nothing'}. A build that fails a test runs it only once.",
+        *(f"- {note}" for note in d.get("notes") or []),
         "", "</details>", "",
     ]
     if d.get("run_url"):
@@ -263,7 +269,9 @@ def main() -> int:
     ap.add_argument("--head", type=Path, help="head build's aitp binary")
     ap.add_argument("--base-rev", default="", help="base commit, for the report")
     ap.add_argument("--head-rev", default="", help="head commit, for the report")
-    ap.add_argument("--reps", type=int, default=7)
+    ap.add_argument("--reps", type=int, default=7, help="runs per microbenchmark and build")
+    ap.add_argument("--large-reps", type=int, default=None,
+                    help="runs per large dataset and build (default: --reps)")
     ap.add_argument("--noise", type=float, default=0.05, help="relative change treated as unchanged")
     ap.add_argument("--threshold", type=float, default=0.10, help="relative regression that fails")
     ap.add_argument("--wall-floor", type=float, default=0.01, help="wall time change (s) treated as unchanged")
@@ -271,21 +279,27 @@ def main() -> int:
     ap.add_argument("--exclude", nargs="*", default=["mathlib"], help="test name globs to skip")
     ap.add_argument("--render", type=Path, help="re-render the report of an earlier results.json instead of running")
     ap.add_argument("--out", type=Path, default=Path("bench-out"))
+    ap.add_argument("--note", action="append", default=[], help="line for the measurement conditions (repeatable)")
+    ap.add_argument("--warning", action="append", default=[], help="warning shown under the status (repeatable)")
     args = ap.parse_args()
+    if args.large_reps is None:
+        args.large_reps = args.reps
     args.out.mkdir(parents=True, exist_ok=True)
 
     meta = {
         "machine": os.environ.get("BENCH_MACHINE", "this machine"), "cpus": os.cpu_count(),
         "run_url": (f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
                     if os.environ.get("GITHUB_RUN_ID") else ""),
+        "notes": args.note, "warnings": args.warning,
     }
     if args.render:
         old = json.loads(args.render.read_text(encoding="utf-8"))
         runs = {(e["build"], e["test"]): e["runs"] for e in old["runs"]}
         names = sorted({t for _, t in runs})
         args.reps = old.get("reps", args.reps)
+        args.large_reps = old.get("large_reps", old.get("reps", args.large_reps))
         args.exclude = old.get("exclude", args.exclude)
-        for k in ("base_rev", "head_rev", "machine", "cpus", "run_url"):
+        for k in ("base_rev", "head_rev", "machine", "cpus", "run_url", "notes", "warnings"):
             if old.get(k) and not getattr(args, k, None):
                 meta[k] = old[k]
     else:
@@ -309,10 +323,20 @@ def main() -> int:
         runs: dict[tuple[str, str], list[dict]] = {}
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
+            # Large datasets are named without a `/`; they take seconds per run
+            # and vary little, so they need fewer repetitions than the
+            # microbenchmarks (whose sub-100 ms runs are noisier).
+            def reps_for(test: dict) -> int:
+                return args.reps if "/" in test["name"] else args.large_reps
+
+            max_reps = max(args.reps, args.large_reps)
             todo = tests
-            for rep in range(args.reps):
-                print(f"rep {rep + 1}/{args.reps}: {len(todo)} tests", flush=True)
-                for i, test in enumerate(todo):
+            for rep in range(max_reps):
+                batch = [t for t in todo if rep < reps_for(t)]
+                if not batch:
+                    break
+                print(f"rep {rep + 1}/{max_reps}: {len(batch)} tests", flush=True)
+                for i, test in enumerate(batch):
                     # Alternate which build goes first, so neither always runs on
                     # the other's warm page cache or after its frequency ramp.
                     order = ["base", "head"] if (rep + i) % 2 == 0 else ["head", "base"]
@@ -334,7 +358,8 @@ def main() -> int:
         meta["base_rev"] = args.base_rev
     if args.head_rev:
         meta["head_rev"] = args.head_rev
-    data = {"reps": args.reps, "noise": args.noise, "threshold": args.threshold, "wall_floor": args.wall_floor,
+    data = {"reps": args.reps, "large_reps": args.large_reps, "noise": args.noise,
+            "threshold": args.threshold, "wall_floor": args.wall_floor,
             "exclude": args.exclude, **meta, **analyze(runs, names, args)}
     text = render(data)
 

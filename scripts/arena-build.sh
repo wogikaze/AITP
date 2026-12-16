@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Build AITP the way lean-kernel-arena does (profiling/aitp-arena-checkers):
+# with the rustc on PATH (in the arena, its nix rustc), for the host target,
+# and with PGO trained during the build. The profile is made by this very
+# compiler from this very source, so it always fits: no LLVM version to
+# match, no profile to keep fresh. Writes target/arena-build/aitp.
+#
+# Usage: scripts/arena-build.sh [TRAINING_INPUT]
+#
+# Without TRAINING_INPUT the build exports Lean's Init module with the
+# leanexport of $LEAN_TOOLCHAIN (default: the Lean of the arena's init test)
+# and trains on that: the arena builds checkers before it builds any test.
+# RUSTFLAGS (default -Ctarget-cpu=native, as the arena builds and runs on one
+# machine, and -Crelocation-model=static: a non-PIE binary skips the startup
+# self-relocation that faults in its data segment) apply to both builds.
+# PGO_REPEAT (default 3) trains on the input that many times. ARENA_DIR names the arena checkout whose
+# nixpkgs supplies static glibc, when the build does not run inside one.
+# Needs llvm-profdata of rustc's LLVM: the arena's nix shell has it, rustup
+# has it in `rustup component add llvm-tools`.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+LEAN_TOOLCHAIN=${LEAN_TOOLCHAIN:-leanprover/lean4:v4.36.0}
+export RUSTFLAGS=${RUSTFLAGS--Ctarget-cpu=native -Crelocation-model=static}
+
+host=$(rustc -vV | sed -n 's/^host: //p')
+llvm=$(rustc -vV | sed -n 's/^LLVM version: //p')
+profdata=$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata
+if [[ ! -x $profdata ]]; then
+    profdata=$(command -v llvm-profdata) || {
+        echo "arena-build: no llvm-profdata (run: rustup component add llvm-tools)" >&2
+        exit 1
+    }
+fi
+profdata_llvm=$("$profdata" --version | sed -n 's/.*LLVM version \([0-9][0-9.]*\).*/\1/p')
+if [[ ${profdata_llvm%%.*} != "${llvm%%.*}" ]]; then
+    echo "arena-build: llvm-profdata is LLVM $profdata_llvm, rustc is LLVM $llvm" >&2
+    exit 1
+fi
+
+# Link glibc statically: a dynamic binary maps ld.so and libc.so into every
+# run, about 1.3 MB more peak RSS on small inputs (more than musl takes). nix
+# keeps libc.a in glibc's `static` output, which the arena's shell lacks:
+# fetch it from the nixpkgs the arena locks ($ARENA_DIR, else the arena
+# checkout this build runs in), and only if it is the C compiler's glibc.
+link="dynamic glibc"
+static_dir=
+libc_a=$(cc -print-file-name=libc.a)
+if [[ $libc_a == /* && -f $libc_a ]]; then
+    static_dir=$(dirname "$libc_a")
+else
+    arena=${ARENA_DIR:-}
+    if [[ -z $arena ]]; then
+        dir=$root
+        while [[ $dir != / ]]; do
+            dir=$(dirname "$dir")
+            if [[ -f $dir/lka.py && -f $dir/flake.lock ]]; then arena=$dir; break; fi
+        done
+    fi
+    libc_store=$(dirname "$(dirname "$(cc -print-file-name=libc.so)")")
+    if [[ -n $arena && -f $arena/flake.lock && $libc_store == /nix/store/* ]]; then
+        rev=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["nodes"]["nixpkgs"]["locked"]["rev"])' "$arena/flake.lock")
+        static=$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/$rev#glibc.static" 2>/dev/null | head -1) || static=
+        # /nix/store/HASH-glibc-V and /nix/store/HASH2-glibc-V-static
+        if [[ -n $static && ${static#/nix/store/*-} == "${libc_store#/nix/store/*-}-static" ]]; then
+            static_dir=$static/lib
+        else
+            link="dynamic glibc (no static glibc matching $libc_store from nixpkgs ${rev:0:7})"
+        fi
+    else
+        link="dynamic glibc (no libc.a and no arena flake.lock to fetch it)"
+    fi
+fi
+if [[ -n $static_dir ]]; then
+    RUSTFLAGS="$RUSTFLAGS -Ctarget-feature=+crt-static -Clink-arg=-L$static_dir"
+    link="static glibc"
+fi
+
+dest=$root/target/arena-build
+build=(cargo build --release --locked --bin aitp --target "$host" --target-dir "$dest")
+work=$(mktemp -d "${TMPDIR:-/tmp}/aitp-arena-build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+
+input=${1:-}
+if [[ -z $input ]]; then
+    input=$work/init.ndjson
+    lean_bin=$(lean "+$LEAN_TOOLCHAIN" --print-prefix)/bin
+    # leanexport finds Init through the `lean` on PATH: make it this one.
+    PATH=$lean_bin:$PATH leanexport Init > "$input"
+fi
+[[ -s $input ]] || { echo "arena-build: empty training input $input" >&2; exit 1; }
+
+# Atomic counters: the checker trains with its usual worker threads, and
+# plain counters lose updates when threads race.
+RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$work/raw -Cllvm-args=-instrprof-atomic-counter-update-all" \
+    "${build[@]}"
+# Only the training runs count.
+rm -rf "$work/raw"
+# The checker pulls work from a shared queue, so counts differ a little
+# between runs and can flip inlining and layout decisions: summing several
+# runs averages that scheduling noise out.
+for run in $(seq "${PGO_REPEAT:-3}"); do
+    # A rejected input (exit 1) still trains. Don't hide crashes.
+    LLVM_PROFILE_FILE="$work/raw/$run-%p-%m.profraw" "$dest/$host/release/aitp" "$input" >/dev/null || [[ $? == 1 ]]
+done
+"$profdata" merge -o "$work/aitp.profdata" "$work/raw"/*.profraw
+
+RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$work/aitp.profdata" "${build[@]}" 2> >(tee "$work/build.log" >&2)
+\cp -f "$dest/$host/release/aitp" "$dest/aitp"
+# The profile comes from this source, so no function may lose its counts.
+mismatched=$(grep -c 'hash mismatch' "$work/build.log" || true)
+if [[ $link == "static glibc" ]] && grep -qa 'ld-linux' <(head -c 4096 "$dest/aitp"); then
+    echo "arena-build: asked for static glibc, got a dynamic binary" >&2
+    exit 1
+fi
+echo "arena-build: rustc $(rustc -vV | sed -n 's/^release: //p') (LLVM $llvm), $link, PGO trained on $(basename "$input"), $mismatched mismatched functions" >&2
+(( mismatched == 0 )) || exit 1

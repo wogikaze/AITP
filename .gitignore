@@ -10,3 +10,4 @@ aitp-diag-*.ndjson
 /.claude/settings.local.json
 /.freebuff/
 .pi/
+__pycache__/
