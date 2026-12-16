@@ -136,19 +136,21 @@ Lean Kernel Arena での結果です（2026-12-13 計測、最新コード）。
 
 配布アーカイブの小規模スイート（`good/` と `bad/` の238件）について、実行スクリプトの `--no-large` 実行（`bad/perf/ite-taken-branch-bad` を除く237件、診断オフ）では、受理は合計3.36秒、拒否は合計2.04秒（最大RSSのピークは163.6MB）でした。`ite-taken-branch-bad` はスクリプトの検証対象からは外していますが、個別実行では拒否できていることを確認しています（1.69秒、144MB）。ケース1件あたりの時間の中央値は約3msです。
 
-大規模テストの内訳は次のとおりです。⏱ は経過時間、🧠 は最大 RSS です。計測は外部 wall-clock と最大 RSS で、同一機械（Intel Core Ultra 7 155H、22スレッド、約12 GiB RAM、WSL2）上で1回ずつ実行しました。並列ローダはスキャン済みのファイルページをその都度手放すため、ピークRSSはロード中のファイル常駐分を含みません（mathlib では 8.0 GB → 3.1 GB）。計測日は同一機械上の他プロセスの影響で時間が変動しました。
+大規模テストの内訳は次のとおりです（2026-12-16、Compute Engine の `c4-standard-8`（8 vCPU）、AITP rev `e5abc4d`、arena `b990dc5`、[run 49775765865](https://github.com/wogikaze/AITP/actions/runs/49775765865)）。arena の `lka.py` で 9 チェッカーをテストごとに交互に 1 回ずつ実行しました。⏱ は経過時間、🧠 は最大 RSS、命令数は `perf` のユーザー空間命令数です。AITP 列は「既定 / 4 スレッド（aitp4）」です。競合列は、正解した外部チェッカー（gruszka、leck-kernel、nano-lean、nanoda、slean、con-leche、con-ron）の最小値です。計測開始時の load average は約 3.5 で、ビルド直後の負荷が残っています。命令数はその影響を受けません。生データは `profiling/raw/arena-gcp-large.json`（`scripts/gcp-arena-results.sh 49775765865` で再生成）です。
 
-| テスト | 宣言数 | 結果 | ⏱ | 🧠 |
-| --- | --- | --- | --- | --- |
-| init-prelude | 1,840 | 👍 | 0.05 s | 12.6 MB |
-| reachability | 4,413 | 👍 | 3.5 s | 445 MB |
-| init | 58,547 | 👍 | 2.9 s | 330 MB |
-| std | 101,146 | 👍 | 6.4 s | 553 MB |
-| con-leche | 36,747 | 👍 | 24.1 s | 3.9 GB |
-| navier-stokes-euler | 126,468 | 👍 | 22.4 s | 1.1 GB |
-| cslib | 401,985 | 👍 | 24.1 s | 1.3 GB |
-| cedar | 146,058 | 👍 | 10.1 s | 872 MB |
-| mathlib | 721,845 | 👍 | 95 s | 3.2 GB |
+| テスト | 宣言数 | 結果 | ⏱ AITP / aitp4 | 🧠 AITP / aitp4 | 命令数 | 競合の最小 ⏱ | 競合の最小 🧠 | 競合の最小命令数 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| init-prelude | 1,840 | 👍 | 0.06 s / 0.03 s | 9 MiB / 10 MiB | 0.1 B | 0.03 s（slean） | 8 MiB（nanoda） | 0.1 B（leck-kernel） |
+| reachability | 4,413 | 👍 | 0.27 s / 0.46 s | 88 MiB / 41 MiB | 5.3 B | 0.62 s（leck-kernel） | 338 MiB（leck-kernel） | 8.7 B（slean） |
+| init | 58,547 | 👍 | 1.22 s / 0.97 s | 233 MiB / 191 MiB | 21.4 B | 1.07 s（gruszka） | 401 MiB（gruszka） | 16.8 B（leck-kernel） |
+| std | 101,146 | 👍 | 2.22 s / 1.57 s | 333 MiB / 293 MiB | 36.4 B | 1.62 s（gruszka） | 493 MiB（gruszka） | 28.1 B（leck-kernel） |
+| con-leche | 36,747 | 👍 | 3.18 s / 2.37 s | 512 MiB / 444 MiB | 54.7 B | 2.07 s（gruszka） | 650 MiB（gruszka） | 42.6 B（leck-kernel） |
+| navier-stokes-euler | 126,468 | 👍 | 8.19 s / 6.38 s | 818 MiB / 759 MiB | 161.3 B | 3.82 s（leck-kernel） | 671 MiB（gruszka） | 65.1 B（leck-kernel） |
+| cslib | 401,985 | 👍 | 10.55 s / 7.43 s | 1.03 GiB / 1019 MiB | 165.0 B | 7.94 s（leck-kernel） | 907 MiB（leck-kernel） | 110.7 B（leck-kernel） |
+| cedar | 146,058 | 👍 | 3.78 s / 2.57 s | 480 MiB / 406 MiB | 55.0 B | 2.87 s（gruszka） | 567 MiB（leck-kernel） | 44.8 B（leck-kernel） |
+| mathlib | 721,845 | 👍 | 31.80 s / 27.47 s | 2.54 GiB / 2.50 GiB | 590.8 B | 21.57 s（leck-kernel） | 1.58 GiB（leck-kernel） | 306.3 B（leck-kernel） |
+
+aitp4 は init・std・cslib・cedar で経過時間が全チェッカー中最速です。reachability は AITP が経過時間・RSS・命令数のすべてで最小です。命令数は init-prelude と reachability では AITP が最少で、それ以外は leck-kernel が最少です。差が大きいのは navier-stokes-euler（2.5 倍）と mathlib（1.9 倍）です。
 
 ## 他カーネルとの比較
 
@@ -176,7 +178,7 @@ AITP は合計 wall 最速で、正解数は最多タイ、合計命令列（144
 
 ### Intel Core Ultra 7 155H での大規模テスト
 
-上記「テスト結果」の AITP（musl 版）と、2026-12-13 に同じ機械で計測した Lean 4.35 同梱の各カーネルを比較します。同じ NDJSON を入力し、経過時間と最大 RSS を示します。公式 leanchecker と lean4lean は1スレッド、nanoda、con-leche、con-ron は4スレッドで、con-leche と con-ron は `--verified` を使用しました。
+2026-12-13 に同じ機械で計測した AITP（musl 版）と Lean 4.35 同梱の各カーネルを比較します（上の Compute Engine の表とは別の計測です）。同じ NDJSON を入力し、経過時間と最大 RSS を示します。公式 leanchecker と lean4lean は1スレッド、nanoda、con-leche、con-ron は4スレッドで、con-leche と con-ron は `--verified` を使用しました。
 
 | テスト | AITP | 公式 | nanoda | lean4lean | con-leche | con-ron |
 | --- | --- | --- | --- | --- | --- | --- |
