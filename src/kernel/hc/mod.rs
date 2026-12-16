@@ -603,7 +603,7 @@ impl Kernel {
             STEPS.fetch_add(steps, Relaxed);
         }
         if steps >= step_report() {
-            eprintln!("ST {steps} {} {name}", self.hc.val.len());
+            eprintln!("ST {steps} {} {name} @{}", self.hc.val.len(), self.line);
         }
         match result {
             Ok(()) => {

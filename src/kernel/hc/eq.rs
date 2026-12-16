@@ -232,6 +232,16 @@ impl Kernel {
                     path_len += 1;
                 }
             }
+            #[cfg(feature = "profile")]
+            if debug() && self.hc.depth < 70 {
+                eprintln!(
+                    "{} d{} {} =? {}",
+                    self.hc.steps,
+                    self.hc.depth,
+                    self.h_show(a, 3),
+                    self.h_show(b, 3)
+                );
+            }
             if !proof_tested && !self.h_is_literal(a) && !self.h_is_literal(b) {
                 proof_tested = true;
                 let t = self.h_known_type(a)?;
