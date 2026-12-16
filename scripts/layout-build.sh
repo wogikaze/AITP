@@ -27,7 +27,7 @@ build() { (cd "$root" && cargo rustc --release --locked --target "$target" --bin
 # An invalid proof (exit 1) is also useful training data. Don't hide crashes.
 train() { "$@" >/dev/null || [[ $? == 1 ]]; }
 
-RUSTFLAGS="-Cprofile-generate=$work/raw" build --target-dir "$work/gen"
+RUSTFLAGS="-C relocation-model=static -Cprofile-generate=$work/raw" build --target-dir "$work/gen"
 for input in "${inputs[@]}"; do
     LLVM_PROFILE_FILE="$work/raw/%p.profraw" train "$work/gen/$target/release/aitp" "$input"
 done

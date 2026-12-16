@@ -10,8 +10,10 @@
 # Without TRAINING_INPUT the build exports Lean's Init module with the
 # leanexport of $LEAN_TOOLCHAIN (default: the Lean of the arena's init test)
 # and trains on that: the arena builds checkers before it builds any test.
-# RUSTFLAGS (default -Ctarget-cpu=native: the arena builds and runs on one
-# machine) apply to both builds. ARENA_DIR names the arena checkout whose
+# RUSTFLAGS (default -Ctarget-cpu=native, as the arena builds and runs on one
+# machine, and -Crelocation-model=static: a non-PIE binary skips the startup
+# self-relocation that faults in its data segment) apply to both builds.
+# PGO_REPEAT (default 3) trains on the input that many times. ARENA_DIR names the arena checkout whose
 # nixpkgs supplies static glibc, when the build does not run inside one.
 # Needs llvm-profdata of rustc's LLVM: the arena's nix shell has it, rustup
 # has it in `rustup component add llvm-tools`.
@@ -19,7 +21,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 LEAN_TOOLCHAIN=${LEAN_TOOLCHAIN:-leanprover/lean4:v4.36.0}
-export RUSTFLAGS=${RUSTFLAGS--Ctarget-cpu=native}
+export RUSTFLAGS=${RUSTFLAGS--Ctarget-cpu=native -Crelocation-model=static}
 
 host=$(rustc -vV | sed -n 's/^host: //p')
 llvm=$(rustc -vV | sed -n 's/^LLVM version: //p')
@@ -92,10 +94,15 @@ fi
 # plain counters lose updates when threads race.
 RUSTFLAGS="$RUSTFLAGS -Cprofile-generate=$work/raw -Cllvm-args=-instrprof-atomic-counter-update-all" \
     "${build[@]}"
-# Only the training run counts.
+# Only the training runs count.
 rm -rf "$work/raw"
-# A rejected input (exit 1) still trains. Don't hide crashes.
-LLVM_PROFILE_FILE="$work/raw/%p-%m.profraw" "$dest/$host/release/aitp" "$input" >/dev/null || [[ $? == 1 ]]
+# The checker pulls work from a shared queue, so counts differ a little
+# between runs and can flip inlining and layout decisions: summing several
+# runs averages that scheduling noise out.
+for run in $(seq "${PGO_REPEAT:-3}"); do
+    # A rejected input (exit 1) still trains. Don't hide crashes.
+    LLVM_PROFILE_FILE="$work/raw/$run-%p-%m.profraw" "$dest/$host/release/aitp" "$input" >/dev/null || [[ $? == 1 ]]
+done
 "$profdata" merge -o "$work/aitp.profdata" "$work/raw"/*.profraw
 
 RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$work/aitp.profdata" "${build[@]}" 2> >(tee "$work/build.log" >&2)

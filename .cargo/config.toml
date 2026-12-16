@@ -4,8 +4,14 @@ target = "x86_64-unknown-linux-musl"
 [env]
 CC_x86_64_unknown_linux_musl = { value = "scripts/musl-cc", relative = true }
 AR_x86_64_unknown_linux_musl = { value = "scripts/musl-ar", relative = true }
+# mimalloc v3 initializes itself from an ELF constructor at process load. AITP
+# chooses the allocator from the input size at the start of `main`; small
+# inputs never touch mimalloc, so skip the constructor and run the same
+# initialization from `heap::use_mimalloc` instead.
+CFLAGS = "-DMI_PRIM_HAS_PROCESS_ATTACH"
 
 # Like the arena build (scripts/arena-build.sh): the build runs on the machine
-# that checks.
+# that checks, and the static non-PIE link skips the self-relocation pass that
+# faults in the data segment on every short run.
 [target.x86_64-unknown-linux-musl]
-rustflags = ["-Ctarget-cpu=native"]
+rustflags = ["-Ctarget-cpu=native", "-C", "relocation-model=static"]
