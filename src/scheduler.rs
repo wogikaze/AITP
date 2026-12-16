@@ -798,6 +798,8 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                         let chunk = chunk_override().or_else(|| force.then_some(1)).unwrap_or(16);
                         let mut claimed = 0..0;
                         let mut local_done = 0usize;
+                        let cost = crate::declcost::enabled().then(crate::declcost::Counter::new);
+                        let mut costs = Vec::new();
                         loop {
                             if panicked.load(Relaxed) {
                                 break;
@@ -841,7 +843,13 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                             }
                             let kernel = kernel.as_mut().expect("worker kernel");
                             if index < first_fail_idx.load(Relaxed) && !repeated[index] {
-                                match kernel.check_task(&tasks[index]) {
+                                let before = cost.as_ref().map(|c| c.read());
+                                let result = kernel.check_task(&tasks[index]);
+                                if let (Some(c), Some(before)) = (&cost, before) {
+                                    let task = &tasks[index];
+                                    costs.push((task.line, c.read() - before, task.name.as_str()));
+                                }
+                                match result {
                                     Ok(()) => {}
                                     Err(err) if err.message == "kernel recursion limit exceeded" => {
                                         retry.lock().unwrap().push(index);
@@ -853,6 +861,9 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                         }
                         if local_done > 0 {
                             done.fetch_add(local_done, Relaxed);
+                        }
+                        if cost.is_some() {
+                            crate::declcost::record(costs);
                         }
                         crate::profiler::flush_thread();
                     })
@@ -901,6 +912,7 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
         }
     }
     diag::parallel_progress(tasks.len(), tasks.len(), first_failure().is_some());
+    crate::declcost::write();
     if diag::level() >= diag::BASIC {
         let (accepted, bailed) = crate::kernel::nbe::statistics();
         eprintln!("[aitp] nbe accepted {accepted}, left to the kernel {bailed}");

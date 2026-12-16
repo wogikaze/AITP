@@ -1,4 +1,5 @@
 pub mod arena;
+pub mod declcost;
 pub mod diag;
 pub mod environment;
 pub mod error;
