@@ -2014,6 +2014,12 @@ const DEPTH_LIMIT: usize = 4_000;
 const SOFT_BAIL_LINE: u32 = u32::MAX;
 /// Unwinds to the conversion whose `DisproveRace` refuted its two sides.
 const RACE_BAIL_LINE: u32 = u32::MAX - 1;
+/// A value whose type the checker cannot form, such as a projection out of
+/// a value of another structure. Conversion meets such values when it
+/// compares arguments whose types differ (it skips discarded and proof
+/// arguments that would otherwise tell them apart): that comparison is
+/// "not shown equal" rather than a reason to give up on the declaration.
+const ILL_TYPED_LINE: u32 = u32::MAX - 2;
 
 /// Values a session may create before it starts over.
 fn session_values() -> usize {
@@ -6187,6 +6193,9 @@ impl Kernel {
         if ty.tag(&self.nbe.bump) == ValTag::Pi {
             Ok(ty.binder_clo(&self.nbe.bump))
         } else {
+            if nbe_debug() {
+                eprintln!("NOT PI {}", self.v_show(ty, 6));
+            }
             Err(Bail(line!()))
         }
     }
@@ -6370,11 +6379,11 @@ impl Kernel {
         let ty = self.v_type(structure)?;
         let ty = self.v_whnf(ty)?;
         if ty.tag(&self.nbe.bump) != ValTag::NeuConst {
-            return Err(Bail(line!()));
+            return Err(Bail(ILL_TYPED_LINE));
         }
         let c = ty.as_neu_const(&self.nbe.bump);
         if c.name != name || c.len as usize != params {
-            return Err(Bail(line!()));
+            return Err(Bail(ILL_TYPED_LINE));
         }
         let is_prop = self.v_is_prop(ty)?;
         if !is_prop
@@ -6926,11 +6935,22 @@ impl Kernel {
                 } else {
                     self.v_thin_env(structure, env)
                 };
-                if check {
-                    self.v_infer_thinned(structure, s_env, s_closed, sub, true)?;
-                }
+                let inferred = if check {
+                    Some(self.v_infer_thinned(structure, s_env, s_closed, sub, true)?)
+                } else {
+                    None
+                };
+                let structure_term = structure;
                 let structure = self.v_delay_thinned(structure, s_env, sub)?;
-                self.v_proj_type(name, index, structure)
+                let r = self.v_proj_type(name, index, structure);
+                if r.is_err() && nbe_debug() {
+                    eprintln!("PROJTERM {}", self.render_bounded(term, 60));
+                    eprintln!("  STRUCTTERM {} closed {s_closed}", self.render_bounded(structure_term, 60));
+                    if let Some(i) = inferred {
+                        eprintln!("  INFERRED {}", self.v_show(i, 5));
+                    }
+                }
+                r
             }
             Node::Nat(_) => self.v_literal_type(true),
             Node::String(_) => self.v_literal_type(false),
@@ -7137,7 +7157,14 @@ impl Kernel {
         self.v_enter()?;
         let result = self.v_conv_uncached(a, b);
         self.v_leave();
-        let result = result?;
+        let result = match result {
+            // Not shown equal, and never cached: a taint like a soft bail.
+            Err(Bail(ILL_TYPED_LINE)) => {
+                self.nbe.soft_bails += 1;
+                return Ok(false);
+            }
+            result => result?,
+        };
         // Negative results are only cached when this computation stayed
         // within the full budget and never took a fast-bool shortcut: a
         // `false` produced under a lowered soft cap (or by the fast-bool
