@@ -341,6 +341,8 @@ pub(super) static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 pub(super) static STOPPED: AtomicU64 = AtomicU64::new(0);
 pub(super) static STEPS: AtomicU64 = AtomicU64::new(0);
 pub(super) static CLEARS: AtomicU64 = AtomicU64::new(0);
+pub(super) static CLEAR_ORDER: AtomicU64 = AtomicU64::new(0);
+pub(super) static CLEAR_SIZE: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the hash-consed checker runs (`AITP_HC=0` turns it off).
 pub(super) fn enabled() -> bool {
@@ -527,6 +529,11 @@ impl Kernel {
     ) -> bool {
         crate::profile_span!("hc_check");
         let limit = self.order_limit.unwrap_or(u32::MAX);
+        if limit < self.hc.limit {
+            CLEAR_ORDER.fetch_add(1, Relaxed);
+        } else if self.hc.too_large() {
+            CLEAR_SIZE.fetch_add(1, Relaxed);
+        }
         if limit < self.hc.limit || self.hc.too_large() {
             // A memo made under a later visibility limit could vouch for a
             // constant this declaration cannot see.
