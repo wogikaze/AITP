@@ -1475,13 +1475,52 @@ fn subst_univ(u: Univ, params: &[Name], levels: &[Univ]) -> Option<Univ> {
             *levels.get(i)?
         }
         LevelNode::Succ(a) => Univ::succ(subst_univ(a, params, levels)?),
-        LevelNode::Max(a, b) => Univ::max(
-            subst_univ(a, params, levels)?,
-            subst_univ(b, params, levels)?,
-        ),
-        LevelNode::Imax(a, b) => Univ::imax(
-            subst_univ(a, params, levels)?,
-            subst_univ(b, params, levels)?,
-        ),
+        LevelNode::Max(a, b) => max(subst_univ(a, params, levels)?, subst_univ(b, params, levels)?),
+        LevelNode::Imax(a, b) => imax(subst_univ(a, params, levels)?, subst_univ(b, params, levels)?),
     })
+}
+
+/// Whether a level is at least 1 for every value of its parameters.
+fn nonzero(u: Univ) -> bool {
+    match u.node() {
+        LevelNode::Succ(_) => true,
+        LevelNode::Max(a, b) => nonzero(a) || nonzero(b),
+        LevelNode::Imax(_, b) => nonzero(b),
+        LevelNode::Zero | LevelNode::Param(_) => false,
+    }
+}
+
+/// `max a b` with its operands in a fixed order, so that `max u v` and
+/// `max v u` are the same level, and with the simplifications that need
+/// no search. Constants applied at either level then are the same value,
+/// which congruence relies on.
+fn max(a: Univ, b: Univ) -> Univ {
+    if a.is_zero() || a == b {
+        return b;
+    }
+    if b.is_zero() {
+        return a;
+    }
+    if let LevelNode::Succ(x) = a.node()
+        && x == b
+    {
+        return a;
+    }
+    if let LevelNode::Succ(x) = b.node()
+        && x == a
+    {
+        return b;
+    }
+    if a.raw() < b.raw() { Univ::max(a, b) } else { Univ::max(b, a) }
+}
+
+/// `imax a b`, which is `max a b` when `b` is never zero.
+fn imax(a: Univ, b: Univ) -> Univ {
+    if a.is_zero() || b.is_zero() || a == b {
+        return b;
+    }
+    if nonzero(b) {
+        return max(a, b);
+    }
+    Univ::imax(a, b)
 }
