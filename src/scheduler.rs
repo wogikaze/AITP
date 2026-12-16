@@ -827,7 +827,7 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                             };
                             if since_renewal > renewal {
                                 since_renewal = 0;
-                                drop(kernel.take());
+                                let storage = kernel.take().map(|mut k| k.take_hc_storage());
                                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                                 {
                                     static TRIM_TICK: std::sync::atomic::AtomicUsize =
@@ -841,7 +841,11 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                                         }
                                     }
                                 }
-                                kernel = Some(Kernel::from_seed(&seed, Some(WORKER_RECURSION)));
+                                let mut fresh = Kernel::from_seed(&seed, Some(WORKER_RECURSION));
+                                if let Some(storage) = storage {
+                                    fresh.reuse_hc_storage(storage);
+                                }
+                                kernel = Some(fresh);
                             }
                             let kernel = kernel.as_mut().expect("worker kernel");
                             if index < first_fail_idx.load(Relaxed) && !repeated[index] {

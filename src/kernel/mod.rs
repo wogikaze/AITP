@@ -288,6 +288,9 @@ struct SessionCaches {
     checked: HashMap<(ExprId, u32), ExprId>,
 }
 
+/// The allocations of a kernel's hash-consed checker, without contents.
+pub(crate) struct HcStorage(hc::Hc);
+
 /// A theorem proof kept out of the shared arena and decoded when checked.
 #[derive(Clone, Copy)]
 pub(crate) enum LazyBlock {
@@ -1493,6 +1496,17 @@ impl Kernel {
             self.nbe.invalidate_arena_only();
             self.hc.clear();
         }
+    }
+
+    /// The hash-consed checker's memory, to hand to the kernel that
+    /// replaces this one on the same thread.
+    pub(crate) fn take_hc_storage(&mut self) -> HcStorage {
+        HcStorage(std::mem::take(&mut self.hc))
+    }
+
+    /// Check with the memory of a kernel this one replaces.
+    pub(crate) fn reuse_hc_storage(&mut self, storage: HcStorage) {
+        self.hc = hc::Hc::reuse(storage.0);
     }
 
     /// A kernel for checking deferred declarations on this thread, in a

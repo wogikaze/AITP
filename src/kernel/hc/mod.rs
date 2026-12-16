@@ -482,6 +482,48 @@ impl Hc {
         h
     }
 
+    /// A fresh heap that reuses the allocations of `old`, none of its
+    /// contents. A worker that starts over with a new kernel (whose
+    /// universe tables start over too) keeps its memory instead of
+    /// faulting in new pages.
+    pub(super) fn reuse(mut old: Hc) -> Hc {
+        old.val.clear();
+        old.args.clear();
+        old.memo.clear();
+        old.env.clear();
+        old.roots.clear();
+        old.ids.clear();
+        old.eids.clear();
+        old.eval.clear();
+        if !old.free.is_empty() {
+            old.free.fill((0, 0));
+        }
+        old.replaced.clear();
+        old.equal.clear();
+        old.checked_binders.clear();
+        let mut h = Hc {
+            val: old.val,
+            args: old.args,
+            memo: old.memo,
+            ids: old.ids,
+            env: old.env,
+            roots: old.roots,
+            free: old.free,
+            eids: old.eids,
+            eval: old.eval,
+            replaced: old.replaced,
+            equal: old.equal,
+            checked_binders: old.checked_binders,
+            ..Hc::new()
+        };
+        h.val.clear();
+        h.memo.clear();
+        h.env.clear();
+        h.roots.clear();
+        h.init();
+        h
+    }
+
     fn init(&mut self) {
         // Value 0 marks an absent memo; value 1 is the interned `Sort 0`,
         // also the placeholder of unread environment slots.
