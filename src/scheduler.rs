@@ -636,12 +636,14 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
         crate::profile_span!("scheduler_seed");
         kernel.seed()
     };
-    // Group tasks by their first two namespace components (preserving first-seen
-    // group order and file order within each group) to maximize per-worker
-    // session/NbE cache locality; `first_fail_idx` still tracks the earliest
-    // original index so verdicts remain 100% deterministic.
+    // With `AITP_ORDER=namespace`, group tasks by their first two namespace
+    // components (preserving first-seen group order and file order within
+    // each group). By default tasks stay in file order: the hash-consed
+    // checker keeps its heap while the visibility limit only moves forward,
+    // and nearby declarations share the most. `first_fail_idx` still tracks
+    // the earliest original index so verdicts remain deterministic.
     let order: Vec<usize> = if tasks.len() >= 256
-        && std::env::var("AITP_ORDER").map_or(true, |v| v != "file")
+        && std::env::var("AITP_ORDER").is_ok_and(|v| v == "namespace")
     {
         let mut group_id: crate::hash::HashMap<&'static str, usize> =
             crate::hash::HashMap::default();

@@ -350,6 +350,18 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("AITP_HC").map_or(true, |v| v != "0"))
 }
 
+/// Values after which the heap is cleared between declarations
+/// (`AITP_HC_HEAP`).
+fn heap_limit() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("AITP_HC_HEAP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(350_000)
+    })
+}
+
 fn debug() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("AITP_HC_DEBUG").is_some())
@@ -473,7 +485,7 @@ impl Hc {
             return;
         }
         CLEARS.fetch_add(1, Relaxed);
-        if self.val.len() > 1_400_000 || self.env.len() > 2_800_000 {
+        if self.val.len() > 4 * heap_limit() || self.env.len() > 8 * heap_limit() {
             let subs = std::mem::take(&mut self.subs);
             let subs_map = std::mem::take(&mut self.subs_map);
             let canon = std::mem::take(&mut self.canon);
@@ -513,7 +525,8 @@ impl Hc {
     }
 
     fn too_large(&self) -> bool {
-        self.val.len() > 350_000 || self.eval.writes > 700_000 || self.env.len() > 700_000
+        let n = heap_limit();
+        self.val.len() > n || self.eval.writes > 2 * n || self.env.len() > 2 * n
     }
 }
 
