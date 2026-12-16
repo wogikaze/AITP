@@ -63,13 +63,13 @@ jobs:
             --machine-type c4-standard-8 --performance-monitoring-unit architectural \
             --image-family aitp-bench --boot-disk-type hyperdisk-balanced --boot-disk-size 200GB \
             --no-service-account --no-scopes \
-            --max-run-duration 3h --instance-termination-action DELETE \
+            --max-run-duration 4h --instance-termination-action DELETE \
             --metadata "jitconfig=$jit"
 
   bench:
     needs: start
     runs-on: [self-hosted, "aitp-arena-${{ github.run_id }}-${{ github.run_attempt }}"]
-    timeout-minutes: 170
+    timeout-minutes: 220
     env:
       ARENA_DIR: /home/wogikaze/lean-kernel-arena
       TESTS: ${{ github.event.inputs.tests }}
