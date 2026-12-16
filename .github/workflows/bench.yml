@@ -98,8 +98,9 @@ jobs:
         run: |
           . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
           bin=target/x86_64-unknown-linux-musl/release/aitp
-          nix develop "$ARENA_DIR" -c python3 scripts/ci-bench.py \
-            --base "../base/$bin" --head "$bin" --reps "$REPS" --out bench-out
+          BENCH_MACHINE="Google Cloud c4-standard-8" nix develop "$ARENA_DIR" -c python3 scripts/ci-bench.py \
+            --base "../base/$bin" --head "$bin" --reps "$REPS" --out bench-out \
+            --base-rev "$(git -C ../base rev-parse HEAD)" --head-rev "$(git rev-parse HEAD)"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

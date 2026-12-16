@@ -112,7 +112,7 @@ python3 scripts/run-arena.py target/arena --only 'large/*'
 
 性能は、負荷のない Compute Engine の VM（`c4-standard-8`、PMU 有効、Ubuntu 22.04）で計測します。arena 公式の計測は 8 vCPU の専用ランナーで、perf による命令数・CPU 時間・wall と、GNU time による最大 RSS を取ります。手元の機械では他プロセスの負荷やコア数の違いで、10% 未満の差を判定できません。VM は計測のたびにイメージから作り、終わったら削除します。計測していない間にかかるのは、イメージ 1 つの保存料だけです。
 
-**プルリクエストの CI**（`.github/workflows/bench.yml`）は、その PR だけのための VM を作り、1 ジョブ限りの self-hosted runner として登録します。この VM で base と head を arena と同じ手順でビルドし、`scripts/ci-bench.py` で比べたあと、VM を削除します。比較では、配布アーカイブの小規模テストと大規模テスト（mathlib を除く）について、各テストで両ビルドを交互に 7 回ずつ実行し、中央値を使います。分野（bugs、corner-cases、other、perf、tutorial と大規模テストの各件）ごとに、wall と命令数は合計、最大 RSS は最大値をとり、±5% 以内は変化なしとします。いずれかの指標が 10% を超えて悪化するか、head が誤判定・エラー・判定保留を出すと、CI は失敗します。結果は PR のコメントとジョブのサマリーに出ます。`workflow_dispatch` では、任意のブランチを `base` と比べられます。
+**プルリクエストの CI**（`.github/workflows/bench.yml`）は、その PR だけのための VM を作り、1 ジョブ限りの self-hosted runner として登録します。この VM で base と head を arena と同じ手順でビルドし、`scripts/ci-bench.py` で比べたあと、VM を削除します。比較では、配布アーカイブの小規模テストと大規模テスト（mathlib を除く）について、各テストで両ビルドを交互に 7 回ずつ実行し、中央値を使います。分野（bugs、corner-cases、other、perf、tutorial と大規模テストの各件）ごとに、wall と命令数は合計、最大 RSS は最大値をとり、±5% 以内は変化なしとします。いずれかの指標が 10% を超えて悪化するか、base が通るテストを head が通らない（誤判定・エラー・判定保留）と、CI は失敗します。両ビルドとも通らない既存の失敗は合計から外し、件数だけを示します。結果は英語のレポートとして PR のコメントとジョブのサマリーに出ます。先頭に全体の wall・命令数・最大メモリ・正答数を置き、大規模テスト（Mermaid の棒グラフと表）、小規模テストの分野、正しさの順に続け、5% を超える変化だけを強調します。以前の実行の `results.json` からは、`--render` でレポートを作り直せます。`workflow_dispatch` では、任意のブランチを `base` と比べられます。
 
 **他カーネルとの比較**には `scripts/gcp-bench.sh` を使います。
 
