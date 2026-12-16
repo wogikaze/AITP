@@ -1,0 +1,187 @@
+# Benchmark AITP against the arena's other checkers on a Compute Engine VM,
+# interleaved per test (scripts/arena-interleaved.py), including the large
+# tests the PR CI leaves out (mathlib, con-leche, navier-stokes-euler, cslib).
+#
+# Dispatch this workflow with the AITP commit to measure. It creates a
+# one-job VM from the baked image, builds AITP as an arena checker, runs
+# every checker on each requested test before the next test, uploads the
+# arena `_results` as an artifact, and deletes the VM.
+#
+# Needs the same secret and workload identity provider as bench.yml.
+name: Arena benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: AITP commit or branch to measure
+        default: main
+      tests:
+        description: Test name globs (space-separated)
+        default: "init-prelude reachability init std cedar con-leche navier-stokes-euler cslib mathlib"
+      checkers:
+        description: Checker names to run (space-separated)
+        default: "aitp aitp4 gruszka nano-lean nanoda slean sieve leck-kernel con-leche con-ron"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arena-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GCP_PROJECT: shomei-aitp
+  GCP_ZONE: asia-northeast1-b
+  WIF_PROVIDER: projects/239599738010/locations/global/workloadIdentityPools/github/providers/aitp
+  WIF_SERVICE_ACCOUNT: aitp-bench-ci@shomei-aitp.iam.gserviceaccount.com
+  VM: aitp-arena-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  start:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Register a one-job runner and start its VM
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
+        run: |
+          jit=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runners/generate-jitconfig" \
+            -f name="$VM" -F runner_group_id=1 -f work_folder=_work \
+            -f 'labels[]=self-hosted' -f "labels[]=$VM" --jq .encoded_jit_config)
+          # Deleted after 3 hours at the latest, even if the stop job never runs
+          gcloud compute instances create "$VM" --project "$GCP_PROJECT" --zone "$GCP_ZONE" \
+            --machine-type c4-standard-8 --performance-monitoring-unit architectural \
+            --image-family aitp-bench --boot-disk-type hyperdisk-balanced --boot-disk-size 200GB \
+            --no-service-account --no-scopes \
+            --max-run-duration 3h --instance-termination-action DELETE \
+            --metadata "jitconfig=$jit"
+
+  bench:
+    needs: start
+    runs-on: [self-hosted, "aitp-arena-${{ github.run_id }}-${{ github.run_attempt }}"]
+    timeout-minutes: 170
+    env:
+      ARENA_DIR: /home/wogikaze/lean-kernel-arena
+      TESTS: ${{ github.event.inputs.tests }}
+      CHECKERS: ${{ github.event.inputs.checkers }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref }}
+          fetch-depth: 0
+      - name: Build AITP and the missing checkers as the arena does
+        run: |
+          set -euo pipefail
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          cd "$ARENA_DIR"
+          rev=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          echo "== AITP $rev"
+          # The arena fetches the pinned commit from the checker's url; a
+          # local workspace only serves reachable commits unless told otherwise.
+          git -C "$GITHUB_WORKSPACE" config uploadpack.allowAnySHA1InWant true
+          for c in aitp aitp4; do
+            sed -e "s/^rev: .*/rev: $rev/" -e "s|^url: .*|url: $GITHUB_WORKSPACE|" \
+              "$GITHUB_WORKSPACE/profiling/aitp-arena-checkers/$c.yaml" > "checkers/$c.yaml"
+            rm -rf "_build/checkers/$c"
+            nix develop -c bash -c "PATH=\$HOME/.cargo/bin:\$PATH RUSTUP_TOOLCHAIN=1.90.0 ./lka.py build-checker $c"
+          done
+          # The image has the six fastest competitors; add the two verified
+          # con-leche checkers when the image predates them. A failed build
+          # leaves no directory, so the run does not pick it up.
+          for c in con-leche con-ron; do
+            [ -d "_build/checkers/$c" ] && continue
+            timeout 1200 nix develop -c ./lka.py build-checker "$c" || rm -rf "_build/checkers/$c"
+          done
+          echo "== built checkers: $(ls _build/checkers | tr '\n' ' ')"
+      - name: Run the interleaved comparison (large tests without mathlib)
+        run: |
+          set -euo pipefail
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          cd "$ARENA_DIR"
+          args=()
+          for t in $TESTS; do
+            [ "$t" = mathlib ] || args+=(--test "$t")
+          done
+          mkdir -p "$GITHUB_WORKSPACE/arena-out/without-mathlib"
+          if [ ${#args[@]} -eq 0 ]; then
+            echo "no tests other than mathlib" | tee "$GITHUB_WORKSPACE/arena-out/without-mathlib/run.log"
+            exit 0
+          fi
+          rm -rf _results
+          # shellcheck disable=SC2086
+          nix develop -c python3 "$GITHUB_WORKSPACE/scripts/arena-interleaved.py" \
+            --checker $CHECKERS "${args[@]}" 2>&1 |
+            tee "$GITHUB_WORKSPACE/arena-out/without-mathlib/run.log"
+          tar -czf "$GITHUB_WORKSPACE/arena-out/without-mathlib/results.tgz" _results
+          cp -r _results "$GITHUB_WORKSPACE/arena-out/without-mathlib/"
+          cp /proc/loadavg "$GITHUB_WORKSPACE/arena-out/without-mathlib/loadavg.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arena-large
+          path: arena-out/without-mathlib
+          if-no-files-found: warn
+      - name: Build mathlib and run it
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          cd "$ARENA_DIR"
+          case " $TESTS " in *" mathlib "*) ;; *) echo "mathlib not requested"; exit 0 ;; esac
+          mkdir -p "$GITHUB_WORKSPACE/arena-out/mathlib"
+          if [ ! -f _build/tests/mathlib.ndjson ]; then
+            echo "== building mathlib (not in the image)"
+            nix develop -c ./lka.py build-test --cache mathlib
+          fi
+          rm -rf _results
+          # shellcheck disable=SC2086
+          nix develop -c python3 "$GITHUB_WORKSPACE/scripts/arena-interleaved.py" \
+            --checker $CHECKERS --test mathlib 2>&1 |
+            tee "$GITHUB_WORKSPACE/arena-out/mathlib/run.log"
+          tar -czf "$GITHUB_WORKSPACE/arena-out/mathlib/results.tgz" _results
+          cp -r _results "$GITHUB_WORKSPACE/arena-out/mathlib/"
+          cp /proc/loadavg "$GITHUB_WORKSPACE/arena-out/mathlib/loadavg.txt"
+      - name: Record the revisions
+        if: always()
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/arena-out"
+          git -C "$ARENA_DIR" rev-parse HEAD > "$GITHUB_WORKSPACE/arena-out/arena-rev.txt" || true
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD > "$GITHUB_WORKSPACE/arena-out/aitp-rev.txt" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arena-mathlib
+          path: |
+            arena-out/mathlib
+            arena-out/arena-rev.txt
+            arena-out/aitp-rev.txt
+          if-no-files-found: warn
+
+  stop:
+    needs: [start, bench]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Delete the VM and its runner
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
+        run: |
+          gcloud compute instances delete "$VM" --project "$GCP_PROJECT" --zone "$GCP_ZONE" --quiet || true
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runners" --jq ".runners[] | select(.name == \"$VM\") | .id")
+          [ -z "$id" ] || gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runners/$id"
