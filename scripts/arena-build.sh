@@ -38,6 +38,9 @@ if [[ ${profdata_llvm%%.*} != "${llvm%%.*}" ]]; then
     exit 1
 fi
 
+work=$(mktemp -d "${TMPDIR:-/tmp}/aitp-arena-build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+
 # Link glibc statically: a dynamic binary maps ld.so and libc.so into every
 # run, about 1.3 MB more peak RSS on small inputs (more than musl takes). nix
 # keeps libc.a in glibc's `static` output, which the arena's shell lacks:
@@ -74,12 +77,24 @@ fi
 if [[ -n $static_dir ]]; then
     RUSTFLAGS="$RUSTFLAGS -Ctarget-feature=+crt-static -Clink-arg=-L$static_dir"
     link="static glibc"
+    if [[ " $RUSTFLAGS " == *relocation-model=static* ]]; then
+        # gcc links a static non-PIE binary with crtbeginT.o, whose constructor
+        # registers .eh_frame with libgcc's unwinder; libgcc then reads all of
+        # its 7,000+ FDEs to find the code range, about 400K instructions on
+        # every run (a tiny test checks in less). crtbeginS.o, used for PIE and
+        # dynamic binaries, registers nothing: the unwinder finds the frames
+        # through PT_GNU_EH_FRAME and dl_iterate_phdr, which static glibc has.
+        # gcc looks for start files in -B directories first.
+        mkdir "$work/crt"
+        ln -s "$(cc -print-file-name=crtbeginS.o)" "$work/crt/crtbeginT.o"
+        ln -s "$(cc -print-file-name=crtendS.o)" "$work/crt/crtend.o"
+        RUSTFLAGS="$RUSTFLAGS -Clink-arg=-B$work/crt"
+        link="static non-PIE glibc"
+    fi
 fi
 
 dest=$root/target/arena-build
 build=(cargo build --release --locked --bin aitp --target "$host" --target-dir "$dest")
-work=$(mktemp -d "${TMPDIR:-/tmp}/aitp-arena-build.XXXXXXXX")
-trap 'rm -rf -- "$work"' EXIT
 
 input=${1:-}
 if [[ -z $input ]]; then
@@ -109,7 +124,7 @@ RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$work/aitp.profdata" "${build[@]}" 2> >(tee 
 \cp -f "$dest/$host/release/aitp" "$dest/aitp"
 # The profile comes from this source, so no function may lose its counts.
 mismatched=$(grep -c 'hash mismatch' "$work/build.log" || true)
-if [[ $link == "static glibc" ]] && grep -qa 'ld-linux' <(head -c 4096 "$dest/aitp"); then
+if [[ $link == static* ]] && grep -qa 'ld-linux' <(head -c 4096 "$dest/aitp"); then
     echo "arena-build: asked for static glibc, got a dynamic binary" >&2
     exit 1
 fi
