@@ -202,12 +202,14 @@ jobs:
           done
           for p in "${pids[@]}"; do wait "$p"; done
           cat "$dir/$KEY.ndjson.0"{0,1,2,3}.part > "$dir/$KEY.ndjson"
-          rm -f "$dir"/"$KEY".ndjson.0?.part "$dir/release.json"
+          rm -f "$dir"/"$KEY".ndjson.0?.part
           # The sha256 of the export of mathlib4 v4.36.0 (fc4f59e), as
           # recorded in the stats file that was built with it.
           echo "f749dfd084fc0727d107c7aaded7d492cebfc0b517cfaa7337d8a7578a6c0dec  $dir/$KEY.ndjson" |
             sha256sum -c -
+          # Still needs release.json for the asset id.
           download mathlib.stats.json "$dir/$KEY.stats.json"
+          rm -f "$dir/release.json"
           stat -c '%s bytes' "$dir/$KEY.ndjson"
       - name: Link the mathlib export
         if: contains(github.event.inputs.tests, 'mathlib')
