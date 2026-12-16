@@ -85,16 +85,13 @@ python3 scripts/run-arena.py target/arena --checker target/layout/aitp --no-larg
 
 通常のビルド環境に加えて Python 3 と GNU binutils が必要です。`perf` が利用できる場合は標準ライブラリなどの実行箇所もサンプリングします。無効にするには `AITP_LAYOUT_SAMPLES=0` を指定します。出力パスの後に学習用 NDJSON ファイルを列挙すると、既定の入力を置き換えられます。実行ファイルのページキャッシュの状態で RSS が変わるため、比較時には両ビルドを同じ条件で複数回計測してください。
 
-通常の `cargo build --release` は、プロファイルに基づく最適化（PGO）と `-Ctarget-cpu=native` でビルドされます。プロファイルはリポジトリの `pgo/aitp.profdata` で、rustc ラッパー `scripts/rustc-pgo` が `aitp` クレートの最適化ビルドにだけ渡します。プロファイルを作った LLVM と rustc の LLVM が違うとき（`pgo/llvm-version`）は、PGO なしでビルドします。
-
-ホットなカーネルコードを変えたら、プロファイルを作り直してコミットします。学習には lean-kernel-arena の `init.ndjson` を使います（gruszka のアリーナビルドと同じ入力です）。
+lean-kernel-arena は AITP を `scripts/arena-build.sh` でビルドします（`profiling/aitp-arena-checkers/*.yaml` の `build`）。arena の nix シェルの rustc（`flake.lock` で固定。2026-12-16 時点で 1.99.1、LLVM 23.1.6）を使い、ホスト向け（glibc）に `-Ctarget-cpu=native` でビルドします。PGO は gruszka や leck-kernel と同じく、ビルドの途中で学習します。Lean 4.36.0 の `leanexport` で `Init` をエクスポートし、計測用ビルドで検査して得たプロファイルで最終ビルドをします。プロファイルは毎回同じコンパイラと同じソースから作るので、LLVM の版の不一致や古いプロファイルは起きません。どれかの関数のプロファイルが合わなければ、スクリプトは失敗します。ビルドには 6 分ほどかかり、成果物は `target/arena-build/aitp` です。arena の nix の rustc には musl の標準ライブラリがないので、arena 向けは glibc 版です。
 
 ```sh
-rustup component add llvm-tools
-scripts/pgo-build.sh --update ../lean-kernel-arena/_build/tests/init.ndjson
+nix develop ../lean-kernel-arena -c scripts/arena-build.sh
 ```
 
-作り直さなくてもビルドはできますが、変更した関数には PGO が効きません。`scripts/pgo-build.sh OUT INPUT...` は、コミット済みのプロファイルを変えずに、指定した入力で学習した実行ファイルを `OUT` に書き出します。どちらも `FLAGS` で学習用と最終ビルドの rustc フラグを置き換えられます（既定は `-Ctarget-cpu=native`）。
+引数に学習用の NDJSON を渡すと、`Init` のエクスポートを省けます。`RUSTFLAGS` は両方のビルドの rustc フラグを置き換えます（既定は `-Ctarget-cpu=native`）。rustup の rustc でも動きます（`rustup component add llvm-tools` が必要）。通常の `cargo build --release` は、PGO なしの musl ビルドです。
 
 配布アーカイブには `mathlib` など 10 MB を超えるケースが含まれません。これらは [lean-kernel-arena](https://github.com/leanprover/lean-kernel-arena) のリポジトリで生成します。AITP と同じ階層に置くと、実行スクリプトが自動で検出します（場所は `--arena-repo` で指定できます）。
 
@@ -125,7 +122,7 @@ scripts/gcp-bench.sh run              # イメージから VM を作り、HEAD �
 python3 scripts/parse-arena-results.py --results-dir target/gcp/<時刻>-<rev>/_results
 ```
 
-`run REV -- ARGS` で、計測するコミットと `arena-interleaved.py` の引数（既定は `--exclude mathlib`）を指定できます。リポジトリが非公開なので、コミットは git bundle で VM に送ります（push は不要です）。AITP は、PGO プロファイルを作ったときと同じ LLVM の rustup ツールチェーン（1.90.0、LLVM 20.1.8）でビルドします。ログの `== PGO: on/OFF` で、プロファイルが効いたかを確認できます。VM は遅くとも 8 時間（CI では 3 時間）で自動的に削除されます。`scripts/gcp-bench.sh tests mathlib` で mathlib のテストも追加できます。
+`run REV -- ARGS` で、計測するコミットと `arena-interleaved.py` の引数（既定は `--exclude mathlib`）を指定できます。リポジトリが非公開なので、コミットは git bundle で VM に送ります（push は不要です）。AITP は arena と同じく、arena の nix シェルで `scripts/arena-build.sh` を使ってビルドします（それより前のコミットは、rustup 1.90.0 の musl ビルドとコミット済みのプロファイルです）。VM は遅くとも 8 時間（CI では 3 時間）で自動的に削除されます。`scripts/gcp-bench.sh tests mathlib` で mathlib のテストも追加できます。
 
 ## テスト結果
 

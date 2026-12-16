@@ -173,6 +173,8 @@ def render(d: dict) -> str:
         notes.append("Faster: " + ", ".join(faster))
 
     md = ["## Benchmark", "", status, ""]
+    for warning in d.get("warnings") or []:
+        md += ["> [!WARNING]", f"> {warning}", ""]
     if notes:
         md += ["<br>".join(notes), ""]
     if d.get("base_rev") and d.get("base_rev") == d.get("head_rev"):
@@ -250,6 +252,7 @@ def render(d: dict) -> str:
         f"- A change within ±{d['noise']:.0%} (or under {d['wall_floor'] * 1000:.0f} ms of wall time) counts as no change;"
         f" a group more than {d['threshold']:.0%} worse fails the check, as does a new failure.",
         f"- Excluded: {', '.join(d['exclude']) or 'nothing'}. A build that fails a test runs it only once.",
+        *(f"- {note}" for note in d.get("notes") or []),
         "", "</details>", "",
     ]
     if d.get("run_url"):
@@ -271,6 +274,8 @@ def main() -> int:
     ap.add_argument("--exclude", nargs="*", default=["mathlib"], help="test name globs to skip")
     ap.add_argument("--render", type=Path, help="re-render the report of an earlier results.json instead of running")
     ap.add_argument("--out", type=Path, default=Path("bench-out"))
+    ap.add_argument("--note", action="append", default=[], help="line for the measurement conditions (repeatable)")
+    ap.add_argument("--warning", action="append", default=[], help="warning shown under the status (repeatable)")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -278,6 +283,7 @@ def main() -> int:
         "machine": os.environ.get("BENCH_MACHINE", "this machine"), "cpus": os.cpu_count(),
         "run_url": (f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
                     if os.environ.get("GITHUB_RUN_ID") else ""),
+        "notes": args.note, "warnings": args.warning,
     }
     if args.render:
         old = json.loads(args.render.read_text(encoding="utf-8"))
@@ -285,7 +291,7 @@ def main() -> int:
         names = sorted({t for _, t in runs})
         args.reps = old.get("reps", args.reps)
         args.exclude = old.get("exclude", args.exclude)
-        for k in ("base_rev", "head_rev", "machine", "cpus", "run_url"):
+        for k in ("base_rev", "head_rev", "machine", "cpus", "run_url", "notes", "warnings"):
             if old.get(k) and not getattr(args, k, None):
                 meta[k] = old[k]
     else:

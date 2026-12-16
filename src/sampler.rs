@@ -83,7 +83,7 @@ pub fn start() {
     let marker = 0u64;
     STACK_TOP.store(std::ptr::addr_of!(marker) as u64 + (1 << 16), Relaxed);
     let action = SigAction {
-        handler: handler as usize,
+        handler: handler as *const () as usize,
         flags: SA_SIGINFO | SA_RESTART,
         restorer: 0,
         mask: [0; 16],

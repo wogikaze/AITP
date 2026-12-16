@@ -12,6 +12,5 @@ language: rust
 url: https://github.com/wogikaze/AITP
 ref: main
 rev: 73b3b13278feb0cdefc85d974e183c3704187908
-build: |
-  cargo build --release
-run: ./target/x86_64-unknown-linux-musl/release/aitp "$IN"
+build: scripts/arena-build.sh
+run: ./target/arena-build/aitp "$IN"

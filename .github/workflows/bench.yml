@@ -16,7 +16,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
-      - "pgo/**"
+      - "scripts/arena-build.sh"
       - "scripts/ci-bench.py"
       - ".github/workflows/bench.yml"
   workflow_dispatch:
@@ -86,21 +86,47 @@ jobs:
           . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
           base=$(git rev-parse --verify -q "$BASE^{commit}" || git rev-parse "origin/$BASE^{commit}")
           git worktree add --detach ../base "$base"
-          # As the arena builds AITP, with the toolchain of the PGO profile
-          for dir in . ../base; do
-            (cd "$dir" && nix develop "$ARENA_DIR" -c bash -c \
-              'PATH=$HOME/.cargo/bin:$PATH RUSTUP_TOOLCHAIN=1.90.0 cargo build --release --locked')
-            llvm=$(RUSTUP_TOOLCHAIN=1.90.0 ~/.cargo/bin/rustc -vV | sed -n 's/^LLVM version: //p')
-            echo "$dir: PGO $([ "$llvm" = "$(cat "$dir/pgo/llvm-version")" ] && echo on || echo "OFF (LLVM $llvm)")"
+          rustc=$(nix develop "$ARENA_DIR" -c rustc -vV | sed -n 's/^release: //p')
+          llvm=$(nix develop "$ARENA_DIR" -c rustc -vV | sed -n 's/^LLVM version: //p')
+          for side in head base; do
+            dir=.; [ $side = base ] && dir=../base
+            if [ -x "$dir/scripts/arena-build.sh" ]; then
+              # As the arena builds AITP (profiling/aitp-arena-checkers): its
+              # nix rustc, PGO trained on Init during the build
+              (cd "$dir" && nix develop "$ARENA_DIR" -c scripts/arena-build.sh)
+              bin=$(cd "$dir" && pwd)/target/arena-build/aitp
+              how="scripts/arena-build.sh, rustc $rustc (LLVM $llvm) from the arena's nix shell, PGO trained on Init during the build"
+            else
+              # Commits before scripts/arena-build.sh: a musl build with the
+              # committed profile, which needs rustup's 1.90.0
+              (cd "$dir" && nix develop "$ARENA_DIR" -c bash -c \
+                'PATH=$HOME/.cargo/bin:$PATH RUSTUP_TOOLCHAIN=1.90.0 cargo build --release --locked')
+              bin=$(cd "$dir" && pwd)/target/x86_64-unknown-linux-musl/release/aitp
+              how="musl cargo build --release with rustup 1.90.0 and the committed PGO profile (before scripts/arena-build.sh)"
+            fi
+            echo "${side^^}_BIN=$bin" >> "$GITHUB_ENV"
+            echo "${side^^}_BUILD=${side^} build: $how" >> "$GITHUB_ENV"
           done
           echo "head $(git rev-parse HEAD), base $base, load $(cat /proc/loadavg)"
+      - name: Check the toolchain against the arena
+        run: |
+          # CI builds with the nix shell of the arena checkout in the VM image;
+          # the arena builds with the one its master locks now.
+          nixpkgs() { python3 -c 'import json, sys; print(json.load(sys.stdin)["nodes"]["nixpkgs"]["locked"]["rev"])'; }
+          image=$(nixpkgs < "$ARENA_DIR/flake.lock")
+          upstream=$(curl -fsSL https://raw.githubusercontent.com/leanprover/lean-kernel-arena/master/flake.lock | nixpkgs) \
+            || upstream=unknown
+          echo "nixpkgs: image ${image:0:7}, arena master ${upstream:0:7}"
+          if [ "$image" != "$upstream" ]; then
+            echo "TOOLCHAIN_WARNING=The arena's master now locks nixpkgs \`${upstream:0:7}\`, but this VM image builds with \`${image:0:7}\`, so CI may not use the arena's compiler. Rebuild the image: \`scripts/gcp-bench.sh setup\` and \`bake\`." >> "$GITHUB_ENV"
+          fi
       - name: Compare
         run: |
           . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
-          bin=target/x86_64-unknown-linux-musl/release/aitp
           BENCH_MACHINE="Google Cloud c4-standard-8" nix develop "$ARENA_DIR" -c python3 scripts/ci-bench.py \
-            --base "../base/$bin" --head "$bin" --reps "$REPS" --out bench-out \
-            --base-rev "$(git -C ../base rev-parse HEAD)" --head-rev "$(git rev-parse HEAD)"
+            --base "$BASE_BIN" --head "$HEAD_BIN" --reps "$REPS" --out bench-out \
+            --base-rev "$(git -C ../base rev-parse HEAD)" --head-rev "$(git rev-parse HEAD)" \
+            --note "$HEAD_BUILD" --note "$BASE_BUILD" ${TOOLCHAIN_WARNING:+--warning "$TOOLCHAIN_WARNING"}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

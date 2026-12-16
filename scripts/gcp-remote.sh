@@ -22,8 +22,8 @@ arena_url=https://github.com/leanprover/lean-kernel-arena
 # leck-kernel (like aitp4) uses 4 threads.
 CHECKERS=${CHECKERS:-gruszka nano-lean nanoda slean sieve leck-kernel}
 LARGE_TESTS=${LARGE_TESTS:-init-prelude reachability init std cedar con-leche navier-stokes-euler cslib}
-# rustup toolchain for AITP: its LLVM must be the one that made the committed
-# PGO profile (pgo/llvm-version), or scripts/rustc-pgo silently builds without it.
+# rustup toolchain for AITP commits before scripts/arena-build.sh: their musl
+# build needs it, and its LLVM made their committed PGO profile.
 AITP_TOOLCHAIN=${AITP_TOOLCHAIN:-1.90.0}
 
 load_nix() {
@@ -51,8 +51,8 @@ setup() {
     fi
     load_nix
 
-    # AITP builds a static musl binary (.cargo/config.toml), which needs
-    # rustup's musl standard library; the arena's nix rustc has none.
+    # AITP commits before scripts/arena-build.sh build a static musl binary,
+    # which needs rustup's musl standard library; the arena's nix rustc has none.
     if [[ ! -x $HOME/.cargo/bin/rustup ]]; then
         curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
     fi
@@ -124,16 +124,14 @@ run() {
     for c in aitp aitp4; do
         sed -e "s/^rev: .*/rev: $rev/" -e "s|^url: .*|url: $aitp|" "$aitp/profiling/aitp-arena-checkers/$c.yaml" > "$arena/checkers/$c.yaml"
         rm -rf "$arena/_build/checkers/$c"
-        # rustup's cargo first, for the musl target (see setup)
-        in_arena bash -c "PATH=\$HOME/.cargo/bin:\$PATH RUSTUP_TOOLCHAIN=$AITP_TOOLCHAIN ./lka.py build-checker $c"
+        if [[ -x $aitp/scripts/arena-build.sh ]]; then
+            # As the arena does: its nix rustc, PGO trained during the build
+            in_arena ./lka.py build-checker "$c"
+        else
+            # rustup's cargo first, for the musl target (see setup)
+            in_arena bash -c "PATH=\$HOME/.cargo/bin:\$PATH RUSTUP_TOOLCHAIN=$AITP_TOOLCHAIN ./lka.py build-checker $c"
+        fi
     done
-    local llvm
-    llvm=$(RUSTUP_TOOLCHAIN=$AITP_TOOLCHAIN "$HOME/.cargo/bin/rustc" -vV | sed -n 's/^LLVM version: //p')
-    if [[ $llvm == "$(cat "$aitp/pgo/llvm-version")" ]]; then
-        echo "== PGO: on (LLVM $llvm)"
-    else
-        echo "== PGO: OFF (rustc LLVM $llvm, profile $(cat "$aitp/pgo/llvm-version"))"
-    fi
     rm -rf "$arena/_results"
     perf_check
     echo "== load: $(cat /proc/loadavg)"
