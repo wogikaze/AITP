@@ -685,7 +685,7 @@ impl Kernel {
         let id = vals.len();
         if let Some(v) = h.ids.register(id, mix(hash, n), |j| {
             matches!(vals[j], App(g, start, k)
-                if f == g && n == k && *xs == args[start as usize..][..k as usize])
+                if f == g && n == k && same_args(xs, &args[start as usize..][..k as usize]))
         }) {
             return v;
         }
@@ -718,7 +718,7 @@ impl Kernel {
         self.hc.memo[v as usize].top
     }
 
-    #[inline]
+    #[inline(always)]
     fn h_scope_top(&self, s: Scope) -> u32 {
         if s.0 & ABS != 0 {
             merge(self.h_top(s.1), self.h_top(s.0 & !ABS))
@@ -747,7 +747,7 @@ impl Kernel {
         if let App(f, ..) = self.h_node(v) { f } else { v }
     }
 
-    #[inline]
+    #[inline(always)]
     fn h_slice(&self, v: V) -> &[V] {
         if let App(_, start, n) = self.h_node(v) {
             &self.hc.args[start as usize..][..n as usize]
@@ -886,6 +886,7 @@ impl Kernel {
         self.h_root_of(sub)
     }
 
+    #[inline(always)]
     fn h_root_of(&mut self, sub: u32) -> Env {
         if sub == 0 {
             return 0;
@@ -895,6 +896,11 @@ impl Kernel {
         {
             return env;
         }
+        self.h_new_root(sub)
+    }
+
+    #[inline(never)]
+    fn h_new_root(&mut self, sub: u32) -> Env {
         let id = self.hc.env.len() as Env;
         let env = self.h_binding(Binding {
             slot: 0,
@@ -957,7 +963,7 @@ impl Kernel {
     }
 
     /// The environment of `body` under a binder bound to `x`.
-    #[inline]
+    #[inline(always)]
     fn h_extend(&mut self, env: Env, x: V, body: ExprId) -> Env {
         match self.arena.bvar_mask(body) {
             0 => {
@@ -978,7 +984,7 @@ impl Kernel {
         self.h_eval(body, env)
     }
 
-    #[inline]
+    #[inline(always)]
     fn h_outer(&self, mut env: Env, i: u32) -> Env {
         let mut n = i;
         while n >= 8 {
@@ -1427,6 +1433,13 @@ impl Kernel {
             Str(_) => "str".into(),
         }
     }
+}
+
+/// Element-wise comparison: the C library's `memcmp` is a call (and, in
+/// musl, a byte loop) for what is usually a handful of words.
+#[inline(always)]
+fn same_args(a: &[V], b: &[V]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
 }
 
 #[inline(always)]
