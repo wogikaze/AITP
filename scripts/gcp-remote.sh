@@ -20,7 +20,7 @@ aitp=$HOME/AITP
 arena_url=https://github.com/leanprover/lean-kernel-arena
 # The competitors that are best in some field of the site, or new fast ones;
 # leck-kernel (like aitp4) uses 4 threads.
-CHECKERS=${CHECKERS:-gruszka nano-lean nanoda slean sieve leck-kernel}
+CHECKERS=${CHECKERS:-gruszka nano-lean nanoda slean leck-kernel}
 LARGE_TESTS=${LARGE_TESTS:-init-prelude reachability init std cedar con-leche navier-stokes-euler cslib}
 # rustup toolchain for AITP commits before scripts/arena-build.sh: their musl
 # build needs it, and its LLVM made their committed PGO profile.

@@ -21,8 +21,9 @@ on:
         default: "init-prelude reachability init std cedar con-leche navier-stokes-euler cslib mathlib"
       checkers:
         description: Checker names to run (space-separated)
-        # sieve is left out: it times out on con-leche (920 s), cslib
-        # (1600 s) and mathlib (error) and so never finishes a large test.
+        # sieve is not built or run: it times out on con-leche (920 s) and
+        # cslib (1600 s) and errors on mathlib, so it never finishes a large
+        # test.
         default: "aitp aitp4 gruszka nano-lean nanoda slean leck-kernel con-leche con-ron"
 
 permissions:
