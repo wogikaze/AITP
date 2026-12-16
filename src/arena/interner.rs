@@ -639,7 +639,8 @@ const BVAR_FIELD_MASK: u32 = 0x7F;
 const BVAR_SAT: u32 = BVAR_FIELD_MASK;
 const HAS_LOCAL_BIT: u32 = 1u32 << 29;
 const META_READY_BIT: u32 = 1u32 << 30;
-const UNIV_PARAM_BIT: u32 = 1u32 << 31;
+pub(crate) const UNIV_PARAM_BIT: u32 = 1u32 << 31;
+pub(crate) const BVAR_MASK_ALL_BITS: u32 = (1u32 << (BVAR_MASK_BITS + 1)) - 1;
 
 thread_local! {
     /// Reusable DFS stack for iterative lazy metadata computation (no recursion).
@@ -1450,6 +1451,23 @@ impl Arena {
                 std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
             }
         }
+    }
+
+    /// The node and its metadata word (`BVAR_MASK_ALL_BITS`,
+    /// `UNIV_PARAM_BIT`), with one decoding of the identifier.
+    #[inline(always)]
+    pub(crate) fn node_meta(&self, id: ExprId) -> (Node, u32) {
+        let index = id.index();
+        if index < self.base_flat_len {
+            // SAFETY: as in `get` and `meta_of`.
+            let node = unsafe { *self.base_flat.add(index) };
+            let m = unsafe { (*self.base_meta_flat.add(index)).load(Ordering::Relaxed) };
+            if (m & META_READY_BIT) != 0 {
+                return (node, m);
+            }
+            return (node, self.meta_of(id));
+        }
+        (*self.get(id), self.meta_of(id))
     }
 
     /// Return the node and whether it is closed (no loose bound variables).

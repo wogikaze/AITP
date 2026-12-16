@@ -90,7 +90,7 @@ impl Kernel {
                 return Ok(None);
             }
         }
-        if self.hc.budget != u64::MAX {
+        if self.hc.speculating {
             return if congr {
                 self.h_eq_args(a, b).map(Some)
             } else {
@@ -98,14 +98,16 @@ impl Kernel {
             };
         }
         let depth = self.hc.depth;
-        self.hc.budget = self.hc.steps + SPECULATION;
+        self.hc.budget = (self.hc.steps + SPECULATION).min(STEP_LIMIT);
+        self.hc.speculating = true;
         let r = if congr {
             self.h_eq_args(a, b)
         } else {
             self.h_eq(a, b)
         };
         let expired = self.hc.steps >= self.hc.budget;
-        self.hc.budget = u64::MAX;
+        self.hc.budget = STEP_LIMIT;
+        self.hc.speculating = false;
         self.hc.depth = depth;
         if expired {
             if self.hc.steps >= STEP_LIMIT {
@@ -182,7 +184,7 @@ impl Kernel {
                 // An inductive type has no definition to unfold.
                 (App(f, ..), App(g, ..))
                     if f == g
-                        && self.hc.budget == u64::MAX
+                        && !self.hc.speculating
                         && matches!(self.h_node(f), Const(k, _) if self.is_inductive(k)) =>
                 {
                     return self.h_eq_args(a, b);
@@ -204,7 +206,7 @@ impl Kernel {
             // Unfolding two different wrappers can expose a common
             // application at different depths: compare against the other
             // side's earlier forms.
-            if self.hc.budget == u64::MAX {
+            if !self.hc.speculating {
                 for k in (0..path_len).rev() {
                     let (l, r) = path[k];
                     if l == b || r == a {

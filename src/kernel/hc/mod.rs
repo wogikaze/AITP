@@ -262,21 +262,31 @@ impl Index {
     /// the index of a new one.
     #[inline]
     fn register(&mut self, len: usize, hash: u32, same: impl Fn(usize) -> bool) -> Option<u32> {
-        if len * 4 >= self.entries.len() * 3 {
+        if self.entries.is_empty() {
             self.grow();
         }
+        let mask = self.entries.len() - 1;
         let mut pos = (hash >> self.shift) as usize;
         loop {
-            let slot = self.entries[pos];
+            // SAFETY: `pos` is masked to the table's power-of-two length.
+            let slot = unsafe { *self.entries.get_unchecked(pos) };
             if slot == 0 {
-                self.entries[pos] = u64::from(hash) | ((len as u64) << 32);
-                return None;
+                break;
             }
             if slot as u32 == hash && same((slot >> 32) as usize) {
                 return Some((slot >> 32) as u32);
             }
-            pos = (pos + 1) & (self.entries.len() - 1);
+            pos = (pos + 1) & mask;
         }
+        if len * 4 >= self.entries.len() * 3 {
+            self.grow();
+            pos = (hash >> self.shift) as usize;
+            while self.entries[pos] != 0 {
+                pos = (pos + 1) & (self.entries.len() - 1);
+            }
+        }
+        self.entries[pos] = u64::from(hash) | ((len as u64) << 32);
+        None
     }
 }
 
@@ -396,7 +406,10 @@ pub(super) struct Hc {
     ctors: HashMap<Name, Option<Ctor>>,
     names: Option<Names>,
     steps: u64,
+    /// Steps after which the current computation stops: the declaration's
+    /// limit, or a speculation's.
     budget: u64,
+    speculating: bool,
     depth: u32,
     /// The visibility limit of the declarations the heap has served.
     limit: u32,
@@ -448,7 +461,8 @@ impl Hc {
             ctors: HashMap::default(),
             names: None,
             steps: 0,
-            budget: u64::MAX,
+            budget: STEP_LIMIT,
+            speculating: false,
             depth: 0,
             limit: 0,
         };
@@ -568,7 +582,8 @@ impl Kernel {
         }
         self.hc.steps = 0;
         self.hc.depth = 0;
-        self.hc.budget = u64::MAX;
+        self.hc.budget = STEP_LIMIT;
+        self.hc.speculating = false;
         let result = self.hc_declaration(params, ty, value, theorem);
         let steps = self.hc.steps;
         if crate::diag::level() >= crate::diag::BASIC {
@@ -587,7 +602,8 @@ impl Kernel {
                 // An interrupted computation can leave the depth counter and
                 // a speculation budget behind, never a wrong memo.
                 self.hc.depth = 0;
-                self.hc.budget = u64::MAX;
+                self.hc.budget = STEP_LIMIT;
+                self.hc.speculating = false;
                 false
             }
         }
@@ -603,7 +619,9 @@ impl Kernel {
 
     #[inline(always)]
     fn h_node(&self, v: V) -> Val {
-        self.hc.val[v as usize]
+        debug_assert!((v as usize) < self.hc.val.len());
+        // SAFETY: values are only made by `h_v` and `h_reg`, which push them.
+        unsafe { *self.hc.val.get_unchecked(v as usize) }
     }
 
     #[inline]
@@ -743,13 +761,10 @@ impl Kernel {
         Args::from_slice(self.h_slice(v))
     }
 
-    #[inline]
+    #[inline(always)]
     fn h_start(&mut self) -> R<()> {
         self.hc.steps += 1;
-        if self.hc.steps >= self.hc.budget || self.hc.steps >= STEP_LIMIT {
-            stop!();
-        }
-        if self.hc.depth >= DEPTH_LIMIT {
+        if self.hc.steps >= self.hc.budget || self.hc.depth >= DEPTH_LIMIT {
             stop!();
         }
         self.hc.depth += 1;
@@ -1095,20 +1110,20 @@ impl Kernel {
     // -----------------------------------------------------------------------
     // Evaluation
 
-    #[inline]
+    #[inline(always)]
     fn h_eval(&mut self, e: ExprId, env: Env) -> R<V> {
-        let node = *self.arena.get(e);
+        let (node, meta) = self.arena.node_meta(e);
         if let Node::Bvar(i) = node {
             return self.h_slot(env, u32::try_from(i).map_err(|_| Stop(line!()))?);
         }
-        let mask = self.arena.bvar_mask(e);
+        let mask = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
         let key = if mask != 0 {
             if mask & 1 != 0 {
                 env
             } else {
                 self.h_outer(env, mask.trailing_zeros())
             }
-        } else if !self.arena.has_univ_param(e) {
+        } else if meta & crate::arena::interner::UNIV_PARAM_BIT == 0 {
             0
         } else {
             self.hc.env[env as usize].sub
@@ -1117,9 +1132,14 @@ impl Kernel {
         if cached != 0 {
             return Ok(cached);
         }
+        self.h_evaluate(e, node, env, key)
+    }
+
+    #[inline(never)]
+    fn h_evaluate(&mut self, e: ExprId, node: Node, env: Env, key: Env) -> R<V> {
         self.h_start()?;
         let v = match node {
-            Node::App(..) => self.h_eval_app(e, env)?,
+            Node::App(f, a) => self.h_eval_app(f, a, env)?,
             Node::Const(n, ls) => {
                 let sub = self.hc.env[env as usize].sub;
                 let ls = self.h_levels(ls, sub)?;
@@ -1160,14 +1180,16 @@ impl Kernel {
         Ok(v)
     }
 
-    fn h_eval_app(&mut self, e: ExprId, env: Env) -> R<V> {
-        let mut spine = [None::<ExprId>; 16];
-        let mut n = 0;
+    #[inline(never)]
+    fn h_eval_app(&mut self, f: ExprId, a: ExprId, env: Env) -> R<V> {
+        let mut spine = [0u32; 16];
+        spine[0] = a.raw();
+        let mut n = 1;
         let mut extra = Vec::new();
-        let mut f = e;
+        let mut f = f;
         while let Node::App(g, a) = *self.arena.get(f) {
             if n < 16 {
-                spine[n] = Some(a);
+                spine[n] = a.raw();
             } else {
                 extra.push(a);
             }
@@ -1177,11 +1199,7 @@ impl Kernel {
         let head = self.h_eval(f, env)?;
         let mut args = Args::new();
         for i in (0..n).rev() {
-            let a = if i < 16 {
-                spine[i].expect("spine argument")
-            } else {
-                extra[i - 16]
-            };
+            let a = if i < 16 { expr(spine[i]) } else { extra[i - 16] };
             args.push(self.h_eval(a, env)?);
         }
         Ok(self.h_apps(head, args.as_slice()))
