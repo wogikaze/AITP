@@ -258,6 +258,10 @@ struct Compiler {
     ir: Vec<Ir>,
     ir_args: Vec<IrId>,
     expr_cache: HashMap<ExprId, IrId>,
+    /// Compiled string literals by content. Unlike `expr_cache`, kept until
+    /// the compiler is reset: a literal compiles to a node per character,
+    /// and compiling it again on every evaluation would soon fill the IR.
+    strings: HashMap<Box<str>, IrId>,
     opt_cache: HashMap<IrId, IrId>,
     /// Capture depth (`highest_bvar + 1`) for each IR node.
     ir_capture: Vec<u16>,
@@ -291,6 +295,7 @@ impl Compiler {
             ir: Vec::with_capacity(1024),
             ir_args: Vec::with_capacity(2048),
             expr_cache: HashMap::default(),
+            strings: HashMap::default(),
             opt_cache: HashMap::default(),
             ir_capture: Vec::with_capacity(1024),
             capture_overflow: false,
@@ -1374,14 +1379,51 @@ impl Compiler {
                     self.push_ir(Ir::Stuck)
                 }
             }
-            Node::Sort(_)
-            | Node::Pi(..)
-            | Node::String(_)
-            | Node::Local(_)
-            | Node::ErasedProof => self.push_ir(Ir::Stuck),
+            Node::String(value) => self.compile_string(kernel, value.as_str()),
+            Node::Sort(_) | Node::Pi(..) | Node::Local(_) | Node::ErasedProof => {
+                self.push_ir(Ir::Stuck)
+            }
         };
         self.expr_cache.insert(expr, id);
         id
+    }
+
+    /// A string literal as the kernel expands it (`Kernel::string_constructor`):
+    /// `String.ofList [Char.ofNat c₀, …]`.
+    fn compile_string(&mut self, kernel: &Kernel, value: &str) -> IrId {
+        if let Some(&id) = self.strings.get(value) {
+            return id;
+        }
+        let id = self.compile_string_uncached(kernel, value);
+        self.strings.insert(value.into(), id);
+        id
+    }
+
+    fn compile_string_uncached(&mut self, kernel: &Kernel, value: &str) -> IrId {
+        const NAMES: [&str; 5] = [
+            "s6:Strings6:ofList",
+            "s4:Char",
+            "s4:Chars5:ofNat",
+            "s4:Lists3:nil",
+            "s4:Lists4:cons",
+        ];
+        if NAMES
+            .iter()
+            .any(|name| kernel.visible_constant(&Name::new(name)).is_none())
+        {
+            return self.push_ir(Ir::Stuck);
+        }
+        let [of_list, char_ty, of_nat, nil, cons] = NAMES.map(|name| {
+            let def = self.intern_def(Name::new(name));
+            self.push_ir(Ir::Const(def))
+        });
+        let mut list = self.push_app(nil, &[char_ty]);
+        for ch in value.chars().rev() {
+            let code = self.push_ir(Ir::SmallNat(u32::from(ch)));
+            let ch = self.push_app(of_nat, &[code]);
+            list = self.push_app(cons, &[char_ty, ch, list]);
+        }
+        self.push_app(of_list, &[list])
     }
 
     /// Optimize an IR tree: small-`Def` inlining, β-reduction, `Proj`-of-`Ctor`
@@ -3199,7 +3241,7 @@ impl FastEvalState {
             || self.has_nat != has_nat
             || self.has_bool != has_bool
             || order_regressed
-            || self.compiler.ir.len() > 65_536
+            || self.compiler.ir.len() > 262_144
             || self.compiler.defs.len() > 8_192
             || self.nats.bytes() > (8 << 20);
         if need_full_reset {

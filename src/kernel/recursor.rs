@@ -10,6 +10,9 @@ use crate::{
 /// Fuel for reducing a major premise during core reduction.
 const CORE_MAJOR_FUEL: usize = 4096;
 
+/// Fuel for reducing a structure major premise before eta-expanding it.
+const ETA_MAJOR_FUEL: usize = 1 << 20;
+
 #[derive(Clone)]
 pub(super) struct Recursor {
     pub structure: Option<Name>,
@@ -125,6 +128,30 @@ impl Kernel {
         // reduced further than the application itself, but only as far as a
         // small budget allows: revealing `n + 1` as `Nat.succ n` is cheap,
         // evaluating a large closed value is not.
+        // A structure major premise whose weak head normal form is not found
+        // within a budget is eta-expanded rather than reduced further: that
+        // form need not exist (a proof built from Coquand's paradox), while
+        // the projections are reduced only when needed. See
+        // leanprover/lean4#15351. Reducing first keeps the usual case, a
+        // major that soon becomes a constructor, as cheap as before.
+        let rec = &self.recursors[&name];
+        let eta_first = match (rec.structure, &rec.rules[..]) {
+            (Some(structure), &[(_, rule, arity)]) if delta && rec.k_indices.is_none() => {
+                Some((structure, rule, arity))
+            }
+            _ => None,
+        };
+        if let Some((structure, rule, arity)) = eta_first
+            && self.bounded_whnf(args[0], depth + 1, ETA_MAJOR_FUEL)?.is_none()
+            && self.failed_probes.contains(&args[0])
+            && self.structure_eta_allowed(&name, &levels, args[0], depth)?
+        {
+            let fields: Vec<ExprId> = (0..arity)
+                .rev()
+                .map(|index| self.intern(Node::Proj(structure, index as u32, args[0])))
+                .collect();
+            return self.apply_recursor_rule(&name, &levels, rule, args, num_indices, &fields, extra, depth);
+        }
         let major = if delta {
             self.whnf_theorems(args[0], depth + 1)?
         } else if core {
@@ -201,8 +228,25 @@ impl Kernel {
         } else {
             return Ok(None);
         };
-        let params = self.recursors[&name].params.clone();
-        let rule = self.instantiate_levels(rule, &params, &levels, depth + 1)?;
+        self.apply_recursor_rule(&name, &levels, rule, args, num_indices, &fields, extra, depth)
+    }
+
+    /// The recursor's rule applied to its parameters, motives and minor
+    /// premises, the constructor's fields and the arguments past the major.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_recursor_rule(
+        &mut self,
+        name: &Name,
+        levels: &crate::arena::level::Levels,
+        rule: ExprId,
+        args: &[ExprId],
+        num_indices: usize,
+        fields: &[ExprId],
+        extra: &[ExprId],
+        depth: usize,
+    ) -> Result<Option<ExprId>> {
+        let params = self.recursors[name].params.clone();
+        let rule = self.instantiate_levels(rule, &params, levels, depth + 1)?;
         let arguments = args[num_indices + 1..]
             .iter()
             .rev()
