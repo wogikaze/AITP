@@ -11,8 +11,10 @@
 # leanexport of $LEAN_TOOLCHAIN (default: the Lean of the arena's init test)
 # and trains on that: the arena builds checkers before it builds any test.
 # RUSTFLAGS (default -Ctarget-cpu=native: the arena builds and runs on one
-# machine) apply to both builds. Needs llvm-profdata of rustc's LLVM: the
-# arena's nix shell has it, rustup has it in `rustup component add llvm-tools`.
+# machine) apply to both builds. ARENA_DIR names the arena checkout whose
+# nixpkgs supplies static glibc, when the build does not run inside one.
+# Needs llvm-profdata of rustc's LLVM: the arena's nix shell has it, rustup
+# has it in `rustup component add llvm-tools`.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -32,6 +34,44 @@ profdata_llvm=$("$profdata" --version | sed -n 's/.*LLVM version \([0-9][0-9.]*\
 if [[ ${profdata_llvm%%.*} != "${llvm%%.*}" ]]; then
     echo "arena-build: llvm-profdata is LLVM $profdata_llvm, rustc is LLVM $llvm" >&2
     exit 1
+fi
+
+# Link glibc statically: a dynamic binary maps ld.so and libc.so into every
+# run, about 1.3 MB more peak RSS on small inputs (more than musl takes). nix
+# keeps libc.a in glibc's `static` output, which the arena's shell lacks:
+# fetch it from the nixpkgs the arena locks ($ARENA_DIR, else the arena
+# checkout this build runs in), and only if it is the C compiler's glibc.
+link="dynamic glibc"
+static_dir=
+libc_a=$(cc -print-file-name=libc.a)
+if [[ $libc_a == /* && -f $libc_a ]]; then
+    static_dir=$(dirname "$libc_a")
+else
+    arena=${ARENA_DIR:-}
+    if [[ -z $arena ]]; then
+        dir=$root
+        while [[ $dir != / ]]; do
+            dir=$(dirname "$dir")
+            if [[ -f $dir/lka.py && -f $dir/flake.lock ]]; then arena=$dir; break; fi
+        done
+    fi
+    libc_store=$(dirname "$(dirname "$(cc -print-file-name=libc.so)")")
+    if [[ -n $arena && -f $arena/flake.lock && $libc_store == /nix/store/* ]]; then
+        rev=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["nodes"]["nixpkgs"]["locked"]["rev"])' "$arena/flake.lock")
+        static=$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/$rev#glibc.static" 2>/dev/null | head -1) || static=
+        # /nix/store/HASH-glibc-V and /nix/store/HASH2-glibc-V-static
+        if [[ -n $static && ${static#/nix/store/*-} == "${libc_store#/nix/store/*-}-static" ]]; then
+            static_dir=$static/lib
+        else
+            link="dynamic glibc (no static glibc matching $libc_store from nixpkgs ${rev:0:7})"
+        fi
+    else
+        link="dynamic glibc (no libc.a and no arena flake.lock to fetch it)"
+    fi
+fi
+if [[ -n $static_dir ]]; then
+    RUSTFLAGS="$RUSTFLAGS -Ctarget-feature=+crt-static -Clink-arg=-L$static_dir"
+    link="static glibc"
 fi
 
 dest=$root/target/arena-build
@@ -62,5 +102,9 @@ RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$work/aitp.profdata" "${build[@]}" 2> >(tee 
 \cp -f "$dest/$host/release/aitp" "$dest/aitp"
 # The profile comes from this source, so no function may lose its counts.
 mismatched=$(grep -c 'hash mismatch' "$work/build.log" || true)
-echo "arena-build: PGO trained on $(basename "$input"), rustc $(rustc -vV | sed -n 's/^release: //p') (LLVM $llvm), $mismatched mismatched functions" >&2
+if [[ $link == "static glibc" ]] && grep -qa 'ld-linux' <(head -c 4096 "$dest/aitp"); then
+    echo "arena-build: asked for static glibc, got a dynamic binary" >&2
+    exit 1
+fi
+echo "arena-build: rustc $(rustc -vV | sed -n 's/^release: //p') (LLVM $llvm), $link, PGO trained on $(basename "$input"), $mismatched mismatched functions" >&2
 (( mismatched == 0 )) || exit 1
