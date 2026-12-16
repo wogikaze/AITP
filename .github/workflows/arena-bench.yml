@@ -224,7 +224,10 @@ jobs:
           test -s "$dir/$KEY.stats.json"
           # This links _build/tests/mathlib.ndjson to the downloaded cache
           # entry and writes the stats file that load_tests() reads.
-          nix develop -c ./lka.py build-test --cache mathlib
+          # `--cache` takes an optional DIR, so pass it explicitly and put
+          # the test name after it; `--cache mathlib` would read mathlib as
+          # the cache directory and rebuild every test.
+          nix develop -c ./lka.py build-test --cache "$HOME/.cache/lean-kernel-arena/tests" mathlib
       - name: Run mathlib
         if: contains(github.event.inputs.tests, 'mathlib')
         continue-on-error: true
