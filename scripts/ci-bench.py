@@ -13,8 +13,8 @@ lka.py waits for a run with a timeout by polling with sleeps of up to 50 ms
 test's timeout is enforced with coreutils `timeout` around the binary
 instead, so the wait is exact.
 
-A test that neither build passes in the first round (a wrong verdict, an
-error such as a timeout, or a decline) is not run again, and the group
+A build that does not pass a test in the first round (a wrong verdict, an
+error such as a timeout, or a decline) does not run it again, and the group
 sums leave out every test that one of the builds does not pass. A group
 whose median is within NOISE of the base (or within WALL_FLOOR seconds, for
 wall time) counts as unchanged. The comparison fails (exit 1) when a group
@@ -249,7 +249,7 @@ def render(d: dict) -> str:
         "- Groups sum time and instructions and take the largest RSS, over the tests that both builds pass.",
         f"- A change within ±{d['noise']:.0%} (or under {d['wall_floor'] * 1000:.0f} ms of wall time) counts as no change;"
         f" a group more than {d['threshold']:.0%} worse fails the check, as does a new failure.",
-        f"- Excluded: {', '.join(d['exclude']) or 'nothing'}. A test that neither build passes runs only once.",
+        f"- Excluded: {', '.join(d['exclude']) or 'nothing'}. A build that fails a test runs it only once.",
         "", "</details>", "",
     ]
     if d.get("run_url"):
@@ -319,6 +319,10 @@ def main() -> int:
                     limit = test.get("timeout") or 600
                     untimed = {k: v for k, v in test.items() if k != "timeout"}
                     for name in order:
+                        # A build that failed the test once fails it: running it
+                        # again (often into the timeout) measures nothing.
+                        if rep and not passed(name, test["name"]):
+                            continue
                         checker = {"name": name, "run": f'exec timeout -k 5 {limit} {builds[name]} "$IN"'}
                         r = lka.run_checker_on_test(checker, untimed, tmp / "build", tmp / "tests", tmp / "results")
                         runs.setdefault((name, test["name"]), []).append(
