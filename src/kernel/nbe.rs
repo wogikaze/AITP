@@ -2305,6 +2305,8 @@ pub fn bail_lines() -> Vec<(u32, u64)> {
 
 static ACCEPTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// NbE steps of all declarations, for `AITP_DIAG` statistics.
+pub static STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Declarations accepted by the NbE checker and left to the kernel.
 pub fn statistics() -> (u64, u64) {
@@ -3187,7 +3189,11 @@ impl Kernel {
         if debug {
             DEBUG_UNFOLDS.with(|d| *d.borrow_mut() = Some(Default::default()));
         }
+        let steps_before = self.nbe.steps;
         let result = self.nbe_check_inner(ty, value, theorem);
+        if crate::diag::level() >= crate::diag::BASIC {
+            STEPS.fetch_add(self.nbe.steps.saturating_sub(steps_before) as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let accepted = matches!(result, Ok(true));
         if !accepted {
             self.nbe.max_const_order.set(u32::MAX);
