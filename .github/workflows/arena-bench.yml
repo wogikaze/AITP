@@ -114,9 +114,10 @@ jobs:
               nix develop -c bash -c "PATH=\$HOME/.cargo/bin:\$PATH RUSTUP_TOOLCHAIN=1.90.0 ./lka.py build-checker $c"
             fi
           done
-          # The image has the six fastest competitors; add the two verified
-          # con-leche checkers when the image predates them. A failed build
-          # leaves no directory, so the run does not pick it up.
+          # The image has the fastest competitors (sieve is no longer
+          # built); add the two verified con-leche checkers when the image
+          # predates them. A failed build leaves no directory, so the run
+          # does not pick it up.
           for c in con-leche con-ron; do
             [ -d "_build/checkers/$c" ] && continue
             timeout 1200 nix develop -c ./lka.py build-checker "$c" || rm -rf "_build/checkers/$c"
