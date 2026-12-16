@@ -7,8 +7,11 @@
 # every optimized `cargo build` uses (scripts/rustc-pgo); refresh it after
 # changing hot kernel code, with the arena's init.ndjson as the input.
 # Requires Linux and rustup's llvm-tools component.
-# FLAGS replaces the rustc flags of both builds (default -Ctarget-cpu=native,
-# as .cargo/config.toml; a profile only fits a build with the same flags).
+# PGO_REPEAT (default 3) runs the training set repeatedly to average the
+# scheduling noise of the multithreaded checker out of the profile.
+# FLAGS replaces the rustc flags of both builds (default -Ctarget-cpu=native
+# -C relocation-model=static, as .cargo/config.toml; a profile only fits a
+# build with the same flags).
 set -euo pipefail
 (($# >= 2)) || { echo "Usage: $0 OUT|--update TRAINING_INPUT..." >&2; exit 2; }
 out=$1; shift
@@ -22,7 +25,7 @@ profdata=$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata
 work=$(mktemp -d "${TMPDIR:-/tmp}/aitp-pgo-build.XXXXXXXX")
 work=$(cd "$work" && pwd)
 trap 'rm -rf -- "$work"' EXIT
-flags=${FLAGS--Ctarget-cpu=native}
+flags=${FLAGS--Ctarget-cpu=native -C relocation-model=static}
 target=x86_64-unknown-linux-musl
 build() { (cd "$root" && cargo build --release --locked --target "$target" --bin aitp "$@"); }
 
@@ -32,10 +35,17 @@ RUSTFLAGS="$flags -Cprofile-generate=$work/raw -Cllvm-args=-instrprof-atomic-cou
     build --target-dir "$work/gen"
 # Build scripts also write profiles while compiling; only training runs count.
 rm -rf "$work/raw"
-for input in "$@"; do
-    # A rejected input (exit 1) still trains. Don't hide crashes.
-    LLVM_PROFILE_FILE="$work/raw/%p-%m.profraw" "$work/gen/$target/release/aitp" "$input" >/dev/null \
-        || [[ $? == 1 ]]
+# Multithreaded training pulls work from a shared queue, so counts differ a
+# little between runs and can flip inlining and layout decisions. Repeating
+# each input and summing the profiles averages that scheduling noise out
+# (summing is equivalent to averaging here: every run executes the same set).
+repeat=${PGO_REPEAT:-3}
+for run in $(seq "$repeat"); do
+    for input in "$@"; do
+        # A rejected input (exit 1) still trains. Don't hide crashes.
+        LLVM_PROFILE_FILE="$work/raw/$run-%p-%m.profraw" "$work/gen/$target/release/aitp" "$input" >/dev/null \
+            || [[ $? == 1 ]]
+    done
 done
 "$profdata" merge -o "$work/merged.profdata" "$work/raw"/*.profraw
 if [[ $out == --update ]]; then

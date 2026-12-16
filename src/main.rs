@@ -17,18 +17,66 @@ static ALLOC: aitp::profiler::CountingAllocator = aitp::profiler::CountingAlloca
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Allocator for Linux musl builds. mimalloc's arena and per-thread heap
+/// initialization fault in far more pages than a tiny export touches, so
+/// inputs too small to use the parallel checker run on musl's allocator
+/// instead. Large inputs keep mimalloc's scaling.
 #[cfg(all(not(feature = "profile"), target_env = "musl", target_os = "linux"))]
-mod adaptive_heap {
-    use std::alloc::{GlobalAlloc, Layout};
+mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// Inputs below this many bytes are checked on the system allocator.
+    /// They are far below the parallel loader's 1 MiB one-worker threshold,
+    /// so page faults at startup dominate their run.
+    pub(super) const SMALL_INPUT: u64 = 16 << 10;
+
     #[global_allocator]
-    static ALLOC: GrowthWatch = GrowthWatch;
-    struct GrowthWatch;
+    static ALLOC: Selected = Selected;
+    struct Selected;
+    static MIMALLOC: AtomicBool = AtomicBool::new(false);
     static ARMED: AtomicBool = AtomicBool::new(false);
 
-    pub fn arm() {
+    /// Route every later allocation to mimalloc. The caller runs this before
+    /// the first heap allocation, so no earlier pointer can outlive the
+    /// switch and be freed by the other allocator. mimalloc is built without
+    /// its process constructor (see `MI_PRIM_HAS_PROCESS_ATTACH` in
+    /// `.cargo/config.toml`), so run that initialization now: small inputs
+    /// never reach this point, while large inputs initialize it once, before
+    /// their first allocation.
+    pub(super) fn use_mimalloc() {
+        MIMALLOC.store(true, Ordering::Relaxed);
+        // SAFETY: called once, on the main thread, before any allocation
+        // through mimalloc. Registering the cleanup keeps the statistics
+        // and thread teardown the stripped constructor would have done.
+        unsafe {
+            _mi_auto_process_init();
+            libc::atexit(mimalloc_process_done);
+        }
+    }
+
+    extern "C" fn mimalloc_process_done() {
+        // SAFETY: only registered after `_mi_auto_process_init` succeeded.
+        unsafe { mi_process_done() };
+    }
+
+    unsafe extern "C" {
+        fn _mi_auto_process_init();
+        fn mi_process_done();
+    }
+
+    pub(super) fn arm_growth_watch() {
         ARMED.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn mimalloc_for(size: Option<u64>) -> bool {
+        size.is_none_or(|size| size >= SMALL_INPUT)
+    }
+
+    #[inline]
+    fn selected() -> bool {
+        // Written once before the first allocation, read until exit.
+        MIMALLOC.load(Ordering::Relaxed)
     }
 
     // Some short exports expand into large heaps. Check only on allocations
@@ -54,25 +102,42 @@ mod adaptive_heap {
     }
 
     // SAFETY: every operation forwards its original pointer, layout and size
-    // to the same allocator. The page policy does not change allocation APIs.
-    unsafe impl GlobalAlloc for GrowthWatch {
+    // to the allocator that owns it. The selection is fixed before the first
+    // allocation, and the page policy does not change allocation APIs.
+    unsafe impl GlobalAlloc for Selected {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            check_growth(layout.size());
-            unsafe { mimalloc::MiMalloc.alloc(layout) }
+            if selected() {
+                check_growth(layout.size());
+                unsafe { mimalloc::MiMalloc.alloc(layout) }
+            } else {
+                unsafe { System.alloc(layout) }
+            }
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            check_growth(layout.size());
-            unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+            if selected() {
+                check_growth(layout.size());
+                unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+            } else {
+                unsafe { System.alloc_zeroed(layout) }
+            }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+            if selected() {
+                unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+            } else {
+                unsafe { System.dealloc(ptr, layout) }
+            }
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            check_growth(new_size);
-            unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+            if selected() {
+                check_growth(new_size);
+                unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+            } else {
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
         }
     }
 }
@@ -203,12 +268,16 @@ fn main() -> ExitCode {
             mallopt(M_TRIM_THRESHOLD, 256 * 1024);
         }
     }
+    // Parse the argument before choosing the heap. `args_os` copies the
+    // argument onto the heap, so the copies are dropped again before the
+    // switch; no pointer then outlives the allocator that made it.
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
     if args.next().is_some() {
         eprintln!("usage: aitp [FILE|-]");
         return ExitCode::FAILURE;
     }
+    drop(args);
     #[cfg(any(target_os = "linux", all(not(feature = "profile"), target_env = "musl")))]
     let size = path
         .as_ref()
@@ -216,7 +285,18 @@ fn main() -> ExitCode {
         .and_then(|p| std::fs::metadata(p).ok())
         .filter(|m| m.is_file())
         .map(|m| m.len());
-    #[cfg(all(not(feature = "profile"), target_env = "musl"))]
+    // Linux musl chooses the heap once the input size is known. The switch
+    // frees the argument copies made by `args_os` on the system allocator
+    // before any allocation goes through mimalloc.
+    #[cfg(all(not(feature = "profile"), target_env = "musl", target_os = "linux"))]
+    let path = if heap::mimalloc_for(size) {
+        // Options first: mimalloc reads them when its first heap is made.
+        heap_policy::configure(size.is_none_or(|size| size >= 16 << 20));
+        switch_to_mimalloc(path)
+    } else {
+        path
+    };
+    #[cfg(all(not(feature = "profile"), target_env = "musl", not(target_os = "linux")))]
     heap_policy::configure(size.is_none_or(|size| size >= 16 << 20));
     #[cfg(target_os = "linux")]
     if restore_thp {
@@ -225,8 +305,8 @@ fn main() -> ExitCode {
             HeapPages::Inherited => huge_pages::enable(),
             HeapPages::Small => {}
             HeapPages::OnGrowth => {
-                #[cfg(all(not(feature = "profile"), target_env = "musl"))]
-                adaptive_heap::arm();
+                #[cfg(all(not(feature = "profile"), target_env = "musl", target_os = "linux"))]
+                heap::arm_growth_watch();
             }
         }
     }
@@ -284,6 +364,30 @@ fn main() -> ExitCode {
     }
 }
 
+/// Free the system-allocated argument copy, select mimalloc, and rebuild the
+/// path with the new allocator. Keeping the bytes on the stack in between
+/// means no pointer outlives the allocator that made it.
+#[cfg(all(not(feature = "profile"), target_env = "musl", target_os = "linux"))]
+#[cold]
+#[inline(never)]
+fn switch_to_mimalloc(path: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    // A path longer than PATH_MAX cannot name a file; keep the system
+    // allocator rather than truncating it.
+    let mut buf = [0u8; 4096];
+    let len = path.as_deref().map_or(0, |path| path.as_bytes().len());
+    if len > buf.len() {
+        return path;
+    }
+    if let Some(path) = path.as_deref() {
+        buf[..len].copy_from_slice(path.as_bytes());
+    }
+    let some = path.is_some();
+    drop(path);
+    heap::use_mimalloc();
+    some.then(|| std::ffi::OsString::from_vec(buf[..len].to_vec()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +406,16 @@ mod tests {
         }
         // SAFETY: read the process-wide default at the v3 option index.
         assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, 1000);
+    }
+
+    #[cfg(all(not(feature = "profile"), target_env = "musl", target_os = "linux"))]
+    #[test]
+    fn small_inputs_use_the_system_allocator() {
+        use heap::SMALL_INPUT;
+        assert!(!heap::mimalloc_for(Some(0)));
+        assert!(!heap::mimalloc_for(Some(SMALL_INPUT - 1)));
+        assert!(heap::mimalloc_for(Some(SMALL_INPUT)));
+        assert!(heap::mimalloc_for(None));
     }
 
     #[test]

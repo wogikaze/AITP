@@ -1,15 +1,17 @@
 #!/bin/sh
-# rustc wrapper (`.cargo/config.toml`): optimized builds of the `aitp` crate
-# use the committed profile pgo/aitp.profdata when this rustc's LLVM made it
-# (pgo/llvm-version). Everything else, and builds that already ask for a
-# profile (scripts/pgo-build.sh), compile unchanged.
+# rustc wrapper (`.cargo/config.toml`): optimized builds use the committed
+# profile pgo/aitp.profdata when this rustc's LLVM made it (pgo/llvm-version).
+# Like scripts/pgo-build.sh, the profile covers every crate in the binary, not
+# just `aitp`, so both build paths produce the same code. Everything else, and
+# builds that already ask for a profile (scripts/pgo-build.sh), compile
+# unchanged.
 rustc=$1
 shift
 root=$(cd "$(dirname "$0")/.." && pwd)
 profile=$root/pgo/aitp.profdata
 case " $* " in
 *profile-generate* | *profile-use*) ;;
-*" --crate-name aitp "*" opt-level=3 "* | *" opt-level=3 "*" --crate-name aitp "*)
+*" opt-level=3 "*)
     llvm=$("$rustc" -vV 2>/dev/null | sed -n 's/^LLVM version: //p')
     if [ -f "$profile" ] && [ -n "$llvm" ] && [ "$llvm" = "$(cat "$root/pgo/llvm-version" 2>/dev/null)" ]; then
         exec "$rustc" "$@" -Cprofile-use="$profile"
