@@ -315,21 +315,28 @@ impl ValueCache {
             >> (64 - Self::BITS)) as usize
     }
 
+    /// Allocate the table: `hc_check` does it before any lookup.
+    fn ready(&mut self) {
+        if self.slots.is_empty() {
+            self.slots = zeroed_table(1 << Self::BITS).into_boxed_slice();
+        }
+    }
+
     #[inline(always)]
     fn get(&self, a: u32, b: u32) -> V {
-        let Some(&(k, v)) = self.slots.get(Self::pos(a, b)) else {
-            return 0;
-        };
+        debug_assert_eq!(self.slots.len(), 1 << Self::BITS);
+        // SAFETY: `pos` is below `1 << BITS`, the length `ready` gave.
+        let &(k, v) = unsafe { self.slots.get_unchecked(Self::pos(a, b)) };
         if u64::from(a) << 32 | u64::from(b) == k { v } else { 0 }
     }
 
     #[inline(always)]
     fn put(&mut self, a: u32, b: u32, v: V) {
-        if self.slots.is_empty() {
-            self.slots = zeroed_table(1 << Self::BITS).into_boxed_slice();
-        }
+        debug_assert_eq!(self.slots.len(), 1 << Self::BITS);
         self.writes += 1;
-        self.slots[Self::pos(a, b)] = (u64::from(a) << 32 | u64::from(b), v);
+        // SAFETY: as in `get`.
+        *unsafe { self.slots.get_unchecked_mut(Self::pos(a, b)) } =
+            (u64::from(a) << 32 | u64::from(b), v);
     }
 
     fn clear(&mut self) {
@@ -410,13 +417,59 @@ fn debug() -> bool {
     *ON.get_or_init(|| std::env::var_os("AITP_HC_DEBUG").is_some())
 }
 
+/// A heap table indexed by the IDs it hands out. Every ID the checker holds
+/// was returned by a push to the table it indexes, and tables only shrink
+/// when the whole heap is cleared, between declarations, so lookups skip the
+/// bounds check outside debug builds.
+struct Table<T>(Vec<T>);
+
+impl<T> Default for Table<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> std::ops::Deref for Table<T> {
+    type Target = Vec<T>;
+    #[inline(always)]
+    fn deref(&self) -> &Vec<T> {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for Table<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        &mut self.0
+    }
+}
+
+impl<T> std::ops::Index<usize> for Table<T> {
+    type Output = T;
+    #[inline(always)]
+    fn index(&self, i: usize) -> &T {
+        debug_assert!(i < self.0.len());
+        // SAFETY: see the type's documentation.
+        unsafe { self.0.get_unchecked(i) }
+    }
+}
+
+impl<T> std::ops::IndexMut<usize> for Table<T> {
+    #[inline(always)]
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        debug_assert!(i < self.0.len());
+        // SAFETY: see the type's documentation.
+        unsafe { self.0.get_unchecked_mut(i) }
+    }
+}
+
 /// The per-worker heap of the hash-consed checker.
 pub(super) struct Hc {
-    val: Vec<Val>,
+    val: Table<Val>,
     args: Vec<V>,
-    memo: Vec<Memo>,
+    memo: Table<Memo>,
     ids: Index,
-    env: Vec<Binding>,
+    env: Table<Binding>,
     /// The root environment of each universe substitution (0 if none yet).
     roots: Vec<Env>,
     /// Free bound-variable masks by expression, direct-mapped.
@@ -471,11 +524,11 @@ impl Default for Hc {
 impl Hc {
     pub(super) fn new() -> Self {
         let mut h = Self {
-            val: Vec::new(),
+            val: Table::default(),
             args: Vec::new(),
-            memo: Vec::new(),
+            memo: Table::default(),
             ids: Index::default(),
-            env: Vec::new(),
+            env: Table::default(),
             roots: Vec::new(),
             free: Vec::new(),
             free_budget: 0,
@@ -643,6 +696,7 @@ impl Kernel {
             self.hc.clear();
         }
         self.hc.limit = limit;
+        self.hc.eval.ready();
         if self.hc.names.is_none() {
             self.hc.names = Some(Names {
                 nat: Name::new(super::literal::NAT),
@@ -1197,8 +1251,11 @@ impl Kernel {
 
     #[inline(always)]
     fn h_eval(&mut self, e: ExprId, env: Env) -> R<V> {
-        let (node, meta) = self.arena.node_meta(e);
-        if let Node::Bvar(i) = node {
+        let (node, meta) = self.arena.node_meta_ptr(e);
+        // SAFETY: the evaluator adds no expression nodes, so the node stays
+        // where it is while this frame reads it.
+        let node = unsafe { &*node };
+        if let Node::Bvar(i) = *node {
             return self.h_slot(env, u32::try_from(i).map_err(|_| Stop(line!()))?);
         }
         let mask = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
@@ -1217,10 +1274,10 @@ impl Kernel {
         if cached != 0 {
             return Ok(cached);
         }
-        if let Node::App(f, a) = node {
+        if let Node::App(f, a) = *node {
             return self.h_eval_app(e, f, a, env, key);
         }
-        self.h_evaluate(e, node, env, key)
+        self.h_evaluate(e, *node, env, key)
     }
 
     /// An application, kept apart from the larger evaluator frame: it is

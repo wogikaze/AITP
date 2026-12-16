@@ -1453,21 +1453,21 @@ impl Arena {
         }
     }
 
-    /// The node and its metadata word (`BVAR_MASK_ALL_BITS`,
-    /// `UNIV_PARAM_BIT`), with one decoding of the identifier.
+    /// Where the node is, and its metadata word, for hot paths that read
+    /// single fields. The pointer is valid until the next node is added.
     #[inline(always)]
-    pub(crate) fn node_meta(&self, id: ExprId) -> (Node, u32) {
+    pub(crate) fn node_meta_ptr(&self, id: ExprId) -> (*const Node, u32) {
         let index = id.index();
         if index < self.base_flat_len {
             // SAFETY: as in `get` and `meta_of`.
-            let node = unsafe { *self.base_flat.add(index) };
             let m = unsafe { (*self.base_meta_flat.add(index)).load(Ordering::Relaxed) };
+            let node = unsafe { self.base_flat.add(index) };
             if (m & META_READY_BIT) != 0 {
                 return (node, m);
             }
             return (node, self.meta_of(id));
         }
-        (*self.get(id), self.meta_of(id))
+        (self.get(id) as *const Node, self.meta_of(id))
     }
 
     /// Return the node and whether it is closed (no loose bound variables).
