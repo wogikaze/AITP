@@ -21,7 +21,9 @@ on:
         default: "init-prelude reachability init std cedar con-leche navier-stokes-euler cslib mathlib"
       checkers:
         description: Checker names to run (space-separated)
-        default: "aitp aitp4 gruszka nano-lean nanoda slean sieve leck-kernel con-leche con-ron"
+        # sieve is left out: it times out on con-leche (920 s), cslib
+        # (1600 s) and mathlib (error) and so never finishes a large test.
+        default: "aitp aitp4 gruszka nano-lean nanoda slean leck-kernel con-leche con-ron"
 
 permissions:
   contents: read
@@ -115,19 +117,19 @@ jobs:
           set -euo pipefail
           . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
           cd "$ARENA_DIR"
-          args=()
+          tests=()
           for t in $TESTS; do
-            [ "$t" = mathlib ] || args+=(--test "$t")
+            [ "$t" = mathlib ] || tests+=("$t")
           done
           mkdir -p "$GITHUB_WORKSPACE/arena-out/without-mathlib"
-          if [ ${#args[@]} -eq 0 ]; then
+          if [ ${#tests[@]} -eq 0 ]; then
             echo "no tests other than mathlib" | tee "$GITHUB_WORKSPACE/arena-out/without-mathlib/run.log"
             exit 0
           fi
           rm -rf _results
           # shellcheck disable=SC2086
           nix develop -c python3 "$GITHUB_WORKSPACE/scripts/arena-interleaved.py" \
-            --checker $CHECKERS "${args[@]}" 2>&1 |
+            --checker $CHECKERS --test "${tests[@]}" 2>&1 |
             tee "$GITHUB_WORKSPACE/arena-out/without-mathlib/run.log"
           tar -czf "$GITHUB_WORKSPACE/arena-out/without-mathlib/results.tgz" _results
           cp -r _results "$GITHUB_WORKSPACE/arena-out/without-mathlib/"
@@ -138,18 +140,45 @@ jobs:
           name: arena-large
           path: arena-out/without-mathlib
           if-no-files-found: warn
-      - name: Build mathlib and run it
+      # The arena does not distribute .ndjson files larger than 10 MiB, so
+      # mathlib (6.3 GB) is never in the image or the test tarball; it has to
+      # be exported from mathlib4. Cache the export so only the first run pays
+      # for it.
+      - name: Hash the mathlib test definition
+        id: mathlib-key
+        run: echo "key=mathlib-export-$(sha256sum "$ARENA_DIR/tests/mathlib.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Restore the mathlib export
+        id: mathlib-cache
+        if: contains(github.event.inputs.tests, 'mathlib')
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.ARENA_DIR }}/_build/tests/mathlib.ndjson
+          key: ${{ steps.mathlib-key.outputs.key }}
+      - name: Build the mathlib export
+        if: contains(github.event.inputs.tests, 'mathlib') && steps.mathlib-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         run: |
           set -euo pipefail
           . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
           cd "$ARENA_DIR"
-          case " $TESTS " in *" mathlib "*) ;; *) echo "mathlib not requested"; exit 0 ;; esac
+          echo "== building mathlib (not in the image)"
+          nix develop -c ./lka.py build-test --cache mathlib
+      - name: Save the mathlib export
+        if: contains(github.event.inputs.tests, 'mathlib') && steps.mathlib-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.ARENA_DIR }}/_build/tests/mathlib.ndjson
+          key: ${{ steps.mathlib-key.outputs.key }}
+      - name: Run mathlib
+        if: contains(github.event.inputs.tests, 'mathlib')
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          cd "$ARENA_DIR"
+          test -f _build/tests/mathlib.ndjson
           mkdir -p "$GITHUB_WORKSPACE/arena-out/mathlib"
-          if [ ! -f _build/tests/mathlib.ndjson ]; then
-            echo "== building mathlib (not in the image)"
-            nix develop -c ./lka.py build-test --cache mathlib
-          fi
           rm -rf _results
           # shellcheck disable=SC2086
           nix develop -c python3 "$GITHUB_WORKSPACE/scripts/arena-interleaved.py" \

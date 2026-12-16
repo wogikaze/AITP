@@ -35,10 +35,15 @@ import lka  # noqa: E402
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--checker", nargs="+", default=["*"], help="checker name globs (default: all built)")
-    ap.add_argument("--test", nargs="+", default=["*"], help="test name globs (default: all built)")
-    ap.add_argument("--exclude", nargs="+", default=[], help="test name globs to skip")
+    # extend: `--test a --test b` (as the workflow passes them) must mean both,
+    # not just the last one.
+    ap.add_argument("--checker", action="extend", nargs="+", help="checker name globs (default: all built)")
+    ap.add_argument("--test", action="extend", nargs="+", help="test name globs (default: all built)")
+    ap.add_argument("--exclude", action="extend", nargs="+", help="test name globs to skip")
     args = ap.parse_args()
+    args.checker = args.checker or ["*"]
+    args.test = args.test or ["*"]
+    args.exclude = args.exclude or []
 
     root = lka.get_project_root()
     build_dir = root / "_build" / "checkers"
