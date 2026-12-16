@@ -85,10 +85,10 @@ python3 scripts/run-arena.py target/arena --checker target/layout/aitp --no-larg
 
 通常のビルド環境に加えて Python 3 と GNU binutils が必要です。`perf` が利用できる場合は標準ライブラリなどの実行箇所もサンプリングします。無効にするには `AITP_LAYOUT_SAMPLES=0` を指定します。出力パスの後に学習用 NDJSON ファイルを列挙すると、既定の入力を置き換えられます。実行ファイルのページキャッシュの状態で RSS が変わるため、比較時には両ビルドを同じ条件で複数回計測してください。
 
-lean-kernel-arena は AITP を `scripts/arena-build.sh` でビルドします（`profiling/aitp-arena-checkers/*.yaml` の `build`）。arena の nix シェルの rustc（`flake.lock` で固定。2026-12-16 時点で 1.99.1、LLVM 23.1.6）を使い、ホスト向け（glibc）に `-Ctarget-cpu=native` でビルドします。PGO は gruszka や leck-kernel と同じく、ビルドの途中で学習します。Lean 4.36.0 の `leanexport` で `Init` をエクスポートし、計測用ビルドで検査して得たプロファイルで最終ビルドをします。プロファイルは毎回同じコンパイラと同じソースから作るので、LLVM の版の不一致や古いプロファイルは起きません。どれかの関数のプロファイルが合わなければ、スクリプトは失敗します。ビルドには 6 分ほどかかり、成果物は `target/arena-build/aitp` です。arena の nix の rustc には musl の標準ライブラリがないので、arena 向けは glibc 版です。
+lean-kernel-arena は AITP を `scripts/arena-build.sh` でビルドします（`profiling/aitp-arena-checkers/*.yaml` の `build`）。arena の nix シェルの rustc（`flake.lock` で固定。2026-12-16 時点で 1.99.1、LLVM 23.1.6）を使い、ホスト向け（glibc）に `-Ctarget-cpu=native` でビルドします。PGO は gruszka や leck-kernel と同じく、ビルドの途中で学習します。Lean 4.36.0 の `leanexport` で `Init` をエクスポートし、計測用ビルドで検査して得たプロファイルで最終ビルドをします。プロファイルは毎回同じコンパイラと同じソースから作るので、LLVM の版の不一致や古いプロファイルは起きません。どれかの関数のプロファイルが合わなければ、スクリプトは失敗します。ビルドには 6 分ほどかかり、成果物は `target/arena-build/aitp` です。arena の nix の rustc には musl の標準ライブラリがないので、arena 向けは glibc 版です。glibc は静的にリンクします（動的リンクでは ld.so と libc.so の分、小さい入力の最大 RSS が約 1.3 MB 増え、musl より大きくなります）。arena の nix シェルには `libc.a` がないので、arena の `flake.lock` が固定する nixpkgs から `glibc.static` を取得し、C コンパイラの glibc と同じものだけを使います。arena の外でビルドするときは `ARENA_DIR` で arena のチェックアウトを指定します。
 
 ```sh
-nix develop ../lean-kernel-arena -c bash scripts/arena-build.sh
+ARENA_DIR=../lean-kernel-arena nix develop ../lean-kernel-arena -c bash scripts/arena-build.sh
 ```
 
 引数に学習用の NDJSON を渡すと、`Init` のエクスポートを省けます。`RUSTFLAGS` は両方のビルドの rustc フラグを置き換えます（既定は `-Ctarget-cpu=native`）。rustup の rustc でも動きます（`rustup component add llvm-tools` が必要）。通常の `cargo build --release` は、PGO なしの musl ビルドです。
