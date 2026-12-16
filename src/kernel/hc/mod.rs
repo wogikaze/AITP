@@ -241,7 +241,7 @@ impl Index {
     #[cold]
     fn grow(&mut self) {
         let n = (self.entries.len() * 2).max(16384);
-        let mut dest = vec![0; n];
+        let mut dest: Vec<u64> = zeroed_table(n);
         let shift = n.leading_zeros() + 1 - (usize::BITS - 32);
         for &slot in &self.entries {
             if slot == 0 {
@@ -326,7 +326,7 @@ impl ValueCache {
     #[inline(always)]
     fn put(&mut self, a: u32, b: u32, v: V) {
         if self.slots.is_empty() {
-            self.slots = vec![(0, 0); 1 << Self::BITS].into_boxed_slice();
+            self.slots = zeroed_table(1 << Self::BITS).into_boxed_slice();
         }
         self.writes += 1;
         self.slots[Self::pos(a, b)] = (u64::from(a) << 32 | u64::from(b), v);
@@ -378,6 +378,23 @@ fn step_report() -> u64 {
 
 /// Values after which the heap is cleared between declarations
 /// (`AITP_HC_HEAP`).
+/// A table of `n` zeros, written rather than allocated zeroed. Reading
+/// zeroed (untouched) memory maps the shared zero page, and the first write
+/// after it then copies the page and flushes every worker's TLB; writing
+/// the zeros first faults each page in once, without either.
+fn zeroed_table<T: Copy + Default>(n: usize) -> Vec<T> {
+    let mut v = vec![T::default(); n];
+    // One volatile write per page: the allocator may hand out untouched
+    // zeroed pages, and the compiler may not drop writes it cannot see read.
+    let stride = (4096 / std::mem::size_of::<T>().max(1)).max(1);
+    let p = v.as_mut_ptr();
+    for i in (0..n).step_by(stride) {
+        // SAFETY: `i < n`, inside the allocation.
+        unsafe { std::ptr::write_volatile(p.add(i), T::default()) };
+    }
+    v
+}
+
 fn heap_limit() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -1081,7 +1098,7 @@ impl Kernel {
         }
         self.hc.free_budget -= 1;
         if self.hc.free.is_empty() {
-            self.hc.free = vec![(0, 0); 1 << 15];
+            self.hc.free = zeroed_table(1 << 15);
         }
         let bucket = (e.raw() & 32767) as usize;
         let (prior, m) = self.hc.free[bucket];
