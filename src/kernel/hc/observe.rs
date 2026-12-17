@@ -36,30 +36,38 @@ fn map<K, T>(m: &HashMap<K, T>) -> Value {
 
 impl Hc {
     pub(super) fn tables(&self) -> Value {
+        let h = &*self.heap;
+        let n = h.values() as usize;
+        let rows = h.row_count() as usize;
+        let raw = |len: usize, size: usize, ptr: usize| {
+            let mut row = json!({"len":len, "payload_bytes":len * size});
+            crate::residency::describe(&mut row, ptr, len * size);
+            row
+        };
         let mut tables = json!({
-            "val":vec_table(&self.val.0), "memo":vec_table(&self.memo.0),
-            "args":vec_table(&self.args), "env":vec_table(&self.env.0),
-            "ids":table::<u64>(self.val.len().saturating_sub(1), &self.ids.entries),
-            "eids":table::<u32>(self.eids.used, &self.eids.entries),
+            "generation":h.generation, "shared":self.shared,
+            "val":raw(n, size_of::<Val>(), self.val as usize),
+            "memo":raw(n, size_of::<Memo>(), self.memo as usize),
+            "args":raw(h.args_count() as usize, 4, self.args as usize),
+            "env":raw(rows, size_of::<Binding>(), self.env as usize),
             "eval":table::<(u64,V)>(self.eval.used, &self.eval.slots),
-            "wh":table::<u64>(self.wh.len, &self.wh.entries),
-            "origin":table::<u64>(self.origin.len, &self.origin.entries),
             "free":vec_table(&self.free), "replaced":map(&self.replaced),
             "equal":map(&self.equal), "checked_binders":map(&self.checked_binders),
             "univ":map(&self.univ_done), "levels":map(&self.levels_done),
-            "univ_eq":map(&self.univ_eq), "subs":vec_table(&self.subs),
-            "subs_map":map(&self.subs_map), "roots":vec_table(&self.roots),
+            "univ_eq":map(&self.univ_eq), "subs":map(&self.subs),
             "ctors":map(&self.ctors), "canon":vec_table(&self.canon)
         });
         if attr::detailed() && crate::residency::sampling() {
-            let mut n = [0usize; 4];
-            for m in self.memo.iter() {
-                for (i, v) in [m.ty, m.core & !SIDE, m.delta & !SIDE, m.top].into_iter().enumerate() {
-                    n[i] += usize::from(v != 0);
+            let mut c = [0usize; 4];
+            // SAFETY: the first `n` entries were written (or are zero).
+            for m in unsafe { std::slice::from_raw_parts(self.memo, n) } {
+                let words = [m.ty.load(Relaxed), m.core.load(Relaxed) & !SIDE,
+                             m.delta.load(Relaxed) & !SIDE, m.top.load(Relaxed)];
+                for (i, v) in words.into_iter().enumerate() {
+                    c[i] += usize::from(v != 0);
                 }
             }
-            tables["memo"]["nonzero"] = json!({"ty":n[0], "core":n[1], "delta":n[2],
-                "top":n[3], "wh":self.wh.len, "origin":self.origin.len});
+            tables["memo"]["nonzero"] = json!({"ty":c[0], "core":c[1], "delta":c[2], "top":c[3]});
         }
         tables
     }

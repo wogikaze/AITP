@@ -32,7 +32,7 @@ impl Kernel {
                 if !self.h_same_syntax(d, e)? {
                     false
                 } else {
-                    let x = self.h_eigen(d, merge(self.h_scope_top(s), self.h_scope_top(t)));
+                    let x = self.h_eigen(d, merge(self.h_scope_top(s), self.h_scope_top(t)))?;
                     let l = self.h_inst(s, x)?;
                     let r = self.h_inst(t, x)?;
                     self.h_same_syntax(l, r)?
@@ -96,7 +96,7 @@ impl Kernel {
         if !self.h_eq(d, e)? {
             return Ok(false);
         }
-        let x = self.h_eigen(d, merge(self.h_scope_top(s), self.h_scope_top(t)));
+        let x = self.h_eigen(d, merge(self.h_scope_top(s), self.h_scope_top(t)))?;
         let l = self.h_inst(s, x)?;
         let r = self.h_inst(t, x)?;
         self.h_eq(l, r)
@@ -436,9 +436,9 @@ impl Kernel {
         if !self.h_eq(domain, d)? {
             return Ok(false);
         }
-        let x = self.h_eigen(domain, merge(self.h_scope_top(s), self.h_top(v)));
+        let x = self.h_eigen(domain, merge(self.h_scope_top(s), self.h_top(v)))?;
         let a = self.h_inst(s, x)?;
-        let b = self.h_app(v, x);
+        let b = self.h_app(v, x)?;
         self.h_eq(a, b)
     }
 
@@ -498,7 +498,7 @@ impl Kernel {
             return Ok(false);
         }
         for i in 0..c.fields {
-            let p = self.h_v(Proj(owner, i, x));
+            let p = self.h_v(Proj(owner, i, x))?;
             if !self.h_eq(args.as_slice()[(c.params + i) as usize], p)? {
                 return Ok(false);
             }

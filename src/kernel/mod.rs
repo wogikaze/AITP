@@ -198,6 +198,8 @@ impl SharedMeta {
 
 /// What checker threads share: everything read before the deferred checks.
 pub struct Seed {
+    /// The hash-consed heap the workers share.
+    heap: Arc<hc::SharedHeap>,
     arena: Arc<Arena>,
     tables: crate::arena::SharedTables,
     env: Arc<Environment>,
@@ -377,6 +379,11 @@ pub struct Kernel {
     param_lists: HashMap<Vec<Name>, u32>,
     /// The attempt before that, on hash-consed values (`hc`).
     hc: hc::Hc,
+    /// A heap of this worker's own for checks that name its own
+    /// expressions, while `hc` is shared with other workers.
+    hc_own: Option<hc::Hc>,
+    /// [`Self::hc_high`] of `hc_own`.
+    own_high: usize,
     /// Persistent per-worker compiled IR & reusable buffers for `fast_eval`.
     fast_eval: Option<Box<fast_eval::FastEvalState>>,
     /// The arena length while the hash-consed checker last ran: its values
@@ -1418,7 +1425,10 @@ impl Kernel {
                 vm("RssFile:"),
             );
         }
+        let heap = Arc::new(hc::SharedHeap::new(hc::heap_limit() as u32));
+        self.hc.join(heap.clone());
         Seed {
+            heap,
             arena,
             tables: crate::arena::SharedTables::freeze(),
             env: self.env.clone(),
@@ -1495,6 +1505,7 @@ impl Kernel {
             susz_ctx: seed.susz_ctx.clone(),
             ndjson_ctx: seed.ndjson_ctx.clone(),
             recursion_limit,
+            hc: hc::Hc::on_shared(seed.heap.clone()),
             ..Self::default()
         }
     }
@@ -1667,7 +1678,15 @@ impl Kernel {
     /// Forget the hash-consed heap if its values may refer to nodes at or
     /// above `floor`, which a truncation to `floor` frees for reuse.
     fn clear_hc_above(&mut self, floor: usize) {
-        if self.hc_high > floor {
+        if self.hc.is_shared() {
+            // The shared heap's values refer to shared nodes only.
+            if self.own_high > floor {
+                if let Some(own) = &mut self.hc_own {
+                    own.clear("truncate");
+                }
+                self.own_high = 0;
+            }
+        } else if self.hc_high > floor {
             if std::env::var_os("AITP_HC_CLEARS").is_some() {
                 eprintln!("HCCLR line {} high {} floor {}", self.line, self.hc_high, floor);
             }
@@ -1812,13 +1831,15 @@ const fn skip_checks() -> bool {
 pub(crate) fn hc_statistics() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     format!(
-        "hc accepted {}, rejected {}, steps {}, heap clears {} (evaluation cache {}, size {}), shared checks {}, field sorts left to the kernel {}, numbers computed {} of {}",
+        "hc accepted {}, rejected {}, steps {}, heap clears {} (evaluation cache {}, size {}), restarts on a fresh heap {}, checks on a worker's own heap {}, shared checks {}, field sorts left to the kernel {}, numbers computed {} of {}",
         hc::ACCEPTED.load(Relaxed),
         hc::STOPPED.load(Relaxed),
         hc::STEPS.load(Relaxed),
         hc::CLEARS.load(Relaxed),
         hc::CLEAR_ORDER.load(Relaxed),
         hc::CLEAR_SIZE.load(Relaxed),
+        hc::RESTARTS.load(Relaxed),
+        hc::OWN_HEAP.load(Relaxed),
         hc::SHARED_HITS.load(Relaxed),
         hc::FIELD_SORTS_SKIPPED.load(Relaxed),
         hc::NAT_COMPUTED.load(Relaxed),

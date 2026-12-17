@@ -80,7 +80,7 @@ impl Kernel {
                     self.h_finish();
                     return Ok(None);
                 };
-                let x = self.h_eigen(d, self.h_scope_top(s));
+                let x = self.h_eigen(d, self.h_scope_top(s))?;
                 let Local(id, _) = self.h_node(x) else { unreachable!() };
                 let body = self.h_inst(s, x)?;
                 stack.push(id);

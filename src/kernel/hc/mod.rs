@@ -21,7 +21,8 @@ use crate::arena::{
     lit::{NatLit, StrLit},
     name::{Name, Params},
 };
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 #[cfg(not(feature = "attribution"))]
 use crate::hash::HashMap;
@@ -70,6 +71,9 @@ macro_rules! lookup {
 }
 
 mod eq;
+mod heap;
+use heap::{Heap, HeapSlot};
+pub(in crate::kernel) use heap::HeapSlot as SharedHeap;
 mod infer;
 mod quote;
 mod reduce;
@@ -126,18 +130,20 @@ enum Val {
 }
 use Val::*;
 
-#[derive(Clone, Copy, Default)]
+/// What the heap remembers of a value. Workers share the heap: each
+/// field is written atomically, and any two results for a value agree.
+#[derive(Default)]
 struct Memo {
     /// The type; with `ABS` set, a type computed for conversion only, which
     /// never stands for a check.
-    ty: V,
+    ty: AtomicU32,
     /// With `SIDE` set, the value also has a weak head normal form in
-    /// `Hc::wh`.
-    core: V,
-    /// With `SIDE` set, the value also has an origin in `Hc::origin`.
-    delta: V,
-    /// The free locals (`locals`).
-    top: u32,
+    /// `Heap::wh`.
+    core: AtomicU32,
+    /// With `SIDE` set, the value also has an origin in `Heap::origin`.
+    delta: AtomicU32,
+    /// The free locals (`locals`), written before the value is published.
+    top: AtomicU32,
 }
 
 const _: () = assert!(std::mem::size_of::<Memo>() == 16);
@@ -146,80 +152,6 @@ const _: () = assert!(std::mem::size_of::<Memo>() == 16);
 /// table: values are below `ABS`, so it is free.
 const SIDE: u32 = ABS;
 
-/// Open addressing from values to 32-bit words, for memo fields few values
-/// have. An entry is `key << 32 | word`; key 0 marks an empty slot.
-#[derive(Default)]
-struct SideMap {
-    entries: Vec<u64>,
-    len: usize,
-}
-
-impl SideMap {
-    #[inline(always)]
-    fn slot(&self, key: u32) -> usize {
-        (u64::from(key).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & (self.entries.len() - 1)
-    }
-
-    #[inline]
-    fn get(&self, key: u32, _label: &'static str) -> u32 {
-        let mask = self.entries.len().wrapping_sub(1);
-        if self.entries.is_empty() {
-            return 0;
-        }
-        let mut at = self.slot(key);
-        #[cfg(feature = "attribution")]
-        let mut probes = 0;
-        loop {
-            observe!(probes += 1;);
-            let e = self.entries[at];
-            if e >> 32 == u64::from(key) {
-                observe!(attr::size(_label, probes););
-                return e as u32;
-            }
-            if e == 0 {
-                observe!(attr::size(_label, probes););
-                return 0;
-            }
-            at = (at + 1) & mask;
-        }
-    }
-
-    fn insert(&mut self, key: u32, word: u32) {
-        debug_assert!(key != 0);
-        if (self.len + 1) * 4 > self.entries.len() * 3 {
-            let size = (self.entries.len() * 2).max(1024);
-            let old = std::mem::replace(&mut self.entries, vec![0; size]);
-            self.len = 0;
-            for e in old {
-                if e != 0 {
-                    self.insert((e >> 32) as u32, e as u32);
-                }
-            }
-        }
-        let mask = self.entries.len() - 1;
-        let mut at = self.slot(key);
-        loop {
-            let e = self.entries[at];
-            if e == 0 {
-                self.len += 1;
-                break;
-            }
-            if e >> 32 == u64::from(key) {
-                break;
-            }
-            at = (at + 1) & mask;
-        }
-        self.entries[at] = u64::from(key) << 32 | u64::from(word);
-    }
-
-    fn clear(&mut self) {
-        if self.len != 0 {
-            self.entries.fill(0);
-            self.len = 0;
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Binding {
     slot: V,
@@ -227,14 +159,12 @@ struct Binding {
     /// `anc[k]` is the row's `k + 1`th ancestor. A root links to itself at
     /// every distance.
     anc: [Env; ANC],
-    /// The child of this row whose slot is the placeholder.
-    pad: Env,
     top: u32,
 }
 
 /// Ancestors an environment row keeps.
 const ANC: usize = 4;
-const _: () = assert!(std::mem::size_of::<Binding>() == 16 + 4 * ANC);
+const _: () = assert!(std::mem::size_of::<Binding>() == 12 + 4 * ANC);
 
 /// Arguments kept on the stack when there are few.
 struct Args {
@@ -365,161 +295,10 @@ fn fingerprint(t: Val) -> u32 {
     mix(x, y)
 }
 
-/// Open addressing over indices into a backing vector. A hash is only a
-/// hint: a hit always compares the whole key.
-#[derive(Default)]
-struct Index {
-    entries: Vec<u64>,
-    shift: u32,
-}
-
-impl Index {
-    #[cold]
-    fn grow(&mut self) {
-        let n = (self.entries.len() * 2).max(16384);
-        let mut dest: Vec<u64> = zeroed_table(n);
-        let shift = n.leading_zeros() + 1 - (usize::BITS - 32);
-        for &slot in &self.entries {
-            if slot == 0 {
-                continue;
-            }
-            let mut j = ((slot as u32) >> shift) as usize;
-            while dest[j] != 0 {
-                j = (j + 1) & (n - 1);
-            }
-            dest[j] = slot;
-        }
-        self.entries = dest;
-        self.shift = shift;
-    }
-
-    fn clear(&mut self) {
-        self.entries.fill(0);
-    }
-
-    /// The index of an existing key, or `None` after recording `len` as
-    /// the index of a new one.
-    #[inline]
-    fn register(&mut self, len: usize, hash: u32, same: impl Fn(usize) -> bool) -> Option<u32> {
-        if self.entries.is_empty() {
-            self.grow();
-        }
-        let mask = self.entries.len() - 1;
-        let mut pos = (hash >> self.shift) as usize;
-        #[cfg(feature = "attribution")]
-        let mut probes = 0;
-        loop {
-            observe!(probes += 1;);
-            // SAFETY: `pos` is masked to the table's power-of-two length.
-            let slot = unsafe { *self.entries.get_unchecked(pos) };
-            if slot == 0 {
-                break;
-            }
-            if slot as u32 == hash && same((slot >> 32) as usize) {
-                hc_count!(Counter::IdsHit);
-                observe!(attr::size("ids.probes", probes););
-                return Some((slot >> 32) as u32);
-            }
-            pos = (pos + 1) & mask;
-        }
-        hc_count!(Counter::IdsMiss);
-        observe!(attr::size("ids.probes", probes););
-        if len * 4 >= self.entries.len() * 3 {
-            self.grow();
-            pos = (hash >> self.shift) as usize;
-            while self.entries[pos] != 0 {
-                pos = (pos + 1) & (self.entries.len() - 1);
-            }
-        }
-        self.entries[pos] = u64::from(hash) | ((len as u64) << 32);
-        None
-    }
-}
-
-/// Open addressing over environment rows by slot and parent. An entry is
-/// only a row number (0 is empty): its hash is computed again from the row,
-/// which a hit reads anyway.
-#[derive(Default)]
-struct RowIndex {
-    #[cfg(feature = "attribution")]
-    used: usize,
-    entries: Vec<u32>,
-    shift: u32,
-}
-
 #[inline(always)]
 fn row_hash(slot: V, parent: Env) -> u32 {
     let key = u64::from(slot) | (u64::from(parent) << 32);
     (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32
-}
-
-impl RowIndex {
-    #[cold]
-    fn grow(&mut self, rows: &[Binding]) {
-        let n = (self.entries.len() * 2).max(16384);
-        let mut dest: Vec<u32> = zeroed_table(n);
-        let shift = n.leading_zeros() + 1 - (usize::BITS - 32);
-        for &row in &self.entries {
-            if row == 0 {
-                continue;
-            }
-            let b = &rows[row as usize];
-            let mut j = (row_hash(b.slot, b.anc[0]) >> shift) as usize;
-            while dest[j] != 0 {
-                j = (j + 1) & (n - 1);
-            }
-            dest[j] = row;
-        }
-        self.entries = dest;
-        self.shift = shift;
-    }
-
-    fn clear(&mut self) {
-        observe!(self.used = 0;);
-        self.entries.fill(0);
-    }
-
-    /// The row binding `slot` under `parent`, or `None` after recording
-    /// row `len` (which must not be 0) as the one to be added.
-    #[inline]
-    fn register(&mut self, rows: &[Binding], len: usize, slot: V, parent: Env) -> Option<u32> {
-        if self.entries.is_empty() {
-            self.grow(rows);
-        }
-        let hash = row_hash(slot, parent);
-        let mask = self.entries.len() - 1;
-        let mut pos = (hash >> self.shift) as usize;
-        #[cfg(feature = "attribution")]
-        let mut probes = 0;
-        loop {
-            observe!(probes += 1;);
-            // SAFETY: `pos` is masked to the table's power-of-two length.
-            let row = unsafe { *self.entries.get_unchecked(pos) };
-            if row == 0 {
-                break;
-            }
-            let b = &rows[row as usize];
-            if b.slot == slot && b.anc[0] == parent {
-                hc_count!(Counter::EidsHit);
-                observe!(attr::size("eids.probes", probes););
-                return Some(row);
-            }
-            pos = (pos + 1) & mask;
-        }
-        hc_count!(Counter::EidsMiss);
-        observe!(attr::size("eids.probes", probes););
-        if len * 4 >= self.entries.len() * 3 {
-            self.grow(rows);
-            pos = (hash >> self.shift) as usize;
-            while self.entries[pos] != 0 {
-                pos = (pos + 1) & (self.entries.len() - 1);
-            }
-        }
-        debug_assert!(len != 0);
-        observe!(self.used += 1;);
-        self.entries[pos] = len as u32;
-        None
-    }
 }
 
 /// A direct-mapped cache of evaluations by expression and environment.
@@ -612,6 +391,12 @@ pub(super) static STEPS: AtomicU64 = AtomicU64::new(0);
 pub(super) static CLEARS: AtomicU64 = AtomicU64::new(0);
 pub(super) static CLEAR_ORDER: AtomicU64 = AtomicU64::new(0);
 pub(super) static CLEAR_SIZE: AtomicU64 = AtomicU64::new(0);
+/// Declarations started over on a fresh heap, and checks of a worker's own
+/// expressions on its own heap.
+pub(super) static RESTARTS: AtomicU64 = AtomicU64::new(0);
+pub(super) static OWN_HEAP: AtomicU64 = AtomicU64::new(0);
+/// Values of a worker's own heap.
+const OWN_HEAP_SIZE: u32 = 1 << 16;
 
 
 /// `AITP_HC_STEPS=N` prints the steps of every declaration that takes at
@@ -647,7 +432,7 @@ fn zeroed_table<T: Copy + Default>(n: usize) -> Vec<T> {
 /// (`AITP_HC_HEAP`). A larger heap serves more later declarations (a
 /// million values save 6 to 14% of the instructions of 350 thousand on
 /// init, navier-stokes-euler and mathlib) for more memory.
-fn heap_limit() -> usize {
+pub(super) fn heap_limit() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("AITP_HC_HEAP")
@@ -668,78 +453,31 @@ fn debug() -> bool {
     *ON.get_or_init(|| std::env::var_os("AITP_HC_DEBUG").is_some())
 }
 
-/// A heap table indexed by the IDs it hands out. Every ID the checker holds
-/// was returned by a push to the table it indexes, and tables only shrink
-/// when the whole heap is cleared, between declarations, so lookups skip the
-/// bounds check outside debug builds.
-struct Table<T>(Vec<T>);
-
-impl<T> Default for Table<T> {
-    fn default() -> Self {
-        Self(Vec::new())
-    }
-}
-
-impl<T> std::ops::Deref for Table<T> {
-    type Target = Vec<T>;
-    #[inline(always)]
-    fn deref(&self) -> &Vec<T> {
-        &self.0
-    }
-}
-
-impl<T> std::ops::DerefMut for Table<T> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Vec<T> {
-        &mut self.0
-    }
-}
-
-impl<T> std::ops::Index<usize> for Table<T> {
-    type Output = T;
-    #[inline(always)]
-    fn index(&self, i: usize) -> &T {
-        debug_assert!(i < self.0.len());
-        // SAFETY: see the type's documentation.
-        unsafe { self.0.get_unchecked(i) }
-    }
-}
-
-impl<T> std::ops::IndexMut<usize> for Table<T> {
-    #[inline(always)]
-    fn index_mut(&mut self, i: usize) -> &mut T {
-        debug_assert!(i < self.0.len());
-        // SAFETY: see the type's documentation.
-        unsafe { self.0.get_unchecked_mut(i) }
-    }
-}
-
-/// The per-worker heap of the hash-consed checker.
 pub(super) struct Hc {
-    val: Table<Val>,
-    args: Vec<V>,
-    memo: Table<Memo>,
-    ids: Index,
-    env: Table<Binding>,
-    /// The root environment of each universe substitution (0 if none yet).
-    roots: Vec<Env>,
+    /// Where the heap comes from: one slot for all workers of a parallel
+    /// check, or the kernel's own.
+    slot: Arc<HeapSlot>,
+    heap: Arc<Heap>,
+    // The heap's tables, cached from `heap`, which keeps them alive.
+    val: *const Val,
+    memo: *const Memo,
+    args: *mut V,
+    env: *mut Binding,
+    pads: *const std::sync::atomic::AtomicU32,
+    /// Whether other workers share the heap: then its values must not
+    /// refer to this worker's own expressions.
+    shared: bool,
+    /// Set when the declaration must start over on a fresh heap.
+    restart: bool,
     /// Free bound-variable masks by expression, direct-mapped.
     free: Vec<(u32, u128)>,
     free_budget: u32,
-    eids: RowIndex,
     eval: ValueCache,
-    /// Weak head normal forms (`Memo::core` has `SIDE`).
-    wh: SideMap,
-    /// Closed base expressions values are the values of (`Memo::delta` has
-    /// `SIDE`), whose checks other kernels may share.
-    origin: SideMap,
     replaced: HashMap<(V, V, V), V>,
     equal: HashMap<(V, V), bool>,
     checked_binders: HashMap<V, V>,
-    unique: u32,
-    /// Universe substitutions: parameters and their values.
-    subs: Vec<(Params, Levels)>,
-    subs_map: HashMap<(Params, Levels), u32>,
+    /// The heap's substitutions this worker has looked up.
+    subs: HashMap<(Params, Levels), u32>,
     univ_done: HashMap<(Univ, u32), Univ>,
     levels_done: HashMap<(Levels, u32), Levels>,
     univ_eq: HashMap<(Univ, Univ), bool>,
@@ -757,13 +495,14 @@ pub(super) struct Hc {
     /// related numbers redo what the heap would share.
     computations: u32,
     depth: u32,
-    /// The highest visibility limit of the declarations the heap has
-    /// served.
-    limit: u32,
     /// The visibility limit the evaluation cache's entries were checked
     /// under.
     eval_limit: u32,
 }
+
+// SAFETY: the raw pointers point into `heap`, which the `Hc` owns a share
+// of; the heap's tables are safe to use from any thread (see `heap`).
+unsafe impl Send for Hc {}
 
 /// Constants the checker treats specially.
 #[derive(Clone, Copy)]
@@ -787,25 +526,36 @@ impl Default for Hc {
 
 impl Hc {
     pub(super) fn new() -> Self {
+        Self::on(Arc::new(HeapSlot::new(heap_limit() as u32)))
+    }
+
+    /// A worker's state over the heaps of `slot`, which other workers share.
+    pub(super) fn on_shared(slot: Arc<HeapSlot>) -> Self {
+        let mut h = Self::on(slot);
+        h.shared = true;
+        h
+    }
+
+    /// A worker's state over the heaps of `slot`.
+    pub(super) fn on(slot: Arc<HeapSlot>) -> Self {
+        let heap = slot.current();
         let mut h = Self {
-            val: Table::default(),
-            args: Vec::new(),
-            memo: Table::default(),
-            ids: Index::default(),
-            env: Table::default(),
-            roots: Vec::new(),
+            val: heap.val.ptr(),
+            memo: heap.memo.ptr(),
+            args: heap.args.ptr(),
+            env: heap.env.ptr(),
+            pads: heap.pads.ptr(),
+            slot,
+            heap,
+            shared: false,
+            restart: false,
             free: Vec::new(),
             free_budget: 0,
-            eids: RowIndex::default(),
             eval: ValueCache::new(),
-            wh: SideMap::default(),
-            origin: SideMap::default(),
             replaced: HashMap::default(),
             equal: HashMap::default(),
             checked_binders: HashMap::default(),
-            unique: 0,
-            subs: Vec::new(),
-            subs_map: HashMap::default(),
+            subs: HashMap::default(),
             univ_done: HashMap::default(),
             levels_done: HashMap::default(),
             univ_eq: HashMap::default(),
@@ -817,179 +567,111 @@ impl Hc {
             speculating: false,
             computations: 0,
             depth: 0,
-            limit: 0,
             eval_limit: 0,
         };
-        h.init();
+        h.forget();
         h
     }
 
-    /// A fresh heap that reuses the allocations of `old`, none of its
-    /// contents. A worker that starts over with a new kernel (whose
-    /// universe tables start over too) keeps its memory instead of
-    /// faulting in new pages.
-    pub(super) fn reuse(mut old: Hc) -> Hc {
-        old.val.clear();
-        old.args.clear();
-        old.memo.clear();
-        old.env.clear();
-        old.roots.clear();
-        old.ids.clear();
-        old.eids.clear();
-        old.eval.clear();
-        old.wh.clear();
-        old.origin.clear();
-        if !old.free.is_empty() {
-            old.free.fill((0, 0));
-        }
-        old.replaced.clear();
-        old.equal.clear();
-        old.checked_binders.clear();
-        let mut h = Hc {
-            val: old.val,
-            args: old.args,
-            memo: old.memo,
-            ids: old.ids,
-            env: old.env,
-            roots: old.roots,
-            free: old.free,
-            eids: old.eids,
-            eval: old.eval,
-            wh: old.wh,
-            origin: old.origin,
-            replaced: old.replaced,
-            equal: old.equal,
-            checked_binders: old.checked_binders,
-            ..Hc::new()
-        };
-        h.val.clear();
-        h.memo.clear();
-        h.env.clear();
-        h.roots.clear();
-        h.init();
-        h
+    /// The same heap for a worker's next kernel, with its caches of the
+    /// heap kept: they hold of the heap's values whatever kernel asks.
+    pub(super) fn reuse(old: Hc) -> Hc {
+        old
     }
 
-    fn init(&mut self) {
-        // Value 0 marks an absent memo; value 1 is the interned `Sort 0`,
-        // also the placeholder of unread environment slots.
-        self.val.push(Sort(Univ::ZERO));
-        self.memo.push(Memo::default());
-        self.ids.register(1, fingerprint(Sort(Univ::ZERO)), |_| false);
-        self.val.push(Sort(Univ::ZERO));
-        self.memo.push(Memo::default());
-        self.env.push(Binding {
-            slot: 0,
-            sub: 0,
-            anc: [0; ANC],
-            pad: 0,
-            top: 0,
-        });
-        self.roots.push(0);
-        if self.subs.is_empty() {
-            self.subs.push((Params::EMPTY, Levels::EMPTY));
-            self.subs_map.insert((Params::EMPTY, Levels::EMPTY), 0);
+    /// Share the heaps of `slot` with other workers from now on.
+    pub(super) fn join(&mut self, slot: Arc<HeapSlot>) {
+        self.shared = true;
+        if !Arc::ptr_eq(&self.slot, &slot) {
+            let heap = slot.current();
+            self.slot = slot;
+            self.adopt(heap);
         }
     }
 
-    /// Forget every value. Needed whenever the arena is truncated (values
-    /// refer to expressions), and to bound the heap.
-    pub(super) fn clear(&mut self, _reason: &str) {
-        if self.val.len() <= 2 && self.env.len() <= 1 {
-            return;
-        }
+    /// Move to `heap`, forgetting what this worker remembered of the old one.
+    fn adopt(&mut self, heap: Arc<Heap>) {
+        self.val = heap.val.ptr();
+        self.memo = heap.memo.ptr();
+        self.args = heap.args.ptr();
+        self.env = heap.env.ptr();
+        self.pads = heap.pads.ptr();
+        self.heap = heap;
+        self.forget();
+    }
+
+    /// Forget the caches of the heap's values.
+    fn forget(&mut self) {
         observe!(attr::update(|s| {
-            s.clears.push(serde_json::json!({"reason":_reason, "scope":"heap", "before":self.tables()}));
+            s.clears.push(serde_json::json!({"reason":"heap", "scope":"heap", "before":self.tables()}));
         }););
         #[cfg(feature = "profile")]
         crate::profiler::count(crate::profiler::Counter::HcClear, 1);
-        CLEARS.fetch_add(1, Relaxed);
         if std::env::var_os("AITP_HC_MEMO").is_some() {
-            let n = self.memo.len();
-            let c = |f: fn(&Memo) -> u32| self.memo.iter().filter(|m| f(m) != 0).count();
-            let apps = self.val.iter().filter(|v| matches!(v, App(..))).count();
-            eprintln!(
-                "MEMO n {} ty {} core {} wh {} delta {} top {} origin {} | apps {} args {} env {} | univ {} levels {} ueq {} subs {} equal {} replaced {} binders {}",
-                n, c(|m| m.ty), c(|m| m.core & !SIDE), self.wh.len, c(|m| m.delta & !SIDE), c(|m| m.top), self.origin.len,
-                apps, self.args.len(), self.env.len(), self.univ_done.len(), self.levels_done.len(),
-                self.univ_eq.len(), self.subs.len(), self.equal.len(), self.replaced.len(), self.checked_binders.len()
-            );
-            let mb = |n: usize, sz: usize| (n * sz) >> 20;
-            eprintln!(
-                "BYTES val {} memo {} args {} env {} ids {} eids {} eval {} wh {} origin {} free {} equal {} replaced {} binders {} univ {} levels {} (MB of capacity)",
-                mb(self.val.capacity(), size_of::<Val>()), mb(self.memo.capacity(), size_of::<Memo>()),
-                mb(self.args.capacity(), 4), mb(self.env.capacity(), size_of::<Binding>()),
-                mb(self.ids.entries.len(), 8), mb(self.eids.entries.len(), 4), mb(self.eval.slots.len(), 16),
-                mb(self.wh.entries.len(), 8), mb(self.origin.entries.len(), 8), mb(self.free.len(), 32),
-                mb(self.equal.capacity(), 13), mb(self.replaced.capacity(), 17), mb(self.checked_binders.capacity(), 9),
-                mb(self.univ_done.capacity(), 25), mb(self.levels_done.capacity(), 25),
-            );
+            self.report();
         }
-        if std::env::var_os("AITP_HC_SIZES").is_some() {
-            let h = &*self;
-            let hm = |cap: usize, entry: usize| cap * (entry + 1);
-            use std::mem::size_of;
-            eprintln!(
-                "CLR val {} memo {} args {} ids {} env {} free {} eids {} eval {} replaced {} equal {} binders {} univ {} levels {} ueq {} | MB val {:.1} memo {:.1} args {:.1} ids {:.1} env {:.1} free {:.1} eids {:.1} eval {:.1} replaced {:.1} equal {:.1}",
-                h.val.capacity(), h.memo.capacity(), h.args.capacity(), h.ids.entries.len(), h.env.capacity(),
-                h.free.len(), h.eids.entries.len(), h.eval.slots.len(), h.replaced.capacity(), h.equal.capacity(),
-                h.checked_binders.capacity(), h.univ_done.capacity(), h.levels_done.capacity(), h.univ_eq.capacity(),
-                (h.val.capacity() * size_of::<Val>()) as f64 / 1e6,
-                (h.memo.capacity() * size_of::<Memo>()) as f64 / 1e6,
-                (h.args.capacity() * 4) as f64 / 1e6,
-                (h.ids.entries.len() * 8) as f64 / 1e6,
-                (h.env.capacity() * size_of::<Binding>()) as f64 / 1e6,
-                (h.free.len() * size_of::<(u32, u128)>()) as f64 / 1e6,
-                (h.eids.entries.len() * 4) as f64 / 1e6,
-                (h.eval.slots.len() * 16) as f64 / 1e6,
-                hm(h.replaced.capacity(), 16) as f64 / 1e6,
-                hm(h.equal.capacity(), 12) as f64 / 1e6,
-            );
-        }
-        if self.val.len() > 4 * heap_limit() || self.env.len() > 8 * heap_limit() {
-            let subs = std::mem::take(&mut self.subs);
-            let subs_map = std::mem::take(&mut self.subs_map);
-            let canon = std::mem::take(&mut self.canon);
-            let univ_done = std::mem::take(&mut self.univ_done);
-            let levels_done = std::mem::take(&mut self.levels_done);
-            let univ_eq = std::mem::take(&mut self.univ_eq);
-            let ctors = std::mem::take(&mut self.ctors);
-            let names = self.names;
-            *self = Self::new();
-            self.subs = subs;
-            self.subs_map = subs_map;
-            self.canon = canon;
-            self.univ_done = univ_done;
-            self.levels_done = levels_done;
-            self.univ_eq = univ_eq;
-            self.ctors = ctors;
-            self.names = names;
-            return;
-        }
-        self.val.clear();
-        self.args.clear();
-        self.memo.clear();
-        self.ids.clear();
-        self.env.clear();
-        self.roots.clear();
         if !self.free.is_empty() {
             self.free.fill((0, 0));
         }
-        self.eids.clear();
         self.eval.clear();
-        self.wh.clear();
-        self.origin.clear();
         self.replaced.clear();
         self.equal.clear();
         self.checked_binders.clear();
-        self.unique = 0;
-        self.limit = 0;
-        self.init();
+        self.subs.clear();
+        self.univ_done.clear();
+        self.levels_done.clear();
+        self.restart = false;
+    }
+
+    fn report(&self) {
+        let h = &*self.heap;
+        let n = h.values() as usize;
+        // SAFETY: the first `n` entries were written (or are zero).
+        let memo = unsafe { std::slice::from_raw_parts(self.memo, n) };
+        let c = |f: fn(&Memo) -> u32| memo.iter().filter(|m| f(m) != 0).count();
+        eprintln!(
+            "MEMO gen {} n {} ty {} core {} delta {} top {} | args {} env {} subs {} | equal {} replaced {} binders {} univ {} levels {}",
+            h.generation, n, c(|m| m.ty.load(Relaxed)), c(|m| m.core.load(Relaxed) & !SIDE),
+            c(|m| m.delta.load(Relaxed) & !SIDE), c(|m| m.top.load(Relaxed)),
+            h.args_count(), h.row_count(), h.subs(), self.equal.len(), self.replaced.len(),
+            self.checked_binders.len(), self.univ_done.len(), self.levels_done.len()
+        );
+    }
+
+    /// Start over on a fresh heap. Needed whenever the arena is truncated
+    /// under values of this heap, and to bound the heap.
+    pub(super) fn clear(&mut self, _reason: &str) {
+        if self.heap.values() <= 2 && self.heap.row_count() <= 1 {
+            return;
+        }
+        CLEARS.fetch_add(1, Relaxed);
+        let next = self.slot.retire(&self.heap);
+        self.adopt(next);
+    }
+
+    /// Move to the slot's current heap if the heap retired or should;
+    /// whether it moved.
+    fn renew(&mut self) -> bool {
+        if self.heap.generation != self.slot.generation() {
+            let next = self.slot.current();
+            self.adopt(next);
+            return true;
+        }
+        if self.heap.retiring() {
+            CLEARS.fetch_add(1, Relaxed);
+            let next = self.slot.retire(&self.heap);
+            self.adopt(next);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn is_shared(&self) -> bool {
+        self.shared
     }
 
     fn too_large(&self) -> bool {
-        let n = heap_limit();
-        self.val.len() > n || self.eval.writes > 2 * n || self.env.len() > 2 * n
+        self.eval.writes > 2 * heap_limit()
     }
 }
 
@@ -1006,9 +688,61 @@ impl Kernel {
     ) -> bool {
         crate::profile_span!("hc_check");
         observe!(attr::update(|s| if matches!(s.path, "inline" | "decode") { s.path = "hc"; }););
+        let inputs = [Some(ty), value];
+        if self.hc.is_shared() && self.h_overlay(inputs.iter().flatten().copied()) {
+            return self.with_own_heap(|k| k.hc_check_here(name, params, ty, value, theorem));
+        }
+        self.hc_check_here(name, params, ty, value, theorem)
+    }
+
+    fn hc_check_here(
+        &mut self,
+        name: Name,
+        params: &[Name],
+        ty: ExprId,
+        value: Option<ExprId>,
+        theorem: bool,
+    ) -> bool {
         self.hc_begin();
-        let result = self.hc_declaration(params, ty, value, theorem);
+        let mut result = self.hc_declaration(params, ty, value, theorem);
+        // A declaration that filled the heap's room starts over on a heap of
+        // its own, larger each time.
+        let mut size = self.hc.heap.soft.saturating_mul(4);
+        while result.is_err() && self.hc.restart && size < ABS / 8 {
+            RESTARTS.fetch_add(1, Relaxed);
+            self.h_reset_after_stop();
+            let own = Hc::on(Arc::new(HeapSlot::fixed(size)));
+            let shared = std::mem::replace(&mut self.hc, own);
+            self.hc_begin();
+            result = self.hc_declaration(params, ty, value, theorem);
+            let own = std::mem::replace(&mut self.hc, shared);
+            self.hc.steps += own.steps;
+            self.hc.restart = own.restart;
+            size = size.saturating_mul(4);
+        }
         self.hc_end(name, result)
+    }
+
+    /// Whether any of `inputs` is this worker's own expression.
+    fn h_overlay(&self, mut inputs: impl Iterator<Item = ExprId>) -> bool {
+        let base = self.arena.base_len();
+        inputs.any(|e| e.raw() as usize >= base)
+    }
+
+    /// Run `f` on this worker's own heap: values of its own expressions
+    /// cannot go on the shared heap, where other workers would read them as
+    /// theirs.
+    #[inline(never)]
+    fn with_own_heap<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        OWN_HEAP.fetch_add(1, Relaxed);
+        let own = self.hc_own.take().unwrap_or_else(|| Hc::on(Arc::new(HeapSlot::new(OWN_HEAP_SIZE))));
+        let shared = std::mem::replace(&mut self.hc, own);
+        let high = std::mem::replace(&mut self.hc_high, self.own_high);
+        let r = f(self);
+        self.own_high = std::mem::replace(&mut self.hc_high, high);
+        let own = std::mem::replace(&mut self.hc, shared);
+        self.hc_own = Some(own);
+        r
     }
 
     /// The sorts of a constructor's fields, by the hash-consed checker, which
@@ -1031,29 +765,42 @@ impl Kernel {
         let limit = self.order_limit.unwrap_or(u32::MAX);
         if self.allow_unsafe
             || self.allow_partial
-            || (limit < self.hc.limit
+            || (limit < self.hc.heap.limit.load(Relaxed)
                 && self.mentions_constant_from(parameters.iter().chain(fields).copied(), limit))
         {
             FIELD_SORTS_SKIPPED.fetch_add(1, Relaxed);
             return None;
         }
+        if self.hc.is_shared() && self.h_overlay(parameters.iter().chain(fields).copied()) {
+            return self.with_own_heap(|k| k.hc_field_sorts_here(params, parameters, fields, limit));
+        }
+        self.hc_field_sorts_here(params, parameters, fields, limit)
+    }
+
+    fn hc_field_sorts_here(
+        &mut self,
+        params: &[Name],
+        parameters: &[ExprId],
+        fields: &[ExprId],
+        limit: u32,
+    ) -> Option<Vec<Univ>> {
         crate::profile_span!("hc_field_sorts");
         let before = self.arena.checkpoint();
-        self.hc_begin_under(limit.max(self.hc.limit));
+        self.hc_begin_under(limit.max(self.hc.heap.limit.load(Relaxed)));
         let result: R<Vec<Univ>> = (|| {
             let own: Vec<Univ> = params.iter().map(|&n| Univ::param(n)).collect();
-            let mut env = self.h_root(Params::from_names(params), Levels::from_univs(&own));
+            let mut env = self.h_root(Params::from_names(params), Levels::from_univs(&own))?;
             for &p in parameters {
                 let d = self.h_eval(p, env)?;
                 let x = self.h_local(d)?;
-                env = self.h_push(env, x);
+                env = self.h_push(env, x)?;
             }
             let mut sorts = Vec::with_capacity(fields.len());
             for &f in fields {
                 let d = self.h_eval(f, env)?;
                 sorts.push(self.h_sort(d)?);
                 let x = self.h_local(d)?;
-                env = self.h_push(env, x);
+                env = self.h_push(env, x)?;
             }
             Ok(sorts)
         })();
@@ -1116,7 +863,10 @@ impl Kernel {
         // name is visible to the inductive, and evaluation checks the rest
         // against the inductive's own limit.
         let seen = limit;
-        if self.hc.too_large() {
+        self.hc.restart = false;
+        if self.hc.renew() {
+            CLEAR_SIZE.fetch_add(1, Relaxed);
+        } else if self.hc.too_large() {
             CLEAR_SIZE.fetch_add(1, Relaxed);
             self.hc.clear("size");
         } else if seen < self.hc.eval_limit {
@@ -1142,7 +892,7 @@ impl Kernel {
             self.hc.eval.clear();
             self.hc.checked_binders.clear();
         }
-        self.hc.limit = limit.max(self.hc.limit);
+        self.hc.heap.limit.fetch_max(limit, Relaxed);
         self.hc.eval_limit = seen;
         self.hc.eval.ready(self.arena.checkpoint());
         if self.hc.names.is_none() {
@@ -1183,24 +933,14 @@ impl Kernel {
                 s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
             }).unwrap_or(0);
             if hwm > LAST.swap(hwm, Relaxed) {
-                eprintln!("HWM {hwm} KB after {name} steps {steps} vals {}", self.hc.val.len());
+                eprintln!("HWM {hwm} KB after {name} steps {steps} vals {}", self.hc.heap.values());
             }
         }
         if crate::diag::level() >= crate::diag::BASIC {
             STEPS.fetch_add(steps, Relaxed);
         }
         if steps >= step_report() {
-            eprintln!("ST {steps} {} {name} @{}", self.hc.val.len(), self.line);
-            if std::env::var_os("AITP_HC_SIZES").is_some() {
-                let h = &self.hc;
-                eprintln!(
-                    "SZ val {}/{} args {}/{} memo {}/{} ids {} env {}/{} free {} eids {} eval {} replaced {} equal {} binders {}",
-                    h.val.len(), h.val.capacity(), h.args.len(), h.args.capacity(),
-                    h.memo.len(), h.memo.capacity(), h.ids.entries.len(), h.env.len(), h.env.capacity(),
-                    h.free.len(), h.eids.entries.len(), h.eval.slots.len(), h.replaced.capacity(),
-                    h.equal.capacity(), h.checked_binders.capacity()
-                );
-            }
+            eprintln!("ST {steps} {} {name} @{}", self.hc.heap.values(), self.line);
         }
         match result {
             Ok(()) => {
@@ -1228,49 +968,78 @@ impl Kernel {
 
     #[inline(always)]
     fn h_node(&self, v: V) -> Val {
-        debug_assert!((v as usize) < self.hc.val.len());
-        // SAFETY: values are only made by `h_v` and `h_reg`, which push them.
-        unsafe { *self.hc.val.get_unchecked(v as usize) }
+        debug_assert!(v < self.hc.heap.values());
+        // SAFETY: values are only made by `h_v` and `h_reg`, which publish
+        // them written.
+        unsafe { *self.hc.val.add(v as usize) }
+    }
+
+    /// What the heap remembers of `v`.
+    #[inline(always)]
+    fn m(&self, v: V) -> &Memo {
+        // SAFETY: as in `h_node`.
+        unsafe { &*self.hc.memo.add(v as usize) }
+    }
+
+    /// The heap is full: the declaration starts over on a fresh one.
+    #[cold]
+    fn h_full(&mut self, _: heap::Full) -> Stop {
+        self.hc.restart = true;
+        Stop(line!())
     }
 
     #[inline]
-    fn h_v(&mut self, t: Val) -> V {
-        let h = &mut self.hc;
-        let vals = &h.val;
-        let id = vals.len();
-        if let Some(v) = h.ids.register(id, fingerprint(t), |j| vals[j] == t) {
-            return v;
-        }
-        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let top = match t {
-            Local(i, ty) => merge(h.memo[ty as usize].top, mark(i)),
-            App(..) => unreachable!(),
-            Proj(_, _, x) => h.memo[x as usize].top,
-            Pi(d, s) | Lam(d, s) => merge(h.memo[d as usize].top, self.h_scope_top(s)),
-            Let(d, x, b) => merge(
-                merge(h.memo[d as usize].top, h.memo[x as usize].top),
-                h.memo[b as usize].top,
-            ),
-            _ => 0,
+    fn h_v(&mut self, t: Val) -> R<V> {
+        let heap = &*self.hc.heap;
+        let (val, memo) = (self.hc.val, self.hc.memo);
+        let top = |v: V| {
+            // SAFETY: a published value.
+            unsafe { (*memo.add(v as usize)).top.load(Relaxed) }
         };
-        let h = &mut self.hc;
-        h.memo.push(Memo {
-            top,
-            ..Memo::default()
-        });
-        observe!(observe::created(t););
-        h.val.push(t);
-        id as V
+        let env = self.hc.env;
+        let result = heap.intern(
+            fingerprint(t),
+            // SAFETY: indices from the index are published values.
+            |j| unsafe { *val.add(j as usize) } == t,
+            |id| {
+                let top = match t {
+                    Local(i, ty) => merge(top(ty), mark(i)),
+                    App(..) => unreachable!(),
+                    Proj(_, _, x) => top(x),
+                    Pi(d, s) | Lam(d, s) => merge(top(d), if s.0 & ABS != 0 {
+                        merge(top(s.1), top(s.0 & !ABS))
+                    } else {
+                        // SAFETY: a published row.
+                        unsafe { (*env.add(s.1 as usize)).top }
+                    }),
+                    Let(d, x, b) => merge(merge(top(d), top(x)), top(b)),
+                    _ => 0,
+                };
+                // SAFETY: a reserved, unpublished slot.
+                unsafe {
+                    (*memo.add(id as usize)).top.store(top, Relaxed);
+                    (val as *mut Val).add(id as usize).write(t);
+                }
+                Ok(())
+            },
+        );
+        match result {
+            Ok(v) => {
+                observe!(observe::created(t););
+                Ok(v)
+            }
+            Err(full) => Err(self.h_full(full)),
+        }
     }
 
     #[inline]
-    fn h_app(&mut self, f: V, x: V) -> V {
+    fn h_app(&mut self, f: V, x: V) -> R<V> {
         self.h_apps(f, &[x])
     }
 
-    fn h_apps(&mut self, f: V, xs: &[V]) -> V {
+    fn h_apps(&mut self, f: V, xs: &[V]) -> R<V> {
         if xs.is_empty() {
-            return f;
+            return Ok(f);
         }
         if let App(g, ..) = self.h_node(f) {
             let mut args = Args::from_slice(self.h_slice(f));
@@ -1283,102 +1052,130 @@ impl Kernel {
     }
 
     /// Intern an application of a non-application head.
-    fn h_reg(&mut self, f: V, xs: &[V]) -> V {
+    fn h_reg(&mut self, f: V, xs: &[V]) -> R<V> {
         let mut hash = f;
         for &x in xs {
             hash = fold(hash, x);
         }
         let n = u32::try_from(xs.len()).expect("application arity");
-        let h = &mut self.hc;
-        let vals = &h.val;
-        let args = &h.args;
-        let id = vals.len();
-        if let Some(v) = h.ids.register(id, mix(hash, n), |j| {
-            matches!(vals[j], App(g, start, k)
-                if f == g && n == k && same_args(xs, &args[start as usize..][..k as usize]))
-        }) {
-            return v;
+        let heap = &*self.hc.heap;
+        let (val, memo, args) = (self.hc.val, self.hc.memo, self.hc.args);
+        let result = heap.intern(
+            mix(hash, n),
+            // SAFETY: indices from the index are published values, whose
+            // arguments were written before them.
+            |j| matches!(unsafe { *val.add(j as usize) }, App(g, start, k)
+                if f == g && n == k && same_args(xs, unsafe {
+                    std::slice::from_raw_parts(args.add(start as usize), k as usize)
+                })),
+            |id| {
+                let top = |v: V| unsafe { (*memo.add(v as usize)).top.load(Relaxed) };
+                let mut t = top(f);
+                for &x in xs {
+                    t = merge(t, top(x));
+                }
+                let start = heap.reserve_args(n)?;
+                // SAFETY: reserved, unpublished slots.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(xs.as_ptr(), args.add(start as usize), xs.len());
+                    (*memo.add(id as usize)).top.store(t, Relaxed);
+                    (val as *mut Val).add(id as usize).write(App(f, start, n));
+                }
+                Ok(())
+            },
+        );
+        match result {
+            Ok(v) => {
+                observe!(observe::created(self.h_node(v)); attr::size("args", xs.len()););
+                Ok(v)
+            }
+            Err(full) => Err(self.h_full(full)),
         }
-        let mut top = h.memo[f as usize].top;
-        for &x in xs {
-            top = merge(top, h.memo[x as usize].top);
-        }
-        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = u32::try_from(h.args.len()).expect("argument offset");
-        h.args.extend_from_slice(xs);
-        observe!(observe::created(App(f, start, n)); attr::size("args", xs.len()););
-        h.val.push(App(f, start, n));
-        h.memo.push(Memo {
-            top,
-            ..Memo::default()
-        });
-        id as V
     }
 
     /// A local that occurs nowhere else in the heap.
     fn h_local(&mut self, ty: V) -> R<V> {
-        self.hc.unique = self.hc.unique.checked_add(1).ok_or(Stop(line!()))?;
-        if self.hc.unique >= ABS {
-            stop!();
+        let unique = self.hc.heap.unique();
+        if unique >= ABS {
+            return Err(self.h_full(heap::Full));
         }
-        Ok(self.h_v(Local(ABS | self.hc.unique, ty)))
+        self.h_v(Local(ABS | unique, ty))
     }
 
     #[inline(always)]
     fn h_top(&self, v: V) -> u32 {
         // Top is eager. A zero mask is a valid hit, never a cache miss.
         hc_count!(Counter::TopHit);
-        self.hc.memo[v as usize].top
+        self.m(v).top.load(Relaxed)
+    }
+
+    /// The memoized type of `v` (0 if none; with `ABS`, for conversion
+    /// only).
+    #[inline(always)]
+    pub(super) fn h_memo_ty(&self, v: V) -> V {
+        self.m(v).ty.load(Acquire)
+    }
+
+    /// Record `t` as the checked type of `v`.
+    #[inline(always)]
+    pub(super) fn h_set_ty(&self, v: V, t: V) {
+        self.m(v).ty.store(t, Release);
+    }
+
+    /// Record `t` as a type of `v` for conversion only, unless one is known.
+    #[inline(always)]
+    pub(super) fn h_set_ty_for_conversion(&self, v: V, t: V) {
+        let _ = self.m(v).ty.compare_exchange(0, t | ABS, Release, Relaxed);
     }
 
     /// The memoized weak head normal form of `v` (0 if none).
     #[inline(always)]
     pub(super) fn h_memo_wh(&self, v: V) -> V {
-        let word = if self.hc.memo[v as usize].core & SIDE != 0 { self.hc.wh.get(v, "wh.probes") } else { 0 };
+        let word = if self.m(v).core.load(Acquire) & SIDE != 0 { self.hc.heap.wh.get(v) } else { 0 };
         hc_count!(if word != 0 { Counter::WhHit } else { Counter::WhMiss });
         word
     }
 
     pub(super) fn h_set_wh(&mut self, v: V, r: V) {
-        self.hc.wh.insert(v, r);
-        self.hc.memo[v as usize].core |= SIDE;
+        if self.hc.heap.wh.insert(v, r) {
+            self.m(v).core.fetch_or(SIDE, Release);
+        }
     }
 
     /// The memoized origin of `v` (0 if none).
     #[inline(always)]
     pub(super) fn h_memo_origin(&self, v: V) -> u32 {
-        let word = if self.hc.memo[v as usize].delta & SIDE != 0 { self.hc.origin.get(v, "origin.probes") } else { 0 };
+        let word = if self.m(v).delta.load(Acquire) & SIDE != 0 { self.hc.heap.origin.get(v) } else { 0 };
         hc_count!(if word != 0 { Counter::OriginHit } else { Counter::OriginMiss });
         word
     }
 
     fn h_set_origin(&mut self, v: V, e: u32) {
-        self.hc.origin.insert(v, e);
-        self.hc.memo[v as usize].delta |= SIDE;
+        if self.hc.heap.origin.insert(v, e) {
+            self.m(v).delta.fetch_or(SIDE, Release);
+        }
     }
 
     #[inline(always)]
     pub(super) fn h_memo_core(&self, v: V) -> V {
-        let word = self.hc.memo[v as usize].core & !SIDE;
+        let word = self.m(v).core.load(Acquire) & !SIDE;
         hc_count!(if word != 0 { Counter::CoreHit } else { Counter::CoreMiss });
         word
     }
 
     pub(super) fn h_set_core(&mut self, v: V, c: V) {
-        let m = &mut self.hc.memo[v as usize];
-        m.core = (m.core & SIDE) | c;
+        set_once(&self.m(v).core, c);
     }
 
     #[inline(always)]
     pub(super) fn h_memo_delta(&self, v: V) -> V {
-        let word = self.hc.memo[v as usize].delta & !SIDE;
+        let word = self.m(v).delta.load(Acquire) & !SIDE;
         hc_count!(if word != 0 { Counter::DeltaHit } else { Counter::DeltaMiss });
         word
     }
 
     pub(super) fn h_set_delta(&mut self, v: V, d: V) {
-        let m = &mut self.hc.memo[v as usize];
-        m.delta = (m.delta & SIDE) | d;
+        set_once(&self.m(v).delta, d);
     }
 
     #[inline(always)]
@@ -1386,19 +1183,35 @@ impl Kernel {
         if s.0 & ABS != 0 {
             merge(self.h_top(s.1), self.h_top(s.0 & !ABS))
         } else {
-            self.hc.env[s.1 as usize].top
+            self.h_row(s.1).top
         }
+    }
+
+    /// Argument `i` of the heap's argument lists.
+    #[inline(always)]
+    fn h_arg(&self, i: usize) -> V {
+        // SAFETY: callers index a published application's arguments.
+        unsafe { *self.hc.args.add(i) }
+    }
+
+    /// An environment row.
+    #[inline(always)]
+    fn h_row(&self, env: Env) -> &Binding {
+        debug_assert!(env < self.hc.heap.row_count());
+        // SAFETY: rows are only made by `h_push` and `h_root_of`, which
+        // publish them written.
+        unsafe { &*self.hc.env.add(env as usize) }
     }
 
     /// A local of type `domain` that does not occur in `top`: the same one
     /// every time, so that opening the same binder gives the same body.
     #[inline]
-    fn h_eigen(&mut self, domain: V, top: u32) -> V {
+    fn h_eigen(&mut self, domain: V, top: u32) -> R<V> {
         let used = merge(top, self.h_top(domain));
         self.h_v(Local(fresh(used, domain), domain))
     }
 
-    fn h_abstract_pi(&mut self, x: V, b: V) -> V {
+    fn h_abstract_pi(&mut self, x: V, b: V) -> R<V> {
         let Local(_, ty) = self.h_node(x) else {
             unreachable!()
         };
@@ -1413,7 +1226,9 @@ impl Kernel {
     #[inline(always)]
     fn h_slice(&self, v: V) -> &[V] {
         if let App(_, start, n) = self.h_node(v) {
-            &self.hc.args[start as usize..][..n as usize]
+            // SAFETY: a published application's arguments were written
+            // before it.
+            unsafe { std::slice::from_raw_parts(self.hc.args.add(start as usize), n as usize) }
         } else {
             &[]
         }
@@ -1448,17 +1263,19 @@ impl Kernel {
     // Universes
 
     /// The substitution of `levels` for `params`.
-    fn h_bind(&mut self, params: Params, levels: Levels) -> u32 {
+    fn h_bind(&mut self, params: Params, levels: Levels) -> R<u32> {
         if params.is_empty() && levels.is_empty() {
-            return 0;
+            return Ok(0);
         }
-        if let Some(&s) = lookup!("subs_map", SubsMapHit, SubsMapMiss, self.hc.subs_map, &(params, levels)) {
-            return s;
+        if let Some(&s) = lookup!("subs_map", SubsMapHit, SubsMapMiss, self.hc.subs, &(params, levels)) {
+            return Ok(s);
         }
-        let s = self.hc.subs.len() as u32;
-        self.hc.subs.push((params, levels));
-        self.hc.subs_map.insert((params, levels), s);
-        s
+        let s = match self.hc.heap.bind(params, levels) {
+            Ok(s) => s,
+            Err(full) => return Err(self.h_full(full)),
+        };
+        self.hc.subs.insert((params, levels), s);
+        Ok(s)
     }
 
     fn h_univ(&mut self, u: Univ, sub: u32) -> R<Univ> {
@@ -1468,7 +1285,7 @@ impl Kernel {
         if let Some(&r) = lookup!("univ_done", UnivDoneHit, UnivDoneMiss, self.hc.univ_done, &(u, sub)) {
             return Ok(r);
         }
-        let (params, levels) = self.hc.subs[sub as usize];
+        let (params, levels) = self.hc.heap.sub(sub);
         let Some(r) = subst_univ(u, params.as_slice(), levels.as_slice()) else {
             stop!();
         };
@@ -1542,94 +1359,80 @@ impl Kernel {
     // -----------------------------------------------------------------------
     // Environments
 
-    #[inline]
-    fn h_binding(&mut self, b: Binding) -> Env {
-        let id = Env::try_from(self.hc.env.len()).expect("environment ID");
-        observe!(attr::binding_depth(|| {
-            let mut depth = 0;
-            let mut row = b;
-            while row.slot != 0 {
-                depth += 1;
-                row = self.hc.env[row.anc[0] as usize];
-            }
-            depth
-        }););
-        self.hc.env.push(b);
-        id
-    }
-
-    fn h_root(&mut self, params: Params, levels: Levels) -> Env {
-        let sub = self.h_bind(params, levels);
+    fn h_root(&mut self, params: Params, levels: Levels) -> R<Env> {
+        let sub = self.h_bind(params, levels)?;
         self.h_root_of(sub)
     }
 
     #[inline(always)]
-    fn h_root_of(&mut self, sub: u32) -> Env {
+    fn h_root_of(&mut self, sub: u32) -> R<Env> {
         if sub == 0 {
-            return 0;
+            return Ok(0);
         }
-        if let Some(&env) = self.hc.roots.get(sub as usize)
-            && env != 0
-        {
-            return env;
+        match self.hc.heap.root(sub) {
+            Ok(env) => Ok(env),
+            Err(full) => Err(self.h_full(full)),
         }
-        self.h_new_root(sub)
-    }
-
-    #[inline(never)]
-    fn h_new_root(&mut self, sub: u32) -> Env {
-        let id = self.hc.env.len() as Env;
-        let env = self.h_binding(Binding {
-            slot: 0,
-            sub,
-            anc: [id; ANC],
-            pad: 0,
-            top: 0,
-        });
-        if self.hc.roots.len() <= sub as usize {
-            self.hc.roots.resize(sub as usize + 1, 0);
-        }
-        self.hc.roots[sub as usize] = env;
-        env
     }
 
     #[inline]
-    fn h_push(&mut self, env: Env, x: V) -> Env {
+    fn h_push(&mut self, env: Env, x: V) -> R<Env> {
+        // SAFETY: `env` is a published row, below the capacity of `pads`.
+        let pad = unsafe { &*self.hc.pads.add(env as usize) };
         if x == PLACEHOLDER {
-            let v = self.hc.env[env as usize].pad;
+            let v = pad.load(Acquire);
             if v != 0 {
-                return v;
-            }
-        } else {
-            let rows = &self.hc.env;
-            if let Some(id) = self.hc.eids.register(rows, rows.len(), x, env) {
-                return id;
+                return Ok(v);
             }
         }
-        let rows = &self.hc.env;
-        let parent = rows[env as usize];
+        let parent = *self.h_row(env);
         let mut anc = [env; ANC];
         anc[1..].copy_from_slice(&parent.anc[..ANC - 1]);
         let b = Binding {
             slot: x,
             sub: parent.sub,
             anc,
-            pad: 0,
             top: merge(parent.top, self.h_top(x)),
         };
-        if x == PLACEHOLDER {
-            let len = self.hc.env.len() as u32;
-            self.hc.env[env as usize].pad = len;
+        let rows = self.hc.env;
+        let write = |id: Env| {
+            // SAFETY: a reserved, unpublished row.
+            unsafe { rows.add(id as usize).write(b) };
+            Ok(())
+        };
+        let made = if x == PLACEHOLDER {
+            self.hc.heap.reserve_row().and_then(|id| write(id).map(|()| id)).map(|id| {
+                match pad.compare_exchange(0, id, Release, Acquire) {
+                    Ok(_) => id,
+                    Err(now) => now,
+                }
+            })
+        } else {
+            self.hc.heap.intern_row(x, env, write)
+        };
+        match made {
+            Ok(id) => {
+                observe!(attr::binding_depth(|| {
+                    let mut depth = 0;
+                    let mut row = *self.h_row(id);
+                    while row.slot != 0 {
+                        depth += 1;
+                        row = *self.h_row(row.anc[0]);
+                    }
+                    depth
+                }););
+                Ok(id)
+            }
+            Err(full) => Err(self.h_full(full)),
         }
-        self.h_binding(b)
     }
 
     /// The environment of `body` under a binder bound to `x`.
     #[inline(always)]
-    fn h_extend(&mut self, env: Env, x: V, body: ExprId) -> Env {
+    fn h_extend(&mut self, env: Env, x: V, body: ExprId) -> R<Env> {
         match self.arena.bvar_mask(body) {
             0 => {
-                let sub = self.hc.env[env as usize].sub;
+                let sub = self.h_row(env).sub;
                 self.h_root_of(sub)
             }
             mask if mask & 1 == 0 => self.h_push(env, PLACEHOLDER),
@@ -1642,7 +1445,7 @@ impl Kernel {
             return self.h_replace(s.1, s.0 & !ABS, arg);
         }
         let body = expr(s.0);
-        let env = self.h_extend(s.1, arg, body);
+        let env = self.h_extend(s.1, arg, body)?;
         self.h_eval(body, env)
     }
 
@@ -1650,13 +1453,13 @@ impl Kernel {
     fn h_outer(&self, mut env: Env, i: u32) -> Env {
         let mut n = i;
         while n >= ANC as u32 {
-            env = self.hc.env[env as usize].anc[ANC - 1];
+            env = (*self.h_row(env)).anc[ANC - 1];
             n -= ANC as u32;
         }
         if n == 0 {
             env
         } else {
-            self.hc.env[env as usize].anc[(n - 1) as usize]
+            (*self.h_row(env)).anc[(n - 1) as usize]
         }
     }
 
@@ -1666,7 +1469,7 @@ impl Kernel {
             stop!();
         }
         let env = self.h_outer(env, i);
-        let v = self.hc.env[env as usize].slot;
+        let v = (*self.h_row(env)).slot;
         if v == 0 {
             stop!();
         }
@@ -1729,9 +1532,9 @@ impl Kernel {
         }
         let needs = self.arena.bvar_mask(b);
         let open = self.arena.has_univ_param(b);
-        let top = self.hc.env[env as usize];
+        let top = *self.h_row(env);
         let sub = if open { top.sub } else { 0 };
-        let scope = self.h_root_of(sub);
+        let scope = self.h_root_of(sub)?;
         if top.slot == 0 || needs < 2 {
             return Ok(Scope(b.raw(), scope));
         }
@@ -1754,7 +1557,7 @@ impl Kernel {
         let mut len = 0;
         let mut last = 0;
         while fields != 0 {
-            let row = self.hc.env[old as usize];
+            let row = *self.h_row(old);
             if row.slot == 0 {
                 stop!();
             }
@@ -1775,7 +1578,7 @@ impl Kernel {
             return Ok(Scope(e.raw(), env));
         }
         for &x in xs[..last].iter().rev() {
-            scope = self.h_push(scope, x);
+            scope = self.h_push(scope, x)?;
         }
         Ok(Scope(e.raw(), scope))
     }
@@ -1799,7 +1602,7 @@ impl Kernel {
         } else if meta & crate::arena::interner::UNIV_PARAM_BIT == 0 {
             0
         } else {
-            self.hc.env[env as usize].sub
+            (*self.h_row(env)).sub
         };
         let cached = self.hc.eval.get(e.raw(), key);
         hc_count!(if cached != 0 { Counter::EvalHit } else { Counter::EvalMiss });
@@ -1831,7 +1634,7 @@ impl Kernel {
     /// universe-free base expression: its check is then a fact about `e`.
     #[inline(never)]
     fn h_note_origin(&mut self, e: ExprId, v: V) {
-        if self.hc.memo[v as usize].delta & SIDE != 0 || e.raw() as usize > self.arena.base_len() {
+        if self.m(v).delta.load(Acquire) & SIDE != 0 || e.raw() as usize > self.arena.base_len() {
             return;
         }
         if self.arena.bvar_mask(e) == 0 && !self.arena.has_univ_param(e) {
@@ -1846,22 +1649,22 @@ impl Kernel {
         let last = self.h_eval(a, env)?;
         let Some((f, a)) = self.arena.app(f) else {
             let head = self.h_eval(f, env)?;
-            return Ok(self.h_fixed(head, &[last]));
+            return self.h_fixed(head, &[last]);
         };
         let b = self.h_eval(a, env)?;
         let Some((f, a)) = self.arena.app(f) else {
             let head = self.h_eval(f, env)?;
-            return Ok(self.h_fixed(head, &[b, last]));
+            return self.h_fixed(head, &[b, last]);
         };
         let c = self.h_eval(a, env)?;
         let Some((f, a)) = self.arena.app(f) else {
             let head = self.h_eval(f, env)?;
-            return Ok(self.h_fixed(head, &[c, b, last]));
+            return self.h_fixed(head, &[c, b, last]);
         };
         let d = self.h_eval(a, env)?;
         let Some((mut f, mut a)) = self.arena.app(f) else {
             let head = self.h_eval(f, env)?;
-            return Ok(self.h_fixed(head, &[d, c, b, last]));
+            return self.h_fixed(head, &[d, c, b, last]);
         };
         let mut stack = [0u32; 16];
         stack[15] = last;
@@ -1874,7 +1677,7 @@ impl Kernel {
                 Some((g, x)) => (f, a) = (g, x),
                 None => {
                     let head = self.h_eval(f, env)?;
-                    return Ok(self.h_apps(head, &stack[at..]));
+                    return Ok(self.h_apps(head, &stack[at..])?);
                 }
             }
         }
@@ -1886,14 +1689,14 @@ impl Kernel {
                 None => {
                     let head = self.h_eval(f, env)?;
                     tail.reverse();
-                    return Ok(self.h_apps(head, &tail));
+                    return Ok(self.h_apps(head, &tail)?);
                 }
             }
         }
     }
 
     #[inline(always)]
-    fn h_fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> V {
+    fn h_fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> R<V> {
         if let App(..) = self.h_node(f) {
             return self.h_apps(f, xs);
         }
@@ -1912,50 +1715,50 @@ impl Kernel {
                 if self.fast_const(n).is_none() {
                     stop!();
                 }
-                let sub = self.hc.env[env as usize].sub;
+                let sub = (*self.h_row(env)).sub;
                 let ls = self.h_levels(ls, sub)?;
-                self.h_v(Const(n, ls))
+                self.h_v(Const(n, ls))?
             }
             Node::Sort(u) => {
-                let sub = self.hc.env[env as usize].sub;
+                let sub = (*self.h_row(env)).sub;
                 let u = self.h_univ(u, sub)?;
-                self.h_v(Sort(u))
+                self.h_v(Sort(u))?
             }
             Node::Lam(d, b) => {
                 let d = self.h_eval(d, env)?;
                 let s = self.h_capture(b, env)?;
-                self.h_v(Lam(d, s))
+                self.h_v(Lam(d, s))?
             }
             Node::Pi(d, b) => {
                 let d = self.h_eval(d, env)?;
                 let s = self.h_capture(b, env)?;
-                self.h_v(Pi(d, s))
+                self.h_v(Pi(d, s))?
             }
             Node::Let(t, x, b) => {
                 let t = self.h_eval(t, env)?;
                 let x = self.h_eval(x, env)?;
-                let env2 = self.h_push(env, x);
+                let env2 = self.h_push(env, x)?;
                 let b = self.h_eval(b, env2)?;
-                self.h_v(Let(t, x, b))
+                self.h_v(Let(t, x, b))?
             }
             Node::Nat(n) => {
                 if self.fast_const(self.hc_names().nat).is_none() {
                     stop!();
                 }
-                self.h_v(Nat(n))
+                self.h_v(Nat(n))?
             }
             Node::String(s) => {
                 if self.fast_const(self.hc_names().string).is_none() {
                     stop!();
                 }
-                self.h_v(Str(s))
+                self.h_v(Str(s))?
             }
             Node::Proj(n, i, x) => {
                 if self.fast_const(n).is_none() {
                     stop!();
                 }
                 let x = self.h_eval(x, env)?;
-                self.h_v(Proj(n, i, x))
+                self.h_v(Proj(n, i, x))?
             }
             Node::Bvar(_) | Node::Local(_) | Node::ErasedProof => stop!(),
         };
@@ -1996,7 +1799,7 @@ impl Kernel {
                 for x in xs.as_mut_slice() {
                     *x = self.h_replace(*x, local, arg)?;
                 }
-                let r = self.h_apps(g, xs.as_slice());
+                let r = self.h_apps(g, xs.as_slice())?;
                 self.h_finish();
                 self.hc.replaced.insert((v, local, arg), r);
                 return Ok(r);
@@ -2020,7 +1823,7 @@ impl Kernel {
             t => t,
         };
         self.h_finish();
-        let r = self.h_v(t);
+        let r = self.h_v(t)?;
         self.hc.replaced.insert((v, local, arg), r);
         Ok(r)
     }
@@ -2060,8 +1863,8 @@ impl Kernel {
                         }
                     } else {
                         let mut env = s.1;
-                        while self.hc.env[env as usize].slot != 0 {
-                            let e = self.hc.env[env as usize];
+                        while (*self.h_row(env)).slot != 0 {
+                            let e = *self.h_row(env);
                             todo.push(e.slot);
                             env = e.anc[0];
                         }
@@ -2094,13 +1897,13 @@ impl Kernel {
         }
         let mut env = s.1;
         let mut args = Args::new();
-        while self.hc.env[env as usize].slot != 0 {
-            let e = self.hc.env[env as usize];
+        while (*self.h_row(env)).slot != 0 {
+            let e = *self.h_row(env);
             args.push(self.h_replace(e.slot, x, a)?);
             env = e.anc[0];
         }
         for &k in args.as_slice().iter().rev() {
-            env = self.h_push(env, k);
+            env = self.h_push(env, k)?;
         }
         Ok(Scope(s.0, env))
     }
@@ -2188,6 +1991,19 @@ impl Kernel {
             Lam(..) => "Lam".into(),
             Nat(n) => format!("{:?}", n.to_u64()),
             Str(_) => "str".into(),
+        }
+    }
+}
+
+/// Set the value bits of a memo word, keeping its `SIDE` bit, unless a
+/// value is there: workers that race computed the same one.
+#[inline]
+fn set_once(cell: &AtomicU32, v: V) {
+    let mut cur = cell.load(Relaxed);
+    while cur & !SIDE == 0 {
+        match cell.compare_exchange_weak(cur, cur | v, Release, Relaxed) {
+            Ok(_) => return,
+            Err(now) => cur = now,
         }
     }
 }
