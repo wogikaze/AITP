@@ -50,7 +50,7 @@ impl Hc {
             "memo":raw(n, size_of::<Memo>(), self.memo as usize),
             "args":raw(h.args_count() as usize, 4, self.args as usize),
             "env":raw(rows, size_of::<Binding>(), self.env as usize),
-            "eval":table::<(u64,V)>(self.eval.used, &self.eval.slots),
+            "eval":table::<(u64,V,u32)>(self.eval.used, &self.eval.slots),
             "free":vec_table(&self.free), "replaced":map(&self.replaced),
             "equal":map(&self.equal), "checked_binders":map(&self.checked_binders),
             "univ":map(&self.univ_done), "levels":map(&self.levels_done),

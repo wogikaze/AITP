@@ -307,7 +307,10 @@ fn row_hash(slot: V, parent: Env) -> u32 {
 struct ValueCache {
     #[cfg(feature = "attribution")]
     used: usize,
-    slots: Box<[(u64, V)]>,
+    /// Key, value and the epoch the entry was written in: clearing the
+    /// cache starts a new epoch instead of writing every slot.
+    slots: Box<[(u64, V, u32)]>,
+    epoch: u32,
     /// `64 - log2(slots.len())`.
     shift: u32,
     writes: usize,
@@ -324,6 +327,7 @@ impl ValueCache {
             #[cfg(feature = "attribution")]
             used: 0,
             slots: Box::new([]),
+            epoch: 1,
             shift: 64,
             writes: 0,
         }
@@ -353,8 +357,8 @@ impl ValueCache {
     fn get(&self, a: u32, b: u32) -> V {
         debug_assert_eq!(self.slots.len() as u64, 1u64 << (64 - self.shift));
         // SAFETY: `pos` is below `slots.len()`, by the shift `ready` set.
-        let &(k, v) = unsafe { self.slots.get_unchecked(self.pos(a, b)) };
-        if u64::from(a) << 32 | u64::from(b) == k { v } else { 0 }
+        let &(k, v, e) = unsafe { self.slots.get_unchecked(self.pos(a, b)) };
+        if u64::from(a) << 32 | u64::from(b) == k && e == self.epoch { v } else { 0 }
     }
 
     #[inline(always)]
@@ -362,16 +366,20 @@ impl ValueCache {
         debug_assert_eq!(self.slots.len() as u64, 1u64 << (64 - self.shift));
         self.writes += 1;
         let p = self.pos(a, b);
-        observe!(self.used += usize::from(self.slots[p].1 == 0););
+        observe!(self.used += usize::from(self.slots[p].2 != self.epoch););
         // SAFETY: as in `get`.
-        *unsafe { self.slots.get_unchecked_mut(p) } = (u64::from(a) << 32 | u64::from(b), v);
+        *unsafe { self.slots.get_unchecked_mut(p) } = (u64::from(a) << 32 | u64::from(b), v, self.epoch);
     }
 
     fn clear(&mut self) {
         observe!(self.used = 0;);
         if self.writes != 0 {
-            self.slots.fill((0, 0));
             self.writes = 0;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.slots.fill((0, 0, 0));
+                self.epoch = 1;
+            }
         }
     }
 }
