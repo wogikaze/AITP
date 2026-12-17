@@ -17,7 +17,7 @@ scripts/gcp-bench.sh run
 VM は計測終了時に削除する。初回以降はイメージを再利用できる。
 
 - 比較表: `python3 scripts/arena-table.py`
-- フェーズ計測: `cargo build --release --features profile`、`AITP_PROF=table`
+- フェーズ計測: `cargo build --release --features profile`、`AITP_PROF=table`。`AITP_PERFETTO_TRACE=<path>` を併用すると Chrome trace JSON を書き出し、`https://ui.perfetto.dev` の「Open trace file」で開ける。
 - 診断: `AITP_DIAG=detailed`
 - 生データ・実験パッチ: [raw/](raw/)
 
