@@ -379,6 +379,10 @@ pub struct Kernel {
     hc: hc::Hc,
     /// Persistent per-worker compiled IR & reusable buffers for `fast_eval`.
     fast_eval: Option<Box<fast_eval::FastEvalState>>,
+    /// The arena length while the hash-consed checker last ran: its values
+    /// refer to no node at or above it, so a truncation to here or above
+    /// leaves the heap valid.
+    hc_high: usize,
     /// Whether types are inferred without checking (`infer_type`), with
     /// their own caches.
     infer_only: bool,
@@ -1431,7 +1435,7 @@ impl Kernel {
         reset(&mut self.loose_mask_cache);
         if self.arena.checkpoint() > self.session_start {
             self.arena.truncate(self.session_start);
-            self.hc.clear();
+            self.clear_hc_above(self.session_start);
         }
     }
 
@@ -1483,14 +1487,11 @@ impl Kernel {
             TaskKind::SimpleInductive(decl) => {
                 self.order_limit = Some(task.order);
                 if self.session {
-                    let saved_session = self.session;
+                    let checkpoint = self.checkpoint();
                     self.session = false;
                     let result = self.verify_simple_inductive(decl);
-                    self.session = saved_session;
-                    self.clear_working_state();
-                    if self.checkpoint() - self.session_start > session_nodes() {
-                        self.end_session();
-                    }
+                    self.session = true;
+                    self.drop_session_nodes(checkpoint);
                     return result;
                 }
                 let checkpoint = self.checkpoint();
@@ -1509,7 +1510,7 @@ impl Kernel {
             } => {
                 if *allow_unsafe || *allow_partial {
                     let saved_session = self.session;
-                    let checkpoint = if saved_session { 0 } else { self.checkpoint() };
+                    let checkpoint = self.checkpoint();
                     self.session = false;
                     self.allow_unsafe = *allow_unsafe;
                     self.allow_partial = *allow_partial;
@@ -1543,10 +1544,7 @@ impl Kernel {
                     self.allow_partial = false;
                     self.session = saved_session;
                     if saved_session {
-                        self.clear_working_state();
-                        if self.checkpoint() - self.session_start > session_nodes() {
-                            self.end_session();
-                        }
+                        self.drop_session_nodes(checkpoint);
                     } else {
                         self.discard_temporary(checkpoint);
                     }
@@ -1593,7 +1591,38 @@ impl Kernel {
         if self.arena.checkpoint() > floor {
             self.arena.truncate(floor);
             reset(&mut self.local_theorem_values);
+            self.clear_hc_above(floor);
+        }
+    }
+
+    /// Drop the nodes a substitution-kernel check added to the session
+    /// (an inductive's or an unsafe declaration's), with every cache that
+    /// may name them. The hash-consed heap, which did not run on them, stays.
+    fn drop_session_nodes(&mut self, checkpoint: usize) {
+        self.clear_working_state();
+        if self.arena.checkpoint() <= checkpoint {
+            return;
+        }
+        reset(&mut self.refuted_closed);
+        self.session_caches = SessionCaches::default();
+        reset(&mut self.local_theorem_values);
+        reset(&mut self.instantiate_cache);
+        reset(&mut self.lift_cache);
+        reset(&mut self.level_cache);
+        reset(&mut self.loose_mask_cache);
+        self.arena.truncate(checkpoint);
+        self.clear_hc_above(checkpoint);
+    }
+
+    /// Forget the hash-consed heap if its values may refer to nodes at or
+    /// above `floor`, which a truncation to `floor` frees for reuse.
+    fn clear_hc_above(&mut self, floor: usize) {
+        if self.hc_high > floor {
+            if std::env::var_os("AITP_HC_CLEARS").is_some() {
+                eprintln!("HCCLR line {} high {} floor {}", self.line, self.hc_high, floor);
+            }
             self.hc.clear();
+            self.hc_high = 0;
         }
     }
 

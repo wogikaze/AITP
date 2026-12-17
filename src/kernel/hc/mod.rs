@@ -763,6 +763,7 @@ impl Kernel {
         self.hc.speculating = false;
         self.hc.computations = COMPUTATIONS;
         let result = self.hc_declaration(params, ty, value, theorem);
+        self.hc_high = self.hc_high.max(self.arena.checkpoint());
         let steps = self.hc.steps;
         if rss_trace() {
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
