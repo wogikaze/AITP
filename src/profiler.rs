@@ -219,12 +219,10 @@ macro_rules! define_counters {
 }
 
 define_counters! {
-    NbeAccept => "nbe_accept",
-    NbeBail => "nbe_bail",
-    ValsAlloc => "nbe_vals_alloc",
-    EnvsAlloc => "nbe_envs_alloc",
-    BumpBytes => "nbe_bump_bytes",
-    BumpResets => "nbe_bump_resets",
+    HcAccept => "hc_accept",
+    HcStop => "hc_stop",
+    HcSteps => "hc_steps",
+    HcClear => "hc_clear",
     AtomHit => "atom_hit",
     AtomMiss => "atom_miss",
     ClosedValHit => "closed_val_hit",
@@ -940,33 +938,12 @@ impl Report {
                     .find(|(k, _)| k == name)
                     .map_or(0, |(_, v)| *v)
             };
-            let accept = lookup("nbe_accept");
-            let bail = lookup("nbe_bail");
-            let vals = lookup("nbe_vals_alloc");
-            let envs = lookup("nbe_envs_alloc");
-            let bump_bytes = lookup("nbe_bump_bytes");
-            let resets = lookup("nbe_bump_resets");
-            let unfolds = lookup("unfold_calls");
-            let iotas = lookup("iota_calls");
-            let conv_same = lookup("conv_same_fast");
-
-            if accept + bail + vals > 0 {
-                let _ = writeln!(out, "\n-- NbE Arena & Cache Summary --");
-                let total_decls = accept + bail;
-                let acc_pct = if total_decls > 0 {
-                    100.0 * accept as f64 / total_decls as f64
-                } else {
-                    0.0
-                };
-                let _ = writeln!(
-                    out,
-                    "  nbe accept: {accept} ({acc_pct:.2}%) | bail: {bail} | vals: {vals} | envs: {envs} | bump: {} | resets: {resets}",
-                    fmt_bytes(bump_bytes)
-                );
-                let _ = writeln!(
-                    out,
-                    "  unfolds: {unfolds} | iotas: {iotas} | conv_same_fast: {conv_same}"
-                );
+            let accept = lookup("hc_accept");
+            let stop = lookup("hc_stop");
+            if accept + stop > 0 {
+                let _ = writeln!(out, "\n-- HC --");
+                let _ = writeln!(out, "  accept: {accept} | stop: {stop} | steps: {} | clears: {}",
+                                 lookup("hc_steps"), lookup("hc_clear"));
                 let cache_pairs = [
                     ("atom", "atom_hit", "atom_miss"),
                     ("closed_val", "closed_val_hit", "closed_val_miss"),
@@ -1048,7 +1025,7 @@ mod tests {
                 max_us: 2100.0,
             },
             spans: vec![SpanSummary {
-                name: "nbe_check".into(),
+                name: "hc_check".into(),
                 calls: 10,
                 self_ns: 10_000_000,
                 inclusive_ns: 10_000_000,
@@ -1059,14 +1036,14 @@ mod tests {
                 inclusive_bytes: 4096,
             }],
             counters: vec![
-                ("nbe_accept".into(), 10),
-                ("nbe_bail".into(), 0),
-                ("nbe_vals_alloc".into(), 500),
+                ("hc_accept".into(), 10),
+                ("hc_stop".into(), 0),
+                ("hc_steps".into(), 500),
             ],
         };
         let table = report.format_table();
         assert!(table.contains("AITP Profiler Report"));
-        assert!(table.contains("nbe_check"));
+        assert!(table.contains("hc_check"));
         assert!(table.contains("Allocator Summary"));
         let json = report.format_json();
         assert!(!json.contains('\n'));

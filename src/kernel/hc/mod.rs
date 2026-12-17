@@ -26,6 +26,27 @@ use crate::{
 };
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[cfg(feature = "attribution")]
+mod observe;
+#[cfg(feature = "attribution")]
+use crate::attribution as attr;
+
+macro_rules! observe {
+    ($($body:tt)*) => {
+        #[cfg(feature = "attribution")]
+        { $($body)* }
+    };
+}
+
+macro_rules! lookup {
+    ($label:literal, $expr:expr) => {{
+        let result = $expr;
+        observe!(attr::count(if result.is_some() { concat!($label, ".hit") }
+                             else { concat!($label, ".miss") }););
+        result
+    }};
+}
+
 mod eq;
 mod infer;
 mod quote;
@@ -118,15 +139,19 @@ impl SideMap {
     }
 
     #[inline]
-    fn get(&self, key: u32) -> u32 {
+    fn get(&self, key: u32, _label: &'static str) -> u32 {
         let mask = self.entries.len().wrapping_sub(1);
         if self.entries.is_empty() {
             return 0;
         }
         let mut at = self.slot(key);
+        #[cfg(feature = "attribution")]
+        let mut probes = 0;
         loop {
+            observe!(probes += 1;);
             let e = self.entries[at];
             if e >> 32 == u64::from(key) {
+                observe!(attr::size(_label, probes););
                 return e as u32;
             }
             if e == 0 {
@@ -358,17 +383,22 @@ impl Index {
         }
         let mask = self.entries.len() - 1;
         let mut pos = (hash >> self.shift) as usize;
+        #[cfg(feature = "attribution")]
+        let mut probes = 0;
         loop {
+            observe!(probes += 1;);
             // SAFETY: `pos` is masked to the table's power-of-two length.
             let slot = unsafe { *self.entries.get_unchecked(pos) };
             if slot == 0 {
                 break;
             }
             if slot as u32 == hash && same((slot >> 32) as usize) {
+                observe!(attr::count("ids.hit"); attr::size("ids.probes", probes););
                 return Some((slot >> 32) as u32);
             }
             pos = (pos + 1) & mask;
         }
+        observe!(attr::count("ids.miss"); attr::size("ids.probes", probes););
         if len * 4 >= self.entries.len() * 3 {
             self.grow();
             pos = (hash >> self.shift) as usize;
@@ -386,6 +416,8 @@ impl Index {
 /// which a hit reads anyway.
 #[derive(Default)]
 struct RowIndex {
+    #[cfg(feature = "attribution")]
+    used: usize,
     entries: Vec<u32>,
     shift: u32,
 }
@@ -418,6 +450,7 @@ impl RowIndex {
     }
 
     fn clear(&mut self) {
+        observe!(self.used = 0;);
         self.entries.fill(0);
     }
 
@@ -431,7 +464,10 @@ impl RowIndex {
         let hash = row_hash(slot, parent);
         let mask = self.entries.len() - 1;
         let mut pos = (hash >> self.shift) as usize;
+        #[cfg(feature = "attribution")]
+        let mut probes = 0;
         loop {
+            observe!(probes += 1;);
             // SAFETY: `pos` is masked to the table's power-of-two length.
             let row = unsafe { *self.entries.get_unchecked(pos) };
             if row == 0 {
@@ -439,10 +475,12 @@ impl RowIndex {
             }
             let b = &rows[row as usize];
             if b.slot == slot && b.anc[0] == parent {
+                observe!(attr::count("eids.hit"); attr::size("eids.probes", probes););
                 return Some(row);
             }
             pos = (pos + 1) & mask;
         }
+        observe!(attr::count("eids.miss"); attr::size("eids.probes", probes););
         if len * 4 >= self.entries.len() * 3 {
             self.grow(rows);
             pos = (hash >> self.shift) as usize;
@@ -451,6 +489,7 @@ impl RowIndex {
             }
         }
         debug_assert!(len != 0);
+        observe!(self.used += 1;);
         self.entries[pos] = len as u32;
         None
     }
@@ -458,6 +497,8 @@ impl RowIndex {
 
 /// A direct-mapped cache of evaluations by expression and environment.
 struct ValueCache {
+    #[cfg(feature = "attribution")]
+    used: usize,
     slots: Box<[(u64, V)]>,
     /// `64 - log2(slots.len())`.
     shift: u32,
@@ -472,6 +513,8 @@ impl ValueCache {
 
     fn new() -> Self {
         Self {
+            #[cfg(feature = "attribution")]
+            used: 0,
             slots: Box::new([]),
             shift: 64,
             writes: 0,
@@ -511,11 +554,13 @@ impl ValueCache {
         debug_assert_eq!(self.slots.len() as u64, 1u64 << (64 - self.shift));
         self.writes += 1;
         let p = self.pos(a, b);
+        observe!(self.used += usize::from(self.slots[p].1 == 0););
         // SAFETY: as in `get`.
         *unsafe { self.slots.get_unchecked_mut(p) } = (u64::from(a) << 32 | u64::from(b), v);
     }
 
     fn clear(&mut self) {
+        observe!(self.used = 0;);
         if self.writes != 0 {
             self.slots.fill((0, 0));
             self.writes = 0;
@@ -822,10 +867,15 @@ impl Hc {
 
     /// Forget every value. Needed whenever the arena is truncated (values
     /// refer to expressions), and to bound the heap.
-    pub(super) fn clear(&mut self) {
+    pub(super) fn clear(&mut self, _reason: &str) {
         if self.val.len() <= 2 && self.env.len() <= 1 {
             return;
         }
+        observe!(attr::update(|s| {
+            s.clears.push(serde_json::json!({"reason":_reason, "before":self.tables()}));
+        }););
+        #[cfg(feature = "profile")]
+        crate::profiler::count(crate::profiler::Counter::HcClear, 1);
         CLEARS.fetch_add(1, Relaxed);
         if std::env::var_os("AITP_HC_MEMO").is_some() {
             let n = self.memo.len();
@@ -928,6 +978,7 @@ impl Kernel {
         theorem: bool,
     ) -> bool {
         crate::profile_span!("hc_check");
+        observe!(attr::update(|s| if matches!(s.path, "inline" | "decode") { s.path = "hc"; }););
         self.hc_begin();
         let result = self.hc_declaration(params, ty, value, theorem);
         self.hc_end(name, result)
@@ -986,6 +1037,7 @@ impl Kernel {
         } else {
             self.arena.checkpoint()
         };
+        observe!(attr::update(|s| s.steps += self.hc.steps););
         self.hc_high = self.hc_high.max(reach);
         if result.is_err() {
             self.h_reset_after_stop();
@@ -1039,7 +1091,7 @@ impl Kernel {
         let seen = limit;
         if self.hc.too_large() {
             CLEAR_SIZE.fetch_add(1, Relaxed);
-            self.hc.clear();
+            self.hc.clear("size");
         } else if seen < self.hc.eval_limit {
             CLEAR_ORDER.fetch_add(1, Relaxed);
             // Evaluation checks that the constants a declaration names are
@@ -1083,6 +1135,13 @@ impl Kernel {
     fn hc_end(&mut self, name: Name, result: R<()>) -> bool {
         self.hc_high = self.hc_high.max(self.arena.checkpoint());
         let steps = self.hc.steps;
+        observe!(attr::update(|s| s.steps += steps););
+        #[cfg(feature = "profile")]
+        {
+            use crate::profiler::{Counter, count};
+            count(if result.is_ok() { Counter::HcAccept } else { Counter::HcStop }, 1);
+            count(Counter::HcSteps, steps);
+        }
         if rss_trace() {
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let hwm = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
@@ -1164,6 +1223,7 @@ impl Kernel {
             top,
             ..Memo::default()
         });
+        observe!(observe::created(t););
         h.val.push(t);
         id as V
     }
@@ -1211,6 +1271,7 @@ impl Kernel {
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
         let start = u32::try_from(h.args.len()).expect("argument offset");
         h.args.extend_from_slice(xs);
+        observe!(observe::created(App(f, start, n)); attr::size("args", xs.len()););
         h.val.push(App(f, start, n));
         h.memo.push(Memo {
             top,
@@ -1230,13 +1291,16 @@ impl Kernel {
 
     #[inline(always)]
     fn h_top(&self, v: V) -> u32 {
+        observe!(attr::count("top.read"););
         self.hc.memo[v as usize].top
     }
 
     /// The memoized weak head normal form of `v` (0 if none).
     #[inline(always)]
     pub(super) fn h_memo_wh(&self, v: V) -> V {
-        if self.hc.memo[v as usize].core & SIDE != 0 { self.hc.wh.get(v) } else { 0 }
+        let word = if self.hc.memo[v as usize].core & SIDE != 0 { self.hc.wh.get(v, "wh.probes") } else { 0 };
+        observe!(attr::count(if word != 0 { "wh.hit" } else { "wh.miss" }););
+        word
     }
 
     pub(super) fn h_set_wh(&mut self, v: V, r: V) {
@@ -1247,7 +1311,9 @@ impl Kernel {
     /// The memoized origin of `v` (0 if none).
     #[inline(always)]
     pub(super) fn h_memo_origin(&self, v: V) -> u32 {
-        if self.hc.memo[v as usize].delta & SIDE != 0 { self.hc.origin.get(v) } else { 0 }
+        let word = if self.hc.memo[v as usize].delta & SIDE != 0 { self.hc.origin.get(v, "origin.probes") } else { 0 };
+        observe!(attr::count(if word != 0 { "origin.hit" } else { "origin.miss" }););
+        word
     }
 
     fn h_set_origin(&mut self, v: V, e: u32) {
@@ -1257,7 +1323,9 @@ impl Kernel {
 
     #[inline(always)]
     pub(super) fn h_memo_core(&self, v: V) -> V {
-        self.hc.memo[v as usize].core & !SIDE
+        let word = self.hc.memo[v as usize].core & !SIDE;
+        observe!(attr::count(if word != 0 { "core.hit" } else { "core.miss" }););
+        word
     }
 
     pub(super) fn h_set_core(&mut self, v: V, c: V) {
@@ -1267,7 +1335,9 @@ impl Kernel {
 
     #[inline(always)]
     pub(super) fn h_memo_delta(&self, v: V) -> V {
-        self.hc.memo[v as usize].delta & !SIDE
+        let word = self.hc.memo[v as usize].delta & !SIDE;
+        observe!(attr::count(if word != 0 { "delta.hit" } else { "delta.miss" }););
+        word
     }
 
     pub(super) fn h_set_delta(&mut self, v: V, d: V) {
@@ -1322,6 +1392,11 @@ impl Kernel {
     fn h_start(&mut self) -> R<()> {
         self.hc.steps += 1;
         if self.hc.steps >= self.hc.budget || self.hc.depth >= DEPTH_LIMIT {
+            observe!(attr::trace(|| serde_json::json!({
+                "event":"stop", "step":self.hc.steps, "budget":self.hc.budget,
+                "depth":self.hc.depth, "result":"stop",
+                "reason":if self.hc.steps >= self.hc.budget { "budget" } else { "depth" }
+            })););
             stop!();
         }
         self.hc.depth += 1;
@@ -1434,6 +1509,15 @@ impl Kernel {
     #[inline]
     fn h_binding(&mut self, b: Binding) -> Env {
         let id = Env::try_from(self.hc.env.len()).expect("environment ID");
+        observe!(attr::binding_depth(|| {
+            let mut depth = 0;
+            let mut row = b;
+            while row.slot != 0 {
+                depth += 1;
+                row = self.hc.env[row.anc[0] as usize];
+            }
+            depth
+        }););
         self.hc.env.push(b);
         id
     }
@@ -1681,6 +1765,7 @@ impl Kernel {
             self.hc.env[env as usize].sub
         };
         let cached = self.hc.eval.get(e.raw(), key);
+        observe!(attr::count(if cached != 0 { "eval.hit" } else { "eval.miss" }););
         if cached != 0 {
             return Ok(cached);
         }
@@ -1862,7 +1947,7 @@ impl Kernel {
         {
             return Ok(v);
         }
-        if let Some(&r) = self.hc.replaced.get(&(v, local, arg)) {
+        if let Some(&r) = lookup!("replaced", self.hc.replaced.get(&(v, local, arg))) {
             return Ok(r);
         }
         self.h_start()?;

@@ -564,7 +564,16 @@ impl Kernel {
             self.params = params.iter().cloned().collect();
             self.refuel();
         } else {
-            self.check_constant(name, &params, ty, value, theorem)?;
+            #[cfg(feature = "attribution")]
+            let span = crate::attribution::begin(self.line, name.as_str(),
+                if theorem { "thm" } else if unfold { "def" } else if value.is_some() { "opaque" }
+                else { "axiom" }, "inline", self.checkpoint());
+            let result = self.check_constant(name, &params, ty, value, theorem);
+            #[cfg(feature = "attribution")]
+            if let Some(span) = span {
+                span.finish(if result.is_ok() { "ok" } else { "error" }, self.checkpoint(), || self.profile_tables());
+            }
+            result?;
         }
         self.register(name, params, ty, value, unfold, theorem);
         Ok(())
@@ -1014,6 +1023,8 @@ impl Kernel {
             };
         }
         // Unsafe and partial declarations: the substitution kernel.
+        #[cfg(feature = "attribution")]
+        crate::attribution::update(|s| s.path = "fallback");
         if self.session {
             let mut sorted = params.to_vec();
             sorted.sort_unstable_by_key(|name| name.as_str());
@@ -1245,7 +1256,14 @@ impl Kernel {
         }
         self.allow_unsafe = unsafe_definition;
         self.allow_partial = true;
+        #[cfg(feature = "attribution")]
+        let span = crate::attribution::begin(self.line, name.as_str(),
+            if unsafe_definition { "unsafe" } else { "partial" }, "fallback", self.checkpoint());
         let result = self.check_untrusted(&name, params, ty, value);
+        #[cfg(feature = "attribution")]
+        if let Some(span) = span {
+            span.finish(if result.is_ok() { "ok" } else { "error" }, self.checkpoint(), || self.profile_tables());
+        }
         self.allow_unsafe = false;
         self.allow_partial = false;
         result?;
@@ -1483,6 +1501,38 @@ impl Kernel {
 
     /// Check a deferred declaration.
     pub fn check_task(&mut self, task: &Task) -> Result<()> {
+        #[cfg(feature = "attribution")]
+        let span = self.task_span(task);
+        let result = self.check_task_inner(task);
+        #[cfg(feature = "attribution")]
+        if let Some(span) = span {
+            let outcome = match &result {
+                Ok(()) => "ok",
+                Err(e) if self.recursion_limit.is_some() && e.message == "kernel recursion limit exceeded" => "retry",
+                Err(_) => "error",
+            };
+            span.finish(outcome, self.checkpoint(), || self.profile_tables());
+        }
+        result
+    }
+
+    #[cfg(feature = "attribution")]
+    pub(crate) fn task_span(&self, task: &Task) -> Option<crate::attribution::Span> {
+        let (kind, path) = match &task.kind {
+            TaskKind::SimpleInductive(_) => ("inductive", "inductive"),
+            TaskKind::Constant { theorem, value, allow_partial, allow_unsafe, .. } => {
+                let kind = if *theorem { "thm" } else if *allow_unsafe { "unsafe" }
+                    else if *allow_partial { "partial" } else if value.is_none() { "axiom" }
+                    else if self.env.get(&task.name).is_some_and(|c| c.value.is_some()) { "def" }
+                    else { "opaque" };
+                (kind, "decode")
+            }
+        };
+        crate::attribution::begin(task.line, task.name.as_str(), kind, path, self.checkpoint())
+    }
+
+    #[inline]
+    fn check_task_inner(&mut self, task: &Task) -> Result<()> {
         match &task.kind {
             TaskKind::SimpleInductive(decl) => {
                 self.order_limit = Some(task.order);
@@ -1621,7 +1671,7 @@ impl Kernel {
             if std::env::var_os("AITP_HC_CLEARS").is_some() {
                 eprintln!("HCCLR line {} high {} floor {}", self.line, self.hc_high, floor);
             }
-            self.hc.clear();
+            self.hc.clear("truncate");
             self.hc_high = 0;
         }
     }

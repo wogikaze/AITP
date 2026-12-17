@@ -2265,6 +2265,7 @@ fn load_parallel_file_with(
             let raw_bounds = &raw_bounds;
             let next_p = &next_p;
             scope.spawn(move || {
+                crate::sampler::register();
                 loop {
                     let i = next_p.fetch_add(1, Ordering::Relaxed);
                     if i >= n_raw {
@@ -2362,6 +2363,7 @@ fn load_parallel_file_with(
             let aborted = &aborted;
             let mapped_ref = mapped.as_ref();
             scope.spawn(move || {
+                crate::sampler::register();
                 loop {
                     if aborted.load(Ordering::Relaxed) != 0 {
                         break;
@@ -2471,6 +2473,7 @@ fn load_parallel_file_with(
             let bounds_ok = &bounds_ok;
             let next = &next;
             scope.spawn(move || {
+                crate::sampler::register();
                 let mut seen: HashMap<&[u32], u32> = HashMap::default();
                 loop {
                     let idx = next.fetch_add(1, Ordering::Relaxed);
@@ -2788,6 +2791,7 @@ fn load_parallel_file_with(
             let single_levels = &single_levels;
             let next = &next;
             scope.spawn(move || {
+                crate::sampler::register();
                 loop {
                     let idx = next.fetch_add(1, Ordering::Relaxed);
                     if idx >= all_chunks.len() {
@@ -2835,6 +2839,20 @@ fn load_parallel_file_with(
             });
         }
     });
+    #[cfg(feature = "attribution")]
+    {
+        use crate::attribution::{memory, vector};
+        let chunk_bytes = all_chunks.iter().map(|c| {
+            c.patches.capacity() * size_of::<NodePatch>() + c.us_pool.capacity() * 4
+                + c.str_bytes.capacity() + c.levels.capacity() * size_of::<ChunkLevel>()
+                + c.decls.capacity() * size_of::<ChunkDecl>() + c.decl_lp_pool.capacity() * 4
+        }).sum::<usize>();
+        memory(serde_json::json!({
+            "event":"reader", "format":"ndjson", "names":vector(&resolved_names),
+            "levels":vector(&resolved_levels), "single_levels":vector(&single_levels),
+            "chunk_bytes":chunk_bytes, "arena":kernel.arena().profile_memory(),
+        }));
+    }
     drop(chunk_us_maps);
     let kept_levels = if temp.is_some() {
         Some((resolved_levels, single_levels))
@@ -2976,6 +2994,7 @@ fn load_parallel_file_with(
             let resolved_names = &resolved_names;
             let next = &next;
             scope.spawn(move || {
+                crate::sampler::register();
                 let mut domains_buf = Vec::with_capacity(64);
                 let mut stack = Vec::with_capacity(128);
                 let mut seen = HashSet::default();

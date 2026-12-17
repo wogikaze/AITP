@@ -151,6 +151,7 @@ fn par_for(n: usize, workers: usize, batch: usize, body: impl Fn(usize) + Sync) 
     std::thread::scope(|scope| {
         for _ in 0..workers.min(n.div_ceil(batch)).max(1) {
             scope.spawn(move || {
+                crate::sampler::register();
                 loop {
                     let lo = next.fetch_add(batch, Ordering::Relaxed);
                     if lo >= n {
@@ -604,5 +605,20 @@ impl NdjsonProofContext {
             local[(id - first) as usize] = Some(kernel.push_unshared_expr(node));
         }
         local[count - 1].ok_or_else(|| invalid("proof block without a value"))
+    }
+}
+
+#[cfg(feature = "attribution")]
+impl NdjsonProofContext {
+    pub(crate) fn profile_memory(&self) -> serde_json::Value {
+        use crate::attribution::vector as info;
+        serde_json::json!({
+            "names":info(&self.names),
+            "levels":info(&self.levels),
+            "single_levels":info(&self.single_levels),
+            "blocks":info(&self.blocks),
+            "rank.bits":info(&self.rank.bits),
+            "rank.cum":info(&self.rank.cum),
+        })
     }
 }

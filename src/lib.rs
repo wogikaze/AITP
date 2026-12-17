@@ -1,3 +1,5 @@
+#[cfg(feature = "attribution")]
+mod attribution;
 pub mod arena;
 pub mod declcost;
 pub mod diag;

@@ -70,7 +70,19 @@ impl Kernel {
         params: impl Into<crate::arena::name::Params>,
         ty: ExprId,
     ) -> Result<()> {
-        let params = params.into();
+        #[cfg(feature = "attribution")]
+        let span = crate::attribution::begin(self.line, name.as_str(), "quotient", "quotient", self.checkpoint());
+        let result = self.add_quotient_inner(kind, name, params.into(), ty);
+        #[cfg(feature = "attribution")]
+        if let Some(span) = span {
+            span.finish(if result.is_ok() { "ok" } else { "error" }, self.checkpoint(), || self.profile_tables());
+        }
+        result
+    }
+
+    fn add_quotient_inner(
+        &mut self, kind: &str, name: Name, params: crate::arena::name::Params, ty: ExprId,
+    ) -> Result<()> {
         let (expected_name, arity) = match kind {
             "type" => (QUOT, 1),
             "ctor" => (MK, 1),

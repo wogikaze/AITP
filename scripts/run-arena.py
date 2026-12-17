@@ -224,7 +224,7 @@ def large_tests(repo, suite):
     return tests
 
 
-def run_suite(args):
+def run_suite(args, measure_case=measure):
     cases = {
         expected: sorted((args.suite / directory).rglob("*.ndjson"))
         for directory, expected in (("good", "accept"), ("bad", "reject"))
@@ -265,7 +265,7 @@ def run_suite(args):
             log = log_path(args.logs, case)
             if env is not None:
                 env["AITP_DIAG_LOG"] = str(log.with_suffix(".diag.ndjson"))
-            code, seconds, rss = measure([args.checker.resolve(), path], timeout, log, env,
+            code, seconds, rss = measure_case([args.checker.resolve(), path], timeout, log, env,
                                          memory_limit)
             diagnostic = log_verdict_line(read_log(log))
             if code is None:
