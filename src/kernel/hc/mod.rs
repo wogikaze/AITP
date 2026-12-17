@@ -88,14 +88,88 @@ struct Memo {
     /// The type; with `ABS` set, a type computed for conversion only, which
     /// never stands for a check.
     ty: V,
+    /// With `SIDE` set, the value also has a weak head normal form in
+    /// `Hc::wh`.
     core: V,
-    wh: V,
+    /// With `SIDE` set, the value also has an origin in `Hc::origin`.
     delta: V,
     /// The free locals (`locals`).
     top: u32,
-    /// A closed, universe-free base expression this value is the value
-    /// of (0 if none recorded), whose check other kernels may share.
-    origin: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Memo>() == 16);
+
+/// The bit of `Memo::core` and `Memo::delta` that marks an entry in a side
+/// table: values are below `ABS`, so it is free.
+const SIDE: u32 = ABS;
+
+/// Open addressing from values to 32-bit words, for memo fields few values
+/// have. An entry is `key << 32 | word`; key 0 marks an empty slot.
+#[derive(Default)]
+struct SideMap {
+    entries: Vec<u64>,
+    len: usize,
+}
+
+impl SideMap {
+    #[inline(always)]
+    fn slot(&self, key: u32) -> usize {
+        (u64::from(key).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & (self.entries.len() - 1)
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> u32 {
+        let mask = self.entries.len().wrapping_sub(1);
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let mut at = self.slot(key);
+        loop {
+            let e = self.entries[at];
+            if e >> 32 == u64::from(key) {
+                return e as u32;
+            }
+            if e == 0 {
+                return 0;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, key: u32, word: u32) {
+        debug_assert!(key != 0);
+        if (self.len + 1) * 4 > self.entries.len() * 3 {
+            let size = (self.entries.len() * 2).max(1024);
+            let old = std::mem::replace(&mut self.entries, vec![0; size]);
+            self.len = 0;
+            for e in old {
+                if e != 0 {
+                    self.insert((e >> 32) as u32, e as u32);
+                }
+            }
+        }
+        let mask = self.entries.len() - 1;
+        let mut at = self.slot(key);
+        loop {
+            let e = self.entries[at];
+            if e == 0 {
+                self.len += 1;
+                break;
+            }
+            if e >> 32 == u64::from(key) {
+                break;
+            }
+            at = (at + 1) & mask;
+        }
+        self.entries[at] = u64::from(key) << 32 | u64::from(word);
+    }
+
+    fn clear(&mut self) {
+        if self.len != 0 {
+            self.entries.fill(0);
+            self.len = 0;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -582,6 +656,11 @@ pub(super) struct Hc {
     free_budget: u32,
     eids: RowIndex,
     eval: ValueCache,
+    /// Weak head normal forms (`Memo::core` has `SIDE`).
+    wh: SideMap,
+    /// Closed base expressions values are the values of (`Memo::delta` has
+    /// `SIDE`), whose checks other kernels may share.
+    origin: SideMap,
     replaced: HashMap<(V, V, V), V>,
     equal: HashMap<(V, V), bool>,
     checked_binders: HashMap<V, V>,
@@ -643,6 +722,8 @@ impl Hc {
             free_budget: 0,
             eids: RowIndex::default(),
             eval: ValueCache::new(),
+            wh: SideMap::default(),
+            origin: SideMap::default(),
             replaced: HashMap::default(),
             equal: HashMap::default(),
             checked_binders: HashMap::default(),
@@ -679,6 +760,8 @@ impl Hc {
         old.ids.clear();
         old.eids.clear();
         old.eval.clear();
+        old.wh.clear();
+        old.origin.clear();
         if !old.free.is_empty() {
             old.free.fill((0, 0));
         }
@@ -695,6 +778,8 @@ impl Hc {
             free: old.free,
             eids: old.eids,
             eval: old.eval,
+            wh: old.wh,
+            origin: old.origin,
             replaced: old.replaced,
             equal: old.equal,
             checked_binders: old.checked_binders,
@@ -742,9 +827,10 @@ impl Hc {
             let c = |f: fn(&Memo) -> u32| self.memo.iter().filter(|m| f(m) != 0).count();
             let apps = self.val.iter().filter(|v| matches!(v, App(..))).count();
             eprintln!(
-                "MEMO n {} ty {} core {} wh {} delta {} top {} origin {} | apps {} args {} env {}",
-                n, c(|m| m.ty), c(|m| m.core), c(|m| m.wh), c(|m| m.delta), c(|m| m.top), c(|m| m.origin),
-                apps, self.args.len(), self.env.len()
+                "MEMO n {} ty {} core {} wh {} delta {} top {} origin {} | apps {} args {} env {} | univ {} levels {} ueq {} subs {} equal {} replaced {} binders {}",
+                n, c(|m| m.ty), c(|m| m.core & !SIDE), self.wh.len, c(|m| m.delta & !SIDE), c(|m| m.top), self.origin.len,
+                apps, self.args.len(), self.env.len(), self.univ_done.len(), self.levels_done.len(),
+                self.univ_eq.len(), self.subs.len(), self.equal.len(), self.replaced.len(), self.checked_binders.len()
             );
         }
         if std::env::var_os("AITP_HC_SIZES").is_some() {
@@ -799,6 +885,8 @@ impl Hc {
         }
         self.eids.clear();
         self.eval.clear();
+        self.wh.clear();
+        self.origin.clear();
         self.replaced.clear();
         self.equal.clear();
         self.checked_binders.clear();
@@ -1115,6 +1203,48 @@ impl Kernel {
     #[inline(always)]
     fn h_top(&self, v: V) -> u32 {
         self.hc.memo[v as usize].top
+    }
+
+    /// The memoized weak head normal form of `v` (0 if none).
+    #[inline(always)]
+    pub(super) fn h_memo_wh(&self, v: V) -> V {
+        if self.hc.memo[v as usize].core & SIDE != 0 { self.hc.wh.get(v) } else { 0 }
+    }
+
+    pub(super) fn h_set_wh(&mut self, v: V, r: V) {
+        self.hc.wh.insert(v, r);
+        self.hc.memo[v as usize].core |= SIDE;
+    }
+
+    /// The memoized origin of `v` (0 if none).
+    #[inline(always)]
+    pub(super) fn h_memo_origin(&self, v: V) -> u32 {
+        if self.hc.memo[v as usize].delta & SIDE != 0 { self.hc.origin.get(v) } else { 0 }
+    }
+
+    fn h_set_origin(&mut self, v: V, e: u32) {
+        self.hc.origin.insert(v, e);
+        self.hc.memo[v as usize].delta |= SIDE;
+    }
+
+    #[inline(always)]
+    pub(super) fn h_memo_core(&self, v: V) -> V {
+        self.hc.memo[v as usize].core & !SIDE
+    }
+
+    pub(super) fn h_set_core(&mut self, v: V, c: V) {
+        let m = &mut self.hc.memo[v as usize];
+        m.core = (m.core & SIDE) | c;
+    }
+
+    #[inline(always)]
+    pub(super) fn h_memo_delta(&self, v: V) -> V {
+        self.hc.memo[v as usize].delta & !SIDE
+    }
+
+    pub(super) fn h_set_delta(&mut self, v: V, d: V) {
+        let m = &mut self.hc.memo[v as usize];
+        m.delta = (m.delta & SIDE) | d;
     }
 
     #[inline(always)]
@@ -1550,12 +1680,11 @@ impl Kernel {
     /// universe-free base expression: its check is then a fact about `e`.
     #[inline(never)]
     fn h_note_origin(&mut self, e: ExprId, v: V) {
-        let m = &mut self.hc.memo[v as usize];
-        if m.origin != 0 || e.raw() as usize > self.arena.base_len() {
+        if self.hc.memo[v as usize].delta & SIDE != 0 || e.raw() as usize > self.arena.base_len() {
             return;
         }
         if self.arena.bvar_mask(e) == 0 && !self.arena.has_univ_param(e) {
-            self.hc.memo[v as usize].origin = e.raw();
+            self.h_set_origin(v, e.raw());
         }
     }
 

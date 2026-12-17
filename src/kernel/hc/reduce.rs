@@ -44,7 +44,7 @@ impl Kernel {
     /// The weak-head form without unfolding definitions: equality checks
     /// can then stop at common heads without expanding large terms.
     pub(super) fn h_core(&mut self, t: V) -> R<V> {
-        let cached = self.hc.memo[t as usize].core;
+        let cached = self.h_memo_core(t);
         if cached != 0 {
             return Ok(cached);
         }
@@ -71,7 +71,7 @@ impl Kernel {
             _ => t,
         };
         self.h_finish();
-        self.hc.memo[t as usize].core = v;
+        self.h_set_core(t, v);
         Ok(v)
     }
 
@@ -248,7 +248,7 @@ impl Kernel {
     }
 
     pub(super) fn h_delta(&mut self, t: V) -> R<V> {
-        let cached = self.hc.memo[t as usize].delta;
+        let cached = self.h_memo_delta(t);
         if cached != 0 {
             return Ok(cached);
         }
@@ -264,12 +264,12 @@ impl Kernel {
         let root = self.h_root(params, us);
         let args = self.h_args_of(t);
         let r = self.h_apply_source(value, root, args.as_slice())?;
-        self.hc.memo[t as usize].delta = r;
+        self.h_set_delta(t, r);
         Ok(r)
     }
 
     pub(super) fn h_whnf(&mut self, t: V) -> R<V> {
-        let cached = self.hc.memo[t as usize].wh;
+        let cached = self.h_memo_wh(t);
         if cached != 0 {
             return Ok(cached);
         }
@@ -280,7 +280,7 @@ impl Kernel {
         let mut anchor = v;
         let mut steps = 0u64;
         loop {
-            let prev = self.hc.memo[v as usize].wh;
+            let prev = self.h_memo_wh(v);
             if prev != 0 {
                 v = prev;
                 break;
@@ -303,7 +303,7 @@ impl Kernel {
             }
         }
         self.h_finish();
-        self.hc.memo[t as usize].wh = v;
+        self.h_set_wh(t, v);
         Ok(v)
     }
 
@@ -317,7 +317,7 @@ impl Kernel {
         // A closed number that takes long to reduce: compute it outside the
         // heap, as a decide proof's observation is.
         if self.hc.computations > 0
-            && self.hc.memo[x as usize].wh == 0
+            && self.h_memo_wh(x) == 0
             && !self.hc.speculating
             && self.h_top(x) == 0
             && matches!(self.h_node(x), App(..) | Const(..) | Let(..) | Proj(..))
@@ -332,7 +332,7 @@ impl Kernel {
             {
                 super::NAT_COMPUTED.fetch_add(1, Relaxed);
                 let r = self.h_v(Nat(k));
-                self.hc.memo[x as usize].wh = r;
+                self.h_set_wh(x, r);
                 return Ok(Some(k));
             }
         }

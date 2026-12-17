@@ -233,7 +233,7 @@ impl Kernel {
         if m != 0 && m & ABS == 0 {
             return Ok(m);
         }
-        let origin = self.hc.memo[v as usize].origin;
+        let origin = self.h_memo_origin(v);
         if origin != 0 {
             return self.h_infer_shared(v, origin);
         }

@@ -34,7 +34,7 @@ impl Kernel {
             if let Some(&e) = done.get(&v) {
                 return Ok(Some(e));
             }
-            let origin = self.hc.memo[v as usize].origin;
+            let origin = self.h_memo_origin(v);
             if origin != 0 {
                 let e = expr(origin);
                 done.insert(v, e);
@@ -116,7 +116,7 @@ impl Kernel {
     /// The Boolean constructor a closed value of type `Bool` reduces to, by
     /// the fast evaluator; `None` when it is not closed, stuck or too long.
     pub(super) fn h_compute_bool(&mut self, v: V) -> R<Option<V>> {
-        let m = self.hc.memo[v as usize].wh;
+        let m = self.h_memo_wh(v);
         if m != 0 && self.h_bool_constructor(m) {
             return Ok(Some(m));
         }
@@ -127,7 +127,7 @@ impl Kernel {
             return Ok(None);
         };
         let r = self.h_boolean(b)?;
-        self.hc.memo[v as usize].wh = r;
+        self.h_set_wh(v, r);
         Ok(Some(r))
     }
 
