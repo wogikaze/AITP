@@ -374,7 +374,7 @@ impl Drop for Heap {
             self.subs().min(self.sub_cap),
         );
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() < 2 {
+        if pool.is_empty() {
             pool.push(t);
         }
     }
