@@ -160,11 +160,13 @@ struct Binding {
     /// every distance.
     anc: [Env; ANC],
     top: u32,
+    /// The highest value number in the row and its ancestors.
+    vmax: V,
 }
 
 /// Ancestors an environment row keeps.
 const ANC: usize = 4;
-const _: () = assert!(std::mem::size_of::<Binding>() == 12 + 4 * ANC);
+const _: () = assert!(std::mem::size_of::<Binding>() == 16 + 4 * ANC);
 
 /// Arguments kept on the stack when there are few.
 struct Args {
@@ -469,6 +471,8 @@ pub(super) struct Hc {
     shared: bool,
     /// Set when the declaration must start over on a fresh heap.
     restart: bool,
+    /// Entries of the heap this worker reserved.
+    cursor: heap::Cursor,
     /// Free bound-variable masks by expression, direct-mapped.
     free: Vec<(u32, u128)>,
     free_budget: u32,
@@ -549,6 +553,7 @@ impl Hc {
             heap,
             shared: false,
             restart: false,
+            cursor: heap::Cursor::default(),
             free: Vec::new(),
             free_budget: 0,
             eval: ValueCache::new(),
@@ -597,6 +602,7 @@ impl Hc {
         self.env = heap.env.ptr();
         self.pads = heap.pads.ptr();
         self.heap = heap;
+        self.cursor = heap::Cursor::default();
         self.forget();
     }
 
@@ -997,11 +1003,28 @@ impl Kernel {
             unsafe { (*memo.add(v as usize)).top.load(Relaxed) }
         };
         let env = self.hc.env;
+        let row_max = |s: Scope| {
+            if s.0 & ABS != 0 {
+                (s.0 & !ABS).max(s.1)
+            } else {
+                // SAFETY: a published row.
+                unsafe { (*env.add(s.1 as usize)).vmax }
+            }
+        };
+        let need = match t {
+            Local(_, ty) => ty,
+            Proj(_, _, x) => x,
+            Pi(d, s) | Lam(d, s) => d.max(row_max(s)),
+            Let(d, x, b) => d.max(x).max(b),
+            _ => 0,
+        };
         let result = heap.intern(
+            &mut self.hc.cursor,
+            need,
             fingerprint(t),
             // SAFETY: indices from the index are published values.
             |j| unsafe { *val.add(j as usize) } == t,
-            |id| {
+            |id, _| {
                 let top = match t {
                     Local(i, ty) => merge(top(ty), mark(i)),
                     App(..) => unreachable!(),
@@ -1054,13 +1077,17 @@ impl Kernel {
     /// Intern an application of a non-application head.
     fn h_reg(&mut self, f: V, xs: &[V]) -> R<V> {
         let mut hash = f;
+        let mut need = f;
         for &x in xs {
             hash = fold(hash, x);
+            need = need.max(x);
         }
         let n = u32::try_from(xs.len()).expect("application arity");
         let heap = &*self.hc.heap;
         let (val, memo, args) = (self.hc.val, self.hc.memo, self.hc.args);
         let result = heap.intern(
+            &mut self.hc.cursor,
+            need,
             mix(hash, n),
             // SAFETY: indices from the index are published values, whose
             // arguments were written before them.
@@ -1068,13 +1095,13 @@ impl Kernel {
                 if f == g && n == k && same_args(xs, unsafe {
                     std::slice::from_raw_parts(args.add(start as usize), k as usize)
                 })),
-            |id| {
+            |id, cur| {
                 let top = |v: V| unsafe { (*memo.add(v as usize)).top.load(Relaxed) };
                 let mut t = top(f);
                 for &x in xs {
                     t = merge(t, top(x));
                 }
-                let start = heap.reserve_args(n)?;
+                let start = heap.reserve_args(cur, n)?;
                 // SAFETY: reserved, unpublished slots.
                 unsafe {
                     std::ptr::copy_nonoverlapping(xs.as_ptr(), args.add(start as usize), xs.len());
@@ -1369,7 +1396,7 @@ impl Kernel {
         if sub == 0 {
             return Ok(0);
         }
-        match self.hc.heap.root(sub) {
+        match self.hc.heap.root(&mut self.hc.cursor, sub) {
             Ok(env) => Ok(env),
             Err(full) => Err(self.h_full(full)),
         }
@@ -1393,6 +1420,7 @@ impl Kernel {
             sub: parent.sub,
             anc,
             top: merge(parent.top, self.h_top(x)),
+            vmax: parent.vmax.max(x),
         };
         let rows = self.hc.env;
         let write = |id: Env| {
@@ -1401,14 +1429,14 @@ impl Kernel {
             Ok(())
         };
         let made = if x == PLACEHOLDER {
-            self.hc.heap.reserve_row().and_then(|id| write(id).map(|()| id)).map(|id| {
+            self.hc.heap.reserve_row(&mut self.hc.cursor).and_then(|id| write(id).map(|()| id)).map(|id| {
                 match pad.compare_exchange(0, id, Release, Acquire) {
                     Ok(_) => id,
                     Err(now) => now,
                 }
             })
         } else {
-            self.hc.heap.intern_row(x, env, write)
+            self.hc.heap.intern_row(&mut self.hc.cursor, x, env, write)
         };
         match made {
             Ok(id) => {
@@ -1774,8 +1802,8 @@ impl Kernel {
     // -----------------------------------------------------------------------
     // Substitution of a value for a local
 
-    /// `v` with `arg` for `local`. Locals are fresh within the heap, so a
-    /// value older than `local` cannot contain it.
+    /// `v` with `arg` for `local`. A value numbered below `local` cannot
+    /// contain it (see `heap::Heap::intern`).
     fn h_replace(&mut self, v: V, local: V, arg: V) -> R<V> {
         if v == local {
             return Ok(arg);
@@ -1828,7 +1856,8 @@ impl Kernel {
         Ok(r)
     }
 
-    /// Whether `y` (a local) may occur in `v`.
+    /// Whether `y` (a local) may occur in `v`: a value numbered below `y`
+    /// does not contain it (see `heap::Heap::intern`).
     fn h_captures(&self, v: V, y: V) -> bool {
         if v <= y {
             return v == y;
