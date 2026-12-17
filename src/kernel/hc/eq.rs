@@ -5,8 +5,6 @@ use crate::kernel::natural::NatOp;
 
 /// Steps a speculative comparison may take before it is abandoned.
 const SPECULATION: u64 = 3072;
-/// The congruence budget for natural number operations.
-const NUMERIC_SPECULATION: u64 = 65536;
 
 impl Kernel {
     /// Alpha equivalence, without unfolding or proof irrelevance.
@@ -81,11 +79,6 @@ impl Kernel {
     /// A congruence (or comparison) under a small budget. An interrupted
     /// comparison is never memoized.
     fn h_speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
-        self.h_speculate_within(a, b, congr, SPECULATION)
-    }
-
-    /// `h_speculate` with a budget of `budget` steps.
-    fn h_speculate_within(&mut self, a: V, b: V, congr: bool, budget: u64) -> R<Option<bool>> {
         // A large eliminator on a proof can reduce on one proof and stay
         // stuck on another: compare as Lean does, by reducing first.
         if congr
@@ -106,7 +99,7 @@ impl Kernel {
             };
         }
         let depth = self.hc.depth;
-        self.hc.budget = (self.hc.steps + budget).min(STEP_LIMIT);
+        self.hc.budget = (self.hc.steps + SPECULATION).min(STEP_LIMIT);
         self.hc.speculating = true;
         let r = if congr {
             self.h_eq_args(a, b)
@@ -125,13 +118,6 @@ impl Kernel {
         } else {
             r.map(Some)
         }
-    }
-
-    /// The budget for comparing the arguments of two applications of the
-    /// same head first: a natural number operation's operands can be costly
-    /// to evaluate, so they get a larger one.
-    fn h_congruence_budget(&self, a: V) -> u64 {
-        if self.h_numeric(a) { NUMERIC_SPECULATION } else { SPECULATION }
     }
 
     /// Whether `x`, an argument in the same position as one with a
@@ -192,10 +178,7 @@ impl Kernel {
             }
             // `x + k` against `y + l`: compare offsets before comparing
             // arguments or evaluating, so that equal bases need neither.
-            if (self.h_numeric(a) || self.h_numeric(b))
-                && !matches!(self.h_node(a), Sort(_) | Pi(..) | Lam(..))
-                && !matches!(self.h_node(b), Sort(_) | Pi(..) | Lam(..))
-            {
+            if self.h_numeric(a) && self.h_numeric(b) {
                 match self.h_cancel_offsets(a, b)? {
                     Offsets::Decided(r) => return Ok(r),
                     Offsets::Bases(x, y) => {
@@ -227,7 +210,7 @@ impl Kernel {
                 (App(..), App(..))
                     if self.h_head(a) == self.h_head(b)
                         && !matches!(self.h_node(self.h_head(a)), Lam(..) | Let(..) | Local(..))
-                        && self.h_speculate_within(a, b, true, self.h_congruence_budget(a))?
+                        && self.h_speculate(a, b, true)?
                             == Some(true) =>
                 {
                     return Ok(true);
