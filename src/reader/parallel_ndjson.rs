@@ -661,6 +661,18 @@ fn probe_last_ie_in(file: &File, data_start: u64, file_len: u64) -> (Option<u32>
     (last_ie, last_in)
 }
 
+macro_rules! push_pair_direct {
+    ($cursor:expr, $id:expr, $tag:expr, $a:expr, $b:expr) => {{
+        let id: u32 = $id;
+        if (id as usize) != $cursor.index() || $cursor.index() >= $cursor.end() {
+            return Err(());
+        }
+        unsafe {
+            $cursor.push_pair($tag, $a, $b);
+        }
+    }};
+}
+
 macro_rules! push_ie_direct {
     ($cursor:expr, $id:expr, $node:expr) => {{
         let id: u32 = $id;
@@ -838,7 +850,7 @@ unsafe fn try_parse_pure_expr_hot(
                                     }
                                     let f_id = unsafe { ExprId::from_raw_unchecked(f + 1) };
                                     let a_id = unsafe { ExprId::from_raw_unchecked(a + 1) };
-                                    push_ie_direct!(cursor, id, Node::App(f_id, a_id));
+                                    push_pair_direct!(cursor, id, 0, f_id, a_id);
                                     *pos = p + 2;
                                     return Ok(true);
                                 }
@@ -888,7 +900,7 @@ unsafe fn try_parse_pure_expr_hot(
                                     }
                                     let t_id = unsafe { ExprId::from_raw_unchecked(ty + 1) };
                                     let b_id = unsafe { ExprId::from_raw_unchecked(body + 1) };
-                                    push_ie_direct!(cursor, id, Node::Lam(t_id, b_id));
+                                    push_pair_direct!(cursor, id, 1, t_id, b_id);
                                     *pos = p + 3;
                                     return Ok(true);
                                 }
@@ -937,7 +949,7 @@ unsafe fn try_parse_pure_expr_hot(
                                         }
                                         let t_id = unsafe { ExprId::from_raw_unchecked(ty + 1) };
                                         let b_id = unsafe { ExprId::from_raw_unchecked(body + 1) };
-                                        push_ie_direct!(cursor, id, Node::Pi(t_id, b_id));
+                                        push_pair_direct!(cursor, id, 2, t_id, b_id);
                                         *pos = p + 2;
                                         return Ok(true);
                                     }
@@ -1003,7 +1015,7 @@ fn try_parse_pure_expr(
                         }
                         let f_id = ExprId::from_raw(f + 1).ok_or(())?;
                         let a_id = ExprId::from_raw(a + 1).ok_or(())?;
-                        push_ie_direct!(cursor, id, Node::App(f_id, a_id));
+                        push_pair_direct!(cursor, id, 0, f_id, a_id);
                         *pos = start + p + 2;
                         return Ok(true);
                     }
@@ -1051,7 +1063,7 @@ fn try_parse_pure_expr(
                                 }
                                 let t_id = ExprId::from_raw(ty + 1).ok_or(())?;
                                 let b_id = ExprId::from_raw(body + 1).ok_or(())?;
-                                push_ie_direct!(cursor, id, Node::Lam(t_id, b_id));
+                                push_pair_direct!(cursor, id, 1, t_id, b_id);
                                 *pos = start + p + 3;
                                 return Ok(true);
                             }
@@ -1109,7 +1121,7 @@ fn try_parse_pure_expr(
                                 }
                                 let t_id = ExprId::from_raw(ty + 1).ok_or(())?;
                                 let b_id = ExprId::from_raw(body + 1).ok_or(())?;
-                                push_ie_direct!(cursor, id, Node::Pi(t_id, b_id));
+                                push_pair_direct!(cursor, id, 2, t_id, b_id);
                                 *pos = start + p + 2;
                                 return Ok(true);
                             }

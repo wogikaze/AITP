@@ -44,6 +44,13 @@ fn pair(tag: u64, a: ExprId, b: ExprId) -> Option<u64> {
     (a <= ID_MASK && b <= ID_MASK).then_some(tag << 62 | a << ID_BITS | b)
 }
 
+/// The word of an application (`tag` 0), lambda (1) or Pi (2) whose
+/// children's raw IDs are below `2^31`.
+#[inline(always)]
+pub(crate) fn pair_unchecked(tag: u64, a: ExprId, b: ExprId) -> u64 {
+    tag << 62 | u64::from(a.raw()) << ID_BITS | u64::from(b.raw())
+}
+
 #[inline(always)]
 fn other(kind: u64, payload: u64) -> u64 {
     OTHER | kind << KIND_SHIFT | payload

@@ -419,6 +419,8 @@ impl ArenaNodeWriter {
     #[inline]
     pub(crate) fn seq_cursor(&self, start: usize, end: usize) -> ArenaSeqCursor {
         debug_assert!(end <= self.total_cap && start <= end);
+        // `push_pair` relies on every ID below `end` fitting a packed child.
+        assert!(end < 1 << 31, "too many expressions");
         let (cur, chunk_end) = if start < end {
             let chunk_idx = start >> CHUNK_BITS;
             let off = start & (CHUNK - 1);
@@ -465,6 +467,22 @@ impl ArenaSeqCursor {
         let base = unsafe { *self.ptrs.add(chunk_idx) as *mut u64 };
         self.cur = base;
         self.chunk_end = unsafe { base.add(CHUNK) };
+    }
+
+    /// Write the application (`tag` 0), lambda (1) or Pi (2) with children
+    /// `a` and `b`, both IDs below the current index, and advance by 1.
+    #[inline(always)]
+    pub(crate) unsafe fn push_pair(&mut self, tag: u64, a: ExprId, b: ExprId) {
+        debug_assert!(self.index < self.end);
+        debug_assert!(a.index() < self.index && b.index() < self.index);
+        if self.cur == self.chunk_end {
+            self.advance_chunk();
+        }
+        unsafe {
+            self.cur.write(super::packed::pair_unchecked(tag, a, b));
+            self.cur = self.cur.add(1);
+        }
+        self.index += 1;
     }
 
     /// Write `node` at the current sequential `index` and advance by 1.
@@ -1226,6 +1244,17 @@ impl Arena {
         }
     }
 
+    /// [`Self::ready_meta`] of the node with packed word `word` in `nodes`.
+    #[inline(always)]
+    fn ready_meta_word(&self, word: u64) -> Option<u32> {
+        let meta = |id: ExprId| self.metas.slot(id.index()).load(Ordering::Relaxed);
+        if let Some((a, b)) = super::packed::as_app(word) {
+            let (ma, mb) = (meta(a), meta(b));
+            return (((ma & mb) & META_READY_BIT) != 0).then(|| Self::combine_meta(ma, mb));
+        }
+        self.ready_meta(&unpack(word, &self.wide))
+    }
+
     /// Lazily compute and memoize metadata for `root` inside a base arena
     /// (`self.base.is_none()`). Thread-safe under concurrent readers: every
     /// thread computes the exact same deterministic `u32` and stores it with
@@ -1236,7 +1265,7 @@ impl Arena {
         debug_assert!(self.base.is_none());
         let root_idx = root.index();
         // Fast path when immediate children are already computed (no stack push).
-        if let Some(m) = self.ready_meta(&self.node_at(root_idx)) {
+        if let Some(m) = self.ready_meta_word(*self.nodes.get(root_idx)) {
             self.metas.slot(root_idx).store(m, Ordering::Relaxed);
             return m;
         }
@@ -1350,7 +1379,7 @@ impl Arena {
             if (meta.load(Ordering::Relaxed) & META_READY_BIT) != 0 {
                 continue;
             }
-            match self.ready_meta(&self.node_at(index)) {
+            match self.ready_meta_word(*self.nodes.get(index)) {
                 Some(m) => meta.store(m, Ordering::Relaxed),
                 None => {
                     self.ensure_base_meta(ExprId::from_index(index));
