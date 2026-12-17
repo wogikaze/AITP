@@ -6,6 +6,11 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(all(feature = "attribution", not(feature = "profile"), not(target_env = "musl")))]
+#[global_allocator]
+static ALLOC: aitp::heap_profile::Tracked<std::alloc::System> =
+    aitp::heap_profile::Tracked(std::alloc::System);
+
 #[cfg(feature = "profile")]
 #[global_allocator]
 static ALLOC: aitp::profiler::CountingAllocator = aitp::profiler::CountingAllocator;
@@ -31,8 +36,12 @@ mod heap {
     /// so page faults at startup dominate their run.
     pub(super) const SMALL_INPUT: u64 = 16 << 10;
 
+    #[cfg(not(feature = "attribution"))]
     #[global_allocator]
     static ALLOC: Selected = Selected;
+    #[cfg(feature = "attribution")]
+    #[global_allocator]
+    static ALLOC: aitp::heap_profile::Tracked<Selected> = aitp::heap_profile::Tracked(Selected);
     struct Selected;
     static MIMALLOC: AtomicBool = AtomicBool::new(false);
     static ARMED: AtomicBool = AtomicBool::new(false);
@@ -46,6 +55,8 @@ mod heap {
     /// their first allocation.
     pub(super) fn use_mimalloc() {
         MIMALLOC.store(true, Ordering::Relaxed);
+        #[cfg(feature = "attribution")]
+        aitp::heap_profile::select_mimalloc();
         // SAFETY: called once, on the main thread, before any allocation
         // through mimalloc. Registering the cleanup keeps the statistics
         // and thread teardown the stripped constructor would have done.
@@ -248,7 +259,67 @@ mod huge_pages {
     }
 }
 
+// A new checker thread drops thread-local arenas between inputs. The
+// process, executable mappings and sampling stream survive the whole batch.
+#[cfg(all(feature = "attribution", target_os = "linux"))]
+fn batch(manifest: OsString, entry: u64) -> ExitCode {
+    use aitp::attribution::{monotonic_ns, take_map_stats};
+    fn faults() -> (i64, i64) {
+        unsafe {
+            let mut usage = std::mem::zeroed();
+            assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+            (usage.ru_minflt as i64, usage.ru_majflt as i64)
+        }
+    }
+    let paths: Vec<String> = serde_json::from_slice(
+        &std::fs::read(manifest).expect("read AITP_BATCH")
+    ).expect("array of paths");
+    let reps: usize = std::env::var("AITP_REPS").unwrap_or_else(|_| "1".into())
+        .parse().expect("AITP_REPS");
+    aitp::sampler::start();
+    for rep in 0..reps {
+        for path in &paths {
+            let file = OsString::from(path.as_str());
+            let before = faults();
+            let spawn = monotonic_ns();
+            let (started, ended, verdict, count, error) = std::thread::Builder::new()
+                .stack_size(1024 * 1024 * 1024)
+                .spawn(move || {
+                    let start = monotonic_ns();
+                    let result = run(Some(file));
+                    let end = monotonic_ns();
+                    match result {
+                        Ok(n) => (start, end, "accept", Some(n), None),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let verdict = if err.downcast_ref::<aitp::error::Error>().is_none()
+                                || msg.contains(": unsupported:")
+                                || msg.ends_with("kernel resource limit exceeded")
+                                || msg.ends_with("kernel recursion limit exceeded")
+                                { "error" } else { "reject" };
+                            (start, end, verdict, None, Some(msg))
+                        }
+                    }
+                }).expect("batch worker").join().expect("checker panicked");
+            let end = monotonic_ns();
+            let after = faults();
+            let (maps, map_ns) = take_map_stats();
+            println!("{}", serde_json::json!({
+                "rep":rep, "input":path, "verdict":verdict, "error":error, "declarations":count,
+                "entry_mono_ns":entry, "start_mono_ns":started, "end_mono_ns":ended,
+                "thread_start_ns":started-spawn, "join_ns":end-ended, "check_ns":ended-started,
+                "mmap_calls":maps, "mmap_ns":map_ns, "minor_faults":after.0-before.0,
+                "major_faults":after.1-before.1
+            }));
+        }
+    }
+    aitp::sampler::finish();
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(feature = "attribution", target_os = "linux"))]
+    let entry = aitp::attribution::monotonic_ns();
     // First, before anything allocates: whichever pages the heap touches
     // before the input size is known stay small.
     #[cfg(target_os = "linux")]
@@ -289,7 +360,7 @@ fn main() -> ExitCode {
     // frees the argument copies made by `args_os` on the system allocator
     // before any allocation goes through mimalloc.
     #[cfg(all(not(feature = "profile"), target_env = "musl", target_os = "linux"))]
-    let path = if heap::mimalloc_for(size) {
+    let path = if heap::mimalloc_for(size) || (cfg!(feature = "attribution") && std::env::var_os("AITP_MI_STATS").is_some()) {
         // Options first: mimalloc reads them when its first heap is made.
         heap_policy::configure(size.is_none_or(|size| size >= 16 << 20));
         switch_to_mimalloc(path)
@@ -309,6 +380,12 @@ fn main() -> ExitCode {
                 heap::arm_growth_watch();
             }
         }
+    }
+    #[cfg(feature = "attribution")]
+    aitp::heap_profile::init();
+    #[cfg(all(feature = "attribution", target_os = "linux"))]
+    if let Some(manifest) = std::env::var_os("AITP_BATCH") {
+        return batch(manifest, entry);
     }
     // Diagnostics (`AITP_DIAG`) go to stderr and their own log, never stdout.
     let monitor = aitp::diag::start(
@@ -344,6 +421,10 @@ fn main() -> ExitCode {
             return ExitCode::from(3);
         }
     };
+    #[cfg(feature = "attribution")]
+    aitp::heap_profile::check_stream();
+    #[cfg(all(feature = "attribution", target_os = "linux", target_env = "musl", not(feature = "profile")))]
+    aitp::heap_profile::dump_mimalloc();
     match result {
         Ok(count) => {
             aitp::diag::finish(monitor, None);

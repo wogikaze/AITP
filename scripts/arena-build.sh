@@ -5,7 +5,7 @@
 # compiler from this very source, so it always fits: no LLVM version to
 # match, no profile to keep fresh. Writes target/arena-build/aitp.
 #
-# Usage: scripts/arena-build.sh [--attribution] [TRAINING_INPUT]
+# Usage: scripts/arena-build.sh [--attribution|--stacks] [TRAINING_INPUT]
 #
 # Without TRAINING_INPUT the build exports Lean's Init module with the
 # leanexport of $LEAN_TOOLCHAIN (default: the Lean of the arena's init test)
@@ -96,14 +96,18 @@ fi
 mode=arena
 dest=$root/target/arena-build
 features=()
-if [[ ${1:-} == --attribution ]]; then
+if [[ ${1:-} == --attribution || ${1:-} == --stacks ]]; then
+    mode=${1#--}
     shift
-    mode=attribution
-    dest=$root/target/profile-build
+    if [[ $mode == attribution ]]; then
+        dest=$root/target/profile-build
+        features=(--features attribution)
+    else
+        dest=$root/target/stacks-build
+    fi
     [[ $link == "static non-PIE glibc" ]] || { echo "attribution requires static non-PIE glibc" >&2; exit 1; }
     export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
     RUSTFLAGS="$RUSTFLAGS -Cforce-frame-pointers=yes"
-    features=(--features attribution)
 else
     export CARGO_PROFILE_RELEASE_STRIP=true
 fi

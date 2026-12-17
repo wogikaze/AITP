@@ -1760,10 +1760,22 @@ mod tests {
 
 #[cfg(feature = "attribution")]
 impl Arena {
+    pub(crate) fn profile_slabs(&self) -> serde_json::Value {
+        let base = self.base.as_deref().unwrap_or(self);
+        serde_json::json!({
+            "nodes":crate::residency::chunks(&base.nodes.ptrs, CHUNK),
+            "metadata":crate::residency::chunks(&base.metas.ptrs, CHUNK),
+            "index":crate::attribution::vector(&base.slots),
+        })
+    }
+
     pub(crate) fn profile_memory(&self) -> serde_json::Value {
         let base = self.base.as_deref().unwrap_or(self);
         serde_json::json!({
             "nodes":self.checkpoint(), "shared_nodes":self.base_len,
+            "overlay_nodes":crate::attribution::vector(&self.overlay_nodes),
+            "overlay_metas":crate::attribution::vector(&self.overlay_metas),
+            "index":crate::attribution::vector(&self.slots),
             "base_wide_bytes":base.wide.payload_bytes(),
             "base_node_bytes":base.nodes.ptrs.len() * CHUNK * size_of::<u64>(),
             "base_meta_bytes":base.metas.ptrs.len() * CHUNK * size_of::<AtomicU32>(),

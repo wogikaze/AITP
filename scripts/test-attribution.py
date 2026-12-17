@@ -149,6 +149,40 @@ int main(void) {
         self.assertEqual(meta["samples"], 1)
         self.assertIn("tid=77;main", (out / "samples.folded").read_text())
 
+    def test_classification(self):
+        detail = prof["load_script"]("profile-detail")
+        block = [(1, "mov", "rax,QWORD PTR [rdi]"), (2, "mov", "QWORD PTR [rsi],rax"),
+                 (3, "cmp", "rcx,rdx"), (4, "jae", "10 <slow>"),
+                 (5, "call", "200 <memcpy>"), (6, "ret", ""),
+                 (16, "lea", "rdi,[rip]"), (17, "call", "400 <panic_bounds_check>")]
+        result = {}
+        detail.classify(block, {1, 2, 3, 4, 5}, result)
+        self.assertEqual([result[i][0] for i in range(1, 6)],
+                         ["copy_candidate", "copy_candidate", "bounds_guard", "bounds_guard", "copy"])
+
+    def test_callgrind(self):
+        dump = self.root / "cg"
+        dump.write_text("positions: instr line\nevents: Ir Dr Dw\n0x400 12 9 1 0\n"
+                        "calls=1 0x500 12\n* * 500 90 30\n+4 +1 3 2\n")
+        data = prof["load_script"]("profile-detail").callgrind_data(dump)
+        self.assertEqual(data[0x400]["Ir"], 9)
+        self.assertEqual(data[0x404]["Dr"], 2)
+
+    def test_table_attribution(self):
+        detail = prof["load_script"]("profile-detail")
+        memory = self.root / "memory.ndjson"
+        vec = {"val": dict(address=100, allocation_bytes=200)}
+        with memory.open("w") as out:
+            detail.write(out, dict(event="tables", tid=1, start_mono_ns=15, end_mono_ns=30,
+                                   line=21, tables=vec, before_tables=vec))
+        samples = {1: [[ts, 1234, addr, None, None, "unknown"] for ts, addr in
+                       [(14, 105), (15, 100), (16, 300), (30, 110)]],
+                   2: [[20, 1234, 100, None, None, "unknown"]]}
+        detail.attribute(memory, samples)
+        self.assertEqual(samples[1][1][3:], [21, "val", "both_boundaries"])
+        self.assertEqual([r[4] for r in samples[1]], [None, "val", None, None])
+        self.assertIsNone(samples[2][0][4])
+
     def test_build_guard(self):
         path = self.checker("checker", "exit 0")
         with self.assertRaises(SystemExit):

@@ -567,7 +567,7 @@ impl Kernel {
             #[cfg(feature = "attribution")]
             let span = crate::attribution::begin(self.line, name.as_str(),
                 if theorem { "thm" } else if unfold { "def" } else if value.is_some() { "opaque" }
-                else { "axiom" }, "inline", self.checkpoint());
+                else { "axiom" }, "inline", self);
             let result = self.check_constant(name, &params, ty, value, theorem);
             #[cfg(feature = "attribution")]
             if let Some(span) = span {
@@ -1258,7 +1258,7 @@ impl Kernel {
         self.allow_partial = true;
         #[cfg(feature = "attribution")]
         let span = crate::attribution::begin(self.line, name.as_str(),
-            if unsafe_definition { "unsafe" } else { "partial" }, "fallback", self.checkpoint());
+            if unsafe_definition { "unsafe" } else { "partial" }, "fallback", self);
         let result = self.check_untrusted(&name, params, ty, value);
         #[cfg(feature = "attribution")]
         if let Some(span) = span {
@@ -1528,7 +1528,7 @@ impl Kernel {
                 (kind, "decode")
             }
         };
-        crate::attribution::begin(task.line, task.name.as_str(), kind, path, self.checkpoint())
+        crate::attribution::begin(task.line, task.name.as_str(), kind, path, self)
     }
 
     #[inline]

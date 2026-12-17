@@ -13,6 +13,8 @@ mod linux {
     use std::os::fd::IntoRawFd;
     use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::Relaxed};
 
+    #[cfg(feature = "attribution")]
+    static USERS: AtomicUsize = AtomicUsize::new(0);
     static FD: AtomicI32 = AtomicI32::new(-1);
     static DROPPED: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
@@ -79,6 +81,11 @@ mod linux {
 
     pub fn start() {
         let Some(path) = std::env::var_os("AITP_PROFILE") else { return };
+        #[cfg(feature = "attribution")]
+        if USERS.fetch_add(1, Relaxed) > 0 {
+            register();
+            return;
+        }
         let mut out = std::fs::File::create(path).expect("create AITP_PROFILE");
         let exe = std::fs::read_link("/proc/self/exe").expect("read executable path");
         let maps = std::fs::read_to_string("/proc/self/maps").expect("read mappings");
@@ -105,6 +112,8 @@ mod linux {
             return;
         }
         unsafe {
+            #[cfg(feature = "attribution")]
+            if USERS.fetch_sub(1, Relaxed) > 1 { return; }
             let off = std::mem::zeroed();
             setitimer(libc::ITIMER_PROF, &off, std::ptr::null_mut());
             libc::close(FD.swap(-1, Relaxed));

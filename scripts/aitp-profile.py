@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Collect attribution in two passes or compare stripped Arena builds."""
 import argparse
+from collections import Counter
+import time
 import csv
 import hashlib
 import importlib.util
@@ -85,6 +87,7 @@ def stat(cmd, env, file, timeout, expected):
 
 
 def collect(args):
+    args.stats |= args.all
     out = args.output
     binary = args.binary.resolve()
     env = environment(args)
@@ -106,13 +109,21 @@ def collect(args):
         if not (out / name).exists():
             sys.exit(f"attribution output missing: {name}")
     # Keep output from the other pass out of the sampled call stacks.
+    stack_cmd = cmd
+    if args.stack_binary:
+        binary = args.stack_binary.resolve()
+        meta["stacks_build"] = build(binary, "stacks")
+        for key in ("rustc", "rustflags", "link", "pgo", "training_sha256", "pgo_repeat"):
+            if meta["build"][key] != meta["stacks_build"][key]:
+                sys.exit("stack build metadata differs: " + key)
+        stack_cmd = [binary, *cmd[1:]]
     perf = args.sampler != "sigprof" and have_perf(env)
     raw = out / "samples.raw"
     if perf:
-        meta["perf_stat"] = stat(cmd, env, out / "stat.csv", args.timeout, expected)
+        meta["perf_stat"] = stat(stack_cmd, env, out / "stat.csv", args.timeout, expected)
         data = out / "perf.data"
         record = ["perf", "record", "-e", "instructions:u", "-c", str(args.period),
-                  "--call-graph", "fp", "-o", data, "--", *cmd]
+                  "--call-graph", "fp", "-o", data, "--", *stack_cmd]
         with (out / "record.log").open("w") as log:
             code = subprocess.run(record, env=env, stderr=log, timeout=args.timeout).returncode
         if code != expected or not data.exists() or not data.stat().st_size:
@@ -124,11 +135,14 @@ def collect(args):
     else:
         if args.sampler == "perf":
             sys.exit("instructions:u unavailable")
-        code = subprocess.run(cmd, env=dict(env, AITP_PROFILE=str(raw)), timeout=args.timeout).returncode
+        code = subprocess.run(stack_cmd, env=dict(env, AITP_PROFILE=str(raw)), timeout=args.timeout).returncode
         if code != expected:
             sys.exit(f"unexpected verdict under SIGPROF: exit {code}")
         meta.update(sampler="SIGPROF", period_us=1000)
-    n = load_script("profile-report").report(binary, raw, perf, out / "samples.folded", 30)
+    report = load_script("profile-report")
+    pcs = Counter()
+    n = report.report(binary, raw, perf, out / "samples.folded", 30, pcs)
+    extras(args, cmd, stack_cmd, env, expected, report, pcs, meta)
     if perf:
         meta["sampled_to_stat"] = n * args.period / max(meta["perf_stat"]["instructions:u"], 1)
     if not n:
@@ -137,6 +151,93 @@ def collect(args):
         sys.exit("input changed while profiling")
     meta.update(samples=n, exit_code=expected, complete=True)
     save(out / "run.json", meta)
+
+
+def batch(args):
+    paths = [path.resolve(strict=True) for path in args.inputs]
+    out, binary = args.output, args.binary.resolve()
+    meta = dict(build=build(binary, "attribution"), threads=args.threads, reps=args.reps,
+                input_sha256={str(p): digest(p) for p in paths}, complete=False)
+    out.mkdir(parents=True, exist_ok=False)
+    manifest = out / "inputs.json"
+    save(manifest, [str(p) for p in paths])
+    save(out / "run.json", meta)
+    env = dict(environment(args), AITP_BATCH=str(manifest.resolve()), AITP_REPS=str(args.reps))
+    raw = out / "samples.raw"
+    perf = args.sampler != "sigprof" and have_perf(env)
+    if not perf and args.sampler == "perf":
+        sys.exit("instructions:u unavailable")
+    cmd = [binary, paths[0]]
+    # Measure launch in an unwrapped run, then collect stacks on another run.
+    def execute(command, settings, dest):
+        with dest.open("w") as stream:
+            start = time.monotonic_ns()
+            subprocess.run(command, env=settings, timeout=args.timeout, stdout=stream, check=True)
+        startup = None
+        with dest.open() as src:
+            for rep in range(args.reps):
+                for p in paths:
+                    row = json.loads(next(src))
+                    if startup is None:
+                        startup = row["entry_mono_ns"] - start
+                    expect = args.expect
+                    if expect == "auto":
+                        expect = "reject" if "bad" in p.parts or p.stem.endswith("-bad") else "accept"
+                    if (row["input"], row["rep"], row["verdict"]) != (str(p), rep, expect):
+                        sys.exit(f"batch correctness failure: {row}")
+            if next(src, None) is not None:
+                sys.exit("unexpected extra batch results")
+        return startup
+
+    meta["startup_to_main_ns"] = execute(cmd, env, out / "batch.ndjson")
+    if perf:
+        data = out / "perf.data"
+        execute(["perf", "record", "-e", "instructions:u", "-c", str(args.period),
+                 "--call-graph", "fp", "-o", data, "--", *cmd], env, out / "sampled-batch.ndjson")
+        with raw.open("wb") as f:
+            subprocess.run(["perf", "script", "-i", data, "--no-inline", "-F", "tid,event,ip"],
+                           stdout=f, check=True, env=env)
+        meta.update(sampler="instructions:u", period=args.period)
+    else:
+        execute(cmd, dict(env, AITP_PROFILE=str(raw)), out / "sampled-batch.ndjson")
+        meta.update(sampler="SIGPROF", period_us=1000)
+    meta["samples"] = load_script("profile-report").report(binary, raw, perf, out / "samples.folded", 30)
+    if any(digest(p) != meta["input_sha256"][str(p)] for p in paths):
+        sys.exit("input changed during batch")
+    save(out / "run.json", dict(meta, complete=True))
+
+
+def extras(args, cmd, stack_cmd, env, expected, report, pcs, meta):
+    detail = load_script("profile-detail")
+    out = args.output
+    save(out / "hc.json", detail.summary(out))
+    costs = detail.sites(stack_cmd[0], pcs, report, out / "instructions.ndjson", meta.get("period"))
+    save(out / "costs.json", dict(costs, sampler=meta["sampler"], perf_stat=meta.get("perf_stat")))
+    if args.allocations or args.all:
+        meta["allocations"] = detail.allocations(args, cmd, env, expected, report)
+    if args.heap_binary or args.all:
+        heap = args.heap_binary or Path("target/heap-build/aitp")
+        if args.heap_binary or heap.exists():
+            meta["heap"] = build(heap, "heap")
+            folder = out / "heap"
+            folder.mkdir()
+            stats = folder / "mimalloc.txt"
+            options = dict(env, AITP_MI_STATS=str(stats), AITP_ATTR_DIR=str(folder))
+            p = subprocess.run([heap.resolve(), *cmd[1:]], env=options, timeout=args.timeout)
+            if p.returncode != expected or not stats.is_file() or not stats.stat().st_size:
+                sys.exit("mimalloc pass failed or verdict changed")
+        else:
+            meta["heap"] = dict(status="missing target/heap-build/aitp")
+    if args.locality or args.all:
+        meta["locality"] = {}
+        for key, event in [("cache", "cache-misses:u"), ("dtlb", "dTLB-load-misses:u"),
+                           ("loads", args.load_event)]:
+            meta["locality"][key] = detail.locality(args, cmd, env, expected, report, key, event)
+    if args.callgrind or args.all:
+        meta["callgrind"] = detail.callgrind(args, stack_cmd, env, expected, report)
+    for key in ("allocations", "heap", "callgrind", "locality"):
+        if key in meta:
+            print(key, json.dumps(meta[key], ensure_ascii=False), file=sys.stderr)
 
 
 def aggregate(rows, operation):
@@ -243,7 +344,24 @@ def main():
     collect_cmd.add_argument("--period", type=positive, default=1_000_000)
     collect_cmd.add_argument("--stats", action="store_true")
     collect_cmd.add_argument("--trace", default=os.getenv("AITP_HC_TRACE_DECL"))
+    collect_cmd.add_argument("--allocations", action="store_true")
+    collect_cmd.add_argument("--alloc-period", type=positive, default=1 << 20, help="requested bytes")
+    collect_cmd.add_argument("--stack-binary", type=Path, help="uninstrumented --stacks build")
+    collect_cmd.add_argument("--heap-binary", type=Path, help="separate musl build from heap-build.sh")
+    collect_cmd.add_argument("--locality", action="store_true")
+    collect_cmd.add_argument("--load-event", default="cpu/mem-loads,ldlat=30/Pu")
+    collect_cmd.add_argument("--miss-period", type=positive, default=10000)
+    collect_cmd.add_argument("--callgrind", action="store_true", help="slow simulated guest counts")
+    collect_cmd.add_argument("--all", action="store_true", help="all available passes, including Callgrind")
     collect_cmd.set_defaults(run=collect)
+    batch_cmd = subs.add_parser("batch")
+    batch_cmd.add_argument("inputs", nargs="+", type=Path)
+    batch_cmd.add_argument("--reps", type=positive, default=10)
+    batch_cmd.add_argument("--expect", choices=["auto", "accept", "reject"], default="auto")
+    batch_cmd.add_argument("--binary", type=Path, default=Path("target/profile-build/aitp"))
+    batch_cmd.add_argument("--sampler", choices=["auto", "perf", "sigprof"], default="auto")
+    batch_cmd.add_argument("--period", type=positive, default=1_000_000)
+    batch_cmd.set_defaults(run=batch)
     compare_cmd = subs.add_parser("compare")
     compare_cmd.add_argument("suite", type=Path)
     compare_cmd.add_argument("base", type=Path)
@@ -254,7 +372,7 @@ def main():
     for name in ("only", "skip"):
         compare_cmd.add_argument("--" + name, action="append", default=[])
     compare_cmd.set_defaults(run=compare)
-    for sub in (collect_cmd, compare_cmd):
+    for sub in (collect_cmd, batch_cmd, compare_cmd):
         sub.add_argument("--threads", type=positive, required=True)
         sub.add_argument("--timeout", type=positive, default=3600)
         sub.add_argument("-o", "--output", type=Path, required=True)

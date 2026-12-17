@@ -78,6 +78,25 @@ python3 scripts/aitp-profile.py collect mathlib.ndjson --threads 8 -o target/mat
 
 性能比較には各版で `scripts/arena-build.sh` を実行し、`aitp` と `aitp.json` を一緒に保存します。`python3 scripts/aitp-profile.py compare target/arena base/aitp head/aitp --threads 8 --reps 5 -o target/ab-1` で実行順を交互に変え、正誤を確認して中央値と比を `summary.json` に出します。小規模だけなら `--no-large` を付けます。
 
+### 詳細な帰属
+
+```sh
+scripts/arena-build.sh --stacks
+scripts/heap-build.sh
+python3 scripts/aitp-profile.py collect example.ndjson --threads 8 --trace 123 --all --stack-binary target/stacks-build/aitp -o target/detail
+python3 scripts/aitp-profile.py batch good/*.ndjson bad/*.ndjson --reps 50 --threads 4 -o target/tiny
+```
+
+`--stacks` は計測フックを外したスタック採取用、`heap-build.sh` は musl + mimalloc 統計専用です。PGO の訓練入力は `--attribution` と `--stacks` で揃えます。各実行の TID・アドレスはその実行内でのみ有効です。
+
+- `instructions.ndjson` と `costs.json` に PC・ソース・逆アセンブルと分類を出します。境界チェックは panic に分岐する比較・分岐を検出し、レジスタ経由の転送候補は `copy_candidate` に分けます。分類は推定です。命令数の実測には `perf stat` を使います。
+- `--stats` で `hc.json` に宣言経路、キャッシュ、展開、クリア、worker の待ち時間・チャンク・終了時刻の差を集計します。標準マップのキー比較数は実測、探索グループ数は推定です。`--trace` の `cost` は計測処理を含む親子区間で、子のコストを含みます。
+- `peak.json` は HWM 更新時までに記録した各 worker の直近の境界と最大実測 RSS を示します。`resident_bytes` は常駐ページと確保範囲の重なるバイト数です。pagemap が読めないときは null です。`--stats` でページ解放前後の値も記録します。
+- `--allocations` は要求バイト数に応じて割り当て元をサンプルし、`allocations.folded` に推定要求量を出します。`--heap-binary target/heap-build/aitp` で別実行の `heap/mimalloc.txt` とメモリ時系列を保存します。
+- `--locality` は cache・dTLB ミスと遅いロードを別々に採取します。`--load-event` で CPU に合わせてイベントを指定できます。各 `locality.ndjson` の帰属は同一実行の TID・時刻・アドレス範囲を照合した推定です。非対応イベントは `run.json` に記録します。
+- `--all` は上記の追加計測と、Valgrind があれば `--callgrind` も実行します。命令・キャッシュのシミュレーションは非常に遅いため、小さい入力向けです。
+- `batch` は同一プロセスで入力ごとに新しい検査スレッドを使います。`bad/` 配下と `*-bad` は拒否を期待します。`run.json` に起動時間、`batch.ndjson` にスレッド起動、検査時間、検査中の入力 mmap 時間、minor/major fault 数を記録します。
+
 ## Lean Kernel Arena
 
 ```sh

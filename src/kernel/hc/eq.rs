@@ -52,18 +52,36 @@ impl Kernel {
 
     #[inline]
     pub(super) fn h_eq(&mut self, a: V, b: V) -> R<bool> {
-        if a == b {
-            return Ok(true);
+        #[cfg(feature = "attribution")]
+        let mark = attr::interval(self.hc.steps);
+        let result = self.h_eq_inner(a, b);
+        #[cfg(feature = "attribution")]
+        if let Some(mark) = mark {
+            mark.finish(self.hc.steps, || serde_json::json!({
+                "op":"conv", "a_head":self.head_label(a), "b_head":self.head_label(b),
+                "result":match &result { Ok(true) => "eq", Ok(false) => "neq", Err(_) => "stop" }
+            }));
         }
-        let key = (a.min(b), a.max(b));
-        if let Some(&v) = lookup!("equal", self.hc.equal.get(&key)) {
-            return Ok(v);
-        }
-        self.h_start()?;
+        result
+    }
+
+    #[inline]
+    fn h_eq_inner(&mut self, a: V, b: V) -> R<bool> {
         observe!(
             attr::hist("conv_left", || self.head_label(a));
             attr::hist("conv_right", || self.head_label(b));
         );
+        if a == b {
+            hc_count!(Counter::ConvIdentical);
+            observe!(self.decision(a, Some(b), "", "identical", "eq"););
+            return Ok(true);
+        }
+        let key = (a.min(b), a.max(b));
+        if let Some(&v) = lookup!("equal", EqualHit, EqualMiss, self.hc.equal, &key) {
+            observe!(self.decision(a, Some(b), "", "equal.hit", if v { "eq" } else { "neq" }););
+            return Ok(v);
+        }
+        self.h_start()?;
         let compared = self.h_compare(a, b);
         observe!(self.decision(a, Some(b), "", "compare", match &compared {
             Ok(true) => "eq", Ok(false) => "neq", Err(_) => "stop",
@@ -298,8 +316,8 @@ impl Kernel {
                 proof_tested = true;
                 let t = self.h_known_type(a)?;
                 if self.h_prop(t)? {
-                    observe!(attr::count("proof_irrelevance");
-                        self.decision(a, Some(b), "", "proof_irrelevance", "continue"););
+                    hc_count!(Counter::ProofIrrelevance);
+                    observe!(self.decision(a, Some(b), "", "proof_irrelevance", "continue"););
                     let s = self.h_known_type(b)?;
                     return self.h_eq(t, s);
                 }
@@ -318,11 +336,13 @@ impl Kernel {
             }
             match (self.h_node(a), self.h_node(b)) {
                 (Lam(d, s), _) => {
-                    observe!(attr::count("eta"); self.decision(a, Some(b), "left", "eta", "continue"););
+                    hc_count!(Counter::Eta);
+                    observe!(self.decision(a, Some(b), "left", "eta", "continue"););
                     return self.h_eta(d, s, b);
                 }
                 (_, Lam(d, s)) => {
-                    observe!(attr::count("eta"); self.decision(a, Some(b), "right", "eta", "continue"););
+                    hc_count!(Counter::Eta);
+                    observe!(self.decision(a, Some(b), "right", "eta", "continue"););
                     return self.h_eta(d, s, a);
                 }
                 _ => {}
@@ -332,12 +352,12 @@ impl Kernel {
             let nb = self.h_numeric(b);
             if na && !nb && hb.is_some() {
                 observe!(self.decision(a, Some(b), "right", "nat", "continue"););
-                b = self.h_delta(b)?;
+                b = self.h_delta(b, "right")?;
                 continue;
             }
             if nb && !na && ha.is_some() {
                 observe!(self.decision(a, Some(b), "left", "nat", "continue"););
-                a = self.h_delta(a)?;
+                a = self.h_delta(a, "left")?;
                 continue;
             }
             // `x + k` against `y + l`: take the common offset off both sides
@@ -369,10 +389,10 @@ impl Kernel {
                     if ha == hb { "both" } else if ha > hb { "left" } else { "right" },
                     "height", "continue"););
                 if ha >= hb {
-                    a = self.h_delta(a)?;
+                    a = self.h_delta(a, "left")?;
                 }
                 if hb >= ha {
-                    b = self.h_delta(b)?;
+                    b = self.h_delta(b, "right")?;
                 }
                 continue;
             }
@@ -388,6 +408,7 @@ impl Kernel {
                 _ => {}
             }
             if self.h_struct_eta(a, b)? || self.h_struct_eta(b, a)? {
+                hc_count!(Counter::StructEta);
                 observe!(self.decision(a, Some(b), "", "struct_eta", "eq"););
                 return Ok(true);
             }
@@ -442,7 +463,7 @@ impl Kernel {
             let r = if matches!(self.h_node(field), Proj(..)) {
                 field
             } else if self.h_slice(field).last() == Some(&x) {
-                self.h_delta(field)?
+                self.h_delta(field, "literal_eta")?
             } else {
                 return Ok(false);
             };
@@ -456,7 +477,7 @@ impl Kernel {
     }
 
     fn h_struct_eta(&mut self, v: V, x: V) -> R<bool> {
-        observe!(attr::count("struct_eta_attempt"););
+        hc_count!(Counter::StructEtaAttempt);
         let Const(n, _) = self.h_node(self.h_head(v)) else {
             return Ok(false);
         };
@@ -533,7 +554,7 @@ impl Kernel {
                     }
                     if unfold > 0 && fc.is_some_and(|fc| fc.proj_arg != 0) {
                         unfold -= 1;
-                        let w = self.h_delta(v)?;
+                        let w = self.h_delta(v, "offset")?;
                         if w == v {
                             return Ok((v, k));
                         }

@@ -793,7 +793,7 @@ impl Kernel {
         }
         let temp_idx = self.arena.begin_temp_index();
         #[cfg(feature = "attribution")]
-        let span = crate::attribution::begin(self.line, decl.name.as_str(), "inductive", "inductive", self.checkpoint());
+        let span = crate::attribution::begin(self.line, decl.name.as_str(), "inductive", "inductive", self);
         let res = self.add_simple_inductive_inline(decl);
         #[cfg(feature = "attribution")]
         if let Some(span) = span {

@@ -71,12 +71,20 @@ pub(crate) fn madvise_dontneed(ptr: *const u8, length: usize) {
     let aligned_start = begin.div_ceil(page) * page;
     let aligned_end = end / page * page;
     if aligned_end > aligned_start {
-        unsafe {
-            let _ = madvise(
-                aligned_start as *mut std::ffi::c_void,
-                aligned_end - aligned_start,
-                MADV_DONTNEED,
-            );
+        let bytes = aligned_end - aligned_start;
+        #[cfg(feature = "attribution")]
+        let before = crate::attribution::detailed()
+            .then(|| crate::residency::present(aligned_start, bytes));
+        let _rc = unsafe {
+            madvise(aligned_start as *mut std::ffi::c_void, bytes, MADV_DONTNEED)
+        };
+        #[cfg(feature = "attribution")]
+        if let Some(resident) = before {
+            let after = crate::residency::present(aligned_start, bytes);
+            crate::attribution::memory(serde_json::json!({
+                "event":"dontneed", "bytes":bytes, "rc":_rc,
+                "before_resident_bytes":resident, "after_resident_bytes":after
+            }));
         }
     }
 }
@@ -103,6 +111,8 @@ impl MappedFile {
         if len == 0 {
             return None;
         }
+        #[cfg(feature = "attribution")]
+        let map_start = std::time::Instant::now();
         let ptr = unsafe {
             mmap(
                 std::ptr::null_mut(),
@@ -113,6 +123,8 @@ impl MappedFile {
                 0,
             )
         };
+        #[cfg(feature = "attribution")]
+        crate::attribution::timed_map(map_start.elapsed().as_nanos() as u64);
         if ptr.is_null() || ptr as isize == -1 {
             return None;
         }

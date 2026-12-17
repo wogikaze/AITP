@@ -90,7 +90,7 @@ def symbols(binary, pcs):
     return {pc: frames or ["?"] for pc, frames in resolved.items()}
 
 
-def report(binary, samples, perf, folded, top):
+def report(binary, samples, perf, folded, top, pcs=None):
     header = subprocess.check_output(["readelf", "-h", binary], text=True)
     pie = bool(re.search(r"Type:\s+DYN", header))
     if perf and pie:
@@ -102,6 +102,10 @@ def report(binary, samples, perf, folded, top):
         while batch := list(itertools.islice(rows, 8192)):
             cache.update(symbols(binary, {pc for _, row in batch for pc in row if pc not in cache}))
             for tid, row in batch:
+                if not row:
+                    continue
+                if pcs is not None:
+                    pcs[row[0]] += 1
                 names = [name for pc in row for name in cache[pc]]
                 flat[names[0]] += 1
                 inclusive.update(set(names))

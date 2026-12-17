@@ -15,17 +15,20 @@
 use super::{
     FLAG_HAS_VALUE, FLAG_INDUCTIVE, FLAG_PARTIAL, FLAG_QUOTIENT, FLAG_RECURSOR, FLAG_UNSAFE, Kernel,
 };
-use crate::{
-    arena::{
-        expr::{ExprId, Node},
-        level::{LevelNode, Levels, Univ},
-        lit::{NatLit, StrLit},
-        name::{Name, Params},
-    },
-    hash::HashMap,
+use crate::arena::{
+    expr::{ExprId, Node},
+    level::{LevelNode, Levels, Univ},
+    lit::{NatLit, StrLit},
+    name::{Name, Params},
 };
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[cfg(not(feature = "attribution"))]
+use crate::hash::HashMap;
+#[cfg(feature = "attribution")]
+mod observed_map;
+#[cfg(feature = "attribution")]
+use observed_map::Map as HashMap;
 #[cfg(feature = "attribution")]
 mod observe;
 #[cfg(feature = "attribution")]
@@ -38,11 +41,30 @@ macro_rules! observe {
     };
 }
 
+// Both profiling modes use the same event names. Release builds expand
+// these hooks to an empty block and never evaluate their arguments.
+macro_rules! hc_count {
+    ($counter:expr) => {{
+        #[cfg(any(feature = "attribution", feature = "profile"))]
+        {
+            use crate::profiler::Counter;
+            let counter: Counter = $counter;
+            #[cfg(feature = "attribution")]
+            attr::count(crate::profiler::COUNTER_LABELS[counter as usize]);
+            #[cfg(feature = "profile")]
+            crate::profiler::count(counter, 1);
+        }
+    }};
+}
+
 macro_rules! lookup {
-    ($label:literal, $expr:expr) => {{
-        let result = $expr;
-        observe!(attr::count(if result.is_some() { concat!($label, ".hit") }
-                             else { concat!($label, ".miss") }););
+    ($label:literal, $hit:ident, $miss:ident, $map:expr, $key:expr) => {{
+        #[cfg(not(feature = "attribution"))]
+        let result = $map.get($key);
+        #[cfg(feature = "attribution")]
+        let result = $map.get($key, concat!($label, ".key_comparisons"),
+                              concat!($label, ".estimated_probe_groups"));
+        hc_count!(if result.is_some() { Counter::$hit } else { Counter::$miss });
         result
     }};
 }
@@ -155,6 +177,7 @@ impl SideMap {
                 return e as u32;
             }
             if e == 0 {
+                observe!(attr::size(_label, probes););
                 return 0;
             }
             at = (at + 1) & mask;
@@ -393,12 +416,14 @@ impl Index {
                 break;
             }
             if slot as u32 == hash && same((slot >> 32) as usize) {
-                observe!(attr::count("ids.hit"); attr::size("ids.probes", probes););
+                hc_count!(Counter::IdsHit);
+                observe!(attr::size("ids.probes", probes););
                 return Some((slot >> 32) as u32);
             }
             pos = (pos + 1) & mask;
         }
-        observe!(attr::count("ids.miss"); attr::size("ids.probes", probes););
+        hc_count!(Counter::IdsMiss);
+        observe!(attr::size("ids.probes", probes););
         if len * 4 >= self.entries.len() * 3 {
             self.grow();
             pos = (hash >> self.shift) as usize;
@@ -475,12 +500,14 @@ impl RowIndex {
             }
             let b = &rows[row as usize];
             if b.slot == slot && b.anc[0] == parent {
-                observe!(attr::count("eids.hit"); attr::size("eids.probes", probes););
+                hc_count!(Counter::EidsHit);
+                observe!(attr::size("eids.probes", probes););
                 return Some(row);
             }
             pos = (pos + 1) & mask;
         }
-        observe!(attr::count("eids.miss"); attr::size("eids.probes", probes););
+        hc_count!(Counter::EidsMiss);
+        observe!(attr::size("eids.probes", probes););
         if len * 4 >= self.entries.len() * 3 {
             self.grow(rows);
             pos = (hash >> self.shift) as usize;
@@ -872,7 +899,7 @@ impl Hc {
             return;
         }
         observe!(attr::update(|s| {
-            s.clears.push(serde_json::json!({"reason":_reason, "before":self.tables()}));
+            s.clears.push(serde_json::json!({"reason":_reason, "scope":"heap", "before":self.tables()}));
         }););
         #[cfg(feature = "profile")]
         crate::profiler::count(crate::profiler::Counter::HcClear, 1);
@@ -1104,6 +1131,14 @@ impl Kernel {
             // whose constants the declaration may see, and visible
             // constants are declared before it, so their own checks keep
             // their bodies from naming what it cannot see.
+            observe!(attr::update(|s| {
+                s.clears.push(serde_json::json!({
+                    "reason":"order", "scope":["eval","checked_binders"],
+                    "from":self.hc.eval_limit, "to":seen, "before":self.hc.tables()
+                }));
+            }););
+            #[cfg(feature = "profile")]
+            crate::profiler::count(crate::profiler::Counter::HcPartialClear, 1);
             self.hc.eval.clear();
             self.hc.checked_binders.clear();
         }
@@ -1291,7 +1326,8 @@ impl Kernel {
 
     #[inline(always)]
     fn h_top(&self, v: V) -> u32 {
-        observe!(attr::count("top.read"););
+        // Top is eager. A zero mask is a valid hit, never a cache miss.
+        hc_count!(Counter::TopHit);
         self.hc.memo[v as usize].top
     }
 
@@ -1299,7 +1335,7 @@ impl Kernel {
     #[inline(always)]
     pub(super) fn h_memo_wh(&self, v: V) -> V {
         let word = if self.hc.memo[v as usize].core & SIDE != 0 { self.hc.wh.get(v, "wh.probes") } else { 0 };
-        observe!(attr::count(if word != 0 { "wh.hit" } else { "wh.miss" }););
+        hc_count!(if word != 0 { Counter::WhHit } else { Counter::WhMiss });
         word
     }
 
@@ -1312,7 +1348,7 @@ impl Kernel {
     #[inline(always)]
     pub(super) fn h_memo_origin(&self, v: V) -> u32 {
         let word = if self.hc.memo[v as usize].delta & SIDE != 0 { self.hc.origin.get(v, "origin.probes") } else { 0 };
-        observe!(attr::count(if word != 0 { "origin.hit" } else { "origin.miss" }););
+        hc_count!(if word != 0 { Counter::OriginHit } else { Counter::OriginMiss });
         word
     }
 
@@ -1324,7 +1360,7 @@ impl Kernel {
     #[inline(always)]
     pub(super) fn h_memo_core(&self, v: V) -> V {
         let word = self.hc.memo[v as usize].core & !SIDE;
-        observe!(attr::count(if word != 0 { "core.hit" } else { "core.miss" }););
+        hc_count!(if word != 0 { Counter::CoreHit } else { Counter::CoreMiss });
         word
     }
 
@@ -1336,7 +1372,7 @@ impl Kernel {
     #[inline(always)]
     pub(super) fn h_memo_delta(&self, v: V) -> V {
         let word = self.hc.memo[v as usize].delta & !SIDE;
-        observe!(attr::count(if word != 0 { "delta.hit" } else { "delta.miss" }););
+        hc_count!(if word != 0 { Counter::DeltaHit } else { Counter::DeltaMiss });
         word
     }
 
@@ -1416,7 +1452,7 @@ impl Kernel {
         if params.is_empty() && levels.is_empty() {
             return 0;
         }
-        if let Some(&s) = self.hc.subs_map.get(&(params, levels)) {
+        if let Some(&s) = lookup!("subs_map", SubsMapHit, SubsMapMiss, self.hc.subs_map, &(params, levels)) {
             return s;
         }
         let s = self.hc.subs.len() as u32;
@@ -1429,7 +1465,7 @@ impl Kernel {
         if !u.has_param() {
             return Ok(u);
         }
-        if let Some(&r) = self.hc.univ_done.get(&(u, sub)) {
+        if let Some(&r) = lookup!("univ_done", UnivDoneHit, UnivDoneMiss, self.hc.univ_done, &(u, sub)) {
             return Ok(r);
         }
         let (params, levels) = self.hc.subs[sub as usize];
@@ -1444,7 +1480,7 @@ impl Kernel {
         if !ls.has_param() {
             return Ok(ls);
         }
-        if let Some(&r) = self.hc.levels_done.get(&(ls, sub)) {
+        if let Some(&r) = lookup!("levels_done", LevelsDoneHit, LevelsDoneMiss, self.hc.levels_done, &(ls, sub)) {
             return Ok(r);
         }
         let mut out = Vec::with_capacity(ls.len());
@@ -1461,7 +1497,7 @@ impl Kernel {
             return Ok(true);
         }
         let key = if a.raw() < b.raw() { (a, b) } else { (b, a) };
-        if let Some(&r) = self.hc.univ_eq.get(&key) {
+        if let Some(&r) = lookup!("univ_eq", UnivEqHit, UnivEqMiss, self.hc.univ_eq, &key) {
             return Ok(r);
         }
         let r = self.level_eq(a, b).map_err(|_| Stop(line!()))?;
@@ -1653,6 +1689,7 @@ impl Kernel {
         }
         let bucket = (e.raw() & 32767) as usize;
         let (prior, m) = self.hc.free[bucket];
+        hc_count!(if prior == e.raw() { Counter::FreeHit } else { Counter::FreeMiss });
         if prior == e.raw() {
             return m;
         }
@@ -1765,7 +1802,8 @@ impl Kernel {
             self.hc.env[env as usize].sub
         };
         let cached = self.hc.eval.get(e.raw(), key);
-        observe!(attr::count(if cached != 0 { "eval.hit" } else { "eval.miss" }););
+        hc_count!(if cached != 0 { Counter::EvalHit } else { Counter::EvalMiss });
+        observe!(attr::size("eval.probes", 1););
         if cached != 0 {
             return Ok(cached);
         }
@@ -1947,7 +1985,7 @@ impl Kernel {
         {
             return Ok(v);
         }
-        if let Some(&r) = lookup!("replaced", self.hc.replaced.get(&(v, local, arg))) {
+        if let Some(&r) = lookup!("replaced", ReplacedHit, ReplacedMiss, self.hc.replaced, &(v, local, arg)) {
             return Ok(r);
         }
         self.h_start()?;
@@ -2071,7 +2109,7 @@ impl Kernel {
     // Declarations
 
     fn h_ctor(&mut self, n: Name) -> Option<Ctor> {
-        if let Some(&c) = self.hc.ctors.get(&n) {
+        if let Some(&c) = lookup!("ctors", CtorsHit, CtorsMiss, self.hc.ctors, &n) {
             return c;
         }
         let c = self.h_ctor_uncached(n);

@@ -42,7 +42,7 @@ impl Kernel {
     /// only, never as evidence that a part of a declaration is well typed.
     pub(super) fn h_known_type(&mut self, v: V) -> R<V> {
         let ty = self.hc.memo[v as usize].ty;
-        observe!(attr::count(if ty != 0 { "ty.hit" } else { "ty.miss" }););
+        hc_count!(if ty != 0 { Counter::TyHit } else { Counter::TyMiss });
         if ty != 0 {
             return Ok(ty & !ABS);
         }
@@ -95,13 +95,13 @@ impl Kernel {
 
     pub(super) fn h_check(&mut self, v: V, t: V) -> R<()> {
         let known = self.hc.memo[v as usize].ty;
-        observe!(attr::count(if matches!(known, 1..ABS) { "ty.hit" } else { "ty.miss" }););
+        hc_count!(if matches!(known, 1..ABS) { Counter::TyHit } else { Counter::TyMiss });
         if t == known {
             return Ok(());
         }
         if !matches!(known, 1..ABS) {
             if matches!(self.h_node(v), Lam(..) | Let(..))
-                && let Some(&prev) = lookup!("checked_binders", self.hc.checked_binders.get(&v))
+                && let Some(&prev) = lookup!("checked_binders", CheckedBindersHit, CheckedBindersMiss, self.hc.checked_binders, &v)
                 && self.h_eq(prev, t)?
             {
                 return Ok(());
@@ -232,7 +232,7 @@ impl Kernel {
 
     pub(super) fn h_infer(&mut self, v: V) -> R<V> {
         let m = self.hc.memo[v as usize].ty;
-        observe!(attr::count(if m != 0 && m & ABS == 0 { "ty.hit" } else { "ty.miss" }););
+        hc_count!(if m != 0 && m & ABS == 0 { Counter::TyHit } else { Counter::TyMiss });
         if m != 0 && m & ABS == 0 {
             return Ok(m);
         }

@@ -14,34 +14,54 @@ pub(super) fn created(v: Val) {
     attr::hist("val", || tag(v));
 }
 
-fn table<T>(len: usize, capacity: usize) -> Value {
-    json!({"len":len, "capacity":capacity, "payload_bytes":capacity * size_of::<T>()})
+fn table<T>(len: usize, slots: &[T]) -> Value {
+    let bytes = std::mem::size_of_val(slots);
+    let mut row = json!({"len":len, "capacity":slots.len(), "payload_bytes":bytes});
+    row["load_factor"] = json!((!slots.is_empty()).then(|| len as f64 / slots.len() as f64));
+    crate::residency::describe(&mut row, slots.as_ptr() as usize, bytes);
+    row
 }
 
 use crate::attribution::vector as vec_table;
 
 fn map<K, T>(m: &HashMap<K, T>) -> Value {
-    // std exposes usable capacity, not bucket count or probe length.
-    table::<(K, T)>(m.len(), m.capacity())
+    let mut row = json!({"len":m.len(), "capacity":m.capacity(),
+                         "payload_bytes":m.capacity() * size_of::<(K,T)>()});
+    row["load_factor"] = json!((m.capacity() != 0).then(|| m.len() as f64 / m.capacity() as f64));
+    if m.buckets.address != 0 {
+        crate::residency::describe(&mut row, m.buckets.address, m.buckets.bytes);
+    }
+    row
 }
 
 impl Hc {
     pub(super) fn tables(&self) -> Value {
-        json!({
+        let mut tables = json!({
             "val":vec_table(&self.val.0), "memo":vec_table(&self.memo.0),
             "args":vec_table(&self.args), "env":vec_table(&self.env.0),
-            "ids":table::<u64>(self.val.len().saturating_sub(1), self.ids.entries.len()),
-            "eids":table::<u32>(self.eids.used, self.eids.entries.len()),
-            "eval":table::<(u64,V)>(self.eval.used, self.eval.slots.len()),
-            "wh":table::<u64>(self.wh.len, self.wh.entries.len()),
-            "origin":table::<u64>(self.origin.len, self.origin.entries.len()),
+            "ids":table::<u64>(self.val.len().saturating_sub(1), &self.ids.entries),
+            "eids":table::<u32>(self.eids.used, &self.eids.entries),
+            "eval":table::<(u64,V)>(self.eval.used, &self.eval.slots),
+            "wh":table::<u64>(self.wh.len, &self.wh.entries),
+            "origin":table::<u64>(self.origin.len, &self.origin.entries),
             "free":vec_table(&self.free), "replaced":map(&self.replaced),
             "equal":map(&self.equal), "checked_binders":map(&self.checked_binders),
             "univ":map(&self.univ_done), "levels":map(&self.levels_done),
             "univ_eq":map(&self.univ_eq), "subs":vec_table(&self.subs),
             "subs_map":map(&self.subs_map), "roots":vec_table(&self.roots),
             "ctors":map(&self.ctors), "canon":vec_table(&self.canon)
-        })
+        });
+        if attr::detailed() && crate::residency::sampling() {
+            let mut n = [0usize; 4];
+            for m in self.memo.iter() {
+                for (i, v) in [m.ty, m.core & !SIDE, m.delta & !SIDE, m.top].into_iter().enumerate() {
+                    n[i] += usize::from(v != 0);
+                }
+            }
+            tables["memo"]["nonzero"] = json!({"ty":n[0], "core":n[1], "delta":n[2],
+                "top":n[3], "wh":self.wh.len, "origin":self.origin.len});
+        }
+        tables
     }
 }
 
@@ -53,11 +73,12 @@ impl Kernel {
     }
 
     pub(crate) fn profile_reader(&self) {
-        attr::memory(json!({
-            "event":"loaded", "arena":self.arena.profile_memory(),
+        if !attr::enabled() { return; }
+        crate::residency::at_boundary(true, || attr::memory(json!({
+            "event":"loaded", "arena":self.arena.profile_memory(), "slabs":self.arena.profile_slabs(),
             "susz":self.susz_ctx.as_ref().map(|ctx| ctx.profile_memory()),
             "ndjson":self.ndjson_ctx.as_ref().map(|ctx| ctx.profile_memory()),
-        }));
+        })));
     }
 
     pub(super) fn head_label(&self, v: V) -> &'static str {

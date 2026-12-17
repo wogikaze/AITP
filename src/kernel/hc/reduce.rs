@@ -12,7 +12,7 @@ impl Kernel {
             let Node::Lam(_, body) = self.arena.get(e) else {
                 break;
             };
-            observe!(attr::count("beta"););
+            hc_count!(Counter::Beta);
             env = self.h_extend(env, args[i], body);
             e = body;
             i += 1;
@@ -29,14 +29,14 @@ impl Kernel {
         fields: &[V],
         tail: &[V],
     ) -> R<V> {
-        observe!(attr::count("iota"););
+        hc_count!(Counter::Iota);
         let mut env = root;
         let mut rhs = rhs;
         for &arg in prefix.iter().chain(fields) {
             let Node::Lam(_, body) = self.arena.get(rhs) else {
                 stop!()
             };
-            observe!(attr::count("beta"););
+            hc_count!(Counter::Beta);
             env = self.h_extend(env, arg, body);
             rhs = body;
         }
@@ -46,9 +46,28 @@ impl Kernel {
 
     /// The weak-head form without unfolding definitions: equality checks
     /// can then stop at common heads without expanding large terms.
+    #[inline]
     pub(super) fn h_core(&mut self, t: V) -> R<V> {
+        #[cfg(feature = "attribution")]
+        let mark = attr::interval(self.hc.steps);
+        let result = self.h_core_inner(t);
+        #[cfg(feature = "attribution")]
+        if let Some(mark) = mark {
+            mark.finish(self.hc.steps, || serde_json::json!({
+                "op":"core", "unfold_side":"", "a_head":self.head_label(t),
+                "height":self.h_delta_height(t), "budget":self.hc.budget,
+                "after_head":result.as_ref().ok().map(|&r| self.head_label(r)),
+                "result":match &result { Ok(r) if *r == t => "stuck", Ok(_) => "reduced", Err(_) => "stop" }
+            }));
+        }
+        result
+    }
+
+    #[inline]
+    fn h_core_inner(&mut self, t: V) -> R<V> {
         let cached = self.h_memo_core(t);
         if cached != 0 {
+            observe!(self.decision(t, None, "", "core.hit", "cached"););
             return Ok(cached);
         }
         self.h_start()?;
@@ -63,7 +82,7 @@ impl Kernel {
                             let Some(&field) = self.h_slice(a).get((c.params + i) as usize) else {
                                 stop!()
                             };
-                            observe!(attr::count("proj"););
+                            hc_count!(Counter::Proj);
                             self.h_core(field)?
                         }
                         None => t,
@@ -103,13 +122,13 @@ impl Kernel {
                     match self.h_node(f) {
                         Lam(_, s) if s.0 & ABS == 0 => {
                             let body = expr(s.0);
-                            observe!(attr::count("beta"););
+                            hc_count!(Counter::Beta);
                             let env = self.h_extend(s.1, x, body);
                             let y = self.h_apply_source(body, env, &xs[i + 1..])?;
                             return self.h_core(y);
                         }
                         Lam(_, s) => {
-                            observe!(attr::count("beta"););
+                            hc_count!(Counter::Beta);
                             f = self.h_inst(s, x)?;
                         }
                         _ => {
@@ -255,10 +274,29 @@ impl Kernel {
         self.h_unfoldable(n).map(|(_, _, h)| h)
     }
 
-    pub(super) fn h_delta(&mut self, t: V) -> R<V> {
-        observe!(attr::count("delta"););
+    #[inline]
+    pub(super) fn h_delta(&mut self, t: V, _side: &'static str) -> R<V> {
+        #[cfg(feature = "attribution")]
+        let mark = attr::interval(self.hc.steps);
+        let result = self.h_delta_inner(t);
+        #[cfg(feature = "attribution")]
+        if let Some(mark) = mark {
+            mark.finish(self.hc.steps, || serde_json::json!({
+                "op":"delta", "unfold_side":_side, "a_head":self.head_label(t),
+                "height":self.h_delta_height(t), "budget":self.hc.budget,
+                "after_head":result.as_ref().ok().map(|&r| self.head_label(r)),
+                "result":match &result { Ok(r) if *r == t => "stuck", Ok(_) => "reduced", Err(_) => "stop" }
+            }));
+        }
+        result
+    }
+
+    #[inline]
+    fn h_delta_inner(&mut self, t: V) -> R<V> {
+        hc_count!(Counter::Delta);
         let cached = self.h_memo_delta(t);
         if cached != 0 {
+            observe!(self.decision(t, None, "", "delta.hit", "cached"););
             return Ok(cached);
         }
         let Const(n, us) = self.h_node(self.h_head(t)) else {
@@ -272,15 +310,35 @@ impl Kernel {
         }
         let root = self.h_root(params, us);
         let args = self.h_args_of(t);
-        observe!(attr::count("unfold"); attr::hist("unfold", || n.as_str()););
+        hc_count!(Counter::Unfold);
+        observe!(attr::hist("unfold", || n.as_str()););
         let r = self.h_apply_source(value, root, args.as_slice())?;
         self.h_set_delta(t, r);
         Ok(r)
     }
 
+    #[inline]
     pub(super) fn h_whnf(&mut self, t: V) -> R<V> {
+        #[cfg(feature = "attribution")]
+        let mark = attr::interval(self.hc.steps);
+        let result = self.h_whnf_inner(t);
+        #[cfg(feature = "attribution")]
+        if let Some(mark) = mark {
+            mark.finish(self.hc.steps, || serde_json::json!({
+                "op":"wh", "unfold_side":"", "a_head":self.head_label(t),
+                "height":self.h_delta_height(t), "budget":self.hc.budget,
+                "after_head":result.as_ref().ok().map(|&r| self.head_label(r)),
+                "result":match &result { Ok(r) if *r == t => "stuck", Ok(_) => "reduced", Err(_) => "stop" }
+            }));
+        }
+        result
+    }
+
+    #[inline]
+    fn h_whnf_inner(&mut self, t: V) -> R<V> {
         let cached = self.h_memo_wh(t);
         if cached != 0 {
+            observe!(self.decision(t, None, "", "wh.hit", "cached"););
             return Ok(cached);
         }
         self.h_start()?;
@@ -292,6 +350,7 @@ impl Kernel {
         loop {
             let prev = self.h_memo_wh(v);
             if prev != 0 {
+                observe!(self.decision(v, None, "", "wh.hit", "cached"););
                 v = prev;
                 break;
             }
@@ -301,7 +360,7 @@ impl Kernel {
                 break;
             }
             observe!(self.decision(v, None, "left", "delta", "continue"););
-            let next = self.h_delta(v)?;
+            let next = self.h_delta(v, "whnf")?;
             if next == v {
                 break;
             }
@@ -371,6 +430,7 @@ impl Kernel {
     }
 
     pub(super) fn h_reduce_nat(&mut self, v: V) -> R<Option<V>> {
+        hc_count!(Counter::Nat);
         let App(f, _, len) = self.h_node(v) else {
             return Ok(None);
         };

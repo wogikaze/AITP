@@ -71,7 +71,7 @@ impl Kernel {
         ty: ExprId,
     ) -> Result<()> {
         #[cfg(feature = "attribution")]
-        let span = crate::attribution::begin(self.line, name.as_str(), "quotient", "quotient", self.checkpoint());
+        let span = crate::attribution::begin(self.line, name.as_str(), "quotient", "quotient", self);
         let result = self.add_quotient_inner(kind, name, params.into(), ty);
         #[cfg(feature = "attribution")]
         if let Some(span) = span {

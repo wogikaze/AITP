@@ -77,7 +77,7 @@ impl Kernel {
         let temp_idx = self.arena.begin_temp_index();
         #[cfg(feature = "attribution")]
         let span = types.first().and_then(|(d, _)| crate::attribution::begin(
-            self.line, d.name.as_str(), "inductive_block", "inductive", self.checkpoint()));
+            self.line, d.name.as_str(), "inductive_block", "inductive", self));
         let res = self.check_inductive_block_inner(types, recs);
         #[cfg(feature = "attribution")]
         if let Some(span) = span {

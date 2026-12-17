@@ -741,7 +741,11 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
         .map(|w| order.len() * w / worker_count..order.len() * (w + 1) / worker_count)
         .collect();
     let claim = |worker: usize, size: usize| -> Option<std::ops::Range<usize>> {
+        #[cfg(feature = "attribution")]
+        let wait = std::time::Instant::now();
         let mut parts = parts.lock().unwrap();
+        #[cfg(feature = "attribution")]
+        crate::attribution::queued(wait.elapsed().as_nanos() as u64);
         if parts[worker].is_empty() {
             let (victim, len) = parts
                 .iter()
@@ -751,6 +755,8 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
             if len == 0 {
                 return None;
             }
+            #[cfg(feature = "attribution")]
+            crate::attribution::stolen();
             let part = parts[victim].clone();
             let mid = part.start + len / 2;
             parts[victim] = part.start..mid;
@@ -831,7 +837,11 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                                     done.fetch_add(local_done, Relaxed);
                                     local_done = 0;
                                 }
+                                #[cfg(feature = "attribution")]
+                                let claim_time = std::time::Instant::now();
                                 claimed = claim(worker, chunk).unwrap_or(0..0);
+                                #[cfg(feature = "attribution")]
+                                crate::attribution::claimed(claimed.len(), claim_time.elapsed().as_nanos() as u64);
                             }
                             let Some(pos) = claimed.next() else {
                                 break;
@@ -847,6 +857,13 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                             };
                             if since_renewal > renewal {
                                 since_renewal = 0;
+                                #[cfg(feature = "attribution")]
+                                if let Some(old) = kernel.as_ref() {
+                                    crate::attribution::memory(serde_json::json!({
+                                        "event":"clear", "reason":"worker_renewal", "worker":worker,
+                                        "before":old.profile_tables()
+                                    }));
+                                }
                                 let storage = kernel.take().map(|mut k| k.take_hc_storage());
                                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                                 {
@@ -898,6 +915,8 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                         if cost.is_some() {
                             crate::declcost::record(costs);
                         }
+                        #[cfg(feature = "attribution")]
+                        crate::attribution::worker_done();
                         crate::profiler::flush_thread();
                     })
                     .expect("cannot start a checker thread")
@@ -938,7 +957,11 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                     crate::attribution::worker(worker_count);
                     let mut kernel = Kernel::from_seed(&seed, None);
                     kernel.set_line(tasks[index].line);
-                    kernel.check_task(&tasks[index])
+                    let result = kernel.check_task(&tasks[index]);
+                    #[cfg(feature = "attribution")]
+                    crate::attribution::worker_done();
+                    crate::profiler::flush_thread();
+                    result
                 })
                 .expect("cannot start a checker thread")
                 .join()

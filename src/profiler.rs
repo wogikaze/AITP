@@ -223,33 +223,53 @@ define_counters! {
     HcStop => "hc_stop",
     HcSteps => "hc_steps",
     HcClear => "hc_clear",
-    AtomHit => "atom_hit",
-    AtomMiss => "atom_miss",
-    ClosedValHit => "closed_val_hit",
-    ClosedValMiss => "closed_val_miss",
-    OpenValHit => "open_val_hit",
-    OpenValMiss => "open_val_miss",
-    ClosedTyHit => "closed_ty_hit",
-    ClosedTyMiss => "closed_ty_miss",
-    OpenTyHit => "open_ty_hit",
-    OpenTyMiss => "open_ty_miss",
-    CheckedTyHit => "checked_ty_hit",
-    CheckedTyMiss => "checked_ty_miss",
-    OpenCheckedHit => "open_checked_hit",
-    OpenCheckedMiss => "open_checked_miss",
-    ConvHit => "conv_hit",
-    ConvMiss => "conv_miss",
-    ConvSameFast => "conv_same_fast",
-    WhnfHit => "whnf_memo_hit",
-    WhnfMiss => "whnf_memo_miss",
-    CoreHit => "core_memo_hit",
-    CoreMiss => "core_memo_miss",
-    ForceHit => "force_memo_hit",
-    ForceMiss => "force_memo_miss",
-    TypeHit => "type_memo_hit",
-    TypeMiss => "type_memo_miss",
-    UnfoldCalls => "unfold_calls",
-    IotaCalls => "iota_calls",
+    HcPartialClear => "hc_partial_clear",
+    TopHit => "top.hit",
+    ConvIdentical => "conv.identical",
+    Beta => "beta",
+    Iota => "iota",
+    Proj => "proj",
+    Delta => "delta",
+    Unfold => "unfold",
+    ProofIrrelevance => "proof_irrelevance",
+    Eta => "eta",
+    StructEtaAttempt => "struct_eta_attempt",
+    StructEta => "struct_eta",
+    Nat => "nat",
+    IdsHit => "ids.hit",
+    IdsMiss => "ids.miss",
+    EidsHit => "eids.hit",
+    EidsMiss => "eids.miss",
+    EvalHit => "eval.hit",
+    EvalMiss => "eval.miss",
+    FreeHit => "free.hit",
+    FreeMiss => "free.miss",
+    TyHit => "ty.hit",
+    TyMiss => "ty.miss",
+    CoreHit => "core.hit",
+    CoreMiss => "core.miss",
+    WhHit => "wh.hit",
+    WhMiss => "wh.miss",
+    OriginHit => "origin.hit",
+    OriginMiss => "origin.miss",
+    DeltaHit => "delta.hit",
+    DeltaMiss => "delta.miss",
+    EqualHit => "equal.hit",
+    EqualMiss => "equal.miss",
+    ReplacedHit => "replaced.hit",
+    ReplacedMiss => "replaced.miss",
+    CheckedBindersHit => "checked_binders.hit",
+    CheckedBindersMiss => "checked_binders.miss",
+    UnivDoneHit => "univ_done.hit",
+    UnivDoneMiss => "univ_done.miss",
+    LevelsDoneHit => "levels_done.hit",
+    LevelsDoneMiss => "levels_done.miss",
+    UnivEqHit => "univ_eq.hit",
+    UnivEqMiss => "univ_eq.miss",
+    SubsMapHit => "subs_map.hit",
+    SubsMapMiss => "subs_map.miss",
+    CtorsHit => "ctors.hit",
+    CtorsMiss => "ctors.miss",
 }
 
 pub const NUM_COUNTERS: usize = COUNTER_LABELS.len();
@@ -580,12 +600,11 @@ mod inner {
 
     #[inline]
     pub fn count(counter: Counter, n: u64) {
-        if ENABLED.load(Relaxed) {
-            TL_COUNTERS.with(|arr| {
-                let slot = &arr[counter as usize];
-                slot.set(slot.get().wrapping_add(n));
-            });
-        }
+        // flush_thread gates publication. Keep the hot path thread-local.
+        TL_COUNTERS.with(|arr| {
+            let slot = &arr[counter as usize];
+            slot.set(slot.get().wrapping_add(n));
+        });
     }
 
     #[inline]
@@ -942,21 +961,30 @@ impl Report {
             let stop = lookup("hc_stop");
             if accept + stop > 0 {
                 let _ = writeln!(out, "\n-- HC --");
-                let _ = writeln!(out, "  accept: {accept} | stop: {stop} | steps: {} | clears: {}",
-                                 lookup("hc_steps"), lookup("hc_clear"));
+                let _ = writeln!(out, "  accept: {accept} | stop: {stop} | steps: {} | clears: {} | partial clears: {}",
+                                 lookup("hc_steps"), lookup("hc_clear"), lookup("hc_partial_clear"));
+                for name in ["beta", "iota", "proj", "delta", "unfold", "proof_irrelevance",
+                             "eta", "struct_eta", "struct_eta_attempt", "nat", "top.hit", "conv.identical"] {
+                    let _ = writeln!(out, "  {name}: {}", lookup(name));
+                }
                 let cache_pairs = [
-                    ("atom", "atom_hit", "atom_miss"),
-                    ("closed_val", "closed_val_hit", "closed_val_miss"),
-                    ("open_val", "open_val_hit", "open_val_miss"),
-                    ("closed_ty", "closed_ty_hit", "closed_ty_miss"),
-                    ("open_ty", "open_ty_hit", "open_ty_miss"),
-                    ("checked_ty", "checked_ty_hit", "checked_ty_miss"),
-                    ("open_checked", "open_checked_hit", "open_checked_miss"),
-                    ("conv", "conv_hit", "conv_miss"),
-                    ("whnf_memo", "whnf_memo_hit", "whnf_memo_miss"),
-                    ("core_memo", "core_memo_hit", "core_memo_miss"),
-                    ("force_memo", "force_memo_hit", "force_memo_miss"),
-                    ("type_memo", "type_memo_hit", "type_memo_miss"),
+                    ("ids", "ids.hit", "ids.miss"),
+                    ("eids", "eids.hit", "eids.miss"),
+                    ("eval", "eval.hit", "eval.miss"),
+                    ("free", "free.hit", "free.miss"),
+                    ("ty", "ty.hit", "ty.miss"),
+                    ("core", "core.hit", "core.miss"),
+                    ("wh", "wh.hit", "wh.miss"),
+                    ("origin", "origin.hit", "origin.miss"),
+                    ("delta", "delta.hit", "delta.miss"),
+                    ("equal", "equal.hit", "equal.miss"),
+                    ("replaced", "replaced.hit", "replaced.miss"),
+                    ("checked_binders", "checked_binders.hit", "checked_binders.miss"),
+                    ("univ_done", "univ_done.hit", "univ_done.miss"),
+                    ("levels_done", "levels_done.hit", "levels_done.miss"),
+                    ("univ_eq", "univ_eq.hit", "univ_eq.miss"),
+                    ("subs_map", "subs_map.hit", "subs_map.miss"),
+                    ("ctors", "ctors.hit", "ctors.miss"),
                 ];
                 let _ = writeln!(
                     out,
