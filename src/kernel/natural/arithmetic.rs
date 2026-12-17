@@ -77,7 +77,6 @@ pub enum NatRef<'a> {
 }
 
 impl NatRef<'_> {
-    #[cfg(test)]
     pub fn to_biguint(self) -> BigUint {
         match self {
             Self::Small(n) => n.into(),

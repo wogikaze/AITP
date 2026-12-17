@@ -311,6 +311,29 @@ impl Kernel {
     // Natural number literals
 
     pub(super) fn h_number(&mut self, x: V) -> R<Option<NatLit>> {
+        if let Nat(k) = self.h_node(x) {
+            return Ok(Some(k));
+        }
+        // A closed number that takes long to reduce: compute it outside the
+        // heap, as a decide proof's observation is.
+        if self.hc.computations > 0
+            && self.hc.memo[x as usize].wh == 0
+            && !self.hc.speculating
+            && self.h_top(x) == 0
+            && matches!(self.h_node(x), App(..) | Const(..) | Let(..) | Proj(..))
+        {
+            if let Some(k) = self.h_bounded_number(x)? {
+                return Ok(Some(k));
+            }
+            self.hc.computations -= 1;
+            if let Some(e) = self.h_quote(x)?
+                && let Some(k) = self.fast_eval_nat_expr(e)
+            {
+                let r = self.h_v(Nat(k));
+                self.hc.memo[x as usize].wh = r;
+                return Ok(Some(k));
+            }
+        }
         let n = self.h_whnf(x)?;
         Ok(match self.h_node(n) {
             Nat(k) => Some(k),

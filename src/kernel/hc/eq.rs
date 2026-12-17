@@ -545,6 +545,12 @@ impl Kernel {
         if let Nat(n) = self.h_node(x) {
             return Ok(Some(n));
         }
+        self.h_bounded_number(x)
+    }
+
+    /// `x` reduced to a literal within a speculation budget: `None` when it
+    /// is not a literal or the budget runs out.
+    pub(super) fn h_bounded_number(&mut self, x: V) -> R<Option<NatLit>> {
         let (budget, speculating, depth) = (self.hc.budget, self.hc.speculating, self.hc.depth);
         let limit = (self.hc.steps + SPECULATION).min(budget);
         self.hc.budget = limit;

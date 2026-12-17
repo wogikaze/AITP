@@ -56,7 +56,7 @@ fn gc_node_limit() -> usize {
 
 /// Step limit for a single closed-Boolean evaluation.
 const FAST_STEP_LIMIT: u64 = 100_000_000;
-const MAX_FRAME_DEPTH: usize = 32_768;
+const MAX_FRAME_DEPTH: usize = 1 << 22;
 
 /// Compile-time inlining & IR size budgets (prevents exponential blowup).
 const MAX_INLINE_SIZE: usize = 48;
@@ -2673,6 +2673,11 @@ struct Heap {
     args: Vec<H>,
     to_nodes: Vec<Obj>,
     to_args: Vec<H>,
+    /// Collect when this many nodes are allocated: at least the configured
+    /// limit, and twice what survived the last collection, so a large live
+    /// set does not make every allocation collect.
+    node_limit: usize,
+    arg_limit: usize,
 }
 
 impl Heap {
@@ -2682,14 +2687,14 @@ impl Heap {
             args: Vec::with_capacity(8192),
             to_nodes: Vec::new(),
             to_args: Vec::new(),
+            node_limit: gc_node_limit(),
+            arg_limit: gc_node_limit().saturating_mul(2),
         }
     }
 
     #[inline]
     fn needs_gc(&self) -> bool {
-        let node_lim = gc_node_limit();
-        let arg_lim = node_lim.saturating_mul(2);
-        self.nodes.len() >= node_lim || self.args.len() >= arg_lim
+        self.nodes.len() >= self.node_limit || self.args.len() >= self.arg_limit
     }
 
     #[inline]
@@ -2840,6 +2845,11 @@ impl Heap {
         std::mem::swap(&mut self.args, &mut self.to_args);
         self.to_nodes.clear();
         self.to_args.clear();
+        let limit = gc_node_limit();
+        self.node_limit = limit.max(self.nodes.len().saturating_mul(2));
+        self.arg_limit = limit
+            .saturating_mul(2)
+            .max(self.args.len().saturating_mul(2));
     }
 
     fn cheney_scan(&mut self, scan: &mut usize) {
@@ -6351,6 +6361,42 @@ impl Kernel {
         })
     }
 
+
+    /// Evaluate a closed `ExprId` of type `Nat` to a literal, returning
+    /// `None` if stuck, unsupported or too long.
+    pub(super) fn fast_eval_nat_expr(&mut self, expr: ExprId) -> Option<crate::arena::lit::NatLit> {
+        if !fast_eval_enabled()
+            || !self.is_canonical_bool()
+            || self.arena.highest_bvar(expr).is_some()
+            || self.arena.highest_local(expr).is_some()
+        {
+            return None;
+        }
+        crate::profile_span!("fast_eval_nat");
+        self.with_fast_eval(|machine| {
+            let raw = machine
+                .compiler
+                .compile_expr(machine.kernel, &mut machine.nats, expr);
+            let ir = machine
+                .compiler
+                .opt_ir(machine.kernel, &mut machine.nats, raw, 0);
+            let root = machine.heap.alloc(Obj::Thunk {
+                ir,
+                env_start: 0,
+                env_len: 0,
+            });
+            let val = machine.run_whnf(root).ok()?;
+            let val = machine.heap.deref(val);
+            match machine.extract_nat_head(val)? {
+                NatHead::Small(n) => Some(crate::arena::lit::NatLit::from_u64(u64::from(n))),
+                NatHead::Big(id) => {
+                    let n = machine.nats.value(id, &machine.kernel.arena).ok()?;
+                    Some(crate::arena::lit::NatLit::from_big(n))
+                }
+                NatHead::Succ(_) => None,
+            }
+        })
+    }
 
     /// Return `true` only when two closed expressions provably reduce to
     /// distinct literals or distinct constructors of a non-`Prop` inductive at

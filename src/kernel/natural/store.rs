@@ -456,7 +456,6 @@ impl NatStore {
     }
 
     /// A number as a `BigUint`.
-    #[cfg(test)]
     pub fn value(&mut self, id: NatId, arena: &Arena) -> Result<BigUint, NatError> {
         self.ensure(id, arena)?;
         Ok(self.peek(id).to_biguint())

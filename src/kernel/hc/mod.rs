@@ -167,6 +167,9 @@ impl Args {
 // `locals`). Small sets record identifiers 0..31; above that, a tagged
 // maximum stands for every identifier up to it.
 
+/// See `Hc::computations`.
+const COMPUTATIONS: u32 = 2;
+
 #[inline(always)]
 fn merge(a: u32, b: u32) -> u32 {
     let both = a | b;
@@ -506,6 +509,10 @@ pub(super) struct Hc {
     /// limit, or a speculation's.
     budget: u64,
     speculating: bool,
+    /// Closed numbers the fast evaluator may still compute in this
+    /// declaration: it does not share work between calls, so many calls on
+    /// related numbers redo what the heap would share.
+    computations: u32,
     depth: u32,
     /// The visibility limit of the declarations the heap has served.
     limit: u32,
@@ -559,6 +566,7 @@ impl Hc {
             steps: 0,
             budget: STEP_LIMIT,
             speculating: false,
+            computations: 0,
             depth: 0,
             limit: 0,
         };
@@ -724,6 +732,7 @@ impl Kernel {
         self.hc.depth = 0;
         self.hc.budget = STEP_LIMIT;
         self.hc.speculating = false;
+        self.hc.computations = COMPUTATIONS;
         let result = self.hc_declaration(params, ty, value, theorem);
         let steps = self.hc.steps;
         if crate::diag::level() >= crate::diag::BASIC {
