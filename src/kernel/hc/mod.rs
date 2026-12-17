@@ -832,6 +832,16 @@ impl Hc {
                 apps, self.args.len(), self.env.len(), self.univ_done.len(), self.levels_done.len(),
                 self.univ_eq.len(), self.subs.len(), self.equal.len(), self.replaced.len(), self.checked_binders.len()
             );
+            let mb = |n: usize, sz: usize| (n * sz) >> 20;
+            eprintln!(
+                "BYTES val {} memo {} args {} env {} ids {} eids {} eval {} wh {} origin {} free {} equal {} replaced {} binders {} univ {} levels {} (MB of capacity)",
+                mb(self.val.capacity(), size_of::<Val>()), mb(self.memo.capacity(), size_of::<Memo>()),
+                mb(self.args.capacity(), 4), mb(self.env.capacity(), size_of::<Binding>()),
+                mb(self.ids.entries.len(), 8), mb(self.eids.entries.len(), 4), mb(self.eval.slots.len(), 16),
+                mb(self.wh.entries.len(), 8), mb(self.origin.entries.len(), 8), mb(self.free.len(), 32),
+                mb(self.equal.capacity(), 13), mb(self.replaced.capacity(), 17), mb(self.checked_binders.capacity(), 9),
+                mb(self.univ_done.capacity(), 25), mb(self.levels_done.capacity(), 25),
+            );
         }
         if std::env::var_os("AITP_HC_SIZES").is_some() {
             let h = &*self;
