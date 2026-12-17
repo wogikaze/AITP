@@ -104,13 +104,13 @@ struct Binding {
     sub: u32,
     /// `anc[k]` is the row's `k + 1`th ancestor. A root links to itself at
     /// every distance.
-    anc: [Env; 4],
+    anc: [Env; 2],
     /// The child of this row whose slot is the placeholder.
     pad: Env,
     top: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<Binding>() == 32);
+const _: () = assert!(std::mem::size_of::<Binding>() == 24);
 
 /// Arguments kept on the stack when there are few.
 struct Args {
@@ -301,6 +301,81 @@ impl Index {
             }
         }
         self.entries[pos] = u64::from(hash) | ((len as u64) << 32);
+        None
+    }
+}
+
+/// Open addressing over environment rows by slot and parent. An entry is
+/// only a row number (0 is empty): its hash is computed again from the row,
+/// which a hit reads anyway.
+#[derive(Default)]
+struct RowIndex {
+    entries: Vec<u32>,
+    shift: u32,
+}
+
+#[inline(always)]
+fn row_hash(slot: V, parent: Env) -> u32 {
+    let key = u64::from(slot) | (u64::from(parent) << 32);
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32
+}
+
+impl RowIndex {
+    #[cold]
+    fn grow(&mut self, rows: &[Binding]) {
+        let n = (self.entries.len() * 2).max(16384);
+        let mut dest: Vec<u32> = zeroed_table(n);
+        let shift = n.leading_zeros() + 1 - (usize::BITS - 32);
+        for &row in &self.entries {
+            if row == 0 {
+                continue;
+            }
+            let b = &rows[row as usize];
+            let mut j = (row_hash(b.slot, b.anc[0]) >> shift) as usize;
+            while dest[j] != 0 {
+                j = (j + 1) & (n - 1);
+            }
+            dest[j] = row;
+        }
+        self.entries = dest;
+        self.shift = shift;
+    }
+
+    fn clear(&mut self) {
+        self.entries.fill(0);
+    }
+
+    /// The row binding `slot` under `parent`, or `None` after recording
+    /// row `len` (which must not be 0) as the one to be added.
+    #[inline]
+    fn register(&mut self, rows: &[Binding], len: usize, slot: V, parent: Env) -> Option<u32> {
+        if self.entries.is_empty() {
+            self.grow(rows);
+        }
+        let hash = row_hash(slot, parent);
+        let mask = self.entries.len() - 1;
+        let mut pos = (hash >> self.shift) as usize;
+        loop {
+            // SAFETY: `pos` is masked to the table's power-of-two length.
+            let row = unsafe { *self.entries.get_unchecked(pos) };
+            if row == 0 {
+                break;
+            }
+            let b = &rows[row as usize];
+            if b.slot == slot && b.anc[0] == parent {
+                return Some(row);
+            }
+            pos = (pos + 1) & mask;
+        }
+        if len * 4 >= self.entries.len() * 3 {
+            self.grow(rows);
+            pos = (hash >> self.shift) as usize;
+            while self.entries[pos] != 0 {
+                pos = (pos + 1) & (self.entries.len() - 1);
+            }
+        }
+        debug_assert!(len != 0);
+        self.entries[pos] = len as u32;
         None
     }
 }
@@ -503,7 +578,7 @@ pub(super) struct Hc {
     /// Free bound-variable masks by expression, direct-mapped.
     free: Vec<(u32, u128)>,
     free_budget: u32,
-    eids: Index,
+    eids: RowIndex,
     eval: ValueCache,
     replaced: HashMap<(V, V, V), V>,
     equal: HashMap<(V, V), bool>,
@@ -564,7 +639,7 @@ impl Hc {
             roots: Vec::new(),
             free: Vec::new(),
             free_budget: 0,
-            eids: Index::default(),
+            eids: RowIndex::default(),
             eval: ValueCache::new(),
             replaced: HashMap::default(),
             equal: HashMap::default(),
@@ -642,7 +717,7 @@ impl Hc {
         self.env.push(Binding {
             slot: 0,
             sub: 0,
-            anc: [0; 4],
+            anc: [0; 2],
             pad: 0,
             top: 0,
         });
@@ -660,6 +735,16 @@ impl Hc {
             return;
         }
         CLEARS.fetch_add(1, Relaxed);
+        if std::env::var_os("AITP_HC_MEMO").is_some() {
+            let n = self.memo.len();
+            let c = |f: fn(&Memo) -> u32| self.memo.iter().filter(|m| f(m) != 0).count();
+            let apps = self.val.iter().filter(|v| matches!(v, App(..))).count();
+            eprintln!(
+                "MEMO n {} ty {} core {} wh {} delta {} top {} origin {} | apps {} args {} env {}",
+                n, c(|m| m.ty), c(|m| m.core), c(|m| m.wh), c(|m| m.delta), c(|m| m.top), c(|m| m.origin),
+                apps, self.args.len(), self.env.len()
+            );
+        }
         if std::env::var_os("AITP_HC_SIZES").is_some() {
             let h = &*self;
             let hm = |cap: usize, entry: usize| cap * (entry + 1);
@@ -675,7 +760,7 @@ impl Hc {
                 (h.ids.entries.len() * 8) as f64 / 1e6,
                 (h.env.capacity() * size_of::<Binding>()) as f64 / 1e6,
                 (h.free.len() * size_of::<(u32, u128)>()) as f64 / 1e6,
-                (h.eids.entries.len() * 8) as f64 / 1e6,
+                (h.eids.entries.len() * 4) as f64 / 1e6,
                 (h.eval.slots.len() * 16) as f64 / 1e6,
                 hm(h.replaced.capacity(), 16) as f64 / 1e6,
                 hm(h.equal.capacity(), 12) as f64 / 1e6,
@@ -1217,7 +1302,7 @@ impl Kernel {
         let env = self.h_binding(Binding {
             slot: 0,
             sub,
-            anc: [id; 4],
+            anc: [id; 2],
             pad: 0,
             top: 0,
         });
@@ -1236,20 +1321,14 @@ impl Kernel {
                 return v;
             }
         } else {
-            let key = u64::from(x) | (u64::from(env) << 32);
-            let hash = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
-            let nodes = &self.hc.env;
-            if let Some(id) = self
-                .hc
-                .eids
-                .register(nodes.len(), hash, |i| nodes[i].anc[0] == env && nodes[i].slot == x)
-            {
+            let rows = &self.hc.env;
+            if let Some(id) = self.hc.eids.register(rows, rows.len(), x, env) {
                 return id;
             }
         }
         let rows = &self.hc.env;
         let parent = rows[env as usize];
-        let anc = [env, parent.anc[0], parent.anc[1], parent.anc[2]];
+        let anc = [env, parent.anc[0]];
         let b = Binding {
             slot: x,
             sub: parent.sub,
@@ -1289,14 +1368,14 @@ impl Kernel {
     #[inline(always)]
     fn h_outer(&self, mut env: Env, i: u32) -> Env {
         let mut n = i;
-        while n >= 4 {
-            env = self.hc.env[env as usize].anc[3];
-            n -= 4;
+        while n >= 2 {
+            env = self.hc.env[env as usize].anc[1];
+            n -= 2;
         }
         if n == 0 {
             env
         } else {
-            self.hc.env[env as usize].anc[(n - 1) as usize]
+            self.hc.env[env as usize].anc[0]
         }
     }
 
