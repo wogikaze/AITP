@@ -685,8 +685,12 @@ pub(super) struct Hc {
     /// related numbers redo what the heap would share.
     computations: u32,
     depth: u32,
-    /// The visibility limit of the declarations the heap has served.
+    /// The highest visibility limit of the declarations the heap has
+    /// served.
     limit: u32,
+    /// The visibility limit the evaluation cache's entries were checked
+    /// under.
+    eval_limit: u32,
 }
 
 /// Constants the checker treats specially.
@@ -742,6 +746,7 @@ impl Hc {
             computations: 0,
             depth: 0,
             limit: 0,
+            eval_limit: 0,
         };
         h.init();
         h
@@ -1028,17 +1033,30 @@ impl Kernel {
 
     /// [`Self::hc_begin`], for a heap valid under visibility limit `limit`.
     fn hc_begin_under(&mut self, limit: u32) {
-        if limit < self.hc.limit {
-            CLEAR_ORDER.fetch_add(1, Relaxed);
-        } else if self.hc.too_large() {
+        // `hc_field_sorts` raises the limit: what its parameters and fields
+        // name is visible to the inductive, and evaluation checks the rest
+        // against the inductive's own limit.
+        let seen = limit;
+        if self.hc.too_large() {
             CLEAR_SIZE.fetch_add(1, Relaxed);
-        }
-        if limit < self.hc.limit || self.hc.too_large() {
-            // A memo made under a later visibility limit could vouch for a
-            // constant this declaration cannot see.
             self.hc.clear();
+        } else if seen < self.hc.eval_limit {
+            CLEAR_ORDER.fetch_add(1, Relaxed);
+            // Evaluation checks that the constants a declaration names are
+            // visible to it, and the evaluation cache would skip that check
+            // for an expression evaluated under a later limit. The checked
+            // binders pair values with types from a later declaration's
+            // context, which could name what this one cannot see: a
+            // conversion stuck on such a constant would be remembered as a
+            // failure. The other memos stay: they are functions of values
+            // whose constants the declaration may see, and visible
+            // constants are declared before it, so their own checks keep
+            // their bodies from naming what it cannot see.
+            self.hc.eval.clear();
+            self.hc.checked_binders.clear();
         }
-        self.hc.limit = limit;
+        self.hc.limit = limit.max(self.hc.limit);
+        self.hc.eval_limit = seen;
         self.hc.eval.ready(self.arena.checkpoint());
         if self.hc.names.is_none() {
             self.hc.names = Some(Names {
@@ -1765,6 +1783,12 @@ impl Kernel {
         let v = match node {
             Node::App(f, a) => self.h_eval_call(f, a, env)?,
             Node::Const(n, ls) => {
+                // Only constants the declaration may see become its values:
+                // memos made for later declarations then vouch only for
+                // what it may see too.
+                if self.fast_const(n).is_none() {
+                    stop!();
+                }
                 let sub = self.hc.env[env as usize].sub;
                 let ls = self.h_levels(ls, sub)?;
                 self.h_v(Const(n, ls))
@@ -1791,9 +1815,22 @@ impl Kernel {
                 let b = self.h_eval(b, env2)?;
                 self.h_v(Let(t, x, b))
             }
-            Node::Nat(n) => self.h_v(Nat(n)),
-            Node::String(s) => self.h_v(Str(s)),
+            Node::Nat(n) => {
+                if self.fast_const(self.hc_names().nat).is_none() {
+                    stop!();
+                }
+                self.h_v(Nat(n))
+            }
+            Node::String(s) => {
+                if self.fast_const(self.hc_names().string).is_none() {
+                    stop!();
+                }
+                self.h_v(Str(s))
+            }
             Node::Proj(n, i, x) => {
+                if self.fast_const(n).is_none() {
+                    stop!();
+                }
                 let x = self.h_eval(x, env)?;
                 self.h_v(Proj(n, i, x))
             }
