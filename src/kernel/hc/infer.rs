@@ -26,7 +26,7 @@ impl Kernel {
         Ok(())
     }
 
-    fn h_sort(&mut self, t: V) -> R<Univ> {
+    pub(super) fn h_sort(&mut self, t: V) -> R<Univ> {
         let ty = self.h_infer(t)?;
         if let Sort(l) = self.h_node(ty) {
             return Ok(l);

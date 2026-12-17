@@ -169,6 +169,9 @@ impl Args {
 // `locals`). Small sets record identifiers 0..31; above that, a tagged
 // maximum stands for every identifier up to it.
 
+/// Constructor field sorts left to the substitution kernel (diagnostics).
+pub(super) static FIELD_SORTS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// See `Hc::computations`.
 const COMPUTATIONS: u32 = 2;
 
@@ -731,7 +734,111 @@ impl Kernel {
         theorem: bool,
     ) -> bool {
         crate::profile_span!("hc_check");
+        self.hc_begin();
+        let result = self.hc_declaration(params, ty, value, theorem);
+        self.hc_end(name, result)
+    }
+
+    /// The sorts of a constructor's fields, by the hash-consed checker, which
+    /// also checks that each field's type is well typed: `None` if it stops.
+    /// `parameters` and `fields` form a telescope over the universe
+    /// parameters `params`.
+    pub(super) fn hc_field_sorts(
+        &mut self,
+        params: &[Name],
+        parameters: &[ExprId],
+        fields: &[ExprId],
+    ) -> Option<Vec<Univ>> {
+        // A heap made under a later visibility limit could vouch for a
+        // constant the inductive cannot see; clearing it for one inductive
+        // costs the declarations around it more than the kernel's check.
+        // The heap's memos may vouch for a constant up to its own limit, but
+        // a constant the inductive cannot see is named by its parameters or
+        // fields only if they mention it: visible constants are declared
+        // before it and their own checks keep their bodies from naming it.
         let limit = self.order_limit.unwrap_or(u32::MAX);
+        if self.allow_unsafe
+            || self.allow_partial
+            || (limit < self.hc.limit
+                && self.mentions_constant_from(parameters.iter().chain(fields).copied(), limit))
+        {
+            FIELD_SORTS_SKIPPED.fetch_add(1, Relaxed);
+            return None;
+        }
+        crate::profile_span!("hc_field_sorts");
+        let before = self.arena.checkpoint();
+        self.hc_begin_under(limit.max(self.hc.limit));
+        let result: R<Vec<Univ>> = (|| {
+            let own: Vec<Univ> = params.iter().map(|&n| Univ::param(n)).collect();
+            let mut env = self.h_root(Params::from_names(params), Levels::from_univs(&own));
+            for &p in parameters {
+                let d = self.h_eval(p, env)?;
+                let x = self.h_local(d)?;
+                env = self.h_push(env, x);
+            }
+            let mut sorts = Vec::with_capacity(fields.len());
+            for &f in fields {
+                let d = self.h_eval(f, env)?;
+                sorts.push(self.h_sort(d)?);
+                let x = self.h_local(d)?;
+                env = self.h_push(env, x);
+            }
+            Ok(sorts)
+        })();
+        // Without new nodes, the values refer to the inputs, their
+        // subterms and constants, all below the highest input.
+        let reach = if self.arena.checkpoint() == before {
+            parameters.iter().chain(fields).map(|e| e.raw() as usize + 1).max().unwrap_or(0)
+        } else {
+            self.arena.checkpoint()
+        };
+        self.hc_high = self.hc_high.max(reach);
+        if result.is_err() {
+            self.h_reset_after_stop();
+        }
+        result.ok()
+    }
+
+    /// Whether an expression in `roots` names a constant of order at least
+    /// `from`, or a name that is no constant.
+    fn mentions_constant_from(&self, roots: impl Iterator<Item = ExprId>, from: u32) -> bool {
+        let table = self.fast_consts.as_deref().unwrap_or(&self.local_fast);
+        let mut todo: Vec<ExprId> = roots.collect();
+        let mut seen = crate::hash::HashSet::default();
+        while let Some(e) = todo.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            match *self.arena.get(e) {
+                Node::Const(n, _) => match table.get(n.raw() as usize) {
+                    Some(fc) if fc.ty.is_some() && fc.order < from => {}
+                    _ => return true,
+                },
+                Node::App(f, a) | Node::Lam(f, a) | Node::Pi(f, a) => todo.extend([f, a]),
+                Node::Let(t, x, b) => todo.extend([t, x, b]),
+                Node::Proj(_, _, x) => todo.push(x),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// An interrupted computation can leave the depth counter and a
+    /// speculation budget behind, never a wrong memo.
+    fn h_reset_after_stop(&mut self) {
+        self.hc.depth = 0;
+        self.hc.budget = STEP_LIMIT;
+        self.hc.speculating = false;
+    }
+
+    /// Prepare the heap for a check under the current visibility limit.
+    fn hc_begin(&mut self) {
+        let limit = self.order_limit.unwrap_or(u32::MAX);
+        self.hc_begin_under(limit);
+    }
+
+    /// [`Self::hc_begin`], for a heap valid under visibility limit `limit`.
+    fn hc_begin_under(&mut self, limit: u32) {
         if limit < self.hc.limit {
             CLEAR_ORDER.fetch_add(1, Relaxed);
         } else if self.hc.too_large() {
@@ -762,7 +869,11 @@ impl Kernel {
         self.hc.budget = STEP_LIMIT;
         self.hc.speculating = false;
         self.hc.computations = COMPUTATIONS;
-        let result = self.hc_declaration(params, ty, value, theorem);
+    }
+
+    /// Finish a declaration's check: statistics, and the heap's state after
+    /// a stop.
+    fn hc_end(&mut self, name: Name, result: R<()>) -> bool {
         self.hc_high = self.hc_high.max(self.arena.checkpoint());
         let steps = self.hc.steps;
         if rss_trace() {
@@ -800,11 +911,7 @@ impl Kernel {
                 if debug() {
                     eprintln!("HC STOP line {} at {line} after {steps} steps", self.line);
                 }
-                // An interrupted computation can leave the depth counter and
-                // a speculation budget behind, never a wrong memo.
-                self.hc.depth = 0;
-                self.hc.budget = STEP_LIMIT;
-                self.hc.speculating = false;
+                self.h_reset_after_stop();
                 false
             }
         }
