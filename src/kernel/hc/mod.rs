@@ -295,47 +295,60 @@ impl Index {
 /// A direct-mapped cache of evaluations by expression and environment.
 struct ValueCache {
     slots: Box<[(u64, V)]>,
+    /// `64 - log2(slots.len())`.
+    shift: u32,
     writes: usize,
 }
 
 impl ValueCache {
-    const BITS: u32 = 18;
+    /// Slots: between `1 << MIN_BITS` and `1 << MAX_BITS`, about one per
+    /// four expressions of the input, so that small inputs stay small.
+    const MIN_BITS: u32 = 10;
+    const MAX_BITS: u32 = 18;
 
     fn new() -> Self {
         Self {
             slots: Box::new([]),
+            shift: 64,
             writes: 0,
         }
     }
 
     #[inline(always)]
-    fn pos(a: u32, b: u32) -> usize {
-        ((u64::from(a) << 32 | u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            >> (64 - Self::BITS)) as usize
+    fn pos(&self, a: u32, b: u32) -> usize {
+        ((u64::from(a) << 32 | u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift)
+            as usize
     }
 
-    /// Allocate the table: `hc_check` does it before any lookup.
-    fn ready(&mut self) {
+    /// Allocate the table for an input of `exprs` expressions: `hc_check`
+    /// does it before any lookup.
+    fn ready(&mut self, exprs: usize) {
         if self.slots.is_empty() {
-            self.slots = zeroed_table(1 << Self::BITS).into_boxed_slice();
+            let bits = (exprs / 4)
+                .max(1)
+                .next_power_of_two()
+                .trailing_zeros()
+                .clamp(Self::MIN_BITS, Self::MAX_BITS);
+            self.slots = zeroed_table(1 << bits).into_boxed_slice();
+            self.shift = 64 - bits;
         }
     }
 
     #[inline(always)]
     fn get(&self, a: u32, b: u32) -> V {
-        debug_assert_eq!(self.slots.len(), 1 << Self::BITS);
-        // SAFETY: `pos` is below `1 << BITS`, the length `ready` gave.
-        let &(k, v) = unsafe { self.slots.get_unchecked(Self::pos(a, b)) };
+        debug_assert_eq!(self.slots.len() as u64, 1u64 << (64 - self.shift));
+        // SAFETY: `pos` is below `slots.len()`, by the shift `ready` set.
+        let &(k, v) = unsafe { self.slots.get_unchecked(self.pos(a, b)) };
         if u64::from(a) << 32 | u64::from(b) == k { v } else { 0 }
     }
 
     #[inline(always)]
     fn put(&mut self, a: u32, b: u32, v: V) {
-        debug_assert_eq!(self.slots.len(), 1 << Self::BITS);
+        debug_assert_eq!(self.slots.len() as u64, 1u64 << (64 - self.shift));
         self.writes += 1;
+        let p = self.pos(a, b);
         // SAFETY: as in `get`.
-        *unsafe { self.slots.get_unchecked_mut(Self::pos(a, b)) } =
-            (u64::from(a) << 32 | u64::from(b), v);
+        *unsafe { self.slots.get_unchecked_mut(p) } = (u64::from(a) << 32 | u64::from(b), v);
     }
 
     fn clear(&mut self) {
@@ -692,7 +705,7 @@ impl Kernel {
             self.hc.clear();
         }
         self.hc.limit = limit;
-        self.hc.eval.ready();
+        self.hc.eval.ready(self.arena.checkpoint());
         if self.hc.names.is_none() {
             self.hc.names = Some(Names {
                 nat: Name::new(super::literal::NAT),
