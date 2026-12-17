@@ -86,6 +86,47 @@ impl<T> Slab<T> {
         unsafe { std::ptr::write_bytes(self.ptr, 0, n.min(self.cap)) };
     }
 
+    /// Move the pages of the first `n` entries to `dst`, as its entries
+    /// from `at` on: they keep their contents, written or not, and this
+    /// slab keeps its range, with no pages (reading zeros again). `n` and
+    /// `at` must end on page boundaries and fit `dst`; whatever `dst` had
+    /// there is gone. Pages that cannot move (before Linux 5.7, say)
+    /// leave `dst` as it was there; true if any moved.
+    #[cfg(target_os = "linux")]
+    fn give(&mut self, n: usize, dst: &Slab<T>, at: usize) -> bool {
+        let size = std::mem::size_of::<T>();
+        let bytes = n * size;
+        if bytes == 0 || n > self.cap || at + n > dst.cap || bytes % 4096 != 0 || at * size % 4096 != 0 {
+            return false;
+        }
+        // SAFETY: both ranges lie in our own mappings; nothing reads or
+        // writes either while it moves (the caller's promise).
+        unsafe { move_pages(self.ptr.cast(), dst.ptr.add(at).cast(), bytes) }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn give(&mut self, _n: usize, _dst: &Slab<T>, _at: usize) -> bool {
+        false
+    }
+
+    /// Give the slab's pages back to the system: its entries read zero.
+    fn release(&mut self) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: our own mapping, which nothing else uses now.
+        unsafe {
+            libc::madvise(self.ptr.cast(), self.cap * std::mem::size_of::<T>(), libc::MADV_DONTNEED);
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.zero(self.cap);
+    }
+
+    /// Zero entries `at..at + n` of a slab others may be writing elsewhere.
+    fn zero_range(&self, at: usize, n: usize) {
+        debug_assert!(at + n <= self.cap);
+        // SAFETY: within the slab, in entries no one else writes now.
+        unsafe { std::ptr::write_bytes(self.ptr.add(at), 0, n) };
+    }
+
     #[inline(always)]
     pub(super) fn ptr(&self) -> *mut T {
         self.ptr
@@ -109,6 +150,61 @@ impl<T> Drop for Slab<T> {
 
 /// The heap's tables are full: the declaration starts over on a fresh heap.
 pub(super) struct Full;
+
+/// Move the pages of `bytes` at `src` to `dst`, leaving `src` mapped with
+/// no pages. Before Linux 6.17 a move cannot span mappings, and a failed
+/// move onto a fixed address unmaps it first: so each piece moves first to
+/// an address of the system's choice, where it is one mapping, and from
+/// there onto `dst`. Pieces that cannot move leave `dst` as it was, or
+/// mapped afresh. True if any piece moved.
+///
+/// # Safety
+/// Both ranges are page-aligned private anonymous memory of ours that
+/// nothing touches meanwhile.
+#[cfg(target_os = "linux")]
+unsafe fn move_pages(src: *mut u8, dst: *mut u8, bytes: usize) -> bool {
+    const PAGE: usize = 4096;
+    let q = unsafe { libc::mremap(src.cast(), bytes, bytes, libc::MREMAP_MAYMOVE | libc::MREMAP_DONTUNMAP) };
+    if q == libc::MAP_FAILED {
+        if bytes <= PAGE {
+            return false;
+        }
+        let half = (bytes / 2).next_multiple_of(PAGE);
+        // SAFETY: the two halves of the same ranges.
+        let a = unsafe { move_pages(src, dst, half) };
+        let b = unsafe { move_pages(src.add(half), dst.add(half), bytes - half) };
+        return a || b;
+    }
+    let r = unsafe { libc::mremap(q, bytes, bytes, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, dst.cast::<libc::c_void>()) };
+    if r != libc::MAP_FAILED {
+        return true;
+    }
+    // `dst` may be unmapped by now: map it afresh.
+    unsafe {
+        libc::munmap(q, bytes);
+        let m = libc::mmap(
+            dst.cast(),
+            bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+            -1,
+            0,
+        );
+        assert!(m != libc::MAP_FAILED, "cannot map the hc heap again");
+    }
+    false
+}
+
+/// A table whose pages can go back to the system.
+trait Release {
+    fn release(&mut self);
+}
+
+impl<T> Release for Slab<T> {
+    fn release(&mut self) {
+        Slab::release(self);
+    }
+}
 
 /// Open addressing from values or keys to 32-bit words, for memos few
 /// values have. An entry is `key << 32 | word`; key 0 marks an empty slot.
@@ -275,6 +371,8 @@ pub(super) struct Tables {
     roots: Slab<AtomicU32>,
     /// Entries used, to clear on reuse: values, rows, substitutions.
     used: (u32, u32, u32),
+    /// Arguments used.
+    args_used: u32,
 }
 
 impl Tables {
@@ -299,6 +397,7 @@ impl Tables {
             sub_list: Slab::new(sub_cap),
             roots: Slab::new(sub_cap),
             used: (0, 0, 0),
+            args_used: 0,
         }
     }
 
@@ -313,11 +412,19 @@ impl Tables {
         self.wh.reset();
         self.origin.reset();
         self.used = (0, 0, 0);
+        self.args_used = 0;
     }
 }
 
-/// Tables of freed heaps.
-type Pool = Mutex<Vec<Tables>>;
+/// Tables of freed heaps, and where their pages go.
+#[derive(Default)]
+pub(super) struct Pool {
+    /// A freed heap's tables, for the next heap of the same size. Its
+    /// tables filled in order have given their pages to `current`.
+    spare: Mutex<Vec<Tables>>,
+    /// The slot's current heap.
+    current: Mutex<std::sync::Weak<Heap>>,
+}
 
 /// Entries a worker reserves at a time, so that workers do not contend
 /// for the heap's counters.
@@ -348,6 +455,9 @@ pub(super) struct Heap {
     row_cap: u32,
     subs: Mutex<Subs>,
     sub_cap: u32,
+    /// Held to hand out entries, and to give a freed heap's pages to the
+    /// entries no one has yet.
+    fill: Mutex<()>,
     /// Locals unique in the heap.
     unique: AtomicU32,
     /// The highest visibility limit of the declarations the heap served.
@@ -375,9 +485,14 @@ impl Drop for Heap {
             self.row_count().min(self.row_cap),
             self.subs().min(self.sub_cap),
         );
-        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.is_empty() {
-            pool.push(t);
+        t.args_used = self.args_count().min(self.args_cap);
+        let current = self.pool.current.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        if let Some(current) = current {
+            current.take_pages(&mut t);
+        }
+        let mut spare = self.pool.spare.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.is_empty() {
+            spare.push(t);
         }
     }
 }
@@ -400,7 +515,7 @@ impl Heap {
         let soft = soft.max(1024);
         let buckets = buckets.next_power_of_two().max(1024);
         let reused = {
-            let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let mut p = pool.spare.lock().unwrap_or_else(|e| e.into_inner());
             p.retain(|t| t.soft == soft && t.ids.buckets.len() == buckets);
             p.pop()
         };
@@ -424,6 +539,7 @@ impl Heap {
             args_len: Padded::default(),
             rows: Padded::default(),
             subs: Mutex::new(Subs { map: HashMap::default(), len: 0 }),
+            fill: Mutex::new(()),
             unique: AtomicU32::new(0),
             limit: AtomicU32::new(0),
         };
@@ -479,7 +595,8 @@ impl Heap {
     /// Take `n` entries (at least `BLOCK`) of `counter` below `cap` into
     /// a worker's range.
     #[cold]
-    fn refill(counter: &Padded, cap: u32, range: &mut (u32, u32), n: u32) -> Result<(), Full> {
+    fn refill(&self, counter: &Padded, cap: u32, range: &mut (u32, u32), n: u32) -> Result<(), Full> {
+        let _fill = self.fill.lock().unwrap_or_else(|e| e.into_inner());
         let take = n.max(BLOCK);
         let start = counter.0.fetch_add(take, Relaxed);
         if u64::from(start) + u64::from(take) > u64::from(cap) {
@@ -495,7 +612,7 @@ impl Heap {
     fn reserve_value(&self, cur: &mut Cursor, need: u32) -> Result<u32, Full> {
         if cur.val.0 == cur.val.1 || cur.val.0 <= need {
             // The counter is past every number given out, `need` included.
-            Self::refill(&self.vals, self.val_cap, &mut cur.val, BLOCK)?;
+            self.refill(&self.vals, self.val_cap, &mut cur.val, BLOCK)?;
         }
         cur.val.0 += 1;
         Ok(cur.val.0 - 1)
@@ -527,7 +644,7 @@ impl Heap {
     #[inline]
     pub(super) fn reserve_args(&self, cur: &mut Cursor, n: u32) -> Result<u32, Full> {
         if cur.args.1 - cur.args.0 < n {
-            Self::refill(&self.args_len, self.args_cap, &mut cur.args, n.max(4 * BLOCK))?;
+            self.refill(&self.args_len, self.args_cap, &mut cur.args, n.max(4 * BLOCK))?;
         }
         cur.args.0 += n;
         Ok(cur.args.0 - n)
@@ -537,7 +654,7 @@ impl Heap {
     #[inline]
     pub(super) fn reserve_row(&self, cur: &mut Cursor) -> Result<Env, Full> {
         if cur.row.0 == cur.row.1 {
-            Self::refill(&self.rows, self.row_cap, &mut cur.row, BLOCK)?;
+            self.refill(&self.rows, self.row_cap, &mut cur.row, BLOCK)?;
         }
         cur.row.0 += 1;
         Ok(cur.row.0 - 1)
@@ -616,6 +733,55 @@ impl Heap {
         self.subs.lock().unwrap_or_else(|e| e.into_inner()).len
     }
 
+    /// Take the pages of a freed heap's tables that fill in order, as
+    /// entries past those handed out: faulting fresh pages in costs more
+    /// than moving written ones, and a freed heap's pages kept for reuse
+    /// would count twice in the resident set. Entries that must read zero
+    /// before they are written are zeroed.
+    fn take_pages(&self, t: &mut Tables) {
+        // Entries per page boundary common to every table moved.
+        const UNIT: usize = 1024;
+        let up = |n: u32| (n as usize).next_multiple_of(UNIT);
+        let _fill = self.fill.lock().unwrap_or_else(|e| e.into_inner());
+        // Only as many entries as the heap is likely to fill before it
+        // retires: pages past those would stay resident unused.
+        let want = |used: u32, cap: u32, per_value: f64| {
+            let end = (f64::from(self.soft) * per_value * 1.1) as usize;
+            (up(used), end.min(cap as usize))
+        };
+        let (vals, rows, _) = t.used;
+        let (at, end) = want(self.vals.0.load(Relaxed), self.val_cap, 1.0);
+        let n = up(vals).min(end.saturating_sub(at) / UNIT * UNIT);
+        if n > 0 {
+            t.val.give(n, &self.val, at);
+            t.ids.links.give(n, &self.ids.links, at);
+            if t.memo.give(n, &self.memo, at) {
+                self.memo.zero_range(at, n);
+            }
+        }
+        let (at, end) = want(self.rows.0.load(Relaxed), self.row_cap, 1.0);
+        let n = up(rows).min(end.saturating_sub(at) / UNIT * UNIT);
+        if n > 0 {
+            t.env.give(n, &self.env, at);
+            t.eids.links.give(n, &self.eids.links, at);
+            if t.pads.give(n, &self.pads, at) {
+                self.pads.zero_range(at, n);
+            }
+        }
+        let (at, end) = want(self.args_len.0.load(Relaxed), self.args_cap, 3.0);
+        let n = up(t.args_used).min(end.saturating_sub(at) / UNIT * UNIT);
+        if n > 0 {
+            t.args.give(n, &self.args, at);
+        }
+        // What was not given goes back to the system: the next heap that
+        // takes these tables gets pages from the heap freed before it.
+        for slab in [&mut t.val as &mut dyn Release, &mut t.memo, &mut t.args, &mut t.env, &mut t.pads, &mut t.ids.links, &mut t.eids.links] {
+            slab.release();
+        }
+        t.used.0 = 0;
+        t.used.1 = 0;
+    }
+
     /// A fresh unique local number.
     pub(super) fn unique(&self) -> u32 {
         self.unique.fetch_add(1, Relaxed) + 1
@@ -652,6 +818,7 @@ impl HeapSlot {
         let pool = Arc::new(Pool::default());
         let size = start.min(max);
         let first = Arc::new(Heap::new(0, size, Self::buckets(size, dense), pool.clone()));
+        *pool.current.lock().unwrap() = Arc::downgrade(&first);
         Self { current: Mutex::new(first), generation: AtomicU64::new(0), max, start, pool, dense }
     }
 
@@ -694,6 +861,7 @@ impl HeapSlot {
             let next = old.generation + 1;
             let size = size(next);
             *current = Arc::new(Heap::new(next, size, Self::buckets(size, self.dense), self.pool.clone()));
+            *self.pool.current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&current);
             self.generation.store(next, Release);
         }
         current.clone()
