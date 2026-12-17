@@ -104,13 +104,15 @@ struct Binding {
     sub: u32,
     /// `anc[k]` is the row's `k + 1`th ancestor. A root links to itself at
     /// every distance.
-    anc: [Env; 2],
+    anc: [Env; ANC],
     /// The child of this row whose slot is the placeholder.
     pad: Env,
     top: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<Binding>() == 24);
+/// Ancestors an environment row keeps.
+const ANC: usize = 4;
+const _: () = assert!(std::mem::size_of::<Binding>() == 16 + 4 * ANC);
 
 /// Arguments kept on the stack when there are few.
 struct Args {
@@ -717,7 +719,7 @@ impl Hc {
         self.env.push(Binding {
             slot: 0,
             sub: 0,
-            anc: [0; 2],
+            anc: [0; ANC],
             pad: 0,
             top: 0,
         });
@@ -1302,7 +1304,7 @@ impl Kernel {
         let env = self.h_binding(Binding {
             slot: 0,
             sub,
-            anc: [id; 2],
+            anc: [id; ANC],
             pad: 0,
             top: 0,
         });
@@ -1328,7 +1330,8 @@ impl Kernel {
         }
         let rows = &self.hc.env;
         let parent = rows[env as usize];
-        let anc = [env, parent.anc[0]];
+        let mut anc = [env; ANC];
+        anc[1..].copy_from_slice(&parent.anc[..ANC - 1]);
         let b = Binding {
             slot: x,
             sub: parent.sub,
@@ -1368,14 +1371,14 @@ impl Kernel {
     #[inline(always)]
     fn h_outer(&self, mut env: Env, i: u32) -> Env {
         let mut n = i;
-        while n >= 2 {
-            env = self.hc.env[env as usize].anc[1];
-            n -= 2;
+        while n >= ANC as u32 {
+            env = self.hc.env[env as usize].anc[ANC - 1];
+            n -= ANC as u32;
         }
         if n == 0 {
             env
         } else {
-            self.hc.env[env as usize].anc[0]
+            self.hc.env[env as usize].anc[(n - 1) as usize]
         }
     }
 
