@@ -11,8 +11,6 @@ pub(crate) mod nested;
 mod projection;
 mod quotient;
 mod recursor;
-pub mod nbe;
-mod nbe_derive;
 mod subst;
 mod universe;
 mod whnf;
@@ -93,8 +91,6 @@ pub(super) struct FastConst {
     pub ty: Option<ExprId>,
     pub value: Option<ExprId>,
     pub params: Params,
-    /// Constructor of the projected structure (valid iff `proj_arg != 0`).
-    pub proj_ctor: Name,
     pub flags: u8,
     pub native_op: Option<natural::NatOp>,
     /// If non-zero: `value` is a structure projection wrapper
@@ -106,7 +102,7 @@ pub(super) struct FastConst {
     pub branch_arity: u8,
 }
 
-const _: () = assert!(std::mem::size_of::<FastConst>() == 32);
+const _: () = assert!(std::mem::size_of::<FastConst>() <= 32);
 
 impl FastConst {
     const EMPTY: Self = Self {
@@ -115,7 +111,6 @@ impl FastConst {
         ty: None,
         value: None,
         params: Params::EMPTY,
-        proj_ctor: Name::from_raw(0),
         flags: 0,
         native_op: None,
         proj_arg: 0,
@@ -124,88 +119,45 @@ impl FastConst {
     };
 }
 
-/// Lock-free static syntactic NbE metadata shared across all worker threads
-/// (lazily computed on first touch via relaxed atomics, OS demand-zeroed via
-/// `calloc` at `Seed` creation so load/`seed()` cost is ~0 ms).
+/// Checks shared by all worker threads.
 /// The `checked_closed` direct-mapped cache is sized to the arena (see
-/// `SharedNbeMeta::new`): a fixed maximum would fault in megabytes of
+/// `SharedMeta::new`): a fixed maximum would fault in megabytes of
 /// scattered slots even for tiny inputs, while the cap bounds its cost
 /// on huge ones.
 const SHARED_CHECKED_MIN_BITS: u32 = 12; // 4,096 slots × 8 B = 32 KiB
 const SHARED_CHECKED_MAX_BITS: u32 = 19; // 524,288 slots × 8 B = 4 MiB shared across all workers.
 
-pub(super) struct SharedNbeMeta {
-    /// Bit 63 = ready; bits 0..63 = proof-argument mask for the first 63 args.
-    pub proof_args_63: Box<[std::sync::atomic::AtomicU64]>,
-    /// `0` = uncomputed, `1` = never not-proof (or >= 254 args),
-    /// `2 + arity` = `v_not_proof(NeuConst(name, len))` is true iff `len == arity`.
-    pub not_proof_arity: Box<[std::sync::atomic::AtomicU8]>,
-    /// `0` = uncomputed, `1` = never positive sort (or >= 254 args),
-    /// `2 + arity` = `family_not_prop(name, count)` is true iff `count == arity`.
-    pub pos_sort_arity: Box<[std::sync::atomic::AtomicU8]>,
+pub(super) struct SharedMeta {
     /// Lock-free direct-mapped cache of closed, universe-parameter-free base
     /// `ExprId`s already verified well-typed: `(term_raw << 32) | valid_from`
     /// where `valid_from = max_const_order + 1` (0 = empty).
     pub checked_closed: Box<[std::sync::atomic::AtomicU64]>,
     /// Log2 of `checked_closed.len()`, chosen from the arena size at `Seed`.
     checked_bits: u32,
-    /// Shared compiled `nbe_derive` rule state per `Name`:
-    /// `0` = unknown, `1` = rejected, `id >= 2` = `derive_pool[id - 2]`.
-    pub(self) derive_state: Box<[std::sync::atomic::AtomicU32]>,
-    pub(self) derive_pool: std::sync::RwLock<Vec<Arc<nbe_derive::DRule>>>,
 }
 
-impl SharedNbeMeta {
-    fn new(len: usize, arena_nodes: usize) -> Self {
-        use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
+impl SharedMeta {
+    fn new(arena_nodes: usize) -> Self {
+        use std::sync::atomic::AtomicU64;
         const _: () = assert!(
             std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>()
                 && std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>()
         );
-        const _: () = assert!(
-            std::mem::size_of::<AtomicU32>() == std::mem::size_of::<u32>()
-                && std::mem::align_of::<AtomicU32>() == std::mem::align_of::<u32>()
-        );
-        const _: () = assert!(
-            std::mem::size_of::<AtomicU8>() == std::mem::size_of::<u8>()
-                && std::mem::align_of::<AtomicU8>() == std::mem::align_of::<u8>()
-        );
-        // SAFETY: zero-initialized `u64`/`u32`/`u8` slices have identical representation
-        // and alignment to `AtomicU64`/`AtomicU32`/`AtomicU8`; `vec![0; len]` uses OS `calloc`.
-        let proof_args_63 = unsafe {
-            let raw = Box::into_raw(vec![0u64; len].into_boxed_slice()) as *mut [AtomicU64];
-            Box::from_raw(raw)
-        };
-        let not_proof_arity = unsafe {
-            let raw = Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut [AtomicU8];
-            Box::from_raw(raw)
-        };
-        let pos_sort_arity = unsafe {
-            let raw = Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut [AtomicU8];
-            Box::from_raw(raw)
-        };
         let checked_bits = arena_nodes
             .max(1)
             .next_power_of_two()
             .trailing_zeros()
             .clamp(SHARED_CHECKED_MIN_BITS, SHARED_CHECKED_MAX_BITS);
+        // SAFETY: a zero-initialized `u64` slice has the representation and
+        // alignment of an `AtomicU64` one; `vec![0; len]` uses OS `calloc`.
         let checked_closed = unsafe {
             let raw = Box::into_raw(vec![0u64; 1usize << checked_bits].into_boxed_slice())
                 as *mut [AtomicU64];
             Box::from_raw(raw)
         };
-        let derive_state = unsafe {
-            let raw = Box::into_raw(vec![0u32; len].into_boxed_slice()) as *mut [AtomicU32];
-            Box::from_raw(raw)
-        };
         Self {
-            proof_args_63,
-            not_proof_arity,
-            pos_sort_arity,
             checked_closed,
             checked_bits,
-            derive_state,
-            derive_pool: std::sync::RwLock::new(Vec::new()),
         }
     }
 
@@ -250,7 +202,7 @@ pub struct Seed {
     tables: crate::arena::SharedTables,
     env: Arc<Environment>,
     fast_consts: Arc<[FastConst]>,
-    shared_nbe_meta: Arc<SharedNbeMeta>,
+    shared_meta: Arc<SharedMeta>,
     heights: Arc<DenseHeightMap>,
     theorem_values: Arc<DenseExprMap>,
     structures: Arc<HashMap<Name, projection::Structure>>,
@@ -369,7 +321,7 @@ pub struct Kernel {
     arena: Arena,
     env: Arc<Environment>,
     fast_consts: Option<Arc<[FastConst]>>,
-    shared_nbe_meta: Option<Arc<SharedNbeMeta>>,
+    shared_meta: Option<Arc<SharedMeta>>,
     local_fast: Vec<FastConst>,
     params: HashSet<Name>,
     fuel: usize,
@@ -423,8 +375,6 @@ pub struct Kernel {
     /// `param_lists` (checked types depend on them).
     params_id: u32,
     param_lists: HashMap<Vec<Name>, u32>,
-    /// The first attempt at checking declarations (`nbe`).
-    nbe: nbe::Nbe,
     /// The attempt before that, on hash-consed values (`hc`).
     hc: hc::Hc,
     /// Persistent per-worker compiled IR & reusable buffers for `fast_eval`.
@@ -663,7 +613,6 @@ impl Kernel {
             flags: 0,
             native_op: None,
             proj_arg: 0,
-            proj_ctor: Name::from_raw(0),
             branch_arg: 0,
             branch_arity: 0,
         };
@@ -777,7 +726,6 @@ impl Kernel {
             flags,
             native_op,
             proj_arg: 0,
-            proj_ctor: Name::from_raw(0),
             branch_arg: 0,
             branch_arity: 0,
         };
@@ -1010,7 +958,6 @@ impl Kernel {
                 flags: 0,
                 native_op: None,
                 proj_arg: 0,
-                proj_ctor: Name::from_raw(0),
                 branch_arg: 0,
                 branch_arity: 0,
             };
@@ -1046,29 +993,23 @@ impl Kernel {
         self.params.extend(params.iter().copied());
         self.refuel();
         reset(&mut self.refuted_closed);
-        if hc::enabled()
-            && !self.allow_unsafe
-            && !self.allow_partial
-            && self.hc_check(name, params, ty, value, theorem)
-        {
+        if !self.allow_unsafe && !self.allow_partial {
+            // The hash-consed checker alone decides safe declarations.
+            let accepted = self.hc_check(name, params, ty, value, theorem);
             #[cfg(feature = "profile")]
             if let Some(start) = decl_start {
                 crate::profiler::record_decl_ns(start.elapsed().as_nanos() as u64);
             }
-            return Ok(());
+            return if accepted {
+                Ok(())
+            } else {
+                Err(Error::kinded(
+                    ErrKind::TypeMismatch,
+                    format!("type mismatch in {}", name.as_str()),
+                ))
+            };
         }
-        if nbe::enabled()
-            && !self.allow_unsafe
-            && !self.allow_partial
-            && self.nbe_check(params, ty, value, theorem)
-        {
-            #[cfg(feature = "profile")]
-            if let Some(start) = decl_start {
-                crate::profiler::record_decl_ns(start.elapsed().as_nanos() as u64);
-            }
-            return Ok(());
-        }
-        crate::profile_span!("fallback_kernel");
+        // Unsafe and partial declarations: the substitution kernel.
         if self.session {
             let mut sorted = params.to_vec();
             sorted.sort_unstable_by_key(|name| name.as_str());
@@ -1143,7 +1084,6 @@ impl Kernel {
             flags |= FLAG_NATIVE;
         }
         let mut proj_arg = 0u8;
-        let mut proj_ctor = Name::from_raw(0);
         let mut branch_arg = 0u8;
         let mut branch_arity = 0u8;
         if let Some(val) = constant.value {
@@ -1159,9 +1099,8 @@ impl Kernel {
                     Node::Proj(struct_name, _, inner)
                         if *self.arena.get(inner) == Node::Bvar(0) =>
                     {
-                        if let Some(info) = self.structures.get(&struct_name) {
+                        if self.structures.contains_key(&struct_name) {
                             proj_arg = lam_count as u8;
-                            proj_ctor = info.ctor;
                         }
                     }
                     Node::App(..) => {
@@ -1239,7 +1178,6 @@ impl Kernel {
             flags,
             native_op,
             proj_arg,
-            proj_ctor,
             branch_arg,
             branch_arity,
         };
@@ -1431,10 +1369,10 @@ impl Kernel {
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
         let fast_consts: Arc<[FastConst]> = std::mem::take(&mut self.local_fast).into();
-        let shared_nbe_meta =
-            Arc::new(SharedNbeMeta::new(fast_consts.len(), arena.checkpoint()));
+        let shared_meta =
+            Arc::new(SharedMeta::new(arena.checkpoint()));
         self.fast_consts = Some(fast_consts.clone());
-        self.shared_nbe_meta = Some(shared_nbe_meta.clone());
+        self.shared_meta = Some(shared_meta.clone());
         if std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1") {
             let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
             let vm = |k: &str| {
@@ -1463,7 +1401,7 @@ impl Kernel {
             tables: crate::arena::SharedTables::freeze(),
             env: self.env.clone(),
             fast_consts,
-            shared_nbe_meta,
+            shared_meta,
             heights: self.heights.clone(),
             theorem_values: self.theorem_values.clone(),
             structures: self.structures.clone(),
@@ -1493,7 +1431,6 @@ impl Kernel {
         reset(&mut self.loose_mask_cache);
         if self.arena.checkpoint() > self.session_start {
             self.arena.truncate(self.session_start);
-            self.nbe.invalidate_arena_only();
             self.hc.clear();
         }
     }
@@ -1520,7 +1457,7 @@ impl Kernel {
             arena: Arena::overlay(seed.arena.clone()),
             env: seed.env.clone(),
             fast_consts: Some(seed.fast_consts.clone()),
-            shared_nbe_meta: Some(seed.shared_nbe_meta.clone()),
+            shared_meta: Some(seed.shared_meta.clone()),
             heights: seed.heights.clone(),
             theorem_values: seed.theorem_values.clone(),
             structures: seed.structures.clone(),
@@ -1656,7 +1593,6 @@ impl Kernel {
         if self.arena.checkpoint() > floor {
             self.arena.truncate(floor);
             reset(&mut self.local_theorem_values);
-            self.nbe.invalidate();
             self.hc.clear();
         }
     }
@@ -1797,7 +1733,7 @@ const fn skip_checks() -> bool {
 pub(crate) fn hc_statistics() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     format!(
-        "hc accepted {}, left to nbe {}, steps {}, heap clears {} (order {}, size {}), shared checks {}",
+        "hc accepted {}, rejected {}, steps {}, heap clears {} (order {}, size {}), shared checks {}",
         hc::ACCEPTED.load(Relaxed),
         hc::STOPPED.load(Relaxed),
         hc::STEPS.load(Relaxed),

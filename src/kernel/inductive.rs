@@ -578,14 +578,8 @@ impl Kernel {
                     ));
                 }
             }
-            let nbe_sorts =
-                self.nbe_ctor_field_sorts(&decl.params, parameters, &domains[p..]);
             let mut recursive = Vec::new();
-            let mut ctx = if nbe_sorts.is_none() {
-                parameters.to_vec()
-            } else {
-                Vec::new()
-            };
+            let mut ctx = parameters.to_vec();
             for (i, &field) in domains[p..].iter().enumerate() {
                 if self.mentions(field, &decl.name)? {
                     let mut reduced = self.whnf(field, 0)?;
@@ -641,14 +635,8 @@ impl Kernel {
                         }
                     }
                 }
-                let field_sort = match &nbe_sorts {
-                    Some(sorts) => sorts[i],
-                    None => {
-                        let s = self.sort_of(field, &mut ctx, 0)?;
-                        ctx.push(field);
-                        s
-                    }
-                };
+                let field_sort = self.sort_of(field, &mut ctx, 0)?;
+                ctx.push(field);
                 if !is_prop && !self.level_eq(Univ::max(level, field_sort), level)? {
                     return Err(Error::new("invalid inductive constructor field universe".into()));
                 }
@@ -851,14 +839,8 @@ impl Kernel {
                     ));
                 }
             }
-            let nbe_sorts =
-                self.nbe_ctor_field_sorts(&decl.params, parameters, &domains[p..]);
             let mut recursive = Vec::new();
-            let mut ctx = if nbe_sorts.is_none() {
-                parameters.to_vec()
-            } else {
-                Vec::new()
-            };
+            let mut ctx = parameters.to_vec();
             for (i, &field) in domains[p..].iter().enumerate() {
                 if self.mentions(field, &decl.name)? {
                     let mut reduced = self.whnf(field, 0)?;
@@ -914,14 +896,8 @@ impl Kernel {
                         }
                     }
                 }
-                let field_sort = match &nbe_sorts {
-                    Some(sorts) => sorts[i],
-                    None => {
-                        let s = self.sort_of(field, &mut ctx, 0)?;
-                        ctx.push(field);
-                        s
-                    }
-                };
+                let field_sort = self.sort_of(field, &mut ctx, 0)?;
+                ctx.push(field);
                 if !is_prop && !self.level_eq(Univ::max(level, field_sort), level)? {
                     return Err(Error::new("invalid inductive constructor field universe".into()));
                 }

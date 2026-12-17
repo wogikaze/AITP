@@ -10,4 +10,4 @@ pub mod store;
 mod tests;
 
 pub use arithmetic::{MAX_BITS, NatOp, NatResult, NatValue};
-pub use store::{NatError, NatId, NatOutcome, NatStore};
+pub use store::{NatId, NatOutcome, NatStore};

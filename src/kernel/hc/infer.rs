@@ -246,7 +246,7 @@ impl Kernel {
     #[inline(never)]
     fn h_infer_shared(&mut self, v: V, origin: u32) -> R<V> {
         let e = expr(origin);
-        let shared = self.shared_nbe_meta.clone();
+        let shared = self.shared_meta.clone();
         if let Some(shared) = &shared
             && shared.is_checked_closed(e, self.order_limit).is_some()
         {

@@ -8,10 +8,9 @@
 //! declaration to the next until it grows too large, so the facts it holds
 //! (types, normal forms, equalities) are shared by consecutive declarations.
 //!
-//! Like the NbE checker, it only ever accepts: whenever it cannot establish
-//! that a declaration is well typed, it stops (`Stop`) and the declaration is
-//! left to the NbE checker, and then to the substitution kernel, which
-//! decide it. So it must be sound, but need not be complete.
+//! It alone decides safe declarations: whenever it cannot establish that a
+//! declaration is well typed, it stops (`Stop`) and the declaration is
+//! rejected. So it must be sound, and complete on well-typed declarations.
 
 use super::{
     FLAG_HAS_VALUE, FLAG_INDUCTIVE, FLAG_PARTIAL, FLAG_QUOTIENT, FLAG_RECURSOR, FLAG_UNSAFE, Kernel,
@@ -31,7 +30,7 @@ mod eq;
 mod infer;
 mod reduce;
 
-/// Giving up: the declaration is left to the NbE checker.
+/// Giving up: the declaration is rejected.
 #[derive(Debug)]
 pub(super) struct Stop(pub u32);
 
@@ -56,10 +55,10 @@ const ABS: u32 = 1 << 31;
 /// A closed value put in the environment slots a body never reads.
 const PLACEHOLDER: V = 1;
 
-/// Steps after which a declaration is left to the NbE checker.
-const STEP_LIMIT: u64 = 8_000_000;
-/// Recursion depth after which a declaration is left to the NbE checker.
-const DEPTH_LIMIT: u32 = 20_000;
+/// Steps after which a declaration is rejected (in effect, none).
+const STEP_LIMIT: u64 = u64::MAX / 2;
+/// Recursion depth after which a declaration is rejected.
+const DEPTH_LIMIT: u32 = 2_000_000;
 
 /// A binder body: either a source expression with its environment
 /// (`Scope(expr, env)`), or a value abstracted over a unique local
@@ -356,7 +355,7 @@ struct Ctor {
     fields: u32,
 }
 
-/// Declarations checked and left to the NbE checker, for the diagnostics.
+/// Declarations accepted and rejected, for the diagnostics.
 pub(super) static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 pub(super) static STOPPED: AtomicU64 = AtomicU64::new(0);
 pub(super) static SHARED_HITS: AtomicU64 = AtomicU64::new(0);
@@ -365,11 +364,6 @@ pub(super) static CLEARS: AtomicU64 = AtomicU64::new(0);
 pub(super) static CLEAR_ORDER: AtomicU64 = AtomicU64::new(0);
 pub(super) static CLEAR_SIZE: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the hash-consed checker runs (`AITP_HC=0` turns it off).
-pub(super) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("AITP_HC").map_or(true, |v| v != "0"))
-}
 
 /// `AITP_HC_STEPS=N` prints the steps of every declaration that takes at
 /// least N, in leck-kernel's `ST` format, to compare the two.

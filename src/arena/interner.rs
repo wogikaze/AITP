@@ -1470,23 +1470,7 @@ impl Arena {
         (self.get(id) as *const Node, self.meta_of(id))
     }
 
-    /// Return the node and whether it is closed (no loose bound variables).
-    #[inline]
-    pub(crate) fn node_and_closed(&self, id: ExprId) -> (&Node, bool) {
-        (self.get(id), (self.meta_of(id) & BVAR_MASK_ALL) == 0)
-    }
 
-    /// Return the node, whether it is closed, and whether it contains any
-    /// universe parameters.
-    #[inline]
-    pub(crate) fn node_closed_univ(&self, id: ExprId) -> (&Node, bool, bool) {
-        let m = self.meta_of(id);
-        (
-            self.get(id),
-            (m & BVAR_MASK_ALL) == 0,
-            (m & UNIV_PARAM_BIT) != 0,
-        )
-    }
 
     /// Exact loose-bvar bitmask for indices `0..BVAR_MASK_BITS`, with
     /// `BVAR_MASK_OVERFLOW` set if any loose bvar `>= BVAR_MASK_BITS` may occur.

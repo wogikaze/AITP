@@ -456,6 +456,7 @@ impl NatStore {
     }
 
     /// A number as a `BigUint`.
+    #[cfg(test)]
     pub fn value(&mut self, id: NatId, arena: &Arena) -> Result<BigUint, NatError> {
         self.ensure(id, arena)?;
         Ok(self.peek(id).to_biguint())
@@ -595,11 +596,4 @@ impl NatStore {
         }
     }
 
-    /// Decimal digits, for diagnostics.
-    pub fn display(&mut self, id: NatId, arena: &Arena) -> String {
-        match self.value(id, arena) {
-            Ok(value) => value.to_string(),
-            Err(_) => "<evicted>".into(),
-        }
-    }
 }
