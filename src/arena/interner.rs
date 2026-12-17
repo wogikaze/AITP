@@ -15,6 +15,7 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut std::ffi::c_void;
     fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+    fn close(fd: i32) -> i32;
     fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
 }
 
@@ -41,6 +42,11 @@ impl BulkSlab {
         }
         // Round up to 2 MiB multiple for clean THP backing.
         let aligned_bytes = (bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+        if file_slabs()
+            && let Some(slab) = file_slab(aligned_bytes)
+        {
+            return Some(slab);
+        }
         let ptr = unsafe {
             mmap(
                 std::ptr::null_mut(),
@@ -69,8 +75,81 @@ impl BulkSlab {
     }
 }
 
+/// A slab in a shared mapping of an unnamed temporary file. A background
+/// thread drops its pages from the resident set every few milliseconds
+/// (`MADV_DONTNEED`); they stay in the page cache, and the next access maps
+/// them again. A shared file mapping loses no data this way: the pages are
+/// the file's. Only nodes in use stay resident, as kefir keeps its nodes.
+#[cfg(target_os = "linux")]
+fn file_slab(bytes: usize) -> Option<BulkSlab> {
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_SHARED: i32 = 1;
+    const O_TMPFILE: i32 = 0o20000000 | 0o200000;
+    let open = |dir: &std::path::Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_TMPFILE)
+            .open(dir)
+            .ok()
+    };
+    let file = open(&std::env::temp_dir()).or_else(|| open(std::path::Path::new(".")))?;
+    file.set_len(bytes as u64).ok()?;
+    let fd = file.into_raw_fd();
+    let ptr = unsafe { mmap(std::ptr::null_mut(), bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
+    // The mapping keeps the file alive.
+    unsafe { close(fd) };
+    if ptr.is_null() || ptr as isize == -1 {
+        return None;
+    }
+    FILE_SLABS.lock().unwrap().push((ptr as usize, bytes));
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let ms = std::env::var("AITP_FILE_SLAB_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                // The lock keeps a slab mapped while it is advised.
+                let slabs = FILE_SLABS.lock().unwrap();
+                for &(p, n) in slabs.iter() {
+                    const MADV_DONTNEED: i32 = 4;
+                    unsafe { madvise(p as *mut std::ffi::c_void, n, MADV_DONTNEED) };
+                }
+            }
+        });
+    });
+    Some(BulkSlab {
+        ptr: ptr as *mut u8,
+        bytes,
+    })
+}
+
+/// The mapped file slabs: address and length.
+#[cfg(target_os = "linux")]
+static FILE_SLABS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether large slabs are file-backed (`AITP_FILE_SLAB=1`). Off by
+/// default: while the workers' heaps dominate the peak, the page faults
+/// cost more time than the released pages save.
+#[cfg(target_os = "linux")]
+fn file_slabs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AITP_FILE_SLAB").is_ok_and(|v| v == "1"))
+}
+
 impl Drop for BulkSlab {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        FILE_SLABS
+            .lock()
+            .unwrap()
+            .retain(|&(p, _)| p != self.ptr as usize);
         #[cfg(target_os = "linux")]
         unsafe {
             let _ = munmap(self.ptr as *mut std::ffi::c_void, self.bytes);

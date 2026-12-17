@@ -102,13 +102,15 @@ struct Memo {
 struct Binding {
     slot: V,
     sub: u32,
-    /// `jump[0]` is this row, `jump[k]` its `k`th ancestor. A root links to
-    /// itself at every distance.
-    jump: [Env; 9],
+    /// `anc[k]` is the row's `k + 1`th ancestor. A root links to itself at
+    /// every distance.
+    anc: [Env; 4],
     /// The child of this row whose slot is the placeholder.
     pad: Env,
     top: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<Binding>() == 32);
 
 /// Arguments kept on the stack when there are few.
 struct Args {
@@ -425,6 +427,12 @@ fn heap_limit() -> usize {
     })
 }
 
+/// Report peak RSS growth after each declaration (`AITP_RSS_TRACE`).
+fn rss_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AITP_RSS_TRACE").is_some())
+}
+
 fn debug() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("AITP_HC_DEBUG").is_some())
@@ -627,7 +635,7 @@ impl Hc {
         self.env.push(Binding {
             slot: 0,
             sub: 0,
-            jump: [0; 9],
+            anc: [0; 4],
             pad: 0,
             top: 0,
         });
@@ -645,6 +653,27 @@ impl Hc {
             return;
         }
         CLEARS.fetch_add(1, Relaxed);
+        if std::env::var_os("AITP_HC_SIZES").is_some() {
+            let h = &*self;
+            let hm = |cap: usize, entry: usize| cap * (entry + 1);
+            use std::mem::size_of;
+            eprintln!(
+                "CLR val {} memo {} args {} ids {} env {} free {} eids {} eval {} replaced {} equal {} binders {} univ {} levels {} ueq {} | MB val {:.1} memo {:.1} args {:.1} ids {:.1} env {:.1} free {:.1} eids {:.1} eval {:.1} replaced {:.1} equal {:.1}",
+                h.val.capacity(), h.memo.capacity(), h.args.capacity(), h.ids.entries.len(), h.env.capacity(),
+                h.free.len(), h.eids.entries.len(), h.eval.slots.len(), h.replaced.capacity(), h.equal.capacity(),
+                h.checked_binders.capacity(), h.univ_done.capacity(), h.levels_done.capacity(), h.univ_eq.capacity(),
+                (h.val.capacity() * size_of::<Val>()) as f64 / 1e6,
+                (h.memo.capacity() * size_of::<Memo>()) as f64 / 1e6,
+                (h.args.capacity() * 4) as f64 / 1e6,
+                (h.ids.entries.len() * 8) as f64 / 1e6,
+                (h.env.capacity() * size_of::<Binding>()) as f64 / 1e6,
+                (h.free.len() * size_of::<(u32, u128)>()) as f64 / 1e6,
+                (h.eids.entries.len() * 8) as f64 / 1e6,
+                (h.eval.slots.len() * 16) as f64 / 1e6,
+                hm(h.replaced.capacity(), 16) as f64 / 1e6,
+                hm(h.equal.capacity(), 12) as f64 / 1e6,
+            );
+        }
         if self.val.len() > 4 * heap_limit() || self.env.len() > 8 * heap_limit() {
             let subs = std::mem::take(&mut self.subs);
             let subs_map = std::mem::take(&mut self.subs_map);
@@ -735,11 +764,30 @@ impl Kernel {
         self.hc.computations = COMPUTATIONS;
         let result = self.hc_declaration(params, ty, value, theorem);
         let steps = self.hc.steps;
+        if rss_trace() {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let hwm = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+                s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+            }).unwrap_or(0);
+            if hwm > LAST.swap(hwm, Relaxed) {
+                eprintln!("HWM {hwm} KB after {name} steps {steps} vals {}", self.hc.val.len());
+            }
+        }
         if crate::diag::level() >= crate::diag::BASIC {
             STEPS.fetch_add(steps, Relaxed);
         }
         if steps >= step_report() {
             eprintln!("ST {steps} {} {name} @{}", self.hc.val.len(), self.line);
+            if std::env::var_os("AITP_HC_SIZES").is_some() {
+                let h = &self.hc;
+                eprintln!(
+                    "SZ val {}/{} args {}/{} memo {}/{} ids {} env {}/{} free {} eids {} eval {} replaced {} equal {} binders {}",
+                    h.val.len(), h.val.capacity(), h.args.len(), h.args.capacity(),
+                    h.memo.len(), h.memo.capacity(), h.ids.entries.len(), h.env.len(), h.env.capacity(),
+                    h.free.len(), h.eids.entries.len(), h.eval.slots.len(), h.replaced.capacity(),
+                    h.equal.capacity(), h.checked_binders.capacity()
+                );
+            }
         }
         match result {
             Ok(()) => {
@@ -1057,7 +1105,7 @@ impl Kernel {
         let env = self.h_binding(Binding {
             slot: 0,
             sub,
-            jump: [id; 9],
+            anc: [id; 4],
             pad: 0,
             top: 0,
         });
@@ -1082,28 +1130,18 @@ impl Kernel {
             if let Some(id) = self
                 .hc
                 .eids
-                .register(nodes.len(), hash, |i| nodes[i].jump[1] == env && nodes[i].slot == x)
+                .register(nodes.len(), hash, |i| nodes[i].anc[0] == env && nodes[i].slot == x)
             {
                 return id;
             }
         }
         let rows = &self.hc.env;
         let parent = rows[env as usize];
-        let jump = [
-            rows.len() as u32,
-            env,
-            parent.jump[1],
-            parent.jump[2],
-            parent.jump[3],
-            parent.jump[4],
-            parent.jump[5],
-            parent.jump[6],
-            parent.jump[7],
-        ];
+        let anc = [env, parent.anc[0], parent.anc[1], parent.anc[2]];
         let b = Binding {
             slot: x,
             sub: parent.sub,
-            jump,
+            anc,
             pad: 0,
             top: merge(parent.top, self.h_top(x)),
         };
@@ -1139,11 +1177,15 @@ impl Kernel {
     #[inline(always)]
     fn h_outer(&self, mut env: Env, i: u32) -> Env {
         let mut n = i;
-        while n >= 8 {
-            env = self.hc.env[env as usize].jump[8];
-            n -= 8;
+        while n >= 4 {
+            env = self.hc.env[env as usize].anc[3];
+            n -= 4;
         }
-        self.hc.env[env as usize].jump[(n & 7) as usize]
+        if n == 0 {
+            env
+        } else {
+            self.hc.env[env as usize].anc[(n - 1) as usize]
+        }
     }
 
     #[inline(always)]
@@ -1248,9 +1290,9 @@ impl Kernel {
             len += 1;
             if slot != row.slot {
                 last = len;
-                scope = row.jump[1];
+                scope = row.anc[0];
             }
-            old = row.jump[1];
+            old = row.anc[0];
             fields >>= 1;
         }
         if old != root {
@@ -1531,7 +1573,7 @@ impl Kernel {
                         while self.hc.env[env as usize].slot != 0 {
                             let e = self.hc.env[env as usize];
                             todo.push(e.slot);
-                            env = e.jump[1];
+                            env = e.anc[0];
                         }
                     }
                 }
@@ -1565,7 +1607,7 @@ impl Kernel {
         while self.hc.env[env as usize].slot != 0 {
             let e = self.hc.env[env as usize];
             args.push(self.h_replace(e.slot, x, a)?);
-            env = e.jump[1];
+            env = e.anc[0];
         }
         for &k in args.as_slice().iter().rev() {
             env = self.h_push(env, k);
