@@ -119,6 +119,10 @@ pub(crate) struct ParamListTable {
     lists: Vec<&'static [Name]>,
     ids: crate::hash::HashMap<&'static [Name], u32>,
     chunks: Vec<Vec<Name>>,
+    /// On a frozen table: the entries every thread adds over it.
+    layer: Option<std::sync::Arc<super::intern::SharedLayer<&'static [Name]>>>,
+    /// On a layer over such a table: where entries go (`ids` caches them).
+    shared: Option<std::sync::Arc<super::intern::SharedLayer<&'static [Name]>>>,
 }
 
 impl ParamListTable {
@@ -129,6 +133,8 @@ impl ParamListTable {
             lists: Vec::with_capacity(64),
             ids: crate::hash::HashMap::default(),
             chunks: Vec::new(),
+            layer: None,
+            shared: None,
         };
         let empty: &'static [Name] = &[];
         t.lists.push(empty);
@@ -139,10 +145,12 @@ impl ParamListTable {
     fn overlay(base: std::sync::Arc<ParamListTable>) -> Self {
         Self {
             base_len: base.len(),
+            shared: base.layer.clone(),
             base: Some(base),
             lists: Vec::new(),
             ids: crate::hash::HashMap::default(),
             chunks: Vec::new(),
+            layer: None,
         }
     }
 
@@ -186,6 +194,13 @@ impl ParamListTable {
         if let Some(id) = self.find(slice) {
             return id;
         }
+        if let Some(shared) = &self.shared {
+            // Shared entries live as long as the process.
+            let id = shared.intern(slice, || &*Box::leak(slice.to_vec().into_boxed_slice()));
+            let stored = shared.get(id);
+            self.ids.insert(stored, id);
+            return id;
+        }
         let id = self.len();
         debug_assert!(id <= PARAM_INDEX_MASK, "param list table overflow");
         let stored = self.alloc_slice(slice);
@@ -201,7 +216,10 @@ impl ParamListTable {
         }
         match &self.base {
             Some(base) if id < self.base_len => base.get(id),
-            _ => self.lists[(id - self.base_len) as usize],
+            _ => match &self.shared {
+                Some(shared) => shared.get(id),
+                None => self.lists[(id - self.base_len) as usize],
+            },
         }
     }
 }
@@ -303,7 +321,19 @@ pub(crate) fn freeze_params() -> std::sync::Arc<ParamListTable> {
     BASE_PARAM_LISTS.set((std::ptr::null(), 0));
     PARAM_LISTS.with(|t| {
         let mut table = t.borrow_mut();
-        let frozen = std::sync::Arc::new(std::mem::replace(&mut *table, ParamListTable::new()));
+        if table.shared.is_some()
+            && let Some(base) = table.base.clone()
+        {
+            // Already a layer every thread shares: freezing again changes
+            // nothing.
+            if base.base.is_none() {
+                BASE_PARAM_LISTS.set((base.lists.as_ptr(), base.lists.len() as u32));
+            }
+            return base;
+        }
+        let mut frozen = std::mem::replace(&mut *table, ParamListTable::new());
+        frozen.layer = Some(std::sync::Arc::new(super::intern::SharedLayer::new(frozen.len())));
+        let frozen = std::sync::Arc::new(frozen);
         if frozen.base.is_none() {
             BASE_PARAM_LISTS.set((frozen.lists.as_ptr(), frozen.lists.len() as u32));
         }
