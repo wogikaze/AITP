@@ -310,7 +310,7 @@ impl Kernel {
     // -----------------------------------------------------------------------
     // Natural number literals
 
-    fn h_number(&mut self, x: V) -> R<Option<NatLit>> {
+    pub(super) fn h_number(&mut self, x: V) -> R<Option<NatLit>> {
         let n = self.h_whnf(x)?;
         Ok(match self.h_node(n) {
             Nat(k) => Some(k),

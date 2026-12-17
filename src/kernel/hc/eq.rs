@@ -1,9 +1,12 @@
 //! Definitional equality of values, by lazy delta reduction as in Lean.
 
 use super::*;
+use crate::kernel::natural::NatOp;
 
 /// Steps a speculative comparison may take before it is abandoned.
 const SPECULATION: u64 = 3072;
+/// The congruence budget for natural number operations.
+const NUMERIC_SPECULATION: u64 = 65536;
 
 impl Kernel {
     /// Alpha equivalence, without unfolding or proof irrelevance.
@@ -78,6 +81,11 @@ impl Kernel {
     /// A congruence (or comparison) under a small budget. An interrupted
     /// comparison is never memoized.
     fn h_speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
+        self.h_speculate_within(a, b, congr, SPECULATION)
+    }
+
+    /// `h_speculate` with a budget of `budget` steps.
+    fn h_speculate_within(&mut self, a: V, b: V, congr: bool, budget: u64) -> R<Option<bool>> {
         // A large eliminator on a proof can reduce on one proof and stay
         // stuck on another: compare as Lean does, by reducing first.
         if congr
@@ -98,7 +106,7 @@ impl Kernel {
             };
         }
         let depth = self.hc.depth;
-        self.hc.budget = (self.hc.steps + SPECULATION).min(STEP_LIMIT);
+        self.hc.budget = (self.hc.steps + budget).min(STEP_LIMIT);
         self.hc.speculating = true;
         let r = if congr {
             self.h_eq_args(a, b)
@@ -117,6 +125,13 @@ impl Kernel {
         } else {
             r.map(Some)
         }
+    }
+
+    /// The budget for comparing the arguments of two applications of the
+    /// same head first: a natural number operation's operands can be costly
+    /// to evaluate, so they get a larger one.
+    fn h_congruence_budget(&self, a: V) -> u64 {
+        if self.h_numeric(a) { NUMERIC_SPECULATION } else { SPECULATION }
     }
 
     /// Whether `x`, an argument in the same position as one with a
@@ -174,6 +189,25 @@ impl Kernel {
             if a == b {
                 return Ok(true);
             }
+            // `x + k` against `y + l`: compare offsets before comparing
+            // arguments or evaluating, so that equal bases need neither.
+            if (self.h_numeric(a) || self.h_numeric(b))
+                && !matches!(self.h_node(a), Sort(_) | Pi(..) | Lam(..))
+                && !matches!(self.h_node(b), Sort(_) | Pi(..) | Lam(..))
+            {
+                match self.h_cancel_offsets(a, b)? {
+                    Offsets::Decided(r) => return Ok(r),
+                    Offsets::Bases(x, y) => {
+                        // A different (equivalent) problem: the earlier forms
+                        // of each side no longer stand for the new sides.
+                        a = x;
+                        b = y;
+                        path_len = 0;
+                        continue;
+                    }
+                    Offsets::Unknown => {}
+                }
+            }
             match (self.h_node(a), self.h_node(b)) {
                 (Sort(l), Sort(r)) => return self.h_univ_eq(l, r),
                 (Pi(d, s), Pi(e, t)) | (Lam(d, s), Lam(e, t)) => {
@@ -192,7 +226,8 @@ impl Kernel {
                 (App(..), App(..))
                     if self.h_head(a) == self.h_head(b)
                         && !matches!(self.h_node(self.h_head(a)), Lam(..) | Let(..) | Local(..))
-                        && self.h_speculate(a, b, true)? == Some(true) =>
+                        && self.h_speculate_within(a, b, true, self.h_congruence_budget(a))?
+                            == Some(true) =>
                 {
                     return Ok(true);
                 }
@@ -278,6 +313,8 @@ impl Kernel {
                 a = self.h_delta(a)?;
                 continue;
             }
+            // `x + k` against `y + l`: take the common offset off both sides
+            // first, so that equal bases need not be evaluated.
             // As in Lean's lazy delta loop, evaluate literals only when both
             // sides are closed.
             let closed = (na || nb) && self.h_top(a) == 0 && self.h_top(b) == 0;
@@ -415,6 +452,114 @@ impl Kernel {
         }
         Ok(true)
     }
+
+    /// `v` as `base + k`, peeling `Nat.succ` and `Nat.add _ k` (with `k`
+    /// a literal after reduction), and unfolding projection functions such
+    /// as `HAdd.hAdd` on the way; `base` is 0 for a literal.
+    fn h_offset(&mut self, mut v: V) -> R<(V, u64)> {
+        let names = self.hc_names();
+        let mut k = 0u64;
+        let mut unfold = 16;
+        loop {
+            match self.h_node(v) {
+                Nat(n) => {
+                    return Ok(match n.to_u64().and_then(|n| n.checked_add(k)) {
+                        Some(t) => (0, t),
+                        None => (v, k),
+                    });
+                }
+                Const(z, _) if z == names.zero => return Ok((0, k)),
+                App(f, _, len) => {
+                    let Const(n, ls) = self.h_node(f) else {
+                        return Ok((v, k));
+                    };
+                    let fc = self.fast_const(n);
+                    if ls.is_empty() && len == 1 && n == names.succ {
+                        let Some(t) = k.checked_add(1) else {
+                            return Ok((v, k));
+                        };
+                        k = t;
+                        v = self.h_slice(v)[0];
+                        continue;
+                    }
+                    if ls.is_empty()
+                        && len == 2
+                        && fc.is_some_and(|fc| fc.native_op == Some(NatOp::Add))
+                    {
+                        let (x, y) = (self.h_slice(v)[0], self.h_slice(v)[1]);
+                        // Only a summand that is cheaply a literal: evaluating
+                        // it could cost what comparing offsets saves.
+                        let Some(l) = self.h_cheap_number(y)? else {
+                            return Ok((v, k));
+                        };
+                        let Some(t) = l.to_u64().and_then(|l| l.checked_add(k)) else {
+                            return Ok((v, k));
+                        };
+                        k = t;
+                        v = x;
+                        continue;
+                    }
+                    if unfold > 0 && fc.is_some_and(|fc| fc.proj_arg != 0) {
+                        unfold -= 1;
+                        let w = self.h_delta(v)?;
+                        if w == v {
+                            return Ok((v, k));
+                        }
+                        v = self.h_core(w)?;
+                        continue;
+                    }
+                    return Ok((v, k));
+                }
+                _ => return Ok((v, k)),
+            }
+        }
+    }
+
+    /// `x` as a literal, if its reduction takes few steps.
+    fn h_cheap_number(&mut self, x: V) -> R<Option<NatLit>> {
+        if let Nat(n) = self.h_node(x) {
+            return Ok(Some(n));
+        }
+        let (budget, speculating, depth) = (self.hc.budget, self.hc.speculating, self.hc.depth);
+        let limit = (self.hc.steps + SPECULATION).min(budget);
+        self.hc.budget = limit;
+        self.hc.speculating = true;
+        let r = self.h_number(x);
+        let expired = self.hc.steps >= limit;
+        self.hc.budget = budget;
+        self.hc.speculating = speculating;
+        self.hc.depth = depth;
+        if expired {
+            if self.hc.steps >= budget {
+                stop!();
+            }
+            return Ok(None);
+        }
+        r
+    }
+
+    /// Compare `x + k` with `y + l` by their offsets: decided when the
+    /// bases are the same value (`x + k = x + l` iff `k = l`), reduced to the
+    /// bases when the offsets agree and are positive.
+    fn h_cancel_offsets(&mut self, a: V, b: V) -> R<Offsets> {
+        let (x, k) = self.h_offset(a)?;
+        let (y, l) = self.h_offset(b)?;
+        if x == y && x != 0 {
+            return Ok(Offsets::Decided(k == l));
+        }
+        if k == l && k > 0 && x != 0 && y != 0 {
+            return Ok(Offsets::Bases(x, y));
+        }
+        Ok(Offsets::Unknown)
+    }
+
+}
+
+/// What comparing offsets found (`h_cancel_offsets`).
+enum Offsets {
+    Decided(bool),
+    Bases(V, V),
+    Unknown,
 }
 
 pub(super) fn nat_eq(a: NatLit, b: NatLit) -> bool {
