@@ -1424,8 +1424,8 @@ impl Kernel {
 
     #[inline(always)]
     fn h_eval(&mut self, e: ExprId, env: Env) -> R<V> {
-        let (node, meta) = self.arena.node_meta(e);
-        if let Node::Bvar(i) = node {
+        let (word, meta) = self.arena.word_meta(e);
+        if let Some(i) = crate::arena::packed::as_bvar(word) {
             return self.h_slot(env, u32::try_from(i).map_err(|_| Stop(line!()))?);
         }
         let mask = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
@@ -1444,10 +1444,10 @@ impl Kernel {
         if cached != 0 {
             return Ok(cached);
         }
-        if let Node::App(f, a) = node {
+        if let Some((f, a)) = crate::arena::packed::as_app(word) {
             return self.h_eval_app(e, f, a, env, key);
         }
-        self.h_evaluate(e, node, env, key)
+        self.h_evaluate(e, self.arena.get(e), env, key)
     }
 
     /// An application, kept apart from the larger evaluator frame: it is
@@ -1482,22 +1482,22 @@ impl Kernel {
     #[inline(always)]
     fn h_eval_call(&mut self, f: ExprId, a: ExprId, env: Env) -> R<V> {
         let last = self.h_eval(a, env)?;
-        let Node::App(f, a) = self.arena.get(f) else {
+        let Some((f, a)) = self.arena.app(f) else {
             let head = self.h_eval(f, env)?;
             return Ok(self.h_fixed(head, &[last]));
         };
         let b = self.h_eval(a, env)?;
-        let Node::App(f, a) = self.arena.get(f) else {
+        let Some((f, a)) = self.arena.app(f) else {
             let head = self.h_eval(f, env)?;
             return Ok(self.h_fixed(head, &[b, last]));
         };
         let c = self.h_eval(a, env)?;
-        let Node::App(f, a) = self.arena.get(f) else {
+        let Some((f, a)) = self.arena.app(f) else {
             let head = self.h_eval(f, env)?;
             return Ok(self.h_fixed(head, &[c, b, last]));
         };
         let d = self.h_eval(a, env)?;
-        let Node::App(mut f, mut a) = self.arena.get(f) else {
+        let Some((mut f, mut a)) = self.arena.app(f) else {
             let head = self.h_eval(f, env)?;
             return Ok(self.h_fixed(head, &[d, c, b, last]));
         };
@@ -1508,9 +1508,9 @@ impl Kernel {
         stack[12] = d;
         for at in (0..12).rev() {
             stack[at] = self.h_eval(a, env)?;
-            match self.arena.get(f) {
-                Node::App(g, x) => (f, a) = (g, x),
-                _ => {
+            match self.arena.app(f) {
+                Some((g, x)) => (f, a) = (g, x),
+                None => {
                     let head = self.h_eval(f, env)?;
                     return Ok(self.h_apps(head, &stack[at..]));
                 }
@@ -1519,9 +1519,9 @@ impl Kernel {
         let mut tail: Vec<V> = stack.iter().rev().copied().collect();
         loop {
             tail.push(self.h_eval(a, env)?);
-            match self.arena.get(f) {
-                Node::App(g, x) => (f, a) = (g, x),
-                _ => {
+            match self.arena.app(f) {
+                Some((g, x)) => (f, a) = (g, x),
+                None => {
                     let head = self.h_eval(f, env)?;
                     tail.reverse();
                     return Ok(self.h_apps(head, &tail));

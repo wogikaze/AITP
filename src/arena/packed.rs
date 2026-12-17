@@ -75,6 +75,21 @@ pub(crate) fn wide_word(index: usize) -> u64 {
     other(WIDE, index as u64)
 }
 
+/// The word of a node that [`pack`] cannot pack: read the node instead.
+pub(crate) const UNPACKED: u64 = OTHER | WIDE << KIND_SHIFT | PAYLOAD;
+
+/// An application's function and argument, if `word` is one.
+#[inline(always)]
+pub(crate) fn as_app(word: u64) -> Option<(ExprId, ExprId)> {
+    (word >> 62 == 0).then(|| (id(word >> ID_BITS & ID_MASK), id(word & ID_MASK)))
+}
+
+/// A bound variable's index, if `word` is one.
+#[inline(always)]
+pub(crate) fn as_bvar(word: u64) -> Option<u64> {
+    (word >> KIND_SHIFT == (OTHER | BVAR << KIND_SHIFT) >> KIND_SHIFT).then_some(word & PAYLOAD)
+}
+
 #[inline(always)]
 fn id(raw: u64) -> ExprId {
     // SAFETY: `pack` stores the raw values of real IDs, which are not zero.

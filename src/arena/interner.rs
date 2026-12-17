@@ -1569,23 +1569,47 @@ impl Arena {
         }
     }
 
-    /// The node and its metadata word, for hot paths.
+    /// The node's packed word ([`super::packed`]), or
+    /// [`super::packed::UNPACKED`] for a node to read with [`Self::get`].
     #[inline(always)]
-    pub(crate) fn node_meta(&self, id: ExprId) -> (Node, u32) {
+    pub(crate) fn word(&self, id: ExprId) -> u64 {
+        let index = id.index();
+        if index < self.base_flat_len {
+            // SAFETY: as in `get`.
+            unsafe { *self.base_flat.add(index) }
+        } else if index < self.base_len {
+            // SAFETY: as in `get`.
+            unsafe { *(*self.base_ptrs.add(index >> CHUNK_BITS)).add(index & (CHUNK - 1)) }
+        } else if self.base.is_some() {
+            debug_assert!(index - self.base_len < self.overlay_nodes.len());
+            let node = unsafe { *self.overlay_nodes.get_unchecked(index - self.base_len) };
+            pack(node).unwrap_or(super::packed::UNPACKED)
+        } else {
+            *self.nodes.get(index)
+        }
+    }
+
+    /// An application's function and argument, if `id` is one.
+    #[inline(always)]
+    pub(crate) fn app(&self, id: ExprId) -> Option<(ExprId, ExprId)> {
+        super::packed::as_app(self.word(id))
+    }
+
+    /// The node's packed word, as [`Self::word`], and its metadata.
+    #[inline(always)]
+    pub(crate) fn word_meta(&self, id: ExprId) -> (u64, u32) {
         let index = id.index();
         if index < self.base_flat_len {
             // SAFETY: as in `get` and `meta_of`.
             let m = unsafe { (*self.base_meta_flat.add(index)).load(Ordering::Relaxed) };
-            let node = unsafe { unpack(*self.base_flat.add(index), &*self.base_wide) };
+            let word = unsafe { *self.base_flat.add(index) };
             if (m & META_READY_BIT) != 0 {
-                return (node, m);
+                return (word, m);
             }
-            return (node, self.meta_of(id));
+            return (word, self.meta_of(id));
         }
-        (self.get(id), self.meta_of(id))
+        (self.word(id), self.meta_of(id))
     }
-
-
 
     /// Exact loose-bvar bitmask for indices `0..BVAR_MASK_BITS`, with
     /// `BVAR_MASK_OVERFLOW` set if any loose bvar `>= BVAR_MASK_BITS` may occur.
