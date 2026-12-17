@@ -278,7 +278,9 @@ pub(super) struct Tables {
 }
 
 impl Tables {
-    fn new(soft: u32) -> Self {
+    /// Tables for a heap of `soft` values whose indexes have `buckets`
+    /// buckets.
+    fn new(soft: u32, buckets: usize) -> Self {
         let val_cap = soft.saturating_mul(ROOM).min(super::ABS - 1) as usize;
         let row_cap = val_cap.saturating_mul(2).min(u32::MAX as usize / 2);
         let args_cap = val_cap.saturating_mul(4).min(u32::MAX as usize / 2);
@@ -290,8 +292,8 @@ impl Tables {
             args: Slab::new(args_cap),
             env: Slab::new(row_cap),
             pads: Slab::new(row_cap),
-            ids: Chains::new(soft as usize, val_cap),
-            eids: Chains::new(soft as usize, row_cap),
+            ids: Chains::new(buckets, val_cap),
+            eids: Chains::new(buckets, row_cap),
             wh: SideMap::new(soft as usize / 2),
             origin: SideMap::new(soft as usize / 8),
             sub_list: Slab::new(sub_cap),
@@ -386,17 +388,20 @@ fn shift_for(slots: usize) -> u32 {
 }
 
 /// Values a heap has room for, as a multiple of its size: declarations
-/// under way when it retires keep adding to it.
-const ROOM: u32 = 16;
+/// under way when it retires keep adding to it. Its indexes have a bucket
+/// per value of its size, so chains stay this short; a declaration that
+/// needs more starts over on a heap of its own.
+const ROOM: u32 = 4;
 
 impl Heap {
     /// A heap that retires past `soft` values, on tables from `pool` if it
     /// has some of that size.
-    pub(super) fn new(generation: u64, soft: u32, pool: Arc<Pool>) -> Self {
+    pub(super) fn new(generation: u64, soft: u32, buckets: usize, pool: Arc<Pool>) -> Self {
         let soft = soft.max(1024);
+        let buckets = buckets.next_power_of_two().max(1024);
         let reused = {
             let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
-            p.retain(|t| t.soft == soft);
+            p.retain(|t| t.soft == soft && t.ids.buckets.len() == buckets);
             p.pop()
         };
         let t = match reused {
@@ -404,7 +409,7 @@ impl Heap {
                 t.reset();
                 t
             }
-            None => Tables::new(soft),
+            None => Tables::new(soft, buckets),
         };
         let h = Self {
             generation,
@@ -628,22 +633,33 @@ pub(in crate::kernel) struct HeapSlot {
     /// The size of the first heap.
     start: u32,
     pool: Arc<Pool>,
+    /// Whether the heaps' indexes have a bucket for every value they can
+    /// hold.
+    dense: bool,
 }
 
 impl HeapSlot {
     pub(in crate::kernel) fn new(max: u32) -> Self {
-        Self::make(max, 1 << 16)
+        Self::make(max, 1 << 16, false)
     }
 
     /// A slot whose heaps all have `size` values.
     pub(super) fn fixed(size: u32) -> Self {
-        Self::make(size, size)
+        Self::make(size, size, true)
     }
 
-    fn make(max: u32, start: u32) -> Self {
+    fn make(max: u32, start: u32, dense: bool) -> Self {
         let pool = Arc::new(Pool::default());
-        let first = Arc::new(Heap::new(0, start.min(max), pool.clone()));
-        Self { current: Mutex::new(first), generation: AtomicU64::new(0), max, start, pool }
+        let size = start.min(max);
+        let first = Arc::new(Heap::new(0, size, Self::buckets(size, dense), pool.clone()));
+        Self { current: Mutex::new(first), generation: AtomicU64::new(0), max, start, pool, dense }
+    }
+
+    /// The index buckets of a heap of `size` values: one per value it can
+    /// hold if it never retires (a declaration's own heap, which fills up
+    /// in one go), else one per value of its size.
+    fn buckets(size: u32, dense: bool) -> usize {
+        if dense { size as usize * ROOM as usize } else { size as usize }
     }
 
     /// The size of the heap of a generation: small first, so that small
@@ -676,7 +692,8 @@ impl HeapSlot {
                 eprintln!("HEAP gen {} values {} rows {} args {} subs {}", old.generation, old.values(), old.row_count(), old.args_count(), old.subs());
             }
             let next = old.generation + 1;
-            *current = Arc::new(Heap::new(next, size(next), self.pool.clone()));
+            let size = size(next);
+            *current = Arc::new(Heap::new(next, size, Self::buckets(size, self.dense), self.pool.clone()));
             self.generation.store(next, Release);
         }
         current.clone()
