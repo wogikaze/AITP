@@ -389,7 +389,7 @@ impl Kernel {
         })
     }
 
-    fn h_boolean(&mut self, b: bool) -> R<V> {
+    pub(super) fn h_boolean(&mut self, b: bool) -> R<V> {
         let names = self.hc_names();
         let n = if b { names.yes } else { names.no };
         if self.fast_const(n).is_none() {

@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 mod eq;
 mod infer;
+mod quote;
 mod reduce;
 
 /// Giving up: the declaration is rejected.

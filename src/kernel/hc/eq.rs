@@ -183,6 +183,7 @@ impl Kernel {
 
     fn h_compare(&mut self, mut a: V, mut b: V) -> R<bool> {
         let mut proof_tested = false;
+        let mut observed = false;
         let mut path: [(V, V); 32] = [(0, 0); 32];
         let mut path_len = 0;
         loop {
@@ -265,6 +266,30 @@ impl Kernel {
                 if path_len < path.len() {
                     path[path_len] = (a, b);
                     path_len += 1;
+                }
+            }
+            // A closed Boolean computation against a constructor: evaluate
+            // it outside the heap.
+            if !observed && !self.hc.speculating {
+                if self.h_bool_constructor(a)
+                    && matches!(self.h_node(b), App(..) | Let(..) | Proj(..))
+                    && self.h_top(b) == 0
+                {
+                    observed = true;
+                    if let Some(v) = self.h_compute_bool(b)? {
+                        b = v;
+                        continue;
+                    }
+                }
+                if self.h_bool_constructor(b)
+                    && matches!(self.h_node(a), App(..) | Let(..) | Proj(..))
+                    && self.h_top(a) == 0
+                {
+                    observed = true;
+                    if let Some(v) = self.h_compute_bool(a)? {
+                        a = v;
+                        continue;
+                    }
                 }
             }
             #[cfg(feature = "profile")]
