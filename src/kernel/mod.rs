@@ -1762,7 +1762,7 @@ const fn skip_checks() -> bool {
 pub(crate) fn hc_statistics() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     format!(
-        "hc accepted {}, rejected {}, steps {}, heap clears {} (order {}, size {}), shared checks {}, field sorts left to the kernel {}",
+        "hc accepted {}, rejected {}, steps {}, heap clears {} (order {}, size {}), shared checks {}, field sorts left to the kernel {}, numbers computed {} of {}",
         hc::ACCEPTED.load(Relaxed),
         hc::STOPPED.load(Relaxed),
         hc::STEPS.load(Relaxed),
@@ -1770,6 +1770,8 @@ pub(crate) fn hc_statistics() -> String {
         hc::CLEAR_ORDER.load(Relaxed),
         hc::CLEAR_SIZE.load(Relaxed),
         hc::SHARED_HITS.load(Relaxed),
-        hc::FIELD_SORTS_SKIPPED.load(Relaxed)
+        hc::FIELD_SORTS_SKIPPED.load(Relaxed),
+        hc::NAT_COMPUTED.load(Relaxed),
+        hc::NAT_COMPUTATIONS.load(Relaxed)
     )
 }

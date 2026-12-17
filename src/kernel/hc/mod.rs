@@ -169,6 +169,10 @@ impl Args {
 // `locals`). Small sets record identifiers 0..31; above that, a tagged
 // maximum stands for every identifier up to it.
 
+/// Closed numbers given to the fast evaluator, and those it computed.
+pub(super) static NAT_COMPUTATIONS: AtomicU64 = AtomicU64::new(0);
+pub(super) static NAT_COMPUTED: AtomicU64 = AtomicU64::new(0);
+
 /// Constructor field sorts left to the substitution kernel (diagnostics).
 pub(super) static FIELD_SORTS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

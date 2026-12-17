@@ -326,9 +326,11 @@ impl Kernel {
                 return Ok(Some(k));
             }
             self.hc.computations -= 1;
+            super::NAT_COMPUTATIONS.fetch_add(1, Relaxed);
             if let Some(e) = self.h_quote(x)?
                 && let Some(k) = self.fast_eval_nat_expr(e)
             {
+                super::NAT_COMPUTED.fetch_add(1, Relaxed);
                 let r = self.h_v(Nat(k));
                 self.hc.memo[x as usize].wh = r;
                 return Ok(Some(k));

@@ -259,7 +259,7 @@ impl Kernel {
                     && self.h_top(b) == 0
                 {
                     observed = true;
-                    if let Some(v) = self.h_compute_bool(b)? {
+                    if let Some(v) = self.h_observe_bool(b)? {
                         b = v;
                         continue;
                     }
@@ -269,7 +269,7 @@ impl Kernel {
                     && self.h_top(a) == 0
                 {
                     observed = true;
-                    if let Some(v) = self.h_compute_bool(a)? {
+                    if let Some(v) = self.h_observe_bool(a)? {
                         a = v;
                         continue;
                     }
@@ -550,6 +550,36 @@ impl Kernel {
             return Ok(None);
         }
         r
+    }
+
+    /// The weak head normal form of `x` within a speculation budget: `None`
+    /// when the budget runs out.
+    fn h_bounded_whnf(&mut self, x: V) -> R<Option<V>> {
+        let (budget, speculating, depth) = (self.hc.budget, self.hc.speculating, self.hc.depth);
+        let limit = (self.hc.steps + SPECULATION).min(budget);
+        self.hc.budget = limit;
+        self.hc.speculating = true;
+        let r = self.h_whnf(x);
+        let expired = self.hc.steps >= limit;
+        self.hc.budget = budget;
+        self.hc.speculating = speculating;
+        self.hc.depth = depth;
+        if expired {
+            if self.hc.steps >= budget {
+                stop!();
+            }
+            return Ok(None);
+        }
+        r.map(Some)
+    }
+
+    /// A closed Boolean computation: by the heap if it is short, else by the
+    /// fast evaluator. `None` if neither reaches a constructor.
+    fn h_observe_bool(&mut self, x: V) -> R<Option<V>> {
+        if let Some(v) = self.h_bounded_whnf(x)? {
+            return Ok(self.h_bool_constructor(v).then_some(v));
+        }
+        self.h_compute_bool(x)
     }
 
     /// Compare `x + k` with `y + l` by their offsets: decided when the
