@@ -186,8 +186,9 @@ pub fn dump_mimalloc() {
     let Ok(path) = std::env::var("AITP_MI_STATS") else { return };
     use std::ffi::{CStr, c_char, c_void};
     use std::os::fd::AsRawFd;
+    // The bundled mimalloc has no `mi_stats_merge`: threads merge their
+    // statistics into the process's as they exit, and the workers have.
     unsafe extern "C" {
-        fn mi_stats_merge();
         fn mi_stats_print_out(cb: extern "C" fn(*const c_char, *mut c_void), arg: *mut c_void);
     }
     extern "C" fn write(text: *const c_char, arg: *mut c_void) {
@@ -201,7 +202,6 @@ pub fn dump_mimalloc() {
     let file = std::fs::File::create(path).expect("create mimalloc stats");
     let mut fd = file.as_raw_fd();
     unsafe {
-        mi_stats_merge();
         mi_stats_print_out(write, (&raw mut fd).cast());
     }
 }
