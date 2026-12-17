@@ -84,7 +84,7 @@ impl Kernel {
             return false;
         };
         inductive.params.is_empty()
-            && matches!(*self.arena.get(inductive.ty), Node::Sort(u) if u == Univ::ONE)
+            && matches!(self.arena.get(inductive.ty), Node::Sort(u) if u == Univ::ONE)
             && self.recursors.get(&Name::new(NAT_REC)).is_some_and(|rec| {
                 rec.num_params == 0 && rec.num_indices == 0
                     && matches!(rec.rules.as_slice(), [(z, _, 0), (s, _, 1)] if z.as_str() == NAT_ZERO && s.as_str() == NAT_SUCC)
@@ -104,7 +104,7 @@ impl Kernel {
     }
 
     pub(super) fn nat_constructor(&mut self, term: ExprId) -> ExprId {
-        let Node::Nat(value) = *self.arena.get(term) else {
+        let Node::Nat(value) = self.arena.get(term) else {
             return term;
         };
         if value.is_zero() {
@@ -153,14 +153,14 @@ impl Kernel {
     }
 
     pub(super) fn is_native_application(&self, expr: ExprId) -> bool {
-        let Node::App(fun, _) = *self.arena.get(expr) else {
+        let Node::App(fun, _) = self.arena.get(expr) else {
             return false;
         };
-        let head = match *self.arena.get(fun) {
+        let head = match self.arena.get(fun) {
             Node::App(head, _) => head,
             _ => fun,
         };
-        matches!(self.arena.get(head), Node::Const(name, _)
+        matches!(&self.arena.get(head), Node::Const(name, _)
             if name.as_str().strip_prefix("s3:Nat").is_some_and(|field| NatOp::from_field(field).is_some()))
     }
 
@@ -174,7 +174,7 @@ impl Kernel {
         depth: usize,
     ) -> Result<Option<ExprId>> {
         let right = self.whnf(right, depth + 1)?;
-        if !matches!(self.arena.get(right), Node::Nat(n) if n.bits() <= 8) {
+        if !matches!(&self.arena.get(right), Node::Nat(n) if n.bits() <= 8) {
             return Ok(None);
         }
         let ty = self.literal_type(NAT)?;
@@ -186,13 +186,13 @@ impl Kernel {
             if term == local {
                 break left;
             }
-            if matches!(self.arena.get(term), Node::Nat(_)) {
+            if matches!(&self.arena.get(term), Node::Nat(_)) {
                 break term;
             }
-            let Node::App(head, pred) = *self.arena.get(term) else {
+            let Node::App(head, pred) = self.arena.get(term) else {
                 return Ok(None);
             };
-            if !matches!(self.arena.get(head), Node::Const(name, levels) if name.as_str() == NAT_SUCC && levels.is_empty())
+            if !matches!(&self.arena.get(head), Node::Const(name, levels) if name.as_str() == NAT_SUCC && levels.is_empty())
             {
                 return Ok(None);
             }
@@ -219,7 +219,7 @@ impl Kernel {
         if let Some(&known) = self.let_bound_cache.get(&term) {
             return known;
         }
-        let result = match *self.arena.get(term) {
+        let result = match self.arena.get(term) {
             Node::Local(index) => match self.locals[index].1 {
                 Some(value) => {
                     self.arena.highest_bvar(value).is_none() && self.locals_let_bound(value)
@@ -242,7 +242,7 @@ impl Kernel {
     fn literal_operand(&mut self, mut term: ExprId, open: bool, depth: usize) -> Result<ExprId> {
         let mut offset = 0usize;
         let original = term;
-        if matches!(self.arena.get(term), Node::Nat(_)) {
+        if matches!(&self.arena.get(term), Node::Nat(_)) {
             return Ok(term);
         }
         loop {
@@ -250,7 +250,7 @@ impl Kernel {
             if open {
                 for _ in 0..32 {
                     term = self.cheap_whnf(term, depth)?;
-                    if matches!(self.arena.get(term), Node::Nat(_)) {
+                    if matches!(&self.arena.get(term), Node::Nat(_)) {
                         break;
                     }
                     let Some(unfolded) = self.unfold_head(term, depth)? else {
@@ -261,7 +261,7 @@ impl Kernel {
             } else {
                 term = self.whnf(term, depth)?;
             }
-            if let Node::Nat(n) = *self.arena.get(term) {
+            if let Node::Nat(n) = self.arena.get(term) {
                 return if offset == 0 {
                     Ok(term)
                 } else if let Some(v) = n.to_u64()
@@ -272,10 +272,10 @@ impl Kernel {
                     self.nat(n.to_biguint() + offset)
                 };
             }
-            let Node::App(fun, arg) = *self.arena.get(term) else {
+            let Node::App(fun, arg) = self.arena.get(term) else {
                 return Ok(original);
             };
-            if !matches!(self.arena.get(fun), Node::Const(name, levels) if name.as_str() == NAT_SUCC && levels.is_empty())
+            if !matches!(&self.arena.get(fun), Node::Const(name, levels) if name.as_str() == NAT_SUCC && levels.is_empty())
             {
                 return Ok(original);
             }
@@ -290,8 +290,8 @@ impl Kernel {
         depth: usize,
     ) -> Result<(usize, ExprId)> {
         let mut offset = 0;
-        while let Node::App(fun, arg) = *self.arena.get(term)
-            && matches!(self.arena.get(fun), Node::Const(name, levels) if name.as_str() == NAT_SUCC && levels.is_empty())
+        while let Node::App(fun, arg) = self.arena.get(term)
+            && matches!(&self.arena.get(fun), Node::Const(name, levels) if name.as_str() == NAT_SUCC && levels.is_empty())
         {
             self.tick(depth)?;
             offset += 1;
@@ -305,13 +305,13 @@ impl Kernel {
         term: ExprId,
         depth: usize,
     ) -> Result<Option<ExprId>> {
-        let Node::App(fun, right) = *self.arena.get(term) else {
+        let Node::App(fun, right) = self.arena.get(term) else {
             return Ok(None);
         };
-        let Node::App(head, left) = *self.arena.get(fun) else {
+        let Node::App(head, left) = self.arena.get(fun) else {
             return Ok(None);
         };
-        let Node::Const(name, levels) = self.arena.get(head) else {
+        let Node::Const(name, levels) = &self.arena.get(head) else {
             return Ok(None);
         };
         if !levels.is_empty()
@@ -320,7 +320,7 @@ impl Kernel {
                 "s3:Nats3:add" | "s3:Nats3:sub" | "s3:Nats3:mul" | "s3:Nats3:pow"
             )
             || !self.env.get(name).is_some_and(|decl| decl.value.is_some())
-            || matches!(self.arena.get(left), Node::Nat(_))
+            || matches!(&self.arena.get(left), Node::Nat(_))
         {
             return Ok(None);
         }
@@ -379,10 +379,10 @@ impl Kernel {
             return None;
         }
         let ty = decl.ty;
-        let Node::Pi(a, tail) = *self.arena.get(ty) else {
+        let Node::Pi(a, tail) = self.arena.get(ty) else {
             return None;
         };
-        let Node::Pi(b, tail) = *self.arena.get(tail) else {
+        let Node::Pi(b, tail) = self.arena.get(tail) else {
             return None;
         };
         let expected = if op.is_predicate() {
@@ -390,7 +390,7 @@ impl Kernel {
         } else {
             NAT
         };
-        let is_const = |id, expected| matches!(self.arena.get(id), Node::Const(name, levels) if name.as_str() == expected && levels.is_empty());
+        let is_const = |id, expected| matches!(&self.arena.get(id), Node::Const(name, levels) if name.as_str() == expected && levels.is_empty());
         if !is_const(a, NAT) || !is_const(b, NAT) || !is_const(tail, expected) {
             return None;
         }
@@ -416,13 +416,13 @@ impl Kernel {
     }
 
     fn reduce_native_uncached(&mut self, term: ExprId, depth: usize) -> Result<Option<ExprId>> {
-        let Node::App(fun, last) = *self.arena.get(term) else {
+        let Node::App(fun, last) = self.arena.get(term) else {
             return Ok(None);
         };
-        let Node::App(head, first) = *self.arena.get(fun) else {
+        let Node::App(head, first) = self.arena.get(fun) else {
             return Ok(None);
         };
-        let Node::Const(name, levels) = self.arena.get(head) else {
+        let Node::Const(name, levels) = &self.arena.get(head) else {
             return Ok(None);
         };
         if !levels.is_empty() {
@@ -437,7 +437,7 @@ impl Kernel {
             || (self.arena.highest_local(term).is_some() && !self.locals_let_bound(term));
         let (first, last) = if open {
             let right = self.literal_operand(last, true, depth + 1)?;
-            if !matches!(self.arena.get(right), Node::Nat(_)) {
+            if !matches!(&self.arena.get(right), Node::Nat(_)) {
                 return Ok(None);
             }
             (self.literal_operand(first, true, depth + 1)?, right)
@@ -468,7 +468,7 @@ impl Kernel {
                 Err(err) => return Err(err),
             }
         };
-        let (Node::Nat(a), Node::Nat(b)) = (*self.arena.get(first), *self.arena.get(last)) else {
+        let (Node::Nat(a), Node::Nat(b)) = (self.arena.get(first), self.arena.get(last)) else {
             return Ok(None);
         };
         let a_big;

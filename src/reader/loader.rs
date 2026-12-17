@@ -739,12 +739,12 @@ pub(crate) fn precheck_simple_inductive_ro(
     // Walk `telescope(raw.ty, p + n)` on `&Arena`.
     let mut cur = ExprId::from_raw(raw.ty + 1)?;
     for _ in 0..(p + n) {
-        let Node::Pi(_, body) = *arena.get(cur) else {
+        let Node::Pi(_, body) = arena.get(cur) else {
             return None;
         };
         cur = body;
     }
-    let Node::Sort(level) = *arena.get(cur) else {
+    let Node::Sort(level) = arena.get(cur) else {
         return None;
     };
     let target = resolved_names[raw.name as usize];
@@ -754,7 +754,7 @@ pub(crate) fn precheck_simple_inductive_ro(
         domains_buf.clear();
         let mut ccur = ExprId::from_raw(ct + 1)?;
         for _ in 0..(p + cf) {
-            let Node::Pi(dom, body) = *arena.get(ccur) else {
+            let Node::Pi(dom, body) = arena.get(ccur) else {
                 return None;
             };
             domains_buf.push(dom);
@@ -769,7 +769,7 @@ pub(crate) fn precheck_simple_inductive_ro(
                 if !seen.insert(id) {
                     continue;
                 }
-                match *arena.get(id) {
+                match arena.get(id) {
                     Node::Const(name, _) if name == target => {
                         found = true;
                         break;
@@ -801,11 +801,11 @@ pub(crate) fn precheck_simple_inductive_ro(
             // For `n == 0`, verify `cresult` is `target p_0 ... p_{p-1}`.
             let mut head = ccur;
             let mut argc = 0usize;
-            while let Node::App(f, a) = *arena.get(head) {
+            while let Node::App(f, a) = arena.get(head) {
                 if argc >= p {
                     return None;
                 }
-                if *arena.get(a) != Node::Bvar(argc) {
+                if arena.get(a) != Node::Bvar(argc) {
                     return None;
                 }
                 head = f;
@@ -814,7 +814,7 @@ pub(crate) fn precheck_simple_inductive_ro(
             if argc != p {
                 return None;
             }
-            let Node::Const(hname, _) = *arena.get(head) else {
+            let Node::Const(hname, _) = arena.get(head) else {
                 return None;
             };
             if hname != target {

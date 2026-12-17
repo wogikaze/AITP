@@ -4,6 +4,7 @@ pub mod interner;
 pub mod level;
 pub mod lit;
 pub mod name;
+pub(crate) mod packed;
 
 /// This thread's name, level, and literal tables, frozen so that other threads
 /// can layer theirs over them and read the handles in shared expressions.

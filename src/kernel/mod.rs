@@ -1094,14 +1094,14 @@ impl Kernel {
             flags |= FLAG_HAS_VALUE;
             let mut body = val;
             let mut lam_count = 0usize;
-            while let Node::Lam(_, inner) = *self.arena.get(body) {
+            while let Node::Lam(_, inner) = self.arena.get(body) {
                 body = inner;
                 lam_count += 1;
             }
             if lam_count > 0 && lam_count <= 255 {
-                match *self.arena.get(body) {
+                match self.arena.get(body) {
                     Node::Proj(struct_name, _, inner)
-                        if *self.arena.get(inner) == Node::Bvar(0) =>
+                        if self.arena.get(inner) == Node::Bvar(0) =>
                     {
                         if self.structures.contains_key(&struct_name) {
                             proj_arg = lam_count as u8;
@@ -1114,7 +1114,7 @@ impl Kernel {
                             let mut args_rev = [cur; 16];
                             let mut argc = 0usize;
                             let mut head = cur;
-                            while let Node::App(fun, arg) = *self.arena.get(head) {
+                            while let Node::App(fun, arg) = self.arena.get(head) {
                                 if argc < args_rev.len() {
                                     args_rev[argc] = arg;
                                 }
@@ -1124,7 +1124,7 @@ impl Kernel {
                             if argc > args_rev.len() {
                                 break;
                             }
-                            let Node::Const(head_name, _) = *self.arena.get(head) else {
+                            let Node::Const(head_name, _) = self.arena.get(head) else {
                                 break;
                             };
                             let scrut_idx = if let Some(rec) = self.recursors.get(&head_name)
@@ -1154,7 +1154,7 @@ impl Kernel {
                                 break;
                             };
                             cur = args_rev[argc - 1 - si];
-                            if let Node::Bvar(b) = *self.arena.get(cur)
+                            if let Node::Bvar(b) = self.arena.get(cur)
                                 && b < lam_count
                             {
                                 matched_bvar = Some(b);

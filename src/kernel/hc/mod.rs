@@ -813,7 +813,7 @@ impl Kernel {
             if !seen.insert(e) {
                 continue;
             }
-            match *self.arena.get(e) {
+            match self.arena.get(e) {
                 Node::Const(n, _) => match table.get(n.raw() as usize) {
                     Some(fc) if fc.ty.is_some() && fc.order < from => {}
                     _ => return true,
@@ -1333,7 +1333,7 @@ impl Kernel {
             return m;
         }
         let outer = |m: u128| if m == u128::MAX { m } else { m >> 1 };
-        let mask = match *self.arena.get(e) {
+        let mask = match self.arena.get(e) {
             Node::Bvar(b) => {
                 if b < 127 {
                     1 << b
@@ -1424,11 +1424,8 @@ impl Kernel {
 
     #[inline(always)]
     fn h_eval(&mut self, e: ExprId, env: Env) -> R<V> {
-        let (node, meta) = self.arena.node_meta_ptr(e);
-        // SAFETY: the evaluator adds no expression nodes, so the node stays
-        // where it is while this frame reads it.
-        let node = unsafe { &*node };
-        if let Node::Bvar(i) = *node {
+        let (node, meta) = self.arena.node_meta(e);
+        if let Node::Bvar(i) = node {
             return self.h_slot(env, u32::try_from(i).map_err(|_| Stop(line!()))?);
         }
         let mask = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
@@ -1447,10 +1444,10 @@ impl Kernel {
         if cached != 0 {
             return Ok(cached);
         }
-        if let Node::App(f, a) = *node {
+        if let Node::App(f, a) = node {
             return self.h_eval_app(e, f, a, env, key);
         }
-        self.h_evaluate(e, *node, env, key)
+        self.h_evaluate(e, node, env, key)
     }
 
     /// An application, kept apart from the larger evaluator frame: it is
@@ -1485,22 +1482,22 @@ impl Kernel {
     #[inline(always)]
     fn h_eval_call(&mut self, f: ExprId, a: ExprId, env: Env) -> R<V> {
         let last = self.h_eval(a, env)?;
-        let Node::App(f, a) = *self.arena.get(f) else {
+        let Node::App(f, a) = self.arena.get(f) else {
             let head = self.h_eval(f, env)?;
             return Ok(self.h_fixed(head, &[last]));
         };
         let b = self.h_eval(a, env)?;
-        let Node::App(f, a) = *self.arena.get(f) else {
+        let Node::App(f, a) = self.arena.get(f) else {
             let head = self.h_eval(f, env)?;
             return Ok(self.h_fixed(head, &[b, last]));
         };
         let c = self.h_eval(a, env)?;
-        let Node::App(f, a) = *self.arena.get(f) else {
+        let Node::App(f, a) = self.arena.get(f) else {
             let head = self.h_eval(f, env)?;
             return Ok(self.h_fixed(head, &[c, b, last]));
         };
         let d = self.h_eval(a, env)?;
-        let Node::App(mut f, mut a) = *self.arena.get(f) else {
+        let Node::App(mut f, mut a) = self.arena.get(f) else {
             let head = self.h_eval(f, env)?;
             return Ok(self.h_fixed(head, &[d, c, b, last]));
         };
@@ -1511,7 +1508,7 @@ impl Kernel {
         stack[12] = d;
         for at in (0..12).rev() {
             stack[at] = self.h_eval(a, env)?;
-            match *self.arena.get(f) {
+            match self.arena.get(f) {
                 Node::App(g, x) => (f, a) = (g, x),
                 _ => {
                     let head = self.h_eval(f, env)?;
@@ -1522,7 +1519,7 @@ impl Kernel {
         let mut tail: Vec<V> = stack.iter().rev().copied().collect();
         loop {
             tail.push(self.h_eval(a, env)?);
-            match *self.arena.get(f) {
+            match self.arena.get(f) {
                 Node::App(g, x) => (f, a) = (g, x),
                 _ => {
                     let head = self.h_eval(f, env)?;
@@ -1745,11 +1742,11 @@ impl Kernel {
             return None;
         }
         let mut ty = fc.ty?;
-        while let Node::Pi(_, body) = *self.arena.get(ty) {
+        while let Node::Pi(_, body) = self.arena.get(ty) {
             ty = body;
         }
         let (head, _) = self.arena.application_shape(ty);
-        let Node::Const(induct, _) = *self.arena.get(head) else {
+        let Node::Const(induct, _) = self.arena.get(head) else {
             return None;
         };
         if !self.inductives.contains(&induct) {

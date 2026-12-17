@@ -211,7 +211,7 @@ impl Kernel {
             let mut e = expr(scope.0);
             let mut env = self.h_extend(scope.1, arg, e);
             while i < end {
-                let Node::Pi(d, b) = *self.arena.get(e) else {
+                let Node::Pi(d, b) = self.arena.get(e) else {
                     break;
                 };
                 let x = self.hc.args[i];

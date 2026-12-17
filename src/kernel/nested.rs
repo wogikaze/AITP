@@ -138,7 +138,7 @@ impl Kernel {
             let n = decl.num_indices;
             let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
             self.check_parameters(&domains[..p], &parameters)?;
-            let Node::Sort(sort) = *self.arena.get(sort) else {
+            let Node::Sort(sort) = self.arena.get(sort) else {
                 return Err(Error::new("invalid inductive result sort".into()));
             };
             match level {
@@ -391,7 +391,7 @@ impl Kernel {
             // auxiliary recursor eta-expands the major premise like the
             // structure's own recursor.
             let (container, _) = self.arena.application_shape(fam.template);
-            let structure = match self.arena.get(container) {
+            let structure = match &self.arena.get(container) {
                 Node::Const(name, _)
                     if !names.contains(name)
                         && fam.index_domains.is_empty()
@@ -509,7 +509,7 @@ impl Kernel {
     ) -> Result<Option<RecursiveField>> {
         let mut reduced = self.whnf(domain, 0)?;
         let mut binders = Vec::new();
-        while let Node::Pi(binder, body) = *self.arena.get(reduced) {
+        while let Node::Pi(binder, body) = self.arena.get(reduced) {
             binders.push(binder);
             reduced = self.whnf(body, 0)?;
         }
@@ -543,7 +543,7 @@ impl Kernel {
             }
         }
         let (head, args) = self.spine(reduced, 0)?;
-        let Node::Const(container, _) = self.arena.get(head).clone() else {
+        let Node::Const(container, _) = self.arena.get(head) else {
             return Err(Error::new(
                 "unsupported: nested recursive field is not a container application".into(),
             ));
@@ -603,7 +603,7 @@ impl Kernel {
     /// the container's parameters instantiated to the occurrence's arguments.
     fn specialize_container(&mut self, template: ExprId, recursor: Name) -> Result<Family> {
         let (head, mut args) = self.spine(template, 0)?;
-        let Node::Const(name, levels) = self.arena.get(head).clone() else {
+        let Node::Const(name, levels) = self.arena.get(head) else {
             return Err(Error::new(
                 "unsupported: nested recursive field is not a container application".into(),
             ));

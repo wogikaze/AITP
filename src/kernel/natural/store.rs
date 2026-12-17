@@ -278,7 +278,7 @@ impl NatStore {
 
     /// A number of the input, given by its literal node.
     pub fn input(&mut self, term: ExprId, arena: &Arena) -> NatId {
-        let Node::Nat(value) = *arena.get(term) else {
+        let Node::Nat(value) = arena.get(term) else {
             panic!("not a natural number literal");
         };
         if let Some(small) = value.to_u64() {

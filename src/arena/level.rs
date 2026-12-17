@@ -266,6 +266,12 @@ impl Univ {
         self.0
     }
 
+    /// The value whose [`Self::raw`] is `raw`.
+    #[inline(always)]
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
     #[inline(always)]
     pub fn node(self) -> LevelNode {
         if self.0 == 0 {
@@ -428,6 +434,12 @@ impl Levels {
     #[inline]
     pub(crate) fn raw(self) -> u32 {
         self.0
+    }
+
+    /// The value whose [`Self::raw`] is `raw`.
+    #[inline(always)]
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
     }
 
     #[inline(always)]

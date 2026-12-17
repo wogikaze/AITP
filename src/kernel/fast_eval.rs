@@ -1288,7 +1288,7 @@ impl Compiler {
         if let Some(&id) = self.expr_cache.get(&expr) {
             return id;
         }
-        let id = match *kernel.arena.get(expr) {
+        let id = match kernel.arena.get(expr) {
             Node::Bvar(index) => match u16::try_from(index) {
                 Ok(idx) => self.push_ir(Ir::Bvar(idx)),
                 Err(_) => self.push_ir(Ir::Stuck),
@@ -1322,7 +1322,7 @@ impl Compiler {
             Node::App(..) => {
                 let mut rev_args = Vec::new();
                 let mut head = expr;
-                while let Node::App(fun, arg) = *kernel.arena.get(head) {
+                while let Node::App(fun, arg) = kernel.arena.get(head) {
                     rev_args.push(arg);
                     head = fun;
                 }
@@ -1336,7 +1336,7 @@ impl Compiler {
             Node::Lam(_, mut body) => {
                 let mut arity = 1u16;
                 while arity < u16::MAX
-                    && let Node::Lam(_, next) = *kernel.arena.get(body)
+                    && let Node::Lam(_, next) = kernel.arena.get(body)
                 {
                     arity += 1;
                     body = next;
@@ -2551,7 +2551,7 @@ impl Compiler {
             let level_free = constant.params.is_empty();
             let mut arity = 0u16;
             while arity < u16::MAX
-                && let Node::Lam(_, next) = *kernel.arena.get(body)
+                && let Node::Lam(_, next) = kernel.arena.get(body)
             {
                 arity += 1;
                 body = next;

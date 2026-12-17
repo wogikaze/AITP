@@ -1,4 +1,5 @@
 use super::expr::{Expr, ExprId, Node};
+use super::packed::{WideStore, pack, unpack};
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicU32, Ordering},
@@ -162,8 +163,9 @@ impl Drop for BulkSlab {
 /// [`ArenaNodeWriter`] before deciding which nodes the real arena keeps.
 pub(crate) struct TempNodeSlab {
     _slab: Option<BulkSlab>,
-    _vec: Vec<Node>,
-    ptrs: Vec<*const Node>,
+    _vec: Vec<u64>,
+    ptrs: Vec<*const u64>,
+    wide: Box<WideStore>,
     len: usize,
 }
 
@@ -175,14 +177,14 @@ unsafe impl Sync for TempNodeSlab {}
 impl TempNodeSlab {
     pub(crate) fn new(len: usize) -> Self {
         let chunks = len.div_ceil(CHUNK).max(1);
-        let bytes = chunks * CHUNK * std::mem::size_of::<Node>();
+        let bytes = chunks * CHUNK * std::mem::size_of::<u64>();
         let (slab, vec, base) = match BulkSlab::alloc(bytes) {
             Some(slab) => {
-                let base = slab.ptr as *const Node;
+                let base = slab.ptr as *const u64;
                 (Some(slab), Vec::new(), base)
             }
             None => {
-                let vec: Vec<Node> = Vec::with_capacity(chunks * CHUNK);
+                let vec: Vec<u64> = Vec::with_capacity(chunks * CHUNK);
                 let base = vec.as_ptr();
                 (None, vec, base)
             }
@@ -192,6 +194,7 @@ impl TempNodeSlab {
             _slab: slab,
             _vec: vec,
             ptrs,
+            wide: Box::default(),
             len,
         }
     }
@@ -201,6 +204,7 @@ impl TempNodeSlab {
         ArenaNodeWriter {
             ptrs: self.ptrs.as_ptr(),
             total_cap: self.len,
+            wide: &*self.wide,
         }
     }
 
@@ -211,7 +215,9 @@ impl TempNodeSlab {
     #[inline(always)]
     pub(crate) unsafe fn get(&self, index: usize) -> Node {
         debug_assert!(index < self.len);
-        unsafe { (*self.ptrs.get_unchecked(index >> CHUNK_BITS)).add(index & (CHUNK - 1)).read() }
+        let word =
+            unsafe { (*self.ptrs.get_unchecked(index >> CHUNK_BITS)).add(index & (CHUNK - 1)).read() };
+        unpack(word, &self.wide)
     }
 }
 
@@ -386,8 +392,9 @@ impl<T> Chunked<T> {
 /// slabs. Callers MUST guarantee that concurrent writes target disjoint indices.
 #[derive(Clone, Copy)]
 pub(crate) struct ArenaNodeWriter {
-    ptrs: *const *const Node,
+    ptrs: *const *const u64,
     total_cap: usize,
+    wide: *const WideStore,
 }
 
 // SAFETY: `ptrs` points to chunk base pointers whose backing `Vec<Node>` buffers
@@ -400,9 +407,10 @@ impl ArenaNodeWriter {
     #[inline(always)]
     pub(crate) unsafe fn write_one(&self, index: usize, node: Node) {
         debug_assert!(index < self.total_cap);
+        let word = pack(node).unwrap_or_else(|| unsafe { (*self.wide).push(node, index) });
         unsafe {
-            let chunk = *self.ptrs.add(index >> CHUNK_BITS) as *mut Node;
-            chunk.add(index & (CHUNK - 1)).write(node);
+            let chunk = *self.ptrs.add(index >> CHUNK_BITS) as *mut u64;
+            chunk.add(index & (CHUNK - 1)).write(word);
         }
     }
 
@@ -414,13 +422,14 @@ impl ArenaNodeWriter {
         let (cur, chunk_end) = if start < end {
             let chunk_idx = start >> CHUNK_BITS;
             let off = start & (CHUNK - 1);
-            let base = unsafe { *self.ptrs.add(chunk_idx) as *mut Node };
+            let base = unsafe { *self.ptrs.add(chunk_idx) as *mut u64 };
             unsafe { (base.add(off), base.add(CHUNK)) }
         } else {
             (std::ptr::null_mut(), std::ptr::null_mut())
         };
         ArenaSeqCursor {
             ptrs: self.ptrs,
+            wide: self.wide,
             cur,
             chunk_end,
             index: start,
@@ -431,9 +440,10 @@ impl ArenaNodeWriter {
 
 /// Fast sequential cursor over a disjoint `[start..end)` range of `Arena::nodes`.
 pub(crate) struct ArenaSeqCursor {
-    ptrs: *const *const Node,
-    cur: *mut Node,
-    chunk_end: *mut Node,
+    ptrs: *const *const u64,
+    wide: *const WideStore,
+    cur: *mut u64,
+    chunk_end: *mut u64,
     index: usize,
     end: usize,
 }
@@ -452,7 +462,7 @@ impl ArenaSeqCursor {
     #[cold]
     fn advance_chunk(&mut self) {
         let chunk_idx = self.index >> CHUNK_BITS;
-        let base = unsafe { *self.ptrs.add(chunk_idx) as *mut Node };
+        let base = unsafe { *self.ptrs.add(chunk_idx) as *mut u64 };
         self.cur = base;
         self.chunk_end = unsafe { base.add(CHUNK) };
     }
@@ -464,8 +474,9 @@ impl ArenaSeqCursor {
         if self.cur == self.chunk_end {
             self.advance_chunk();
         }
+        let word = pack(node).unwrap_or_else(|| unsafe { (*self.wide).push(node, self.index) });
         unsafe {
-            self.cur.write(node);
+            self.cur.write(word);
             self.cur = self.cur.add(1);
         }
         self.index += 1;
@@ -642,17 +653,21 @@ pub struct Arena {
     /// base first, so equal terms still get equal IDs.
     base: Option<std::sync::Arc<Arena>>,
     /// Cached pointer to `base.nodes.ptrs.as_ptr()` for 1-load base lookups.
-    base_ptrs: *const *const Node,
+    base_ptrs: *const *const u64,
+    /// The base's nodes too large for a word.
+    base_wide: *const WideStore,
     /// Cached pointer to `base.metas.ptrs.as_ptr()` for 1-load base meta lookups.
     base_meta_ptrs: *const *const AtomicU32,
     base_len: usize,
     /// The base's first `base_flat_len` nodes and metadata words, when they
     /// lie contiguously (one bulk slab): read with one add, no chunk table.
-    base_flat: *const Node,
+    base_flat: *const u64,
     base_meta_flat: *const AtomicU32,
     base_flat_len: usize,
     /// Expression nodes (16 bytes each) for base arenas (`base.is_none()`).
-    nodes: Chunked<Node>,
+    nodes: Chunked<u64>,
+    /// Nodes of `nodes` too large for a word ([`super::packed`]).
+    wide: Box<WideStore>,
     /// Packed per-node metadata (4 bytes each, bit 30 = `META_READY_BIT`).
     metas: ChunkedMeta,
     /// Compact grow-on-demand local node/meta storage for worker overlays
@@ -686,12 +701,14 @@ impl Default for Arena {
         Self {
             base: None,
             base_ptrs: std::ptr::null(),
+            base_wide: std::ptr::null(),
             base_meta_ptrs: std::ptr::null(),
             base_len: 0,
             base_flat: std::ptr::null(),
             base_meta_flat: std::ptr::null(),
             base_flat_len: 0,
             nodes: Chunked::default(),
+            wide: Box::default(),
             metas: ChunkedMeta::default(),
             overlay_nodes: Vec::new(),
             overlay_metas: Vec::new(),
@@ -796,8 +813,10 @@ impl Arena {
         } else {
             (std::ptr::null(), std::ptr::null())
         };
+        let base_wide: *const WideStore = &*base.wide;
         Self {
             base_ptrs,
+            base_wide,
             base_meta_ptrs,
             base_len,
             base_flat,
@@ -845,6 +864,7 @@ impl Arena {
         let writer = ArenaNodeWriter {
             ptrs: self.nodes.ptrs.as_ptr(),
             total_cap: self.nodes.ptrs.len() * CHUNK,
+            wide: &*self.wide,
         };
         (start, writer)
     }
@@ -864,6 +884,7 @@ impl Arena {
         ArenaNodeWriter {
             ptrs: self.nodes.ptrs.as_ptr(),
             total_cap: self.nodes.len,
+            wide: &*self.wide,
         }
     }
 
@@ -912,7 +933,7 @@ impl Arena {
             let entry = self.slots[index];
             match slot_id(entry) {
                 None => return (index, None),
-                Some(id) if entry >> 32 == hash && self.get(id) == node => {
+                Some(id) if entry >> 32 == hash && self.get(id) == *node => {
                     return (index, Some(id));
                 }
                 Some(_) => index = (index + 1) & mask,
@@ -930,12 +951,26 @@ impl Arena {
     }
 
     #[inline(always)]
-    fn local_node(&self, index: usize) -> &Node {
+    fn local_node(&self, index: usize) -> Node {
         if self.base.is_some() {
-            &self.overlay_nodes[index]
+            self.overlay_nodes[index]
         } else {
-            self.nodes.get(index)
+            self.node_at(index)
         }
+    }
+
+    /// The node at `index` of `nodes`.
+    #[inline(always)]
+    fn node_at(&self, index: usize) -> Node {
+        unpack(*self.nodes.get(index), &self.wide)
+    }
+
+    /// Append `node` to `nodes`.
+    #[inline(always)]
+    fn push_node(&mut self, node: Node) {
+        let index = self.nodes.len;
+        let word = pack(node).unwrap_or_else(|| self.wide.push(node, index));
+        self.nodes.push(word);
     }
 
     /// Rebuild the table with `capacity` slots, inserting in ID order so that
@@ -968,7 +1003,7 @@ impl Arena {
             let hash = if known {
                 u64::from(hashes[index - start])
             } else {
-                self.hash(self.local_node(index))
+                self.hash(&self.local_node(index))
             };
             let mut at = hash as usize & mask;
             while self.slots[at] != 0 {
@@ -982,7 +1017,7 @@ impl Arena {
     /// Removing nodes newest first keeps every other probe chain intact.
     fn unslot(&mut self, id: ExprId) {
         let mask = self.slots.len() - 1;
-        let mut at = self.hash(self.get(id)) as usize & mask;
+        let mut at = self.hash(&self.get(id)) as usize & mask;
         while self.slots[at] != 0 {
             if slot_id(self.slots[at]) == Some(id) {
                 self.slots[at] = 0;
@@ -1009,7 +1044,7 @@ impl Arena {
             id
         } else {
             let id = ExprId::from_index(self.base_len + self.nodes.len);
-            self.nodes.push(node);
+            self.push_node(node);
             self.metas.push_ready(meta);
             id
         }
@@ -1030,7 +1065,7 @@ impl Arena {
                 id
             } else {
                 let id = ExprId::from_index(self.base_len + self.nodes.len);
-                self.nodes.push(node);
+                self.push_node(node);
                 self.metas.push_ready(meta);
                 self.temp_start = self.nodes.len;
                 id
@@ -1044,7 +1079,7 @@ impl Arena {
         if self.unindexed && self.base.is_none() {
             crate::diag::count(crate::diag::Counter::InternMiss);
             let id = ExprId::from_index(self.nodes.len);
-            self.nodes.push(node);
+            self.push_node(node);
             self.metas.push_uncomputed();
             return id;
         }
@@ -1074,7 +1109,7 @@ impl Arena {
             self.overlay_nodes.push(node);
             self.overlay_metas.push(meta);
         } else {
-            self.nodes.push(node);
+            self.push_node(node);
             self.metas.push_ready(meta);
         }
         self.slots[at] = slot(id, hash);
@@ -1201,7 +1236,7 @@ impl Arena {
         debug_assert!(self.base.is_none());
         let root_idx = root.index();
         // Fast path when immediate children are already computed (no stack push).
-        if let Some(m) = self.ready_meta(self.nodes.get(root_idx)) {
+        if let Some(m) = self.ready_meta(&self.node_at(root_idx)) {
             self.metas.slot(root_idx).store(m, Ordering::Relaxed);
             return m;
         }
@@ -1212,7 +1247,7 @@ impl Arena {
             while let Some((id, expanded)) = stack.pop() {
                 let idx = id.index();
                 if expanded {
-                    let m = match *self.nodes.get(idx) {
+                    let m = match self.node_at(idx) {
                         Node::App(a, b) => Self::combine_meta(
                             self.metas.slot(a.index()).load(Ordering::Relaxed),
                             self.metas.slot(b.index()).load(Ordering::Relaxed),
@@ -1243,13 +1278,13 @@ impl Arena {
                 if (self.metas.slot(idx).load(Ordering::Relaxed) & META_READY_BIT) != 0 {
                     continue;
                 }
-                let node = self.nodes.get(idx);
-                if let Some(m) = Self::leaf_meta(node) {
+                let node = self.node_at(idx);
+                if let Some(m) = Self::leaf_meta(&node) {
                     self.metas.slot(idx).store(m, Ordering::Relaxed);
                     continue;
                 }
                 stack.push((id, true));
-                match *node {
+                match node {
                     Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
                         if (self.metas.slot(b.index()).load(Ordering::Relaxed) & META_READY_BIT)
                             == 0
@@ -1315,7 +1350,7 @@ impl Arena {
             if (meta.load(Ordering::Relaxed) & META_READY_BIT) != 0 {
                 continue;
             }
-            match self.ready_meta(self.nodes.get(index)) {
+            match self.ready_meta(&self.node_at(index)) {
                 Some(m) => meta.store(m, Ordering::Relaxed),
                 None => {
                     self.ensure_base_meta(ExprId::from_index(index));
@@ -1373,7 +1408,7 @@ impl Arena {
             if steps > 16 && !seen.insert((x, y)) {
                 continue;
             }
-            match (self.get(x), self.get(y)) {
+            match (&self.get(x), &self.get(y)) {
                 (Node::Bvar(i), Node::Bvar(j)) => {
                     if i != j {
                         return false;
@@ -1468,6 +1503,7 @@ impl Arena {
         }
         if self.unindexed || self.slots.is_empty() {
             self.nodes.truncate(size);
+            self.wide.truncate(size);
             self.metas.truncate(size);
             self.temp_start = self.temp_start.min(size);
             self.nodes.shrink();
@@ -1485,6 +1521,7 @@ impl Arena {
             self.metas.truncate(size);
             self.temp_start = size;
         }
+        self.wide.truncate(size);
         self.nodes.shrink();
         self.metas.shrink();
         // A declaration that built many temporary nodes leaves the table
@@ -1497,24 +1534,24 @@ impl Arena {
     }
 
     #[inline(always)]
-    pub fn get(&self, id: ExprId) -> &Node {
+    pub fn get(&self, id: ExprId) -> Node {
         let index = id.index();
         if index < self.base_flat_len {
             // SAFETY: the first `base_flat_len` base nodes are initialized
-            // and contiguous from `base_flat`.
-            unsafe { &*self.base_flat.add(index) }
+            // and contiguous from `base_flat`; `base_wide` is the base's.
+            unsafe { unpack(*self.base_flat.add(index), &*self.base_wide) }
         } else if index < self.base_len {
             // SAFETY: `index < self.base_len` guarantees `base` is `Some` and
             // `base.nodes.ptrs[index >> CHUNK_BITS][index & (CHUNK - 1)]` is initialized.
             unsafe {
                 let chunk = *self.base_ptrs.add(index >> CHUNK_BITS);
-                &*chunk.add(index & (CHUNK - 1))
+                unpack(*chunk.add(index & (CHUNK - 1)), &*self.base_wide)
             }
         } else if self.base.is_some() {
             debug_assert!(index - self.base_len < self.overlay_nodes.len());
-            unsafe { self.overlay_nodes.get_unchecked(index - self.base_len) }
+            unsafe { *self.overlay_nodes.get_unchecked(index - self.base_len) }
         } else {
-            self.nodes.get(index - self.base_len)
+            self.node_at(index - self.base_len)
         }
     }
 
@@ -1532,21 +1569,20 @@ impl Arena {
         }
     }
 
-    /// Where the node is, and its metadata word, for hot paths that read
-    /// single fields. The pointer is valid until the next node is added.
+    /// The node and its metadata word, for hot paths.
     #[inline(always)]
-    pub(crate) fn node_meta_ptr(&self, id: ExprId) -> (*const Node, u32) {
+    pub(crate) fn node_meta(&self, id: ExprId) -> (Node, u32) {
         let index = id.index();
         if index < self.base_flat_len {
             // SAFETY: as in `get` and `meta_of`.
             let m = unsafe { (*self.base_meta_flat.add(index)).load(Ordering::Relaxed) };
-            let node = unsafe { self.base_flat.add(index) };
+            let node = unsafe { unpack(*self.base_flat.add(index), &*self.base_wide) };
             if (m & META_READY_BIT) != 0 {
                 return (node, m);
             }
             return (node, self.meta_of(id));
         }
-        (self.get(id) as *const Node, self.meta_of(id))
+        (self.get(id), self.meta_of(id))
     }
 
 
@@ -1567,7 +1603,7 @@ impl Arena {
     /// The head of an application spine and its number of arguments.
     pub(crate) fn application_shape(&self, mut id: ExprId) -> (ExprId, usize) {
         let mut arity = 0;
-        while let Node::App(fun, _) = *self.get(id) {
+        while let Node::App(fun, _) = self.get(id) {
             id = fun;
             arity += 1;
         }

@@ -38,7 +38,7 @@ impl Kernel {
         let ty = self.infer(value, ctx, depth + 1)?;
         let ty = self.whnf(ty, depth + 1)?;
         let (head, args) = self.spine(ty, depth + 1)?;
-        let Node::Const(type_name, levels) = self.arena.get(head).clone() else {
+        let Node::Const(type_name, levels) = self.arena.get(head) else {
             return Err(Error::new("projection source is not a structure".into()));
         };
         if &type_name != name || args.len() != structure.num_params {
@@ -54,7 +54,7 @@ impl Kernel {
         let is_prop = self.level_eq(source_sort, Univ::ZERO)?;
         for previous in 0..index {
             field_type = self.whnf(field_type, depth + 1)?;
-            let Node::Pi(domain, body) = *self.arena.get(field_type) else {
+            let Node::Pi(domain, body) = self.arena.get(field_type) else {
                 return Err(Error::new("invalid projection field telescope".into()));
             };
             if is_prop && self.uses_binder(body, depth + 1)? {
@@ -69,7 +69,7 @@ impl Kernel {
             field_type = self.instantiate(body, projection, depth + 1)?;
         }
         field_type = self.whnf(field_type, depth + 1)?;
-        let Node::Pi(field, _) = *self.arena.get(field_type) else {
+        let Node::Pi(field, _) = self.arena.get(field_type) else {
             return Err(Error::new("invalid projection field telescope".into()));
         };
         if is_prop {
@@ -87,7 +87,7 @@ impl Kernel {
         arg: ExprId,
         depth: usize,
     ) -> Result<ExprId> {
-        let Node::Pi(_, body) = *self.arena.get(ty) else {
+        let Node::Pi(_, body) = self.arena.get(ty) else {
             return Err(Error::new("invalid projection telescope".into()));
         };
         self.instantiate(body, arg, depth + 1)
@@ -104,7 +104,7 @@ impl Kernel {
         let Some(structure) = self.structures.get(name) else {
             return Ok(None);
         };
-        let Node::Const(ctor, _) = self.arena.get(head) else {
+        let Node::Const(ctor, _) = &self.arena.get(head) else {
             return Ok(None);
         };
         if *ctor != structure.ctor
@@ -126,7 +126,7 @@ impl Kernel {
     ) -> Result<bool> {
         let ty = self.whnf(ty, depth + 1)?;
         let (head, _) = self.spine(ty, depth + 1)?;
-        let Node::Const(name, _) = self.arena.get(head).clone() else {
+        let Node::Const(name, _) = self.arena.get(head) else {
             return Ok(false);
         };
         let Some(structure) = self.structures.get(&name).cloned().filter(|s| s.eta) else {
@@ -149,7 +149,7 @@ impl Kernel {
         // field by field would loop through projection congruence.
         let fields_of = |kernel: &mut Self, term: ExprId| -> Result<Option<Vec<ExprId>>> {
             let (head, args) = kernel.spine(term, depth + 1)?;
-            Ok(match kernel.arena.get(head) {
+            Ok(match &kernel.arena.get(head) {
                 Node::Const(ctor, _)
                     if *ctor == structure.ctor
                         && args.len() == structure.num_params + structure.fields =>

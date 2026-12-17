@@ -9,7 +9,7 @@ impl Kernel {
     fn h_apply_source(&mut self, mut e: ExprId, mut env: Env, args: &[V]) -> R<V> {
         let mut i = 0;
         while i < args.len() {
-            let Node::Lam(_, body) = *self.arena.get(e) else {
+            let Node::Lam(_, body) = self.arena.get(e) else {
                 break;
             };
             env = self.h_extend(env, args[i], body);
@@ -31,7 +31,7 @@ impl Kernel {
         let mut env = root;
         let mut rhs = rhs;
         for &arg in prefix.iter().chain(fields) {
-            let Node::Lam(_, body) = *self.arena.get(rhs) else {
+            let Node::Lam(_, body) = self.arena.get(rhs) else {
                 stop!()
             };
             env = self.h_extend(env, arg, body);

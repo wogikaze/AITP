@@ -16,7 +16,7 @@ impl Kernel {
     ) -> Result<Univ> {
         let ty = self.infer(id, ctx, depth + 1)?;
         let ty = self.whnf(ty, depth + 1)?;
-        match *self.arena.get(ty) {
+        match self.arena.get(ty) {
             Node::Sort(level) => Ok(level),
             _ => Err(Error::new("expected a type".into())),
         }
@@ -136,7 +136,7 @@ impl Kernel {
     ) -> Result<Univ> {
         let ty = self.infer_scoped(id, ctx, locals, depth + 1)?;
         let ty = self.whnf(ty, depth + 1)?;
-        match *self.arena.get(ty) {
+        match self.arena.get(ty) {
             Node::Sort(level) => Ok(level),
             _ => Err(Error::new("expected a type".into())),
         }
@@ -194,7 +194,7 @@ impl Kernel {
         self.diag_repeat(crate::diag::Phase::Infer, id, None);
         self.tick(depth)?;
         let next = depth + 1;
-        let node = match self.arena.get(id).clone() {
+        let node = match self.arena.get(id) {
             Node::ErasedProof => {
                 return Err(Error::new("internal erased proof escaped reduction".into()));
             }
@@ -202,7 +202,7 @@ impl Kernel {
             Node::String(_) => return self.literal_type(super::literal::STRING),
             Node::Local(index) => return Ok(self.locals[index].0),
             Node::Bvar(index) if index < locals.len() => {
-                let Node::Local(index) = *self.arena.get(locals[locals.len() - 1 - index]) else {
+                let Node::Local(index) = self.arena.get(locals[locals.len() - 1 - index]) else {
                     unreachable!()
                 };
                 return Ok(self.locals[index].0);
@@ -225,7 +225,7 @@ impl Kernel {
             Node::App(fun, arg) => {
                 let ty = self.infer_scoped(fun, ctx, locals, next)?;
                 let ty = self.whnf(ty, next)?;
-                let Node::Pi(domain, body) = *self.arena.get(ty) else {
+                let Node::Pi(domain, body) = self.arena.get(ty) else {
                     return Err(not_a_function());
                 };
                 let arg_ty = self.infer_scoped(arg, ctx, locals, next)?;
@@ -321,7 +321,7 @@ impl Kernel {
     ) -> Result<ExprId> {
         let mut args = Vec::new();
         let mut head = id;
-        while let Node::App(fun, arg) = *self.arena.get(head) {
+        while let Node::App(fun, arg) = self.arena.get(head) {
             args.push(arg);
             head = fun;
         }
@@ -329,14 +329,14 @@ impl Kernel {
         let mut ty = self.infer_scoped(head, ctx, locals, next)?;
         let mut first = 0;
         for index in 0..args.len() {
-            if let Node::Pi(_, body) = *self.arena.get(ty) {
+            if let Node::Pi(_, body) = self.arena.get(ty) {
                 ty = body;
                 continue;
             }
             let pending = self.materialize_all(&args[first..index], locals, next)?;
             ty = self.instantiate_many(ty, &pending, next)?;
             ty = self.whnf(ty, next)?;
-            let Node::Pi(_, body) = *self.arena.get(ty) else {
+            let Node::Pi(_, body) = self.arena.get(ty) else {
                 return Err(not_a_function());
             };
             ty = body;
