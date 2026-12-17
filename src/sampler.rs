@@ -1,134 +1,125 @@
-//! A sampling profiler for development, enabled by `AITP_PROFILE=<file>`.
-//!
-//! On every `SIGPROF` tick (1 kHz of CPU time) the handler records the
-//! interrupted instruction and the return addresses of the frame-pointer
-//! chain of the thread that started profiling. Build with
-//! `RUSTFLAGS="-C force-frame-pointers=yes"` for callers to be recorded.
-//! `scripts/profile-report.py` turns the file into a flat and inclusive
-//! profile. Linux on x86-64 only; the handler only reads memory and writes
-//! to a static buffer.
-
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-
-const FRAMES: usize = 48;
-const SAMPLES: usize = 1 << 17;
-
-static mut BUFFER: [[u64; FRAMES]; SAMPLES] = [[0; FRAMES]; SAMPLES];
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-static STACK_TOP: AtomicU64 = AtomicU64::new(0);
-
-#[repr(C)]
-struct SigAction {
-    handler: usize,
-    flags: u64,
-    restorer: usize,
-    mask: [u64; 16],
-}
-
-#[repr(C)]
-struct Timeval {
-    sec: i64,
-    usec: i64,
-}
-
-#[repr(C)]
-struct Itimerval {
-    interval: Timeval,
-    value: Timeval,
-}
-
-unsafe extern "C" {
-    fn sigaction(signal: i32, action: *const SigAction, old: *mut SigAction) -> i32;
-    fn setitimer(which: i32, value: *const Itimerval, old: *mut Itimerval) -> i32;
-}
-
-const SIGPROF: i32 = 27;
-const ITIMER_PROF: i32 = 2;
-const SA_SIGINFO: u64 = 4;
-const SA_RESTART: u64 = 0x1000_0000;
-
-extern "C" fn handler(_: i32, _: *mut u8, context: *mut u8) {
-    let index = NEXT.fetch_add(1, Relaxed);
-    if index >= SAMPLES {
-        return;
+//! Linux x86-64 CPU-time fallback for the instruction sampler. One append
+//! per signal, no allocation, symbol lookup or shared sample buffer.
+pub fn worker<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    move || {
+        register();
+        run()
     }
-    // ucontext_t on x86-64: the general registers start at byte 40;
-    // RSP is register 15, RBP 10 and RIP 16.
-    let read = |register: usize| unsafe { *(context.add(40 + 8 * register) as *const u64) };
-    let (rip, rsp, mut rbp) = (read(16), read(15), read(10));
-    let top = STACK_TOP.load(Relaxed);
-    let sample = unsafe { &mut (*std::ptr::addr_of_mut!(BUFFER))[index] };
-    sample[0] = rip;
-    let mut frames = 1;
-    // Only the profiled thread's stack, between the interrupted stack
-    // pointer and the top recorded when profiling started.
-    let on_stack = |address: u64| address >= rsp && address + 16 <= top && rsp + (1 << 31) > top;
-    while frames < FRAMES && rbp % 8 == 0 && on_stack(rbp) {
-        let next = unsafe { *(rbp as *const u64) };
-        let ret = unsafe { *((rbp + 8) as *const u64) };
-        sample[frames] = ret;
-        frames += 1;
-        if next <= rbp {
-            break;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux {
+    use std::io::Write;
+    use std::os::fd::IntoRawFd;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::Relaxed};
+
+    static FD: AtomicI32 = AtomicI32::new(-1);
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        // Constant TLS without a destructor, initialized before walking frames.
+        static TOP: AtomicUsize = const { AtomicUsize::new(0) };
+    }
+
+    pub fn register() {
+        if FD.load(Relaxed) < 0 {
+            return;
         }
-        rbp = next;
-    }
-}
-
-/// Start profiling the calling thread, if requested.
-pub fn start() {
-    if std::env::var_os("AITP_PROFILE").is_none() {
-        return;
-    }
-    let marker = 0u64;
-    STACK_TOP.store(std::ptr::addr_of!(marker) as u64 + (1 << 16), Relaxed);
-    let action = SigAction {
-        handler: handler as *const () as usize,
-        flags: SA_SIGINFO | SA_RESTART,
-        restorer: 0,
-        mask: [0; 16],
-    };
-    let tick = Timeval { sec: 0, usec: 1000 };
-    let timer = Itimerval {
-        interval: Timeval { ..tick },
-        value: tick,
-    };
-    unsafe {
-        sigaction(SIGPROF, &action, std::ptr::null_mut());
-        setitimer(ITIMER_PROF, &timer, std::ptr::null_mut());
-    }
-}
-
-/// Stop profiling and write the samples, with the executable's mappings.
-pub fn finish() {
-    let Some(path) = std::env::var_os("AITP_PROFILE") else {
-        return;
-    };
-    let off = Itimerval {
-        interval: Timeval { sec: 0, usec: 0 },
-        value: Timeval { sec: 0, usec: 0 },
-    };
-    unsafe { setitimer(ITIMER_PROF, &off, std::ptr::null_mut()) };
-    let count = NEXT.load(Relaxed).min(SAMPLES);
-    let mut out = String::new();
-    let exe = std::fs::read_link("/proc/self/exe").unwrap_or_default();
-    let exe = exe.to_string_lossy().into_owned();
-    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
-        for line in maps.lines().filter(|line| line.ends_with(exe.as_str())) {
-            out.push_str("map ");
-            out.push_str(line);
-            out.push('\n');
+        unsafe {
+            let mut attr = std::mem::zeroed();
+            if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) == 0 {
+                let mut base = std::ptr::null_mut();
+                let mut size = 0;
+                if libc::pthread_attr_getstack(&attr, &mut base, &mut size) == 0 {
+                    TOP.with(|top| top.store(base as usize + size, Relaxed));
+                }
+                libc::pthread_attr_destroy(&mut attr);
+            }
         }
     }
-    for index in 0..count {
-        let sample = unsafe { &(*std::ptr::addr_of!(BUFFER))[index] };
-        let frames: Vec<String> = sample
-            .iter()
-            .take_while(|&&address| address != 0)
-            .map(|address| format!("{address:x}"))
-            .collect();
-        out.push_str(&frames.join(" "));
-        out.push('\n');
+
+    extern "C" fn tick(_: i32, _: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+        let fd = FD.load(Relaxed);
+        if fd < 0 {
+            return;
+        }
+        // The stack pointer and mapped stack end bound every aligned read.
+        // Unregistered threads (including the process main thread) yield a leaf.
+        unsafe {
+            let errno = libc::__errno_location();
+            let saved = *errno;
+            let regs = &(*ctx.cast::<libc::ucontext_t>()).uc_mcontext.gregs;
+            let top = TOP.with(|t| t.load(Relaxed));
+            let sp = regs[libc::REG_RSP as usize] as usize;
+            let mut fp = regs[libc::REG_RBP as usize] as usize;
+            let mut row = [0u64; 65];
+            row[0] = libc::syscall(libc::SYS_gettid) as u64;
+            row[1] = regs[libc::REG_RIP as usize] as u64;
+            for slot in &mut row[2..] {
+                if fp < sp || fp > top.saturating_sub(16) || fp & 7 != 0 || fp == 0 {
+                    break;
+                }
+                *slot = *((fp + 8) as *const u64);
+                let next = *(fp as *const usize);
+                if next <= fp {
+                    break;
+                }
+                fp = next;
+            }
+            let bytes = std::mem::size_of_val(&row);
+            if libc::write(fd, row.as_ptr().cast(), bytes) != bytes as isize {
+                DROPPED.fetch_add(1, Relaxed);
+            }
+            *errno = saved;
+        }
     }
-    let _ = std::fs::write(path, out);
+
+    unsafe extern "C" {
+        fn setitimer(which: i32, new: *const libc::itimerval, old: *mut libc::itimerval) -> i32;
+    }
+
+    pub fn start() {
+        let Some(path) = std::env::var_os("AITP_PROFILE") else { return };
+        let mut out = std::fs::File::create(path).expect("create AITP_PROFILE");
+        let exe = std::fs::read_link("/proc/self/exe").expect("read executable path");
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read mappings");
+        for line in maps.lines().filter(|s| s.ends_with(exe.to_string_lossy().as_ref())) {
+            writeln!(out, "map {line}").unwrap();
+        }
+        writeln!(out, "sigprof-v2").unwrap();
+        FD.store(out.into_raw_fd(), Relaxed);
+        register();
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = tick as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+            assert_eq!(libc::sigaction(libc::SIGPROF, &sa, std::ptr::null_mut()), 0);
+            let mut timer: libc::itimerval = std::mem::zeroed();
+            timer.it_interval.tv_usec = 1000;
+            timer.it_value.tv_usec = 1000;
+            assert_eq!(setitimer(libc::ITIMER_PROF, &timer, std::ptr::null_mut()), 0);
+        }
+    }
+
+    pub fn finish() {
+        if FD.load(Relaxed) < 0 {
+            return;
+        }
+        unsafe {
+            let off = std::mem::zeroed();
+            setitimer(libc::ITIMER_PROF, &off, std::ptr::null_mut());
+            libc::close(FD.swap(-1, Relaxed));
+        }
+        assert_eq!(DROPPED.swap(0, Relaxed), 0, "incomplete SIGPROF stream");
+    }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use linux::{finish, register, start};
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+mod unsupported {
+    pub fn register() {}
+    pub fn start() {}
+    pub fn finish() {}
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub use unsupported::{finish, register, start};

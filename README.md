@@ -63,6 +63,21 @@ cargo run --release -- - < declarations.ndjson
 
 `AITP_DIAG_SLOW`（秒、既定 1）以上かかった宣言は `slow_declaration` として、カウンタの差分とともに記録されます。実行中のプロセスに `SIGUSR1` を送ると、その時点の状態とスナップショットを出力します（`kill -USR1 <pid>`）。スナップショットには、処理中の式の種類・先頭の定数・大きさ・深さ、同じ式に対する処理の繰り返し回数、キャッシュの大きさが含まれます。NDJSON のイベント種別は `progress`、`declaration_start`、`declaration_end`、`slow_declaration`、`stall`、`snapshot`、`call`、`error`、`summary` です。`error` イベントには、拒否理由の意味カテゴリを表す安定したコード `error_kind`（`type_mismatch`、`universe_arity`、`duplicate_declaration`、`duplicate_universe_parameter`、`undeclared_universe_parameter`、`theorem_not_prop`、`non_positive` のいずれか。該当しない場合は `null`）が含まれます。分類できたエラーでは `kind` フィールドにも同じコードが入り、宣言の種類は `decl_kind` に残ります。
 
+## hc の計測
+
+Linux x86-64、Python 3.11 以上、GNU binutils を使います。Arena と同じ環境で次を実行します。
+
+```sh
+scripts/arena-build.sh --attribution
+python3 scripts/aitp-profile.py collect mathlib.ndjson --threads 8 -o target/mathlib-1
+```
+
+- `samples.folded` は別実行の TID 別スタックです。`perf record` の `instructions:u` を使い、PMU がなければ SIGPROF に切り替えます。`run.json` に方式・周期・ビルド・入力ハッシュを保存します。
+- `decls.ndjson` は宣言ごとの判定経路・ステップ・時間・命令数です。PMU が読めない場合は `instr: null` です。`--stats` で hc のヒット数・生成数・展開回数、`--trace 123` で指定行または内部名の直近 4096 件の判断を `trace.ndjson` に記録します。
+- `memory.ndjson` は約 50 ms ごとのプロセス RSS・PSS と宣言境界のテーブル情報です。`tid` と `ts_ns` で同じ実行の宣言に結合できます。`payload_bytes` は容量から計算した概算で、共有領域は重複して加算しません。`new_hwm` はピーク更新を最初に観測した境界です。
+
+性能比較には各版で `scripts/arena-build.sh` を実行し、`aitp` と `aitp.json` を一緒に保存します。`python3 scripts/aitp-profile.py compare target/arena base/aitp head/aitp --threads 8 --reps 5 -o target/ab-1` で実行順を交互に変え、正誤を確認して中央値と比を `summary.json` に出します。小規模だけなら `--no-large` を付けます。
+
 ## Lean Kernel Arena
 
 ```sh

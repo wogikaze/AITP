@@ -167,6 +167,14 @@ fn bucket_len(bucket: usize) -> usize {
 }
 
 impl WideStore {
+    #[cfg(feature = "attribution")]
+    pub(crate) fn payload_bytes(&self) -> usize {
+        self.buckets.iter().enumerate()
+            .filter(|(_, ptr)| !ptr.load(Ordering::Relaxed).is_null())
+            .map(|(i, _)| bucket_len(i) * size_of::<(Node, u32)>())
+            .sum()
+    }
+
     /// Append the node of arena index `owner`; its word.
     pub(crate) fn push(&self, node: Node, owner: usize) -> u64 {
         let index = self.len.fetch_add(1, Ordering::Relaxed);

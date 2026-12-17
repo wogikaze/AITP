@@ -56,11 +56,19 @@ impl Kernel {
             return Ok(true);
         }
         let key = (a.min(b), a.max(b));
-        if let Some(&v) = self.hc.equal.get(&key) {
+        if let Some(&v) = lookup!("equal", self.hc.equal.get(&key)) {
             return Ok(v);
         }
         self.h_start()?;
-        let yes = self.h_compare(a, b)?;
+        observe!(
+            attr::hist("conv_left", || self.head_label(a));
+            attr::hist("conv_right", || self.head_label(b));
+        );
+        let compared = self.h_compare(a, b);
+        observe!(self.decision(a, Some(b), "", "compare", match &compared {
+            Ok(true) => "eq", Ok(false) => "neq", Err(_) => "stop",
+        }););
+        let yes = compared?;
         self.h_finish();
         self.hc.equal.insert(key, yes);
         Ok(yes)
@@ -107,6 +115,7 @@ impl Kernel {
             self.h_eq(a, b)
         };
         let expired = self.hc.steps >= self.hc.budget;
+        observe!(if expired { self.decision(a, Some(b), "", "budget", "stop"); });
         self.hc.budget = STEP_LIMIT;
         self.hc.speculating = false;
         self.hc.depth = depth;
@@ -289,6 +298,8 @@ impl Kernel {
                 proof_tested = true;
                 let t = self.h_known_type(a)?;
                 if self.h_prop(t)? {
+                    observe!(attr::count("proof_irrelevance");
+                        self.decision(a, Some(b), "", "proof_irrelevance", "continue"););
                     let s = self.h_known_type(b)?;
                     return self.h_eq(t, s);
                 }
@@ -306,18 +317,26 @@ impl Kernel {
                 continue;
             }
             match (self.h_node(a), self.h_node(b)) {
-                (Lam(d, s), _) => return self.h_eta(d, s, b),
-                (_, Lam(d, s)) => return self.h_eta(d, s, a),
+                (Lam(d, s), _) => {
+                    observe!(attr::count("eta"); self.decision(a, Some(b), "left", "eta", "continue"););
+                    return self.h_eta(d, s, b);
+                }
+                (_, Lam(d, s)) => {
+                    observe!(attr::count("eta"); self.decision(a, Some(b), "right", "eta", "continue"););
+                    return self.h_eta(d, s, a);
+                }
                 _ => {}
             }
             let (ha, hb) = (self.h_delta_height(a), self.h_delta_height(b));
             let na = self.h_numeric(a);
             let nb = self.h_numeric(b);
             if na && !nb && hb.is_some() {
+                observe!(self.decision(a, Some(b), "right", "nat", "continue"););
                 b = self.h_delta(b)?;
                 continue;
             }
             if nb && !na && ha.is_some() {
+                observe!(self.decision(a, Some(b), "left", "nat", "continue"););
                 a = self.h_delta(a)?;
                 continue;
             }
@@ -346,6 +365,9 @@ impl Kernel {
                 return Ok(true);
             }
             if ha.is_some() || hb.is_some() {
+                observe!(self.decision(a, Some(b),
+                    if ha == hb { "both" } else if ha > hb { "left" } else { "right" },
+                    "height", "continue"););
                 if ha >= hb {
                     a = self.h_delta(a)?;
                 }
@@ -366,6 +388,7 @@ impl Kernel {
                 _ => {}
             }
             if self.h_struct_eta(a, b)? || self.h_struct_eta(b, a)? {
+                observe!(self.decision(a, Some(b), "", "struct_eta", "eq"););
                 return Ok(true);
             }
             // The values of a structure without fields are all equal.
@@ -433,6 +456,7 @@ impl Kernel {
     }
 
     fn h_struct_eta(&mut self, v: V, x: V) -> R<bool> {
+        observe!(attr::count("struct_eta_attempt"););
         let Const(n, _) = self.h_node(self.h_head(v)) else {
             return Ok(false);
         };

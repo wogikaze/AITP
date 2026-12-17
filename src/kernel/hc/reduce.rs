@@ -12,6 +12,7 @@ impl Kernel {
             let Node::Lam(_, body) = self.arena.get(e) else {
                 break;
             };
+            observe!(attr::count("beta"););
             env = self.h_extend(env, args[i], body);
             e = body;
             i += 1;
@@ -28,12 +29,14 @@ impl Kernel {
         fields: &[V],
         tail: &[V],
     ) -> R<V> {
+        observe!(attr::count("iota"););
         let mut env = root;
         let mut rhs = rhs;
         for &arg in prefix.iter().chain(fields) {
             let Node::Lam(_, body) = self.arena.get(rhs) else {
                 stop!()
             };
+            observe!(attr::count("beta"););
             env = self.h_extend(env, arg, body);
             rhs = body;
         }
@@ -60,6 +63,7 @@ impl Kernel {
                             let Some(&field) = self.h_slice(a).get((c.params + i) as usize) else {
                                 stop!()
                             };
+                            observe!(attr::count("proj"););
                             self.h_core(field)?
                         }
                         None => t,
@@ -99,11 +103,15 @@ impl Kernel {
                     match self.h_node(f) {
                         Lam(_, s) if s.0 & ABS == 0 => {
                             let body = expr(s.0);
+                            observe!(attr::count("beta"););
                             let env = self.h_extend(s.1, x, body);
                             let y = self.h_apply_source(body, env, &xs[i + 1..])?;
                             return self.h_core(y);
                         }
-                        Lam(_, s) => f = self.h_inst(s, x)?,
+                        Lam(_, s) => {
+                            observe!(attr::count("beta"););
+                            f = self.h_inst(s, x)?;
+                        }
                         _ => {
                             let r = self.h_apps(f, &xs[i..]);
                             if r == t {
@@ -248,6 +256,7 @@ impl Kernel {
     }
 
     pub(super) fn h_delta(&mut self, t: V) -> R<V> {
+        observe!(attr::count("delta"););
         let cached = self.h_memo_delta(t);
         if cached != 0 {
             return Ok(cached);
@@ -263,6 +272,7 @@ impl Kernel {
         }
         let root = self.h_root(params, us);
         let args = self.h_args_of(t);
+        observe!(attr::count("unfold"); attr::hist("unfold", || n.as_str()););
         let r = self.h_apply_source(value, root, args.as_slice())?;
         self.h_set_delta(t, r);
         Ok(r)
@@ -286,9 +296,11 @@ impl Kernel {
                 break;
             }
             if let Some(n) = self.h_reduce_nat(v)? {
+                observe!(self.decision(v, None, "", "nat", "reduced"););
                 v = n;
                 break;
             }
+            observe!(self.decision(v, None, "left", "delta", "continue"););
             let next = self.h_delta(v)?;
             if next == v {
                 break;
@@ -303,6 +315,7 @@ impl Kernel {
             }
         }
         self.h_finish();
+        observe!(self.decision(t, None, "", "whnf", if t == v { "stuck" } else { "reduced" }););
         self.h_set_wh(t, v);
         Ok(v)
     }

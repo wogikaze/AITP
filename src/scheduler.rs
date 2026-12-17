@@ -119,6 +119,8 @@ const FAST_SCAN_MIN: u64 = 1 << 20;
 const BYTES_PER_NODE: u64 = 56;
 
 pub fn check(mut input: impl BufRead + Send) -> Result<usize> {
+    #[cfg(feature = "attribution")]
+    let _monitor = crate::attribution::start();
     crate::sampler::start();
     crate::profiler::start();
     let result = check_inner(&mut input);
@@ -136,6 +138,8 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
     use std::io::{BufReader, Seek, SeekFrom};
     use std::os::unix::fs::FileExt;
 
+    #[cfg(feature = "attribution")]
+    let _monitor = crate::attribution::start();
     crate::sampler::start();
     crate::profiler::start();
     let result = (|| -> Result<usize> {
@@ -397,6 +401,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                 for _ in 0..scanners {
                     let (job_queue, done) = (&job_queue, done.clone());
                     scope.spawn(move || {
+                        crate::sampler::register();
                         loop {
                             let job = job_queue
                                 .lock()
@@ -419,6 +424,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                 drop(done);
                 // Dedicated I/O reader thread (holds `jobs` so closing it signals EOF).
                 scope.spawn(move || {
+                    crate::sampler::register();
                     let mut seq = 0usize;
                     while let Ok(mut block) = recycle_rx.recv() {
                         let read_res = (|| -> Result<bool> {
@@ -599,6 +605,8 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
             }
         }
         // The tables from export indices are no longer needed.
+        #[cfg(feature = "attribution")]
+        crate::attribution::memory(serde_json::json!({"event":"reader", "export":export.profile_memory()}));
         drop(export);
         drop(load_span);
         // For measuring loading alone (only enabled with `--features unsafe-skip-checks`).
@@ -612,6 +620,8 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
     } else {
         for entry in ndjson::read(Cursor::new(first).chain(input), line - 1) {
             let (number, decl) = entry?;
+            #[cfg(feature = "attribution")]
+            kernel.set_line(number);
             kernel
                 .add(decl)
                 .map_err(|err| err.with_prefix(&format!("line {number}: ")))?;
@@ -629,6 +639,8 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
         Mutex,
         atomic::{AtomicUsize, Ordering::Relaxed},
     };
+    #[cfg(feature = "attribution")]
+    kernel.profile_reader();
     if tasks.is_empty() {
         return None;
     }
@@ -720,6 +732,11 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
     } else {
         threads.min(tasks.len().div_ceil(128).max(1))
     };
+    #[cfg(feature = "attribution")]
+    crate::attribution::memory(serde_json::json!({
+        "event":"scheduler", "workers":worker_count, "tasks":tasks.len(),
+        "task_bytes":tasks.capacity() * size_of::<Task>(),
+    }));
     *parts.lock().unwrap() = (0..worker_count)
         .map(|w| order.len() * w / worker_count..order.len() * (w + 1) / worker_count)
         .collect();
@@ -781,6 +798,7 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                 std::thread::Builder::new()
                     .stack_size(WORKER_STACK)
                     .spawn_scoped(scope, || {
+                        crate::sampler::register();
                         let _guard = FinishGuard {
                             finished: &finished,
                             panicked: &panicked,
@@ -797,6 +815,8 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                         // which share the most work (`Kernel::session`),
                         // shrinking dynamically near the tail to avoid stragglers.
                         let worker = worker_ids.fetch_add(1, Relaxed);
+                        #[cfg(feature = "attribution")]
+                        crate::attribution::worker(worker);
                         let chunk = chunk_override().or_else(|| force.then_some(1)).unwrap_or(16);
                         let mut claimed = 0..0;
                         let mut local_done = 0usize;
@@ -848,13 +868,19 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                                 kernel = Some(fresh);
                             }
                             let kernel = kernel.as_mut().expect("worker kernel");
+                            #[cfg(feature = "attribution")]
+                            if repeated[index] && let Some(span) = kernel.task_span(&tasks[index]) {
+                                crate::attribution::update(|s| s.path = "duplicate");
+                                span.finish("skipped", kernel.checkpoint(), || kernel.profile_tables());
+                            }
                             if index < first_fail_idx.load(Relaxed) && !repeated[index] {
                                 let before = cost.as_ref().map(|c| c.read());
                                 kernel.set_line(tasks[index].line);
                                 let result = kernel.check_task(&tasks[index]);
                                 if let (Some(c), Some(before)) = (&cost, before) {
                                     let task = &tasks[index];
-                                    costs.push((task.line, c.read() - before, task.name.as_str()));
+                                    let (value, unit) = c.delta(before);
+                                    costs.push((task.line, value, task.name.as_str(), unit));
                                 }
                                 match result {
                                     Ok(()) => {}
@@ -906,8 +932,13 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
             std::thread::Builder::new()
                 .stack_size(1024 * 1024 * 1024)
                 .spawn_scoped(scope, || {
+                    crate::sampler::register();
                     diag::worker_thread();
-                    Kernel::from_seed(&seed, None).check_task(&tasks[index])
+                    #[cfg(feature = "attribution")]
+                    crate::attribution::worker(worker_count);
+                    let mut kernel = Kernel::from_seed(&seed, None);
+                    kernel.set_line(tasks[index].line);
+                    kernel.check_task(&tasks[index])
                 })
                 .expect("cannot start a checker thread")
                 .join()

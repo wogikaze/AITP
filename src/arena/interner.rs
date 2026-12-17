@@ -1757,3 +1757,20 @@ mod tests {
         }
     }
 }
+
+#[cfg(feature = "attribution")]
+impl Arena {
+    pub(crate) fn profile_memory(&self) -> serde_json::Value {
+        let base = self.base.as_deref().unwrap_or(self);
+        serde_json::json!({
+            "nodes":self.checkpoint(), "shared_nodes":self.base_len,
+            "base_wide_bytes":base.wide.payload_bytes(),
+            "base_node_bytes":base.nodes.ptrs.len() * CHUNK * size_of::<u64>(),
+            "base_meta_bytes":base.metas.ptrs.len() * CHUNK * size_of::<AtomicU32>(),
+            "base_index_bytes":base.slots.capacity() * size_of::<u64>(),
+            "local_index_bytes":if self.base.is_some() { self.slots.capacity() * 8 } else { 0 },
+            "overlay_bytes":self.overlay_nodes.capacity() * size_of::<Node>()
+                + self.overlay_metas.capacity() * size_of::<u32>(),
+        })
+    }
+}

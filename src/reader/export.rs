@@ -1745,3 +1745,21 @@ mod tests {
         assert!(table.put(far, "dup").is_err());
     }
 }
+
+#[cfg(feature = "attribution")]
+impl Export {
+    pub(crate) fn profile_memory(&self) -> serde_json::Value {
+        use crate::attribution::vector as info;
+        serde_json::json!({
+            "names.resolved.dense":info(&self.names.resolved.dense),
+            "names.raw_dense":info(&self.names.raw_dense),
+            "names.raw_bytes":info(&self.names.raw_bytes),
+            "levels.dense":info(&self.levels.dense),
+            "exprs.table.dense":info(&self.exprs.table.dense),
+            "u64_buf":info(&self.u64_buf),
+            "level_buf":info(&self.level_buf),
+            "param_buf":info(&self.param_buf),
+            "runs":self.exprs.runs.as_ref().map(info),
+        })
+    }
+}

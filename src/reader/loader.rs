@@ -119,6 +119,8 @@ impl MappedFile {
         unsafe {
             let _ = madvise(ptr, len, MADV_SEQUENTIAL);
         }
+        #[cfg(feature = "attribution")]
+        crate::attribution::mapping(len, true);
         Some(Self {
             ptr: ptr as *mut u8,
             len,
@@ -149,6 +151,8 @@ impl Drop for MappedFile {
     fn drop(&mut self) {
         unsafe {
             let _ = munmap(self.ptr as *mut std::ffi::c_void, self.len);
+            #[cfg(feature = "attribution")]
+            crate::attribution::mapping(self.len, false);
         }
     }
 }
@@ -442,6 +446,7 @@ pub(crate) fn resolve_names_parallel(
             let start = (total_in * w) / n_workers;
             let end = (total_in * (w + 1)) / n_workers;
             scope.spawn(move || {
+                crate::sampler::register();
                 let mut buckets: [Vec<(u32, &'static str)>; STR_SHARDS] =
                     std::array::from_fn(|_| Vec::new());
                 let mut slabs: Vec<Vec<u8>> = Vec::new();
@@ -525,6 +530,7 @@ pub(crate) fn resolve_names_parallel(
             let formatted = &formatted;
             let next_shard = &next_shard;
             scope.spawn(move || {
+                crate::sampler::register();
                 loop {
                     let sh = next_shard.fetch_add(1, Ordering::Relaxed);
                     if sh >= STR_SHARDS {
@@ -594,6 +600,7 @@ pub(crate) fn resolve_names_parallel(
         for _ in 0..n_workers.min(STR_SHARDS) {
             let next_shard = &next_shard;
             scope.spawn(move || {
+                crate::sampler::register();
                 loop {
                     let sh = next_shard.fetch_add(1, Ordering::Relaxed);
                     if sh >= STR_SHARDS {

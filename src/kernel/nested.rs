@@ -75,7 +75,14 @@ impl Kernel {
         recs: Vec<SimpleRecursor>,
     ) -> Result<()> {
         let temp_idx = self.arena.begin_temp_index();
+        #[cfg(feature = "attribution")]
+        let span = types.first().and_then(|(d, _)| crate::attribution::begin(
+            self.line, d.name.as_str(), "inductive_block", "inductive", self.checkpoint()));
         let res = self.check_inductive_block_inner(types, recs);
+        #[cfg(feature = "attribution")]
+        if let Some(span) = span {
+            span.finish(if res.is_ok() { "ok" } else { "error" }, self.checkpoint(), || self.profile_tables());
+        }
         self.arena.end_temp_index(temp_idx);
         res
     }
