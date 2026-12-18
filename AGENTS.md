@@ -1,13 +1,20 @@
-# Repository Guidelines
+# 開発規約
 
-## Git Workflow
-- Whenever a task that modifies repository files is finished and verified, always stage, commit with a concise descriptive message, and push to the remote (`origin`) without waiting to be asked.
-- Remove any temporary build directories or profile artifacts (e.g., `target/fp-build`, `/tmp/*.prof`) before committing.
+- 変更を検証後、作業用ビルド・プロファイルを除去し、コミットして origin に push する。
+- README は日本語・約 2 KB を目安とする。使用方法と最新の代表値だけを記載し、計測詳細は生データと Git 履歴に残す。重複文書を作らない。
 
-## Verification & Profiling (AITP)
-- Before committing kernel or scheduler changes, verify with:
-  - `cargo test` and `cargo test --features profile` (0 warnings)
-  - `python3 scripts/run-arena.py target/arena --no-large --skip 'bad/perf/ite-taken-branch-bad*'` (0 false accepts on `bad/`, 0 regressions on `good/`)
-- Measure performance using repeated external wall-clock & RSS runs (`/usr/bin/time -v`), not single internal timer samples.
-- The arena and the PR benchmark CI build with `scripts/arena-build.sh`: the arena's nix rustc, the host target, and PGO trained on Lean's `Init` during the build, so there is no profile to refresh. Plain `cargo build --release` (musl, no PGO) is for development; compare performance only between builds made the same way.
-- When using `AITP_PROFILE` (SIGPROF), always build with `RUSTFLAGS="-C force-frame-pointers=yes"` into a separate `--target-dir` (binaries without frame pointers can segfault under SIGPROF).
+## 検証
+
+カーネル・スケジューラ変更時は以下を実行する。警告、誤受理、受理テストの回帰は 0 件とする。
+
+```sh
+cargo test
+cargo test --features profile
+python3 scripts/run-arena.py target/arena --no-large --skip 'bad/perf/ite-taken-branch-bad*'
+```
+
+## 計測
+
+- wall / 最大 RSS は `/usr/bin/time -v` で複数回計測する。
+- Arena / PR CI は `scripts/arena-build.sh`（nix rustc、ホストターゲット、Init で毎回 PGO 学習）。通常の release ビルドは musl・PGO なし。同一条件でのみ比較する。
+- `AITP_PROFILE` (SIGPROF) 使用時は、必ず `RUSTFLAGS="-C force-frame-pointers=yes"` と別の `--target-dir` でビルドする。
