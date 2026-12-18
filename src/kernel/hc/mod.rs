@@ -1004,6 +1004,17 @@ impl Kernel {
 
     #[inline]
     fn h_v(&mut self, t: Val) -> R<V> {
+        let val = self.hc.val;
+        // SAFETY: indices from the index are published values.
+        let found = self.hc.heap.find(fingerprint(t), |j| unsafe { *val.add(j as usize) } == t);
+        if found != 0 {
+            return Ok(found);
+        }
+        self.h_v_new(t)
+    }
+
+    #[inline(never)]
+    fn h_v_new(&mut self, t: Val) -> R<V> {
         let heap = &*self.hc.heap;
         let (val, memo) = (self.hc.val, self.hc.memo);
         let top = |v: V| {
@@ -1083,7 +1094,30 @@ impl Kernel {
     }
 
     /// Intern an application of a non-application head.
+    #[inline]
     fn h_reg(&mut self, f: V, xs: &[V]) -> R<V> {
+        let mut hash = f;
+        for &x in xs {
+            hash = fold(hash, x);
+        }
+        let n = xs.len() as u32;
+        let (val, args) = (self.hc.val, self.hc.args);
+        // SAFETY: indices from the index are published values, whose
+        // arguments were written before them.
+        let found = self.hc.heap.find(mix(hash, n), |j| {
+            matches!(unsafe { *val.add(j as usize) }, App(g, start, k)
+                if f == g && n == k && same_args(xs, unsafe {
+                    std::slice::from_raw_parts(args.add(start as usize), k as usize)
+                }))
+        });
+        if found != 0 {
+            return Ok(found);
+        }
+        self.h_reg_new(f, xs)
+    }
+
+    #[inline(never)]
+    fn h_reg_new(&mut self, f: V, xs: &[V]) -> R<V> {
         let mut hash = f;
         let mut need = f;
         for &x in xs {
@@ -1410,16 +1444,26 @@ impl Kernel {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn h_push(&mut self, env: Env, x: V) -> R<Env> {
+        // Most pushes find their row: look it up without the work of
+        // making one.
+        let found = if x == PLACEHOLDER {
+            // SAFETY: `env` is a published row, below the capacity of `pads`.
+            unsafe { &*self.hc.pads.add(env as usize) }.load(Acquire)
+        } else {
+            self.hc.heap.find_row(x, env)
+        };
+        if found != 0 {
+            return Ok(found);
+        }
+        self.h_push_new(env, x)
+    }
+
+    #[inline(never)]
+    fn h_push_new(&mut self, env: Env, x: V) -> R<Env> {
         // SAFETY: `env` is a published row, below the capacity of `pads`.
         let pad = unsafe { &*self.hc.pads.add(env as usize) };
-        if x == PLACEHOLDER {
-            let v = pad.load(Acquire);
-            if v != 0 {
-                return Ok(v);
-            }
-        }
         let rows = self.hc.env;
         let memo = self.hc.memo;
         // Only a new row reads its parent: most pushes find theirs.

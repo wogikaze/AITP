@@ -297,6 +297,24 @@ impl Chains {
         Self { buckets: Slab::new(buckets), links: Slab::new(entries), shift: shift_for(buckets) }
     }
 
+    /// The entry `same` recognises among those hashed `hash` (0 if none).
+    #[inline(always)]
+    fn find(&self, hash: u32, same: impl Fn(u32) -> bool) -> u32 {
+        // SAFETY: as in `find_or_add`.
+        let bucket = unsafe { self.buckets.slice().get_unchecked((hash >> self.shift) as usize) };
+        let links = self.links.ptr();
+        let mut at = bucket.load(Acquire);
+        while at as u32 != 0 {
+            let id = at as u32;
+            if (at >> 32) as u32 == hash && same(id) {
+                return id;
+            }
+            // SAFETY: a published entry's link, written before it was.
+            at = unsafe { *links.add(id as usize) };
+        }
+        0
+    }
+
     /// The entry `same` recognises among those hashed `hash`, or the one
     /// `make` adds (given nothing equal is there).
     #[inline]
@@ -640,6 +658,12 @@ impl Heap {
         })
     }
 
+    /// The value `same` recognises among those hashed `hash` (0 if none).
+    #[inline(always)]
+    pub(super) fn find(&self, hash: u32, same: impl Fn(u32) -> bool) -> V {
+        self.ids.find(hash, same)
+    }
+
     /// Room for `n` arguments: the index of the first.
     #[inline]
     pub(super) fn reserve_args(&self, cur: &mut Cursor, n: u32) -> Result<u32, Full> {
@@ -684,6 +708,17 @@ impl Heap {
                 Ok(id)
             },
         )
+    }
+
+    /// The row binding `slot` under `parent`, if there is one (0 if not).
+    #[inline(always)]
+    pub(super) fn find_row(&self, slot: V, parent: Env) -> Env {
+        let env = self.env.ptr();
+        self.eids.find(super::row_hash(slot, parent), |row| {
+            // SAFETY: a published row.
+            let b = unsafe { &*env.add(row as usize) };
+            b.slot == slot && b.anc[0] == parent
+        })
     }
 
     /// The root row of substitution `sub`.
