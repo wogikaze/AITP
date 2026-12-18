@@ -53,7 +53,7 @@ impl Kernel {
         }
         self.tick(depth)?;
         crate::diag::count(crate::diag::Counter::Rewrite);
-        let original = self.arena.get(id).clone();
+        let original = self.arena.get(id);
         let mut go = |id, binders| {
             self.rewrite_cached(id, binders, depth + 1, var, level, change_levels, cache)
         };
@@ -151,7 +151,7 @@ impl Kernel {
             return mask;
         }
         let under = |mask: u64| (mask >> 1) | if mask & HIGH != 0 { HIGH | HIGH >> 1 } else { 0 };
-        let mask = match *self.arena.get(term) {
+        let mask = match self.arena.get(term) {
             Node::Bvar(index) => 1 << index.min(63),
             Node::App(a, b) => self.loose_mask(a) | self.loose_mask(b),
             Node::Lam(a, b) | Node::Pi(a, b) => self.loose_mask(a) | under(self.loose_mask(b)),
@@ -210,7 +210,7 @@ impl Kernel {
                 if offset >= locals.len() {
                     return Ok(Node::Bvar(index - locals.len()));
                 }
-                Ok(kernel.arena.get(locals[locals.len() - 1 - offset]).clone())
+                Ok(kernel.arena.get(locals[locals.len() - 1 - offset]))
             },
             &|u| u,
             false,
@@ -254,7 +254,7 @@ impl Kernel {
             return Ok(result);
         }
         self.tick(depth)?;
-        let node = self.arena.get(term).clone();
+        let node = self.arena.get(term);
         if let Node::Local(i) = node
             && locals.contains(&i)
         {
@@ -301,7 +301,7 @@ impl Kernel {
         value: Option<ExprId>,
         depth: usize,
     ) -> Result<ExprId> {
-        let Node::Local(local) = *self.arena.get(local) else {
+        let Node::Local(local) = self.arena.get(local) else {
             unreachable!("only an opened binder can be closed");
         };
         self.close_local_at(
@@ -338,7 +338,7 @@ impl Kernel {
             return Ok(result);
         }
         self.tick(depth)?;
-        let node = self.arena.get(term).clone();
+        let node = self.arena.get(term);
         let mut go =
             |term, binders| self.close_local_at(term, local, value, binders, depth + 1, cache);
         let result = match node {
@@ -411,7 +411,7 @@ impl Kernel {
                 continue;
             }
             self.tick(depth)?;
-            match *self.arena.get(id) {
+            match self.arena.get(id) {
                 Node::Bvar(i) if i == target => return Ok(true),
                 Node::App(a, b) => pending.extend([(a, target), (b, target)]),
                 Node::Lam(a, b) | Node::Pi(a, b) => pending.extend([(a, target), (b, target + 1)]),
@@ -459,7 +459,7 @@ impl Kernel {
                 continue;
             }
             self.tick(0)?;
-            match *self.arena.get(id) {
+            match self.arena.get(id) {
                 Node::Bvar(index) => {
                     if index >= binders && index - binders < bound {
                         return Ok(true);
@@ -568,7 +568,7 @@ impl Kernel {
             &|kernel, i, cutoff, depth| {
                 if i == cutoff {
                     let lifted = kernel.lift(arg, cutoff, depth + 1)?;
-                    Ok(kernel.arena.get(lifted).clone())
+                    Ok(kernel.arena.get(lifted))
                 } else {
                     Ok(Node::Bvar(if i > cutoff { i - 1 } else { i }))
                 }
@@ -607,7 +607,7 @@ impl Kernel {
                         let index = index - scope;
                         if index < used {
                             let lifted = kernel.lift(args[used - index - 1], scope, depth + 1)?;
-                            Ok(kernel.arena.get(lifted).clone())
+                            Ok(kernel.arena.get(lifted))
                         } else {
                             Ok(Node::Bvar(index + scope - used))
                         }
@@ -627,7 +627,7 @@ impl Kernel {
     ) -> Result<ExprId> {
         let mut used = 0;
         while used < args.len() {
-            let Node::Lam(_, body) = *self.arena.get(fun) else {
+            let Node::Lam(_, body) = self.arena.get(fun) else {
                 break;
             };
             fun = body;
@@ -647,7 +647,7 @@ impl Kernel {
                     let index = index - scope;
                     if index < used {
                         let lifted = kernel.lift(args[used - index - 1], scope, depth + 1)?;
-                        Ok(kernel.arena.get(lifted).clone())
+                        Ok(kernel.arena.get(lifted))
                     } else {
                         Ok(Node::Bvar(index + scope - used))
                     }

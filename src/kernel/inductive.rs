@@ -57,7 +57,7 @@ impl Kernel {
     pub(super) fn erase_parameter_annotation(&mut self, mut term: ExprId) -> Result<ExprId> {
         loop {
             let (head, args) = self.spine(term, 0)?;
-            let arity = match self.arena.get(head) {
+            let arity = match &self.arena.get(head) {
                 Node::Const(name, _) => match name.as_str() {
                     "s8:outParam" | "s12:semiOutParam" => 1,
                     "s8:optParam" | "s9:autoParam" => 2,
@@ -76,7 +76,7 @@ impl Kernel {
     pub(super) fn telescope(&self, mut ty: ExprId, count: usize) -> Result<(Vec<ExprId>, ExprId)> {
         let mut domains = Vec::new();
         for _ in 0..count {
-            let Node::Pi(domain, body) = *self.arena.get(ty) else {
+            let Node::Pi(domain, body) = self.arena.get(ty) else {
                 return Err(Error::new("invalid inductive telescope".into()));
             };
             domains.push(domain);
@@ -96,7 +96,7 @@ impl Kernel {
         let mut domains = Vec::new();
         loop {
             while domains.len() < count
-                && let Node::Pi(domain, body) = *self.arena.get(ty)
+                && let Node::Pi(domain, body) = self.arena.get(ty)
             {
                 domains.push(domain);
                 ty = body;
@@ -157,7 +157,7 @@ impl Kernel {
                 err = Some(e);
                 break;
             }
-            match self.arena.get(id) {
+            match &self.arena.get(id) {
                 Node::Const(n, _) if n == name => {
                     found = true;
                     break;
@@ -255,14 +255,14 @@ impl Kernel {
     ) -> Option<Vec<ExprId>> {
         let mut head = ty;
         let mut args = Vec::with_capacity(params + indices);
-        while let Node::App(f, a) = *self.arena.get(head) {
+        while let Node::App(f, a) = self.arena.get(head) {
             args.push(a);
             head = f;
         }
         if args.len() != params + indices {
             return None;
         }
-        let Node::Const(hn, us) = *self.arena.get(head) else {
+        let Node::Const(hn, us) = self.arena.get(head) else {
             return None;
         };
         if hn != ind_name || us.len() != ind_params.len() {
@@ -276,7 +276,7 @@ impl Kernel {
         args.reverse();
         let depth = params + fields;
         for (slot, &arg) in args[..params].iter().enumerate() {
-            if *self.arena.get(arg) != Node::Bvar(depth - slot - 1) {
+            if self.arena.get(arg) != Node::Bvar(depth - slot - 1) {
                 return None;
             }
         }
@@ -310,7 +310,7 @@ impl Kernel {
         let Ok((_, sort)) = self.telescope(decl.ty, p + n) else {
             return Ok(Some(decl));
         };
-        let Node::Sort(level) = *self.arena.get(sort) else {
+        let Node::Sort(level) = self.arena.get(sort) else {
             return Ok(Some(decl));
         };
         let m = decl.constructors.len();
@@ -538,7 +538,7 @@ impl Kernel {
         let p = decl.num_params;
         let n = decl.num_indices;
         let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
-        let Node::Sort(level) = *self.arena.get(sort) else {
+        let Node::Sort(level) = self.arena.get(sort) else {
             return Err(Error::new("invalid inductive result sort".into()));
         };
         let (parameters, indices) = domains.split_at(p);
@@ -578,10 +578,9 @@ impl Kernel {
                     ));
                 }
             }
-            let nbe_sorts =
-                self.nbe_ctor_field_sorts(&decl.params, parameters, &domains[p..]);
+            let hc_sorts = self.hc_field_sorts(&decl.params, parameters, &domains[p..]);
             let mut recursive = Vec::new();
-            let mut ctx = if nbe_sorts.is_none() {
+            let mut ctx = if hc_sorts.is_none() {
                 parameters.to_vec()
             } else {
                 Vec::new()
@@ -590,7 +589,7 @@ impl Kernel {
                 if self.mentions(field, &decl.name)? {
                     let mut reduced = self.whnf(field, 0)?;
                     let mut binders = Vec::new();
-                    while let Node::Pi(domain, body) = *self.arena.get(reduced) {
+                    while let Node::Pi(domain, body) = self.arena.get(reduced) {
                         binders.push(domain);
                         reduced = self.whnf(body, 0)?;
                     }
@@ -621,7 +620,7 @@ impl Kernel {
                         });
                     } else if self.mentions(reduced, &decl.name)? {
                         let (head, _) = self.spine(reduced, 0)?;
-                        if let Node::Const(name, _) = self.arena.get(head)
+                        if let Node::Const(name, _) = &self.arena.get(head)
                             && self.recursors.contains_key(name)
                         {
                             return Err(Error::new(
@@ -641,12 +640,12 @@ impl Kernel {
                         }
                     }
                 }
-                let field_sort = match &nbe_sorts {
+                let field_sort = match &hc_sorts {
                     Some(sorts) => sorts[i],
                     None => {
-                        let s = self.sort_of(field, &mut ctx, 0)?;
+                        let sort = self.sort_of(field, &mut ctx, 0)?;
                         ctx.push(field);
-                        s
+                        sort
                     }
                 };
                 if !is_prop && !self.level_eq(Univ::max(level, field_sort), level)? {
@@ -655,7 +654,7 @@ impl Kernel {
                 let field_var = Node::Bvar(fields - i - 1);
                 singleton_elimination &= result_indices
                     .iter()
-                    .any(|&idx| *self.arena.get(idx) == field_var)
+                    .any(|&idx| self.arena.get(idx) == field_var)
                     || self.level_eq(field_sort, Univ::ZERO)?;
             }
             let term = self.intern(Node::Const(name, Levels::from_univs(&universes)));
@@ -793,7 +792,13 @@ impl Kernel {
             }
         }
         let temp_idx = self.arena.begin_temp_index();
+        #[cfg(feature = "attribution")]
+        let span = crate::attribution::begin(self.line, decl.name.as_str(), "inductive", "inductive", self);
         let res = self.add_simple_inductive_inline(decl);
+        #[cfg(feature = "attribution")]
+        if let Some(span) = span {
+            span.finish(if res.is_ok() { "ok" } else { "error" }, self.checkpoint(), || self.profile_tables());
+        }
         self.arena.end_temp_index(temp_idx);
         res
     }
@@ -810,7 +815,7 @@ impl Kernel {
         }
         self.add_lowered(decl.name, decl.params.clone(), decl.ty, None, false, false)?;
         let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
-        let Node::Sort(level) = *self.arena.get(sort) else {
+        let Node::Sort(level) = self.arena.get(sort) else {
             return Err(Error::new("invalid inductive result sort".into()));
         };
         let (parameters, indices) = domains.split_at(p);
@@ -851,10 +856,9 @@ impl Kernel {
                     ));
                 }
             }
-            let nbe_sorts =
-                self.nbe_ctor_field_sorts(&decl.params, parameters, &domains[p..]);
+            let hc_sorts = self.hc_field_sorts(&decl.params, parameters, &domains[p..]);
             let mut recursive = Vec::new();
-            let mut ctx = if nbe_sorts.is_none() {
+            let mut ctx = if hc_sorts.is_none() {
                 parameters.to_vec()
             } else {
                 Vec::new()
@@ -863,7 +867,7 @@ impl Kernel {
                 if self.mentions(field, &decl.name)? {
                     let mut reduced = self.whnf(field, 0)?;
                     let mut binders = Vec::new();
-                    while let Node::Pi(domain, body) = *self.arena.get(reduced) {
+                    while let Node::Pi(domain, body) = self.arena.get(reduced) {
                         binders.push(domain);
                         reduced = self.whnf(body, 0)?;
                     }
@@ -894,7 +898,7 @@ impl Kernel {
                         });
                     } else if self.mentions(reduced, &decl.name)? {
                         let (head, _) = self.spine(reduced, 0)?;
-                        if let Node::Const(name, _) = self.arena.get(head)
+                        if let Node::Const(name, _) = &self.arena.get(head)
                             && self.recursors.contains_key(name)
                         {
                             return Err(Error::new(
@@ -914,12 +918,12 @@ impl Kernel {
                         }
                     }
                 }
-                let field_sort = match &nbe_sorts {
+                let field_sort = match &hc_sorts {
                     Some(sorts) => sorts[i],
                     None => {
-                        let s = self.sort_of(field, &mut ctx, 0)?;
+                        let sort = self.sort_of(field, &mut ctx, 0)?;
                         ctx.push(field);
-                        s
+                        sort
                     }
                 };
                 if !is_prop && !self.level_eq(Univ::max(level, field_sort), level)? {
@@ -929,7 +933,7 @@ impl Kernel {
                 let field_var = Node::Bvar(fields - i - 1);
                 singleton_elimination &= result_indices
                     .iter()
-                    .any(|&idx| *self.arena.get(idx) == field_var)
+                    .any(|&idx| self.arena.get(idx) == field_var)
                     || self.level_eq(field_sort, Univ::ZERO)?;
             }
             self.add_lowered(name, decl.params.clone(), ty, None, false, false)?;

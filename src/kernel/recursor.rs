@@ -43,7 +43,7 @@ impl Kernel {
         depth: usize,
     ) -> Result<(ExprId, Vec<ExprId>)> {
         let mut args = Vec::with_capacity(self.arena.application_shape(head).1);
-        while let Node::App(fun, arg) = *self.arena.get(head) {
+        while let Node::App(fun, arg) = self.arena.get(head) {
             self.tick(depth)?;
             args.push(arg);
             head = fun;
@@ -71,7 +71,7 @@ impl Kernel {
             let ty = self.infer_type(major, &mut Vec::new(), depth + 1)?;
             let ty = self.whnf(ty, depth + 1)?;
             let (head, _) = self.arena.application_shape(ty);
-            if !matches!(self.arena.get(head), Node::Const(name, _) if *name == structure) {
+            if !matches!(&self.arena.get(head), Node::Const(name, _) if *name == structure) {
                 return Ok(false);
             }
             let sort = self.sort_of_type(ty, &mut Vec::new(), depth + 1)?;
@@ -102,7 +102,7 @@ impl Kernel {
             return Ok(None);
         }
         let (head, arity) = self.arena.application_shape(id);
-        let Node::Const(name, levels) = self.arena.get(head).clone() else {
+        let Node::Const(name, levels) = self.arena.get(head) else {
             return Ok(None);
         };
         let Some(rec) = self.recursors.get(&name) else {
@@ -169,7 +169,7 @@ impl Kernel {
         };
         let (ctor, fields) = self.spine(major, depth)?;
         let rec = &self.recursors[&name];
-        let direct = match self.arena.get(ctor) {
+        let direct = match &self.arena.get(ctor) {
             Node::Const(ctor, _) => rec
                 .rules
                 .iter()

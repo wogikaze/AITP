@@ -119,6 +119,14 @@ impl DenseExprMap {
         self.slots.get(name.raw() as usize)?.as_ref()
     }
 
+    pub(crate) fn remap_all(&mut self, f: impl Fn(ExprId) -> ExprId) {
+        for slot in &mut self.slots {
+            if let Some(id) = slot.as_mut() {
+                *id = f(*id);
+            }
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn insert(&mut self, name: Name, value: ExprId) {
         let idx = name.raw() as usize;

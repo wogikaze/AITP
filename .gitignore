@@ -11,3 +11,6 @@ aitp-diag-*.ndjson
 /.freebuff/
 .pi/
 __pycache__/
+
+# instant-grep index
+.ig/

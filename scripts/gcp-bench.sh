@@ -49,7 +49,7 @@ gc() {
         gcloud compute "$@"
     fi
 }
-on_vm() { gc ssh "$vm" --zone "$zone" --quiet -- "$@"; }
+on_vm() { gc ssh "$vm" --zone "$zone" --quiet --command "$*"; }
 vm_status() { gc instances describe "$vm" --zone "$zone" --format='value(status)' 2>/dev/null; }
 have_image() { [[ -n $(gc images describe-from-family "$family" --format='value(name)' 2>/dev/null) ]]; }
 
@@ -99,7 +99,7 @@ remote_job() {
     local env=""
     [[ -n ${CHECKERS:-} ]] && env+="CHECKERS='$CHECKERS' "
     [[ -n ${LARGE_TESTS:-} ]] && env+="LARGE_TESTS='$LARGE_TESTS' "
-    on_vm "rm -f $job.status; nohup bash -c \"${env}bash gcp-remote.sh $(printf '%q ' "$@"); echo \\\$? > $job.status\" > $job.log 2>&1 < /dev/null &"
+    on_vm "rm -f $job.status; : > $job.log; setsid nohup bash -c \"${env}bash gcp-remote.sh $(printf '%q ' "$@"); echo \\\$? > $job.status\" >> $job.log 2>&1 < /dev/null &"
     attach "$job"
 }
 

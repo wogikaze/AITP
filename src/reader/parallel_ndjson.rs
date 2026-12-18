@@ -661,6 +661,18 @@ fn probe_last_ie_in(file: &File, data_start: u64, file_len: u64) -> (Option<u32>
     (last_ie, last_in)
 }
 
+macro_rules! push_pair_direct {
+    ($cursor:expr, $id:expr, $tag:expr, $a:expr, $b:expr) => {{
+        let id: u32 = $id;
+        if (id as usize) != $cursor.index() || $cursor.index() >= $cursor.end() {
+            return Err(());
+        }
+        unsafe {
+            $cursor.push_pair($tag, $a, $b);
+        }
+    }};
+}
+
 macro_rules! push_ie_direct {
     ($cursor:expr, $id:expr, $node:expr) => {{
         let id: u32 = $id;
@@ -798,6 +810,103 @@ unsafe fn skip_binder_info_hot(base: *const u8, pos: &mut usize) -> bool {
     }
 }
 
+/// Cached ASCII decimal representation of `cursor.index()` (`< 100_000_000`)
+/// so `try_parse_pure_expr_hot` verifies sequential `ie` IDs in 3 instructions
+/// instead of running SWAR decimal parsing on every line.
+struct IdAscii {
+    val: u32,
+    bytes: u64,
+    mask: u64,
+    len: usize,
+}
+
+impl IdAscii {
+    #[inline(always)]
+    fn new(v: u32) -> Self {
+        let mut s = Self {
+            val: 0,
+            bytes: 0,
+            mask: 0,
+            len: 0,
+        };
+        s.set(v);
+        s
+    }
+
+    #[inline(never)]
+    fn set(&mut self, v: u32) {
+        self.val = v;
+        if v >= 100_000_000 {
+            self.len = 0;
+            return;
+        }
+        let mut buf = [0u8; 8];
+        let mut x = v;
+        let mut n = 0usize;
+        loop {
+            buf[n] = b'0' + (x % 10) as u8;
+            x /= 10;
+            n += 1;
+            if x == 0 {
+                break;
+            }
+        }
+        buf[..n].reverse();
+        self.bytes = u64::from_le_bytes(buf);
+        self.mask = if n == 8 { u64::MAX } else { (1u64 << (n * 8)) - 1 };
+        self.len = n;
+    }
+
+    #[inline(always)]
+    fn sync(&mut self, expected: usize) {
+        let cur = self.val as usize;
+        if expected == cur {
+            return;
+        }
+        if expected == cur + 1 {
+            self.bump();
+        } else {
+            self.set(expected as u32);
+        }
+    }
+
+    #[inline(always)]
+    fn bump(&mut self) {
+        self.val += 1;
+        if self.len == 0 {
+            return;
+        }
+        let mut shift = (self.len - 1) * 8;
+        let last = ((self.bytes >> shift) & 0xFF) as u8;
+        if last < b'9' {
+            self.bytes += 1u64 << shift;
+            return;
+        }
+        // Carry across trailing '9' digits in registers without integer division.
+        self.bytes -= 9u64 << shift;
+        while shift > 0 {
+            shift -= 8;
+            let d = ((self.bytes >> shift) & 0xFF) as u8;
+            if d < b'9' {
+                self.bytes += 1u64 << shift;
+                return;
+            }
+            self.bytes -= 9u64 << shift;
+        }
+        // Rolled over a power of 10 (e.g. 999_999 -> 1_000_000).
+        self.set(self.val);
+    }
+
+    #[inline(always)]
+    unsafe fn matches(&self, base: *const u8, pos: usize) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let w = unsafe { (base.add(pos) as *const u64).read_unaligned() }.to_le();
+        (w & self.mask) == self.bytes
+    }
+}
+
 /// Ultra-lean unchecked hot path for the 88.2% pure expression records (`app` 70.2%,
 /// `lam` 9.8%, `forallE` 8.2%). Caller guarantees `*pos + 128 <= end`, so all
 /// fixed-width literal matches and SWAR digit loads need zero bounds checks.
@@ -806,7 +915,9 @@ unsafe fn try_parse_pure_expr_hot(
     base: *const u8,
     pos: &mut usize,
     cursor: &mut ArenaSeqCursor,
+    id_ascii: &mut IdAscii,
 ) -> std::result::Result<bool, ()> {
+    debug_assert_eq!(id_ascii.val as usize, cursor.index());
     let start = *pos;
     let ptr = unsafe { base.add(start) };
     if unsafe { *ptr } != b'{' {
@@ -828,17 +939,20 @@ unsafe fn try_parse_pure_expr_hot(
                         let w_ie = unsafe { (base.add(p) as *const u64).read_unaligned() }.to_le();
                         if (w_ie & 0x00FF_FFFF_FFFF_FFFF) == 0x003A_2265_6922_2C7D {
                             p += 7;
-                            if let Some(id) = unsafe { parse_u32_hot(base, &mut p) } {
+                            if unsafe { id_ascii.matches(base, p) } {
+                                let id = id_ascii.val;
+                                p += id_ascii.len;
                                 // `}\n` = 2 bytes: 0x0A7D (little-endian)
                                 let w_end =
                                     unsafe { (base.add(p) as *const u16).read_unaligned() }.to_le();
                                 if w_end == 0x0A7D {
-                                    if (f >= id) | (a >= id) {
+                                    if (f >= id) | (a >= id) || cursor.index() >= cursor.end() {
                                         return Err(());
                                     }
                                     let f_id = unsafe { ExprId::from_raw_unchecked(f + 1) };
                                     let a_id = unsafe { ExprId::from_raw_unchecked(a + 1) };
-                                    push_ie_direct!(cursor, id, Node::App(f_id, a_id));
+                                    unsafe { cursor.push_pair(0, f_id, a_id) };
+                                    id_ascii.bump();
                                     *pos = p + 2;
                                     return Ok(true);
                                 }
@@ -857,40 +971,47 @@ unsafe fn try_parse_pure_expr_hot(
         let w_hdr = unsafe { (ptr as *const u64).read_unaligned() }.to_le();
         if (w_hdr & 0x0000_FFFF_FFFF_FFFF) == 0x0000_3A22_6569_227B {
             let mut p = start + 6;
-            if let Some(id) = unsafe { parse_u32_hot(base, &mut p) }
-                && unsafe {
+            if unsafe { id_ascii.matches(base, p) } {
+                let id = id_ascii.val;
+                p += id_ascii.len;
+                if unsafe {
                     eq_u64_ptr(base.add(p), b",\"lam\":{")
                         && eq_u64_ptr(base.add(p + 8), b"\"binderI")
                         && (base.add(p + 16) as *const u64).read_unaligned().to_le()
                             & 0x0000_00FF_FFFF_FFFF
                             == 0x0000_003A_226F_666E
-                }
-            {
-                p += 21;
-                if unsafe { skip_binder_info_hot(base, &mut p) }
-                    && unsafe { eq_u64_ptr(base.add(p), b",\"body\":") }
-                {
-                    p += 8;
-                    if let Some(body) = unsafe { parse_u32_hot(base, &mut p) }
-                        && unsafe { eq_u64_ptr(base.add(p), b",\"name\":") }
+                } {
+                    p += 21;
+                    if unsafe { skip_binder_info_hot(base, &mut p) }
+                        && unsafe { eq_u64_ptr(base.add(p), b",\"body\":") }
                     {
                         p += 8;
-                        if unsafe { skip_u32_hot(base, &mut p) }
-                            && unsafe { eq_u64_ptr(base.add(p), b",\"type\":") }
+                        if let Some(body) = unsafe { parse_u32_hot(base, &mut p) }
+                            && unsafe { eq_u64_ptr(base.add(p), b",\"name\":") }
                         {
                             p += 8;
-                            if let Some(ty) = unsafe { parse_u32_hot(base, &mut p) } {
-                                let w_end =
-                                    unsafe { (base.add(p) as *const u32).read_unaligned() }.to_le();
-                                if (w_end & 0x00FF_FFFF) == 0x000A_7D7D {
-                                    if (ty >= id) | (body >= id) {
-                                        return Err(());
+                            if unsafe { skip_u32_hot(base, &mut p) }
+                                && unsafe { eq_u64_ptr(base.add(p), b",\"type\":") }
+                            {
+                                p += 8;
+                                if let Some(ty) = unsafe { parse_u32_hot(base, &mut p) } {
+                                    let w_end =
+                                        unsafe { (base.add(p) as *const u32).read_unaligned() }
+                                            .to_le();
+                                    if (w_end & 0x00FF_FFFF) == 0x000A_7D7D {
+                                        if (ty >= id)
+                                            | (body >= id)
+                                            || cursor.index() >= cursor.end()
+                                        {
+                                            return Err(());
+                                        }
+                                        let t_id = unsafe { ExprId::from_raw_unchecked(ty + 1) };
+                                        let b_id = unsafe { ExprId::from_raw_unchecked(body + 1) };
+                                        unsafe { cursor.push_pair(1, t_id, b_id) };
+                                        id_ascii.bump();
+                                        *pos = p + 3;
+                                        return Ok(true);
                                     }
-                                    let t_id = unsafe { ExprId::from_raw_unchecked(ty + 1) };
-                                    let b_id = unsafe { ExprId::from_raw_unchecked(body + 1) };
-                                    push_ie_direct!(cursor, id, Node::Lam(t_id, b_id));
-                                    *pos = p + 3;
-                                    return Ok(true);
                                 }
                             }
                         }
@@ -927,17 +1048,23 @@ unsafe fn try_parse_pure_expr_hot(
                                 unsafe { (base.add(p) as *const u64).read_unaligned() }.to_le();
                             if (w_ie & 0x00FF_FFFF_FFFF_FFFF) == 0x003A_2265_6922_2C7D {
                                 p += 7;
-                                if let Some(id) = unsafe { parse_u32_hot(base, &mut p) } {
+                                if unsafe { id_ascii.matches(base, p) } {
+                                    let id = id_ascii.val;
+                                    p += id_ascii.len;
                                     let w_end =
                                         unsafe { (base.add(p) as *const u16).read_unaligned() }
                                             .to_le();
                                     if w_end == 0x0A7D {
-                                        if (ty >= id) | (body >= id) {
+                                        if (ty >= id)
+                                            | (body >= id)
+                                            || cursor.index() >= cursor.end()
+                                        {
                                             return Err(());
                                         }
                                         let t_id = unsafe { ExprId::from_raw_unchecked(ty + 1) };
                                         let b_id = unsafe { ExprId::from_raw_unchecked(body + 1) };
-                                        push_ie_direct!(cursor, id, Node::Pi(t_id, b_id));
+                                        unsafe { cursor.push_pair(2, t_id, b_id) };
+                                        id_ascii.bump();
                                         *pos = p + 2;
                                         return Ok(true);
                                     }
@@ -1003,7 +1130,7 @@ fn try_parse_pure_expr(
                         }
                         let f_id = ExprId::from_raw(f + 1).ok_or(())?;
                         let a_id = ExprId::from_raw(a + 1).ok_or(())?;
-                        push_ie_direct!(cursor, id, Node::App(f_id, a_id));
+                        push_pair_direct!(cursor, id, 0, f_id, a_id);
                         *pos = start + p + 2;
                         return Ok(true);
                     }
@@ -1051,7 +1178,7 @@ fn try_parse_pure_expr(
                                 }
                                 let t_id = ExprId::from_raw(ty + 1).ok_or(())?;
                                 let b_id = ExprId::from_raw(body + 1).ok_or(())?;
-                                push_ie_direct!(cursor, id, Node::Lam(t_id, b_id));
+                                push_pair_direct!(cursor, id, 1, t_id, b_id);
                                 *pos = start + p + 3;
                                 return Ok(true);
                             }
@@ -1109,7 +1236,7 @@ fn try_parse_pure_expr(
                                 }
                                 let t_id = ExprId::from_raw(ty + 1).ok_or(())?;
                                 let b_id = ExprId::from_raw(body + 1).ok_or(())?;
-                                push_ie_direct!(cursor, id, Node::Pi(t_id, b_id));
+                                push_pair_direct!(cursor, id, 2, t_id, b_id);
                                 *pos = start + p + 2;
                                 return Ok(true);
                             }
@@ -1823,6 +1950,7 @@ fn scan_slice_direct(
     // (pages re-fault transparently if ever touched again).
     let mut released_to = 0usize;
     let mut next_release = 8usize << 20;
+    let mut id_ascii = IdAscii::new(cursor.index() as u32);
     while pos < hot_end {
         if release_mmap && pos >= next_release {
             crate::reader::loader::madvise_dontneed(
@@ -1834,7 +1962,7 @@ fn scan_slice_direct(
         }
         let line_off = lines;
         lines += 1;
-        match unsafe { try_parse_pure_expr_hot(base, &mut pos, cursor) } {
+        match unsafe { try_parse_pure_expr_hot(base, &mut pos, cursor, &mut id_ascii) } {
             Ok(true) => continue,
             Err(()) => return false,
             Ok(false) => {
@@ -1855,6 +1983,7 @@ fn scan_slice_direct(
                 {
                     return false;
                 }
+                id_ascii.sync(cursor.index());
             }
         }
     }
@@ -2253,6 +2382,7 @@ fn load_parallel_file_with(
             let raw_bounds = &raw_bounds;
             let next_p = &next_p;
             scope.spawn(move || {
+                crate::sampler::register();
                 loop {
                     let i = next_p.fetch_add(1, Ordering::Relaxed);
                     if i >= n_raw {
@@ -2340,16 +2470,29 @@ fn load_parallel_file_with(
         .map(|w| WorkerScratch::new(w as u32, mapped.is_some()))
         .collect();
 
+    let long_edge_dist = crate::arena::interner::long_edge_distance();
+    let long_edge_bits: Vec<std::sync::atomic::AtomicU64> = if total_ie >= 1_000_000 && long_edge_dist > 0 {
+        (0..total_ie.div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     std::thread::scope(|scope| {
         for scratch in &mut scratches {
             let bounds = &bounds;
             let ie_starts = &ie_starts;
             let in_starts = &in_starts;
             let raw_names_ref = &raw_names_slab;
+            let long_edge_ref = long_edge_bits.as_slice();
             let next_chunk = &next_chunk;
             let aborted = &aborted;
             let mapped_ref = mapped.as_ref();
             scope.spawn(move || {
+                crate::sampler::register();
+                let long_edge_arg =
+                    (!long_edge_ref.is_empty()).then_some((long_edge_ref.as_ptr(), long_edge_dist));
                 loop {
                     if aborted.load(Ordering::Relaxed) != 0 {
                         break;
@@ -2358,7 +2501,8 @@ fn load_parallel_file_with(
                     if idx >= num_chunks {
                         break;
                     }
-                    let cursor = writer.seq_cursor(ie_starts[idx], ie_starts[idx + 1]);
+                    let cursor =
+                        writer.seq_cursor_with_long_edges(ie_starts[idx], ie_starts[idx + 1], long_edge_arg);
                     let res = scan_chunk_direct(
                         file,
                         mapped_ref,
@@ -2372,6 +2516,11 @@ fn load_parallel_file_with(
                     );
                     if !res.ok {
                         aborted.store(1, Ordering::Relaxed);
+                    } else {
+                        // Keep the first 512K prelude nodes hot; drop scanned
+                        // chunk pages from RSS until checking reaches them.
+                        const LOAD_PRELUDE_IE: usize = 524_288;
+                        writer.evict_range(ie_starts[idx].max(LOAD_PRELUDE_IE), ie_starts[idx + 1]);
                     }
                     unsafe {
                         *(results_ptr as *mut Option<ChunkScanResult>).add(idx) = Some(res);
@@ -2459,6 +2608,7 @@ fn load_parallel_file_with(
             let bounds_ok = &bounds_ok;
             let next = &next;
             scope.spawn(move || {
+                crate::sampler::register();
                 let mut seen: HashMap<&[u32], u32> = HashMap::default();
                 loop {
                     let idx = next.fetch_add(1, Ordering::Relaxed);
@@ -2766,6 +2916,15 @@ fn load_parallel_file_with(
             }
         }
     }
+    let max_name_raw = resolved_names
+        .iter()
+        .map(|n| n.raw() as usize)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let ref_bits: Vec<std::sync::atomic::AtomicU64> = (0..max_name_raw.div_ceil(64))
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..workers.min(all_chunks.len().max(1)) {
@@ -2774,8 +2933,20 @@ fn load_parallel_file_with(
             let resolved_names = &resolved_names;
             let resolved_levels = &resolved_levels;
             let single_levels = &single_levels;
+            let ie_starts = &ie_starts;
+            let ref_bits = &ref_bits;
+            let long_edge_bits = long_edge_bits.as_slice();
             let next = &next;
             scope.spawn(move || {
+                crate::sampler::register();
+                let mark_ref = |rn: Name| {
+                    let r = rn.raw() as usize;
+                    let slot = &ref_bits[r >> 6];
+                    let m = 1u64 << (r & 63);
+                    if (slot.load(Ordering::Relaxed) & m) == 0 {
+                        slot.fetch_or(m, Ordering::Relaxed);
+                    }
+                };
                 loop {
                     let idx = next.fetch_add(1, Ordering::Relaxed);
                     if idx >= all_chunks.len() {
@@ -2801,29 +2972,69 @@ fn load_parallel_file_with(
                                         m.resolved[lid]
                                     }
                                 };
-                                Node::Const(resolved_names[name as usize], levels)
+                                let rn = resolved_names[name as usize];
+                                mark_ref(rn);
+                                Node::Const(rn, levels)
                             }
                             PatchKind::Sort { lvl, .. } => {
                                 Node::Sort(resolved_levels[lvl as usize])
                             }
                             PatchKind::Proj {
                                 type_name, idx, st, ..
-                            } => Node::Proj(
-                                resolved_names[type_name as usize],
-                                idx,
-                                ExprId::from_raw(st + 1).unwrap(),
-                            ),
+                            } => {
+                                let rn = resolved_names[type_name as usize];
+                                mark_ref(rn);
+                                if !long_edge_bits.is_empty()
+                                    && (p.ie as usize) >= long_edge_dist
+                                    && (st as usize) <= (p.ie as usize) - long_edge_dist
+                                {
+                                    let w = &long_edge_bits[(st as usize) >> 6];
+                                    let m = 1u64 << ((st as usize) & 63);
+                                    if (w.load(Ordering::Relaxed) & m) == 0 {
+                                        w.fetch_or(m, Ordering::Relaxed);
+                                    }
+                                }
+                                Node::Proj(rn, idx, ExprId::from_raw(st + 1).unwrap())
+                            }
                             PatchKind::Str { .. } | PatchKind::BigNat { .. } => continue,
                         };
                         unsafe {
                             writer.write_one(p.ie as usize, node);
                         }
                     }
+                    const LOAD_PRELUDE_IE: usize = 524_288;
+                    writer.evict_range(ie_starts[idx].max(LOAD_PRELUDE_IE), ie_starts[idx + 1]);
                 }
             });
         }
     });
+    kernel.set_referenced_names(ref_bits.into_iter().map(|a| a.into_inner()).collect());
+    if !long_edge_bits.is_empty() {
+        kernel.set_long_edge_bits(long_edge_bits.into_iter().map(|a| a.into_inner()).collect());
+    }
+    #[cfg(feature = "attribution")]
+    {
+        use crate::attribution::{memory, vector};
+        let chunk_bytes = all_chunks.iter().map(|c| {
+            c.patches.capacity() * size_of::<NodePatch>() + c.us_pool.capacity() * 4
+                + c.str_bytes.capacity() + c.levels.capacity() * size_of::<ChunkLevel>()
+                + c.decls.capacity() * size_of::<ChunkDecl>() + c.decl_lp_pool.capacity() * 4
+        }).sum::<usize>();
+        memory(serde_json::json!({
+            "event":"reader", "format":"ndjson", "names":vector(&resolved_names),
+            "levels":vector(&resolved_levels), "single_levels":vector(&single_levels),
+            "chunk_bytes":chunk_bytes, "arena":kernel.arena().profile_memory(),
+        }));
+    }
     drop(chunk_us_maps);
+    // Free per-chunk patching buffers before Phase 4 allocates declaration
+    // tables and tasks, lowering the loading RSS peak.
+    for c in &mut all_chunks {
+        c.patches = Vec::new();
+        c.us_pool = Vec::new();
+        c.str_bytes = Vec::new();
+        c.levels = Vec::new();
+    }
     let kept_levels = if temp.is_some() {
         Some((resolved_levels, single_levels))
     } else {
@@ -2964,6 +3175,7 @@ fn load_parallel_file_with(
             let resolved_names = &resolved_names;
             let next = &next;
             scope.spawn(move || {
+                crate::sampler::register();
                 let mut domains_buf = Vec::with_capacity(64);
                 let mut stack = Vec::with_capacity(128);
                 let mut seen = HashSet::default();

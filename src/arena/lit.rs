@@ -55,6 +55,12 @@ impl NatLit {
         self.0
     }
 
+    /// The literal whose [`Self::raw`] is `raw`.
+    #[inline(always)]
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
     #[inline]
     pub fn to_u64(self) -> Option<u64> {
         if self.is_inline() {
@@ -142,6 +148,12 @@ impl StrLit {
     #[inline]
     pub fn raw(self) -> u32 {
         self.0
+    }
+
+    /// The literal whose [`Self::raw`] is `raw`.
+    #[inline(always)]
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
     }
 }
 

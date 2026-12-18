@@ -108,9 +108,8 @@ impl Kernel {
                 return Ok(equal);
             }
             // Closed terms the fast evaluator has already shown to reduce to
-            // different data (in this declaration's NbE attempt, or in an
-            // earlier comparison): every step of this loop is a reduction,
-            // so the original sides differ too.
+            // different data in an earlier comparison: every step of this loop
+            // is a reduction, so the original sides differ too.
             if self.known_refuted_closed(a, b) {
                 return Ok(false);
             }
@@ -122,23 +121,23 @@ impl Kernel {
                     && !self.is_bool_constant(a)
                     && let Some(value) = self.evaluate_decision(a, next)?
                 {
-                    return Ok(value == b || self.arena.get(value) == self.arena.get(b));
+                    return Ok(value == b || &self.arena.get(value) == &self.arena.get(b));
                 }
                 if self.is_bool_constant(a)
                     && !self.is_bool_constant(b)
                     && let Some(value) = self.evaluate_decision(b, next)?
                 {
-                    return Ok(value == a || self.arena.get(value) == self.arena.get(a));
+                    return Ok(value == a || &self.arena.get(value) == &self.arena.get(a));
                 }
             }
 
-            if matches!(self.arena.get(a), Node::Pi(..) | Node::Lam(..))
-                && matches!(self.arena.get(b), Node::Pi(..) | Node::Lam(..))
+            if matches!(&self.arena.get(a), Node::Pi(..) | Node::Lam(..))
+                && matches!(&self.arena.get(b), Node::Pi(..) | Node::Lam(..))
             {
                 return self.compare_heads(a, b, ctx, next, proofs);
             }
             if let (Node::Proj(s, i, x), Node::Proj(t, j, y)) =
-                (self.arena.get(a).clone(), self.arena.get(b).clone())
+                (self.arena.get(a), self.arena.get(b))
                 && s == t
                 && i == j
                 && self.try_congruence((a, b), &[(x, y)], ctx, next, proofs, 2048)?
@@ -150,7 +149,7 @@ impl Kernel {
             if f == g
                 && xs.len() == ys.len()
                 && !xs.is_empty()
-                && matches!(self.arena.get(f), Node::Local(index) if self.locals[*index].1.is_none())
+                && matches!(&self.arena.get(f), Node::Local(index) if self.locals[*index].1.is_none())
             {
                 return self.compare_heads(a, b, ctx, next, proofs);
             }
@@ -164,7 +163,7 @@ impl Kernel {
             if same_head
                 && xs.len() == ys.len()
                 && !xs.is_empty()
-                && let Node::Const(name, _) = *self.arena.get(f)
+                && let Node::Const(name, _) = self.arena.get(f)
                 && self.is_inductive(name)
             {
                 return self.compare_heads(a, b, ctx, next, proofs);
@@ -185,7 +184,7 @@ impl Kernel {
             if same_head
                 && xs.len() == ys.len()
                 && !xs.is_empty()
-                && let Node::Const(ctor_name, _) = *self.arena.get(f)
+                && let Node::Const(ctor_name, _) = self.arena.get(f)
                 && self.is_constructor(&ctor_name)
                 && let Some((c_params, c_fields, never_prop)) = self.constructor_info(&ctor_name)
                 && xs.len() == c_params + c_fields
@@ -222,7 +221,7 @@ impl Kernel {
                 }
             }
 
-            let canonical_succ = |head| matches!(self.arena.get(head), Node::Const(name, levels) if name.as_str() == super::literal::NAT_SUCC && levels.is_empty());
+            let canonical_succ = |head| matches!(&self.arena.get(head), Node::Const(name, levels) if name.as_str() == super::literal::NAT_SUCC && levels.is_empty());
             let (f_succ, g_succ) = (canonical_succ(f), canonical_succ(g));
             if (f_succ || g_succ) && self.has_nat() {
                 let (left, tail_a) = self.successor_tail(a, next)?;
@@ -231,16 +230,16 @@ impl Kernel {
                     return Ok(left == right);
                 }
             }
-            if matches!(self.arena.get(a), Node::Nat(_)) && g_succ && ys.len() == 1 {
+            if matches!(&self.arena.get(a), Node::Nat(_)) && g_succ && ys.len() == 1 {
                 let constructor = self.nat_constructor(a);
-                if let Node::App(_, predecessor) = *self.arena.get(constructor) {
+                if let Node::App(_, predecessor) = self.arena.get(constructor) {
                     return self.defeq(predecessor, ys[0], ctx, next, proofs);
                 }
                 return Ok(false);
             }
-            if matches!(self.arena.get(b), Node::Nat(_)) && f_succ && xs.len() == 1 {
+            if matches!(&self.arena.get(b), Node::Nat(_)) && f_succ && xs.len() == 1 {
                 let constructor = self.nat_constructor(b);
-                if let Node::App(_, predecessor) = *self.arena.get(constructor) {
+                if let Node::App(_, predecessor) = self.arena.get(constructor) {
                     return self.defeq(xs[0], predecessor, ctx, next, proofs);
                 }
                 return Ok(false);
@@ -316,7 +315,7 @@ impl Kernel {
             let second = self.unfold_head(b, next)?;
             match (first, second) {
                 (Some(x), Some(y)) => {
-                    let height = |head| match self.arena.get(head) {
+                    let height = |head| match &self.arena.get(head) {
                         Node::Const(name, _)
                             if matches!(
                                 name.as_str(),
@@ -328,7 +327,7 @@ impl Kernel {
                         {
                             u32::MAX
                         }
-                        Node::Const(name, _) => self.heights.get(name).unwrap_or(0),
+                        Node::Const(name, _) => self.fast_const(*name).map_or(0, |fc| fc.height),
                         _ => 0,
                     };
                     let l = height(f);
@@ -379,7 +378,7 @@ impl Kernel {
 
     /// Whether two heads are the same constant at equal universe levels.
     fn same_constant(&mut self, f: ExprId, g: ExprId) -> Result<bool> {
-        let (Node::Const(x, us), Node::Const(y, vs)) = (self.arena.get(f).clone(), self.arena.get(g).clone())
+        let (Node::Const(x, us), Node::Const(y, vs)) = (self.arena.get(f), self.arena.get(g))
         else {
             return Ok(false);
         };
@@ -399,7 +398,7 @@ impl Kernel {
     /// constructor-field comparisons cheap-first.
     fn head_known(&mut self, mut e: ExprId) -> bool {
         loop {
-            match *self.arena.get(e) {
+            match self.arena.get(e) {
                 Node::App(fun, _) => e = fun,
                 Node::Const(name, _) => return self.is_constructor(&name),
                 Node::Nat(_) | Node::String(_) => return true,
@@ -535,13 +534,13 @@ impl Kernel {
         if a == b {
             return Ok(true);
         }
-        match (self.arena.get(a).clone(), self.arena.get(b).clone()) {
+        match (self.arena.get(a), self.arena.get(b)) {
             (Node::String(x), Node::String(y)) => return Ok(x == y),
             (Node::Nat(x), Node::Nat(y)) => return Ok(x == y),
             // A literal against `Nat.succ x`: compare the predecessor with `x`.
             (Node::Nat(n), Node::App(f, x)) | (Node::App(f, x), Node::Nat(n))
                 if self.has_nat()
-                    && matches!(self.arena.get(f), Node::Const(name, levels)
+                    && matches!(&self.arena.get(f), Node::Const(name, levels)
                         if name.as_str() == super::literal::NAT_SUCC && levels.is_empty()) =>
             {
                 if n.is_zero() {
@@ -560,7 +559,7 @@ impl Kernel {
             }
             _ => (),
         }
-        let equal = match (self.arena.get(a).clone(), self.arena.get(b).clone()) {
+        let equal = match (self.arena.get(a), self.arena.get(b)) {
             (Node::Local(x), Node::Local(y)) => x == y,
             (Node::Bvar(x), Node::Bvar(y)) => x == y,
             (Node::Sort(u), Node::Sort(v)) => self.level_eq(u, v)?,
@@ -606,8 +605,8 @@ impl Kernel {
             return Ok(equal);
         }
         // Sorts and Pi types are never proofs.
-        if matches!(self.arena.get(a), Node::Sort(_) | Node::Pi(..))
-            || matches!(self.arena.get(b), Node::Sort(_) | Node::Pi(..))
+        if matches!(&self.arena.get(a), Node::Sort(_) | Node::Pi(..))
+            || matches!(&self.arena.get(b), Node::Sort(_) | Node::Pi(..))
         {
             return Ok(false);
         }
@@ -638,7 +637,7 @@ impl Kernel {
     ) -> Result<bool> {
         let ty = self.infer_type(other, ctx, depth + 1)?;
         let ty = self.whnf(ty, depth + 1)?;
-        let Node::Pi(other_domain, _) = *self.arena.get(ty) else {
+        let Node::Pi(other_domain, _) = self.arena.get(ty) else {
             return Ok(false);
         };
         if !self.defeq(domain, other_domain, ctx, depth + 1, proofs)? {

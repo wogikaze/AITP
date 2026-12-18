@@ -1125,6 +1125,7 @@ fn apply_grouped_inductive_value(
 /// packed to 24 bytes so `(u32, u32, Option<Scanned>)` fits in 32 bytes (2 per
 /// 64-byte cache line).
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) enum Scanned {
     Name(u32, u32, Part),
     Level(u32, ScannedLevel),
@@ -1133,6 +1134,7 @@ pub(crate) enum Scanned {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) enum ScannedDecl {
     Thm {
         name: u32,
@@ -1173,6 +1175,7 @@ pub(crate) enum ScannedDecl {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) enum Part {
     /// Byte `(offset, len)` inside the record line (validated UTF-8).
     Str(u32, u32),
@@ -1180,6 +1183,7 @@ pub(crate) enum Part {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) enum ScannedLevel {
     Succ(u32),
     Param(u32),
@@ -1188,6 +1192,7 @@ pub(crate) enum ScannedLevel {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) enum ScannedExpr {
     App(u32, u32),
     Lam(u32, u32),
@@ -1400,7 +1405,174 @@ fn scan_decl(
 /// records. Appends any `const` universe-level index lists into `u64_pool`.
 /// Returns `None` for declarations or anything unusual, leaving `u64_pool`
 /// truncated back to its prior length.
+/// The expression records of an export in the exact form lean4export
+/// writes them (keys in order, no spaces): almost every line. Anything
+/// else, or anything out of range, is left to [`scan_into`]'s scanner.
+#[inline]
+fn scan_canonical(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned> {
+    let mut c = Canonical { line, at: 0 };
+    let expr = match line.get(2)? {
+        b'a' => {
+            c.lit(b"{\"app\":{\"arg\":")?;
+            let a = c.num()?;
+            c.lit(b",\"fn\":")?;
+            let f = c.num()?;
+            c.lit(b"},\"ie\":")?;
+            ScannedExpr::App(f, a)
+        }
+        b'i' => {
+            c.lit(b"{\"ie\":")?;
+            let id = c.num()?;
+            c.lit(b",\"lam\":{\"binderInfo\":\"")?;
+            let (ty, body) = c.binder()?;
+            c.lit(b"}}")?;
+            return c.end().then_some(Scanned::Expr(id, ScannedExpr::Lam(ty, body)));
+        }
+        b'f' => {
+            c.lit(b"{\"forallE\":{\"binderInfo\":\"")?;
+            let (ty, body) = c.binder()?;
+            c.lit(b"},\"ie\":")?;
+            ScannedExpr::Pi(ty, body)
+        }
+        b'b' => {
+            c.lit(b"{\"bvar\":")?;
+            let i = c.num()?;
+            c.lit(b",\"ie\":")?;
+            ScannedExpr::Bvar(i)
+        }
+        b's' => {
+            c.lit(b"{\"sort\":")?;
+            let u = c.num()?;
+            c.lit(b",\"ie\":")?;
+            ScannedExpr::Sort(u)
+        }
+        b'c' => {
+            c.lit(b"{\"const\":{\"name\":")?;
+            let name = c.num()?;
+            c.lit(b",\"us\":[")?;
+            let start = u64_pool.len();
+            if c.peek() == Some(b']') {
+                c.at += 1;
+            } else {
+                loop {
+                    let Some(u) = c.num() else {
+                        u64_pool.truncate(start);
+                        return None;
+                    };
+                    u64_pool.push(u64::from(u));
+                    match c.peek() {
+                        Some(b',') => c.at += 1,
+                        Some(b']') => {
+                            c.at += 1;
+                            break;
+                        }
+                        _ => {
+                            u64_pool.truncate(start);
+                            return None;
+                        }
+                    }
+                }
+            }
+            let tail = (|| {
+                let len = u32::try_from(u64_pool.len() - start).ok()?;
+                let off = u32::try_from(start).ok()?;
+                c.lit(b"},\"ie\":")?;
+                let id = c.num()?;
+                c.lit(b"}")?;
+                c.end().then_some((id, off, len))
+            })();
+            let Some((id, off, len)) = tail else {
+                u64_pool.truncate(start);
+                return None;
+            };
+            return Some(Scanned::Expr(id, ScannedExpr::Const(name, off, len)));
+        }
+        _ => return None,
+    };
+    let id = c.num()?;
+    c.lit(b"}")?;
+    c.end().then_some(Scanned::Expr(id, expr))
+}
+
+struct Canonical<'a> {
+    line: &'a [u8],
+    at: usize,
+}
+
+impl Canonical<'_> {
+    #[inline(always)]
+    fn peek(&self) -> Option<u8> {
+        self.line.get(self.at).copied()
+    }
+
+    #[inline(always)]
+    fn end(&self) -> bool {
+        self.at == self.line.len()
+    }
+
+    #[inline(always)]
+    fn lit(&mut self, text: &[u8]) -> Option<()> {
+        let end = self.at + text.len();
+        (self.line.get(self.at..end)? == text).then(|| self.at = end)
+    }
+
+    /// A number as JSON writes it, if it fits in 32 bits.
+    #[inline(always)]
+    fn num(&mut self) -> Option<u32> {
+        let first = self.peek()?.wrapping_sub(b'0');
+        if first > 9 {
+            return None;
+        }
+        self.at += 1;
+        let mut value = u64::from(first);
+        if first != 0 {
+            // At most 10 digits fit in 32 bits.
+            for _ in 0..9 {
+                let d = match self.peek() {
+                    Some(b) => b.wrapping_sub(b'0'),
+                    None => break,
+                };
+                if d > 9 {
+                    break;
+                }
+                value = value * 10 + u64::from(d);
+                self.at += 1;
+            }
+        }
+        // Not a number of this form: a fraction, an exponent, a leading
+        // zero or more digits.
+        if matches!(self.peek(), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) {
+            return None;
+        }
+        u32::try_from(value).ok()
+    }
+
+    /// The rest of a binder after `"binderInfo":"`: its type and body.
+    #[inline(always)]
+    fn binder(&mut self) -> Option<(u32, u32)> {
+        // The binder info: letters only.
+        let start = self.at;
+        while self.peek()?.is_ascii_alphabetic() {
+            self.at += 1;
+        }
+        if self.at == start {
+            return None;
+        }
+        self.lit(b"\",\"body\":")?;
+        let body = self.num()?;
+        self.lit(b",\"name\":")?;
+        self.num()?;
+        self.lit(b",\"type\":")?;
+        let ty = self.num()?;
+        Some((ty, body))
+    }
+}
+
 pub(crate) fn scan_into(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned> {
+    scan_canonical(line, u64_pool).or_else(|| scan_general(line, u64_pool))
+}
+
+fn scan_general(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned> {
     use super::fast::Scanner;
 
     let base_ptr = line.as_ptr() as usize;
@@ -1724,6 +1896,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn canonical_lines_scan_as_the_general_scanner_does() {
+        let accepted: &[&[u8]] = &[
+            br#"{"app":{"arg":3,"fn":7},"ie":8}"#,
+            br#"{"app":{"arg":0,"fn":4294967295},"ie":1848714}"#,
+            br#"{"ie":1848711,"lam":{"binderInfo":"default","body":1848710,"name":63,"type":1848705}}"#,
+            br#"{"ie":12,"lam":{"binderInfo":"instImplicit","body":0,"name":0,"type":9}}"#,
+            br#"{"forallE":{"binderInfo":"implicit","body":9,"name":3,"type":0},"ie":10}"#,
+            br#"{"bvar":0,"ie":2}"#,
+            br#"{"sort":2,"ie":6}"#,
+            br#"{"const":{"name":1,"us":[1]},"ie":7}"#,
+            br#"{"const":{"name":1,"us":[]},"ie":7}"#,
+            br#"{"const":{"name":1,"us":[1,22,333]},"ie":7}"#,
+        ];
+        for line in accepted {
+            let (mut a, mut b) = (vec![9], vec![9]);
+            let canonical = scan_canonical(line, &mut a);
+            assert!(canonical.is_some(), "{}", String::from_utf8_lossy(line));
+            assert_eq!(canonical, scan_general(line, &mut b), "{}", String::from_utf8_lossy(line));
+            assert_eq!(a, b);
+        }
+        // Other forms are left to the general scanner, which decides them.
+        let declined: &[&[u8]] = &[
+            br#"{"app":{"fn":7,"arg":3},"ie":8}"#,
+            br#"{"app":{"arg":03,"fn":7},"ie":8}"#,
+            br#"{"app":{"arg":3.0,"fn":7},"ie":8}"#,
+            br#"{"app":{"arg":3e1,"fn":7},"ie":8}"#,
+            br#"{"app":{"arg":4294967296,"fn":7},"ie":8}"#,
+            br#"{"app":{"arg":3,"fn":7},"ie":8} "#,
+            br#"{"app": {"arg":3,"fn":7},"ie":8}"#,
+            br#"{"app":{"arg":3,"fn":7},"ie":8}}"#,
+            br#"{"app":{"arg":3,"fn":7},"ie":}"#,
+            br#"{"ie":1,"lam":{"binderInfo":"de\u0066ault","body":1,"name":6,"type":1}}"#,
+            br#"{"ie":1,"lam":{"binderInfo":"","body":1,"name":6,"type":1}}"#,
+            br#"{"ie":1,"lam":{"binderInfo":"default","body":1,"name":4294967296,"type":1}}"#,
+            br#"{"ie":1,"letE":{"body":1,"name":6,"nondep":false,"type":1,"value":2}}"#,
+            br#"{"const":{"name":1,"us":[1,]},"ie":7}"#,
+            br#"{"const":{"name":1,"us":[1]},"ie":7"#,
+            br#"{"in":1,"str":{"pre":0,"str":"Add"}}"#,
+            br#"{"il":1,"param":2}"#,
+        ];
+        for line in declined {
+            let mut a = vec![9];
+            assert_eq!(scan_canonical(line, &mut a), None, "{}", String::from_utf8_lossy(line));
+            assert_eq!(a, vec![9]);
+        }
+    }
+
+    #[test]
     fn table_sparse_entries_survive_dense_growth() {
         let mut table = Table::with(0, "zero");
         // Far beyond DENSE_SLACK so it lands in `sparse`.
@@ -1743,5 +1963,23 @@ mod tests {
         // The sparse entry must still be visible and reject duplicates.
         assert_eq!(table.get(far), Some(&"far"));
         assert!(table.put(far, "dup").is_err());
+    }
+}
+
+#[cfg(feature = "attribution")]
+impl Export {
+    pub(crate) fn profile_memory(&self) -> serde_json::Value {
+        use crate::attribution::vector as info;
+        serde_json::json!({
+            "names.resolved.dense":info(&self.names.resolved.dense),
+            "names.raw_dense":info(&self.names.raw_dense),
+            "names.raw_bytes":info(&self.names.raw_bytes),
+            "levels.dense":info(&self.levels.dense),
+            "exprs.table.dense":info(&self.exprs.table.dense),
+            "u64_buf":info(&self.u64_buf),
+            "level_buf":info(&self.level_buf),
+            "param_buf":info(&self.param_buf),
+            "runs":self.exprs.runs.as_ref().map(info),
+        })
     }
 }

@@ -19,8 +19,8 @@
 //!    into `Arena::nodes` (2 MiB THP `BulkSlab` #2)**:
 //!    - All `ThmBlock` proof blocks are assigned disjoint Arena slices and
 //!      decoded in parallel across all workers via `susz::read::decode_block`,
-//!      eliminating worker overlay hash-table churn and `nbe.invalidate()`
-//!      session resets during checking.
+//!      eliminating worker overlay hash-table churn and session resets
+//!      during checking.
 //!    - Rare `us_len >= 2` / `Str` / `BigNat` patches are resolved on the main
 //!      thread, and the mapped file is immediately unmapped before checking.
 //! 4. **Parallel `SimpleInductive` precheck + file-order declaration
@@ -1996,7 +1996,7 @@ fn build_chunk_plans(
         for _ in 0..workers.min(nch.max(1)) {
             let ranges = &ranges;
             let next = &next;
-            scope.spawn(move || loop {
+            scope.spawn(crate::sampler::worker(move || loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= nch {
                     break;
@@ -2006,7 +2006,7 @@ fn build_chunk_plans(
                 unsafe {
                     *(counts_ptr as *mut Option<ChunkCount>).add(i) = Some(c);
                 }
-            });
+            }));
         }
     });
     let mut plans = Vec::with_capacity(nch);
@@ -3070,7 +3070,7 @@ fn parallel_phase1(
             let aborted = &aborted;
             let raw_names = &raw_names;
             let writer = &writer;
-            scope.spawn(move || loop {
+            scope.spawn(crate::sampler::worker(move || loop {
                 if aborted.load(Ordering::Relaxed) != 0 {
                     break;
                 }
@@ -3132,7 +3132,7 @@ fn parallel_phase1(
                 unsafe {
                     *(outs_ptr as *mut Option<ChunkDecodeOut>).add(i) = Some(out);
                 }
-            });
+            }));
         }
     });
     let tp_decode = Instant::now();
@@ -3256,7 +3256,7 @@ fn parallel_phase1(
             let next_merge = &next_merge;
             let merge_fail = &merge_fail;
             let decl_of_atomic = decl_of_atomic;
-            scope.spawn(move || loop {
+            scope.spawn(crate::sampler::worker(move || loop {
                 let i = next_merge.fetch_add(1, Ordering::Relaxed);
                 if i >= nch {
                     break;
@@ -3407,7 +3407,7 @@ fn parallel_phase1(
                         );
                     }
                 }
-            });
+            }));
         }
     });
     if merge_fail.load(Ordering::Relaxed) != 0 {
@@ -3684,7 +3684,7 @@ fn check_susz_fast_inner(
         let proof_anomaly_ref = &proof_anomaly;
 
         for slot in worker_outs.iter_mut() {
-            scope.spawn(move || {
+            scope.spawn(crate::sampler::worker(move || {
                 // 3a: Parallel patch of `MAIN` `Sort` / `Proj` / `Const(us_len <= 1)`.
                 loop {
                     let cidx = next_patch_chunk.fetch_add(1, Ordering::Relaxed);
@@ -4035,7 +4035,7 @@ fn check_susz_fast_inner(
                     structural_err,
                     decl_errs,
                 });
-            });
+            }));
         }
     });
 
@@ -4144,7 +4144,7 @@ fn check_susz_fast_inner(
                 let levels_ref = &multi_levels;
                 let names_ref = &resolved_names;
                 let writer_ref = &writer;
-                scope.spawn(move || loop {
+                scope.spawn(crate::sampler::worker(move || loop {
                     let s = next.fetch_add(chunk, Ordering::Relaxed);
                     if s >= total {
                         break;
@@ -4159,7 +4159,7 @@ fn check_susz_fast_inner(
                             );
                         }
                     }
-                });
+                }));
             }
         });
     }
@@ -4266,6 +4266,16 @@ fn check_susz_fast_inner(
 
     let t_patch_end = Instant::now();
     // Free temporary load tables BEFORE checking.
+    #[cfg(feature = "attribution")]
+    {
+        use crate::attribution::{memory, vector};
+        memory(serde_json::json!({
+            "event":"reader", "format":"susz", "names":vector(&resolved_names),
+            "levels":vector(&resolved_levels), "single_levels":vector(&single_levels),
+            "decls":vector(&decls), "params":vector(&lp_pool), "patches":vector(&main_patches),
+            "us_pool":vector(&us_pool), "arena":kernel.arena().profile_memory(),
+        }));
+    }
     drop(worker_outs);
     drop(main_patches);
     drop(us_pool);
@@ -4371,7 +4381,7 @@ fn check_susz_fast_inner(
             let simple_ind_indices = &simple_ind_indices;
             let next = &next;
             for _ in 0..n_workers.min(simple_ind_indices.len()) {
-                scope.spawn(move || {
+                scope.spawn(crate::sampler::worker(move || {
                     let mut domains_buf = Vec::with_capacity(64);
                     let mut stack = Vec::with_capacity(128);
                     let mut seen = HashSet::default();
@@ -4396,7 +4406,7 @@ fn check_susz_fast_inner(
                             }
                         }
                     }
-                });
+                }));
             }
         });
     }
@@ -5321,5 +5331,17 @@ mod tests {
         // := fun x y => Eq.refl x` must be rejected.
         let ndjson = include_str!("../../tests/fixtures/eq_bad.ndjson");
         assert!(crate::scheduler::check(std::io::Cursor::new(ndjson)).is_err());
+    }
+}
+
+#[cfg(feature = "attribution")]
+impl SuszProofContext {
+    pub(crate) fn profile_memory(&self) -> serde_json::Value {
+        use crate::attribution::vector as info;
+        serde_json::json!({
+            "names":info(&self.names),
+            "levels":info(&self.levels),
+            "blocks":info(&self.blocks),
+        })
     }
 }

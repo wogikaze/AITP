@@ -193,7 +193,7 @@ impl Kernel {
     /// A short description of an expression, computed with bounded work:
     /// kind, head constant, number of distinct nodes and depth.
     fn describe(&self, id: ExprId) -> (String, serde_json::Value) {
-        let kind = match self.arena.get(id) {
+        let kind = match &self.arena.get(id) {
             Node::Bvar(_) => "bvar",
             Node::Local(_) => "local",
             Node::ErasedProof => "erased_proof",
@@ -208,7 +208,7 @@ impl Kernel {
             Node::Proj(..) => "proj",
         };
         let (head, arity) = self.arena.application_shape(id);
-        let head = match self.arena.get(head) {
+        let head = match &self.arena.get(head) {
             Node::Const(name, _) => diag::demangle(name.as_str()),
             Node::Proj(name, index, _) => format!("{}.{index}", diag::demangle(name.as_str())),
             Node::Local(index) => format!("local {index}"),
@@ -240,7 +240,7 @@ impl Kernel {
             return "…".into();
         }
         *budget -= 1;
-        match self.arena.get(id) {
+        match &self.arena.get(id) {
             Node::Bvar(i) => format!("#{i}"),
             Node::Local(i) => format!("x{i}"),
             Node::ErasedProof => "⟨proof⟩".into(),
@@ -251,7 +251,7 @@ impl Kernel {
             Node::App(..) => {
                 let mut args = Vec::new();
                 let mut head = id;
-                while let Node::App(fun, arg) = *self.arena.get(head) {
+                while let Node::App(fun, arg) = self.arena.get(head) {
                     args.push(arg);
                     head = fun;
                 }
@@ -297,7 +297,7 @@ impl Kernel {
             if depth_of.contains_key(&id) {
                 continue;
             }
-            let children = match *self.arena.get(id) {
+            let children = match self.arena.get(id) {
                 Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => vec![a, b],
                 Node::Let(a, b, c) => vec![a, b, c],
                 Node::Proj(_, _, v) => vec![v],

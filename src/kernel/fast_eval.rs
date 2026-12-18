@@ -2,8 +2,8 @@
 //! unboxed small-`Nat`/`Bool`/`Erased` handles, exact 2-space copying nursery
 //! GC, sound proof/parameter erasure, and pure small-data function memoization.
 //!
-//! Invoked for closed `Bool` reflection goals (`decide ... = true/false`) from
-//! both the NbE checker and the fallback kernel. It applies only Lean 4's
+//! Invoked for closed `Bool` reflection goals (`decide ... = true/false`) and
+//! closed `Nat` computations from both `hc` and the substitution kernel. It applies only Lean 4's
 //! kernel reduction rules (β, δ on definitions, ι on constructors/literals, ζ,
 //! structure projections, quotient reduction, and native `Nat` operations),
 //! never unfolds theorems, and bails (`None`) on any stuck term, erased value
@@ -56,7 +56,7 @@ fn gc_node_limit() -> usize {
 
 /// Step limit for a single closed-Boolean evaluation.
 const FAST_STEP_LIMIT: u64 = 100_000_000;
-const MAX_FRAME_DEPTH: usize = 32_768;
+const MAX_FRAME_DEPTH: usize = 1 << 22;
 
 /// Compile-time inlining & IR size budgets (prevents exponential blowup).
 const MAX_INLINE_SIZE: usize = 48;
@@ -1288,7 +1288,7 @@ impl Compiler {
         if let Some(&id) = self.expr_cache.get(&expr) {
             return id;
         }
-        let id = match *kernel.arena.get(expr) {
+        let id = match kernel.arena.get(expr) {
             Node::Bvar(index) => match u16::try_from(index) {
                 Ok(idx) => self.push_ir(Ir::Bvar(idx)),
                 Err(_) => self.push_ir(Ir::Stuck),
@@ -1322,7 +1322,7 @@ impl Compiler {
             Node::App(..) => {
                 let mut rev_args = Vec::new();
                 let mut head = expr;
-                while let Node::App(fun, arg) = *kernel.arena.get(head) {
+                while let Node::App(fun, arg) = kernel.arena.get(head) {
                     rev_args.push(arg);
                     head = fun;
                 }
@@ -1336,7 +1336,7 @@ impl Compiler {
             Node::Lam(_, mut body) => {
                 let mut arity = 1u16;
                 while arity < u16::MAX
-                    && let Node::Lam(_, next) = *kernel.arena.get(body)
+                    && let Node::Lam(_, next) = kernel.arena.get(body)
                 {
                     arity += 1;
                     body = next;
@@ -2551,7 +2551,7 @@ impl Compiler {
             let level_free = constant.params.is_empty();
             let mut arity = 0u16;
             while arity < u16::MAX
-                && let Node::Lam(_, next) = *kernel.arena.get(body)
+                && let Node::Lam(_, next) = kernel.arena.get(body)
             {
                 arity += 1;
                 body = next;
@@ -2673,6 +2673,11 @@ struct Heap {
     args: Vec<H>,
     to_nodes: Vec<Obj>,
     to_args: Vec<H>,
+    /// Collect when this many nodes are allocated: at least the configured
+    /// limit, and twice what survived the last collection, so a large live
+    /// set does not make every allocation collect.
+    node_limit: usize,
+    arg_limit: usize,
 }
 
 impl Heap {
@@ -2682,14 +2687,14 @@ impl Heap {
             args: Vec::with_capacity(8192),
             to_nodes: Vec::new(),
             to_args: Vec::new(),
+            node_limit: gc_node_limit(),
+            arg_limit: gc_node_limit().saturating_mul(2),
         }
     }
 
     #[inline]
     fn needs_gc(&self) -> bool {
-        let node_lim = gc_node_limit();
-        let arg_lim = node_lim.saturating_mul(2);
-        self.nodes.len() >= node_lim || self.args.len() >= arg_lim
+        self.nodes.len() >= self.node_limit || self.args.len() >= self.arg_limit
     }
 
     #[inline]
@@ -2840,6 +2845,11 @@ impl Heap {
         std::mem::swap(&mut self.args, &mut self.to_args);
         self.to_nodes.clear();
         self.to_args.clear();
+        let limit = gc_node_limit();
+        self.node_limit = limit.max(self.nodes.len().saturating_mul(2));
+        self.arg_limit = limit
+            .saturating_mul(2)
+            .max(self.args.len().saturating_mul(2));
     }
 
     fn cheney_scan(&mut self, scan: &mut usize) {
@@ -3227,7 +3237,7 @@ impl FastEvalState {
     }
 
     fn prepare_for(&mut self, kernel: &Kernel) {
-        let env_len = kernel.env.len();
+        let env_len = kernel.env_count();
         let order_limit = kernel.order_limit;
         let has_nat = kernel.has_nat();
         let has_bool = kernel.is_canonical_bool();
@@ -4002,25 +4012,6 @@ impl<'a> Machine<'a> {
         })
     }
 
-    fn make_app(&mut self, def_id: u32, args: &[H]) -> H {
-        if args.is_empty() {
-            if def_id == self.compiler.bool_true_def {
-                return H::BOOL_TRUE;
-            }
-            if def_id == self.compiler.bool_false_def {
-                return H::BOOL_FALSE;
-            }
-        }
-        let Some((args_start, args_len)) = self.heap.try_push_args(args) else {
-            return H::STUCK;
-        };
-        self.erase_ctor_fields(def_id, args_start, args.len());
-        self.heap.alloc(Obj::App {
-            def_id,
-            args_start,
-            args_len,
-        })
-    }
 
     #[inline]
     fn erase_ctor_fields(&mut self, def_id: u32, args_start: u32, count: usize) {
@@ -6319,50 +6310,8 @@ enum EvalMode {
 // ---------------------------------------------------------------------------
 // Entry points on `Kernel`
 
-/// A closed argument passed from NbE into [`Kernel::fast_eval_bool_app`].
-pub(super) enum FastArg {
-    Expr(ExprId),
-    Const0(Name),
-    Nat(u64),
-    App(Name, Vec<FastArg>),
-}
 
 impl Machine<'_> {
-    fn build_arg(&mut self, arg: &FastArg) -> Option<H> {
-        match arg {
-            FastArg::Expr(expr) => {
-                if self.kernel.arena.highest_bvar(*expr).is_some()
-                    || self.kernel.arena.highest_local(*expr).is_some()
-                {
-                    return None;
-                }
-                let raw = self.compiler.compile_expr(self.kernel, &mut self.nats, *expr);
-                let ir = self.compiler.opt_ir(self.kernel, &mut self.nats, raw, 0);
-                Some(self.heap.alloc(Obj::Thunk {
-                    ir,
-                    env_start: 0,
-                    env_len: 0,
-                }))
-            }
-            FastArg::Const0(name) => {
-                let def_id = self.compiler.intern_def(*name);
-                self.compiler
-                    .resolve_def(self.kernel, &mut self.nats, def_id);
-                Some(self.make_app(def_id, &[]))
-            }
-            FastArg::Nat(n) => Some(self.make_nat_u64(*n)),
-            FastArg::App(head, args) => {
-                let head_def = self.compiler.intern_def(*head);
-                self.compiler
-                    .resolve_def(self.kernel, &mut self.nats, head_def);
-                let mut hs = Vec::with_capacity(args.len());
-                for a in args {
-                    hs.push(self.build_arg(a)?);
-                }
-                Some(self.make_app(head_def, &hs))
-            }
-        }
-    }
 }
 
 /// An unordered pair of terms as a key (smaller id first).
@@ -6412,25 +6361,40 @@ impl Kernel {
         })
     }
 
-    /// Evaluate a closed constant application `(head, args)` of Boolean type to
-    /// `Some(true)` or `Some(false)` (used by NbE when `v_conv` compares a
-    /// closed value against `Bool.true` / `Bool.false`).
-    pub(super) fn fast_eval_bool_app(&mut self, head: Name, args: &[FastArg]) -> Option<bool> {
-        if !fast_eval_enabled() || !self.is_canonical_bool() {
+
+    /// Evaluate a closed `ExprId` of type `Nat` to a literal, returning
+    /// `None` if stuck, unsupported or too long.
+    pub(super) fn fast_eval_nat_expr(&mut self, expr: ExprId) -> Option<crate::arena::lit::NatLit> {
+        if !fast_eval_enabled()
+            || !self.is_canonical_bool()
+            || self.arena.highest_bvar(expr).is_some()
+            || self.arena.highest_local(expr).is_some()
+        {
             return None;
         }
-        crate::profile_span!("fast_eval_bool");
+        crate::profile_span!("fast_eval_nat");
         self.with_fast_eval(|machine| {
-            let head_def = machine.compiler.intern_def(head);
-            machine
+            let raw = machine
                 .compiler
-                .resolve_def(machine.kernel, &mut machine.nats, head_def);
-            let mut arg_handles = Vec::with_capacity(args.len());
-            for arg in args {
-                arg_handles.push(machine.build_arg(arg)?);
+                .compile_expr(machine.kernel, &mut machine.nats, expr);
+            let ir = machine
+                .compiler
+                .opt_ir(machine.kernel, &mut machine.nats, raw, 0);
+            let root = machine.heap.alloc(Obj::Thunk {
+                ir,
+                env_start: 0,
+                env_len: 0,
+            });
+            let val = machine.run_whnf(root).ok()?;
+            let val = machine.heap.deref(val);
+            match machine.extract_nat_head(val)? {
+                NatHead::Small(n) => Some(crate::arena::lit::NatLit::from_u64(u64::from(n))),
+                NatHead::Big(id) => {
+                    let n = machine.nats.value(id, &machine.kernel.arena).ok()?;
+                    Some(crate::arena::lit::NatLit::from_big(n))
+                }
+                NatHead::Succ(_) => None,
             }
-            let root = machine.make_app(head_def, &arg_handles);
-            machine.eval_bool(root)
         })
     }
 
@@ -6441,20 +6405,6 @@ impl Kernel {
         self.fast_eval_disprove_closed_inner(a, b, None).0
     }
 
-    /// Like `fast_eval_disprove_closed`, but abort (inconclusive) after
-    /// `budget` machine steps, and also return the steps the attempt used.
-    /// For speculative attempts inside NbE conversion, where an inconclusive
-    /// result only wastes time and the NbE conversion itself proceeds either
-    /// way (e.g. shared-subterm terms whose evaluation the machine repeats
-    /// without cross-parent sharing).
-    pub(super) fn fast_eval_disprove_closed_metered(
-        &mut self,
-        a: ExprId,
-        b: ExprId,
-        budget: u64,
-    ) -> (bool, u64) {
-        self.fast_eval_disprove_closed_inner(a, b, Some(budget))
-    }
 
     /// Whether the fast evaluator has already shown, in this declaration,
     /// that the closed terms `a` and `b` reduce to different data.
@@ -6517,74 +6467,6 @@ impl Kernel {
         (refuted, steps)
     }
 
-    /// Evaluate two closed expressions in the fast machine and compare them
-    /// as natural-number literals, within `budget` machine steps.
-    /// `Some(true)`/`Some(false)` only when both evaluate to literal
-    /// naturals; inconclusive otherwise.
-    pub(super) fn fast_eval_nat_eq_closed(
-        &mut self,
-        a: ExprId,
-        b: ExprId,
-        budget: u64,
-    ) -> Option<bool> {
-        if !fast_eval_enabled()
-            || self.arena.highest_bvar(a).is_some()
-            || self.arena.highest_bvar(b).is_some()
-            || self.arena.highest_local(a).is_some()
-            || self.arena.highest_local(b).is_some()
-        {
-            return None;
-        }
-        self.with_fast_eval(|machine| {
-            machine.step_limit = budget;
-            let raw_a = machine
-                .compiler
-                .compile_expr(machine.kernel, &mut machine.nats, a);
-            let ir_a = machine
-                .compiler
-                .opt_ir(machine.kernel, &mut machine.nats, raw_a, 0);
-            let raw_b = machine
-                .compiler
-                .compile_expr(machine.kernel, &mut machine.nats, b);
-            let ir_b = machine
-                .compiler
-                .opt_ir(machine.kernel, &mut machine.nats, raw_b, 0);
-            let ha = machine.heap.alloc(Obj::Thunk {
-                ir: ir_a,
-                env_start: 0,
-                env_len: 0,
-            });
-            machine.compare_roots.clear();
-            let va = machine.run_whnf(ha).ok()?;
-            machine.compare_roots.push(va);
-            machine.cur_env.clear();
-            // Evaluating the left side can move or discard unrooted heap
-            // handles. Keep only the stable IR id until the right side runs.
-            let hb = machine.heap.alloc(Obj::Thunk {
-                ir: ir_b,
-                env_start: 0,
-                env_len: 0,
-            });
-            let vb = machine.run_whnf(hb).ok()?;
-            let va = machine.heap.deref(machine.compare_roots.pop().unwrap());
-            let vb = machine.heap.deref(vb);
-            let na = machine.extract_nat_head(va)?;
-            let nb = machine.extract_nat_head(vb)?;
-            let out = match (na, nb) {
-                (NatHead::Small(x), NatHead::Small(y)) => Some(x == y),
-                (NatHead::Small(x), NatHead::Big(id)) | (NatHead::Big(id), NatHead::Small(x)) => {
-                    let sid = machine.nats.small(u64::from(x));
-                    machine.nats.equal(sid, id, &machine.kernel.arena).ok()
-                }
-                (NatHead::Big(i), NatHead::Big(j)) => {
-                    machine.nats.equal(i, j, &machine.kernel.arena).ok()
-                }
-                _ => None,
-            };
-            machine.compare_roots.clear();
-            out
-        })
-    }
 }
 
 #[cfg(test)]
@@ -6742,25 +6624,6 @@ mod tests {
         assert_eq!(kernel.fast_eval_bool_expr(expr), None);
     }
 
-    #[test]
-    fn literal_comparison_survives_collection_on_the_first_side() {
-        // The GC limit is process-wide and read once. Isolate the stress
-        // configuration from every other test in this harness.
-        if std::env::var("AITP_GC_LIMIT").as_deref() != Ok("1") {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .arg("literal_comparison_survives_collection_on_the_first_side")
-                .env("AITP_GC_LIMIT", "1")
-                .env("AITP_FAST_EVAL", "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
-        let mut k = Kernel::default();
-        let [a, b] = [1, 2].map(|n| k.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(n))));
-        assert_eq!(k.fast_eval_nat_eq_closed(a, b, 100), Some(false));
-        assert_eq!(k.fast_eval_nat_eq_closed(a, a, 100), Some(true));
-    }
 
     #[test]
     fn fast_eval_disprove_closed_handles_open_and_unknown_safely() {

@@ -30,16 +30,30 @@ curl -fsSL https://arena.lean-lang.org/lean-arena-tests.tar.gz | tar -xz -C targ
 python3 scripts/run-arena.py target/arena
 ```
 
+## hc の計測
+
+Linux x86-64、Python 3.11 以上、GNU binutils を使う。Arena と同じ環境で次を実行する。
+
+```sh
+scripts/arena-build.sh --attribution
+python3 scripts/aitp-profile.py collect mathlib.ndjson --threads 8 -o target/mathlib-1
+```
+
+性能比較は各版で `scripts/arena-build.sh` を実行して `aitp` と `aitp.json` を保存し、`python3 scripts/aitp-profile.py compare target/arena base/aitp head/aitp --threads 8 --reps 5 -o target/ab-1` で交互計測する。詳細な帰属には `scripts/arena-build.sh --stacks`・`scripts/heap-build.sh` と `--all` / `--stats` / `--trace` / `--allocations` / `--locality` を併用する。
+
 ## 性能
 
 [Lean Kernel Arena](https://arena.lean-lang.org/) の大規模テスト。
-2026-12-16、GCE c4-standard-8、AITP `e5abc4d`、4 スレッド。
+2026-12-18、GCE `c4-standard-8`（`scripts/arena-build.sh` PGO、デフォルト設定、3 回交互実行中央値）。
 
-| データセット | 時間 | 最大 RSS |
-|---|---:|---:|
-| Init | 0.97 s | 191 MiB |
-| Std | 1.57 s | 293 MiB |
-| Cedar | 2.57 s | 406 MiB |
-| Mathlib | 27.47 s | 2.50 GiB |
+| データセット | 命令数 (`instructions:u`) | 時間 | 最大 RSS |
+|---|---:|---:|---:|
+| reachability | 5.06 G | 0.41 s | 64.9 MB |
+| init | 14.97 G | 0.90 s | 137.5 MB |
+| std | 25.14 G | 1.57 s | 201.1 MB |
+| cedar | 39.88 G | 2.35 s | 203.0 MB |
+| con-leche | 36.95 G | 2.02 s | 279.0 MB |
+| navier-stokes-euler | 58.10 G | 3.76 s | 327.8 MB |
+| cslib | 99.39 G | 6.90 s | 427.8 MB |
 
 [計測結果](https://github.com/wogikaze/AITP/actions/runs/49775765865) · [再現手順・研究記録](profiling/README.md)

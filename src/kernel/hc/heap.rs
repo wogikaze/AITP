@@ -1,0 +1,869 @@
+//! Single-owner, non-atomic, in-place-resetting hash-consed heap.
+//!
+//! Each worker thread owns its `Heap` exclusively: zero atomics, zero locks,
+//! zero second-generation copy during reset. Large virtual tables are reserved
+//! via `MAP_NORESERVE` so only touched pages become resident, and resetting
+//! zeroes active memos in place while releasing any over-limit pages with
+//! `MADV_DONTNEED`.
+
+use super::{Binding, Env, Memo, V, Val};
+use crate::arena::level::Levels;
+use crate::arena::name::Params;
+use crate::hash::HashMap;
+use std::alloc::Layout;
+#[cfg(not(target_os = "linux"))]
+use std::alloc::{alloc_zeroed, dealloc};
+use std::sync::atomic::AtomicU64;
+
+/// 24-bit entry ID + 8-bit hash fingerprint packed into 4 bytes.
+const ID_BITS: u32 = 24;
+const ID_MASK: u32 = (1 << ID_BITS) - 1;
+const TAG_SHIFT: u32 = ID_BITS;
+
+/// Virtual capacities (zero physical RAM until touched) and safety ceilings
+/// split into two non-overlapping tiers within the same virtual slabs:
+/// - Tier 0 (closed values, `top == 0`, bit 23 = 0): survives Tier 1 resets
+/// - Tier 1 (open values, `top != 0`, bit 23 = 1): small scratch buffer reset
+///   frequently without disturbing Tier 0 memos, types, or equalities.
+const MAX_VALS: u32 = 1 << ID_BITS; // 16,777,216
+pub(super) const TIER1_VAL: u32 = 1 << (ID_BITS - 1); // 8,388,608
+pub(super) const HARD_VALS0: u32 = TIER1_VAL - (1 << 19);
+pub(super) const HARD_VALS1: u32 = MAX_VALS - (1 << 19);
+
+const MAX_ARGS: u32 = 1 << 26; // 67,108,864
+const TIER1_ARGS: u32 = 1 << 25; // 33,554,432
+pub(super) const HARD_ARGS0: u32 = TIER1_ARGS - (1 << 21);
+pub(super) const HARD_ARGS1: u32 = MAX_ARGS - (1 << 21);
+
+const MAX_ROWS: u32 = 1 << 23; // 8,388,608
+pub(super) const TIER1_ROW: u32 = 1 << 22; // 4,194,304
+pub(super) const HARD_ROWS0: u32 = TIER1_ROW - (1 << 18);
+pub(super) const HARD_ROWS1: u32 = MAX_ROWS - (1 << 18);
+
+const SUB_CACHE_BITS: u32 = 10; // 1,024 entries × 16 B = 16 KiB
+const SUB_CACHE_LEN: usize = 1 << SUB_CACHE_BITS;
+
+/// A fixed-capacity virtual table of zero-initialised entries. Memory beyond
+/// the entries written is reserved, not resident.
+pub(super) struct Slab<T> {
+    ptr: *mut T,
+    cap: usize,
+}
+
+// SAFETY: a `Slab<T>` is uniquely owned by one `Heap` / worker thread (`Hc`),
+// and may be moved between threads when a kernel is sent to a worker.
+unsafe impl<T: Send> Send for Slab<T> {}
+
+impl<T> Slab<T> {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        let layout = Layout::array::<T>(cap).expect("heap table size");
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: a fresh private anonymous mapping.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    layout.size(),
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            assert!(p != libc::MAP_FAILED, "cannot reserve the hc heap");
+            Self { ptr: p.cast(), cap }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: the layout is non-zero.
+            let ptr = unsafe { alloc_zeroed(layout) }.cast::<T>();
+            assert!(!ptr.is_null(), "cannot reserve the hc heap");
+            Self { ptr, cap }
+        }
+    }
+
+    /// Zero entries `start..start + len`.
+    #[inline]
+    pub(super) fn zero_range(&mut self, start: usize, len: usize) {
+        let end = start.saturating_add(len).min(self.cap);
+        if end > start {
+            // SAFETY: within the slab.
+            unsafe { std::ptr::write_bytes(self.ptr.add(start), 0, end - start) };
+        }
+    }
+
+    /// Release pages for entries `start..start + len` back to the OS.
+    /// `start` must be aligned so `start * size_of::<T>()` is a 4 KiB multiple.
+    pub(super) fn release_range(&mut self, start: usize, len: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            let elem = std::mem::size_of::<T>();
+            let start_bytes = start.min(self.cap) * elem;
+            debug_assert_eq!(start_bytes % 4096, 0);
+            let end_bytes = (start.saturating_add(len).min(self.cap) * elem)
+                .next_multiple_of(4096)
+                .min(self.cap * elem);
+            if end_bytes > start_bytes {
+                // SAFETY: page-aligned subrange of our uniquely owned mapping.
+                unsafe {
+                    libc::madvise(
+                        self.ptr.cast::<u8>().add(start_bytes).cast(),
+                        end_bytes - start_bytes,
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (start, len);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn ptr(&self) -> *mut T {
+        self.ptr
+    }
+}
+
+impl<T> Drop for Slab<T> {
+    fn drop(&mut self) {
+        let layout = Layout::array::<T>(self.cap).expect("heap table size");
+        #[cfg(target_os = "linux")]
+        // SAFETY: allocated in `new` with this layout.
+        unsafe {
+            libc::munmap(self.ptr.cast(), layout.size());
+        }
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: allocated in `new` with this layout.
+        unsafe {
+            dealloc(self.ptr.cast(), layout);
+        }
+    }
+}
+
+/// Open addressing from values to 32-bit words, for memo fields few values
+/// have. An entry is `key << 32 | word`; key 0 marks an empty slot.
+#[derive(Default)]
+pub(super) struct SideMap {
+    entries: Vec<u64>,
+    len: usize,
+}
+
+impl SideMap {
+    #[inline(always)]
+    fn slot(&self, key: u32) -> usize {
+        (u64::from(key).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize
+            & (self.entries.len() - 1)
+    }
+
+    #[inline(always)]
+    pub(super) fn get(&self, key: u32) -> u32 {
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let mask = self.entries.len() - 1;
+        let mut at = self.slot(key);
+        loop {
+            // SAFETY: `at` is masked to `self.entries.len()`.
+            let e = unsafe { *self.entries.get_unchecked(at) };
+            if e >> 32 == u64::from(key) {
+                return e as u32;
+            }
+            if e == 0 {
+                return 0;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    pub(super) fn insert(&mut self, key: u32, word: u32) -> bool {
+        debug_assert!(key != 0);
+        if (self.len + 1) * 8 >= self.entries.len() * 5 {
+            let size = (self.entries.len() * 2).max(1024);
+            let old = std::mem::replace(&mut self.entries, super::zeroed_table(size));
+            self.len = 0;
+            for e in old {
+                if e != 0 {
+                    self.insert((e >> 32) as u32, e as u32);
+                }
+            }
+        }
+        let mask = self.entries.len() - 1;
+        let mut at = self.slot(key);
+        loop {
+            // SAFETY: `at` is masked to `self.entries.len()`.
+            let e = unsafe { *self.entries.get_unchecked(at) };
+            if e == 0 {
+                self.len += 1;
+                unsafe {
+                    *self.entries.get_unchecked_mut(at) = u64::from(key) << 32 | u64::from(word);
+                }
+                return true;
+            }
+            if e >> 32 == u64::from(key) {
+                unsafe {
+                    *self.entries.get_unchecked_mut(at) = u64::from(key) << 32 | u64::from(word);
+                }
+                return true;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    fn clear(&mut self, max_slots: usize) {
+        if self.entries.len() > max_slots && max_slots >= 1024 {
+            self.entries = Vec::new();
+            self.len = 0;
+        } else if self.len != 0 {
+            self.entries.fill(0);
+            self.len = 0;
+        }
+    }
+}
+
+#[inline(always)]
+fn shift_for(slots: usize) -> u32 {
+    slots.leading_zeros() + 1 - (usize::BITS - 32)
+}
+
+/// Single-array linear-probing open-addressing index over values (`4 B/slot`).
+/// Pre-sized lazily to the heap's target capacity so `grow` rarely fires.
+pub(super) struct FlatIndex {
+    entries: Vec<u32>,
+    shift: u32,
+    init_slots: usize,
+}
+
+impl FlatIndex {
+    fn new(init_slots: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            shift: 0,
+            init_slots: init_slots.next_power_of_two().max(16384),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn ensure_table(&mut self) {
+        if self.entries.is_empty() {
+            let n = self.init_slots;
+            self.entries = super::zeroed_table(n);
+            self.shift = shift_for(n);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn find_or_slot(&self, hash: u32, same: impl Fn(u32) -> bool) -> Result<u32, usize> {
+        let len = self.entries.len();
+        debug_assert!(len > 0);
+        let mask = len - 1;
+        let tag = hash << TAG_SHIFT;
+        let mut pos = (hash >> self.shift) as usize;
+        loop {
+            // SAFETY: `pos` is masked to `self.entries.len()`.
+            let slot = unsafe { *self.entries.get_unchecked(pos) };
+            if slot == 0 {
+                return Err(pos);
+            }
+            let diff = slot ^ tag;
+            if diff <= ID_MASK && same(diff) {
+                return Ok(diff);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, rehash: impl Fn(u32) -> u32) {
+        let n = if self.entries.is_empty() {
+            16384
+        } else {
+            self.entries.len() * 2
+        };
+        let mut dest: Vec<u32> = super::zeroed_table(n);
+        let shift = shift_for(n);
+        let mask = n - 1;
+        for &slot in &self.entries {
+            if slot == 0 {
+                continue;
+            }
+            let id = slot & ID_MASK;
+            let h = rehash(id);
+            let mut j = (h >> shift) as usize;
+            while unsafe { *dest.get_unchecked(j) } != 0 {
+                j = (j + 1) & mask;
+            }
+            unsafe { *dest.get_unchecked_mut(j) = (h << TAG_SHIFT) | id };
+        }
+        self.entries = dest;
+        self.shift = shift;
+    }
+
+    #[inline]
+    pub(super) fn insert_at(
+        &mut self,
+        pos: usize,
+        count: u32,
+        id: u32,
+        hash: u32,
+        rehash: impl Fn(u32) -> u32,
+    ) {
+        debug_assert!(id != 0 && id <= ID_MASK);
+        if (count as usize) * 8 < self.entries.len() * 5 {
+            // SAFETY: `pos` came from `find_or_slot` on the unchanged table.
+            unsafe { *self.entries.get_unchecked_mut(pos) = (hash << TAG_SHIFT) | id };
+            return;
+        }
+        self.grow(rehash);
+        let mask = self.entries.len() - 1;
+        let mut p = (hash >> self.shift) as usize;
+        while unsafe { *self.entries.get_unchecked(p) } != 0 {
+            p = (p + 1) & mask;
+        }
+        unsafe { *self.entries.get_unchecked_mut(p) = (hash << TAG_SHIFT) | id };
+    }
+
+    fn clear(&mut self) {
+        if self.entries.len() > self.init_slots {
+            self.entries = super::zeroed_table(self.init_slots);
+            self.shift = shift_for(self.init_slots);
+        } else if !self.entries.is_empty() {
+            self.entries.fill(0);
+        }
+    }
+}
+
+/// Single-array linear-probing open-addressing index over environment rows
+/// (`4 B/slot`, 24-bit row ID + 8-bit hash fingerprint tag). Pre-sized lazily
+/// to avoid repeated rehashing.
+pub(super) struct FlatRowIndex {
+    entries: Vec<u32>,
+    len: u32,
+    shift: u32,
+    init_slots: usize,
+}
+
+impl FlatRowIndex {
+    fn new(init_slots: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            len: 0,
+            shift: 0,
+            init_slots: init_slots.next_power_of_two().max(16384),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn ensure_table(&mut self) {
+        if self.entries.is_empty() {
+            let n = self.init_slots;
+            self.entries = super::zeroed_table(n);
+            self.shift = shift_for(n);
+            self.len = 0;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn find_or_slot(&self, hash: u32, same: impl Fn(u32) -> bool) -> Result<Env, usize> {
+        let len = self.entries.len();
+        debug_assert!(len > 0);
+        let mask = len - 1;
+        let tag = hash << TAG_SHIFT;
+        let mut pos = (hash >> self.shift) as usize;
+        loop {
+            // SAFETY: `pos` is masked to `self.entries.len()`.
+            let slot = unsafe { *self.entries.get_unchecked(pos) };
+            if slot == 0 {
+                return Err(pos);
+            }
+            let diff = slot ^ tag;
+            if diff <= ID_MASK && same(diff) {
+                return Ok(diff);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, env: *const Binding) {
+        let n = if self.entries.is_empty() {
+            self.init_slots
+        } else {
+            self.entries.len() * 2
+        };
+        let mut dest: Vec<u32> = super::zeroed_table(n);
+        let shift = shift_for(n);
+        let mask = n - 1;
+        for &slot in &self.entries {
+            if slot == 0 {
+                continue;
+            }
+            let row = slot & ID_MASK;
+            // SAFETY: every published row in the index is initialized in `env`.
+            let b = unsafe { *env.add(row as usize) };
+            let h = super::row_hash(b.slot(), b.parent());
+            let mut j = (h >> shift) as usize;
+            while unsafe { *dest.get_unchecked(j) } != 0 {
+                j = (j + 1) & mask;
+            }
+            unsafe { *dest.get_unchecked_mut(j) = (h << TAG_SHIFT) | row };
+        }
+        self.entries = dest;
+        self.shift = shift;
+    }
+
+    #[inline]
+    pub(super) fn insert_at(&mut self, pos: usize, row: Env, hash: u32, env: *const Binding) {
+        debug_assert!(row != 0 && row <= ID_MASK);
+        self.len += 1;
+        let tagged = (hash << TAG_SHIFT) | row;
+        if (self.len as usize) * 4 < self.entries.len() * 3 {
+            // SAFETY: `pos` came from `find_or_slot` on the unchanged table.
+            unsafe { *self.entries.get_unchecked_mut(pos) = tagged };
+            return;
+        }
+        self.grow(env);
+        let mask = self.entries.len() - 1;
+        let mut p = (hash >> self.shift) as usize;
+        while unsafe { *self.entries.get_unchecked(p) } != 0 {
+            p = (p + 1) & mask;
+        }
+        unsafe { *self.entries.get_unchecked_mut(p) = tagged };
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        if self.entries.len() > self.init_slots {
+            self.entries = super::zeroed_table(self.init_slots);
+            self.shift = shift_for(self.init_slots);
+        } else if !self.entries.is_empty() {
+            self.entries.fill(0);
+        }
+    }
+}
+
+/// Heaps reset.
+pub(in crate::kernel) static HEAPS: AtomicU64 = AtomicU64::new(0);
+
+/// A single-owner, non-atomic, 2-tier in-place-resetting hash-consed heap.
+/// Tier 0 holds closed values (`top == 0`); Tier 1 holds open values (`top != 0`)
+/// and resets independently in-place without disturbing Tier 0.
+pub(super) struct Heap {
+    pub(super) generation: u64,
+    pub(super) soft0: u32,
+    pub(super) soft1: u32,
+    pub(super) val: Slab<Val>,
+    pub(super) memo: Slab<Memo>,
+    pub(super) top1: Slab<u32>,
+    pub(super) args: Slab<V>,
+    pub(super) env: Slab<Binding>,
+    pub(super) env_top1: Slab<u32>,
+    pub(super) ids0: FlatIndex,
+    pub(super) ids1: FlatIndex,
+    pub(super) eids0: FlatRowIndex,
+    pub(super) eids1: FlatRowIndex,
+    pub(super) wh0: SideMap,
+    pub(super) wh1: SideMap,
+    sub_list: Vec<(Params, Levels)>,
+    sub_map: HashMap<(Params, Levels), u32>,
+    sub_cache: Box<[(u64, Env)]>,
+    roots: Vec<Env>,
+    pub(super) vals0: u32,
+    pub(super) vals1: u32,
+    pub(super) args0_len: u32,
+    pub(super) args1_len: u32,
+    pub(super) rows0: u32,
+    pub(super) rows1: u32,
+    unique: u32,
+    /// The highest visibility limit of the declarations this heap has served.
+    pub(super) limit: u32,
+}
+
+impl Heap {
+    pub(super) fn new(soft: u32) -> Self {
+        let soft0 = soft.max(4096);
+        let soft1_cap = if soft0 >= 480_000 { 96_000 } else { 76_000 };
+        let soft1 = (soft0 / 4).clamp(16_384, soft1_cap);
+        let init_val0 = ((soft0 as usize) * 8 / 5 + 1).next_power_of_two().max(16384);
+        let init_row0 = ((soft0 as usize) + 1).next_power_of_two().max(16384);
+        let init_val1 = ((soft1 as usize) * 8 / 5 + 1).next_power_of_two().max(16384);
+        let init_row1 = ((soft1 as usize) * 4 / 3 + 1).next_power_of_two().max(16384);
+        Self {
+            generation: 0,
+            soft0,
+            soft1,
+            val: Slab::new(MAX_VALS as usize),
+            memo: Slab::new(MAX_VALS as usize),
+            top1: Slab::new(TIER1_VAL as usize),
+            args: Slab::new(MAX_ARGS as usize),
+            env: Slab::new(MAX_ROWS as usize),
+            env_top1: Slab::new(TIER1_ROW as usize),
+            ids0: FlatIndex::new(init_val0),
+            ids1: FlatIndex::new(init_val1),
+            eids0: FlatRowIndex::new(init_row0),
+            eids1: FlatRowIndex::new(init_row1),
+            wh0: SideMap::default(),
+            wh1: SideMap::default(),
+            sub_list: Vec::new(),
+            sub_map: HashMap::default(),
+            sub_cache: Box::new([]),
+            roots: Vec::new(),
+            vals0: 0,
+            vals1: TIER1_VAL,
+            args0_len: 0,
+            args1_len: TIER1_ARGS,
+            rows0: 0,
+            rows1: TIER1_ROW,
+            unique: 0,
+            limit: 0,
+        }
+    }
+
+    /// Initialize base entries (`PLACEHOLDER`, root env 0, empty sub 0) on
+    /// first use so idle kernels allocate zero index memory.
+    #[inline]
+    pub(super) fn ensure_ready(&mut self) {
+        if self.vals0 == 0 {
+            self.init_base();
+        }
+    }
+
+    fn init_base(&mut self) {
+        // Value 0 marks an absent memo; value 1 is the interned `Sort 0`,
+        // also the placeholder of unread environment slots. Row 0 is the
+        // empty environment, substitution 0 the empty one.
+        let sort = Val::Sort(crate::arena::level::Univ::ZERO);
+        let hash = super::fingerprint(sort);
+        // SAFETY: indices 0 and 1 are below `MAX_VALS` / `MAX_ROWS`.
+        unsafe {
+            self.val.ptr().write(sort);
+            self.val.ptr().add(1).write(sort);
+            self.env.ptr().write(Binding::new(0, 0, 0, 0, 0));
+        }
+        self.vals0 = 2;
+        self.vals1 = TIER1_VAL;
+        self.args0_len = 0;
+        self.args1_len = TIER1_ARGS;
+        self.rows0 = 1;
+        self.rows1 = TIER1_ROW;
+        self.unique = 0;
+        self.ids0.ensure_table();
+        self.ids1.ensure_table();
+        self.eids0.ensure_table();
+        self.eids1.ensure_table();
+        if self.sub_cache.is_empty() {
+            self.sub_cache = vec![(0u64, 0u32); SUB_CACHE_LEN].into_boxed_slice();
+        }
+        let pos = self.ids0.find_or_slot(hash, |_| false).unwrap_err();
+        self.ids0.insert_at(pos, 1, super::PLACEHOLDER, hash, |_| hash);
+        self.sub_list.push((Params::EMPTY, Levels::EMPTY));
+        self.sub_map.insert((Params::EMPTY, Levels::EMPTY), 0);
+        self.roots.push(0);
+    }
+
+    #[inline(always)]
+    pub(super) fn values(&self) -> u32 {
+        self.vals0 + (self.vals1 - TIER1_VAL)
+    }
+
+    #[inline(always)]
+    pub(super) fn valid_value(&self, v: V) -> bool {
+        if (v & TIER1_VAL) != 0 {
+            v < self.vals1
+        } else {
+            v < self.vals0
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn valid_row(&self, env: Env) -> bool {
+        if (env & TIER1_ROW) != 0 {
+            env < self.rows1
+        } else {
+            env < self.rows0
+        }
+    }
+
+    #[cfg(feature = "attribution")]
+    #[inline(always)]
+    pub(super) fn args_count(&self) -> u32 {
+        self.args0_len + (self.args1_len - TIER1_ARGS)
+    }
+
+    #[inline(always)]
+    pub(super) fn subs(&self) -> u32 {
+        self.sub_list.len() as u32
+    }
+
+    #[inline(always)]
+    pub(super) fn over_soft0(&self) -> bool {
+        self.vals0 > self.soft0 || self.rows0 > self.soft0 + (self.soft0 >> 2)
+    }
+
+    #[inline(always)]
+    pub(super) fn over_soft1(&self) -> bool {
+        (self.vals1 - TIER1_VAL) > self.soft1
+            || (self.rows1 - TIER1_ROW) > self.soft1 + (self.soft1 >> 2)
+    }
+
+    /// Reset only Tier 1 (open values & open env rows) in place, keeping 100%
+    /// of Tier 0 closed values, memos, types, WHNFs, and substitutions intact.
+    pub(super) fn reset_tier1(&mut self) {
+        let old_vals1 = (self.vals1 - TIER1_VAL) as usize;
+        let old_rows1 = (self.rows1 - TIER1_ROW) as usize;
+        let old_args1 = (self.args1_len - TIER1_ARGS) as usize;
+        let keep_vals1 = (self.soft1 as usize).next_multiple_of(1024);
+        let keep_rows1 = (self.soft1 as usize).next_multiple_of(1024);
+        let keep_args1 = (self.soft1 as usize * 2 + self.soft1 as usize / 2).next_multiple_of(4096);
+        #[cfg(target_os = "linux")]
+        {
+            self.memo.zero_range(TIER1_VAL as usize, old_vals1.min(keep_vals1));
+            if old_vals1 > keep_vals1 {
+                self.val.release_range(TIER1_VAL as usize + keep_vals1, old_vals1 - keep_vals1);
+                self.memo.release_range(TIER1_VAL as usize + keep_vals1, old_vals1 - keep_vals1);
+                self.top1.release_range(keep_vals1, old_vals1 - keep_vals1);
+            }
+            if old_rows1 > keep_rows1 {
+                self.env.release_range(TIER1_ROW as usize + keep_rows1, old_rows1 - keep_rows1);
+                self.env_top1.release_range(keep_rows1, old_rows1 - keep_rows1);
+            }
+            if old_args1 > keep_args1 {
+                self.args.release_range(TIER1_ARGS as usize + keep_args1, old_args1 - keep_args1);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (keep_vals1, keep_rows1, keep_args1, old_rows1, old_args1);
+            self.memo.zero_range(TIER1_VAL as usize, old_vals1);
+        }
+        let target1 = self.ids1.init_slots;
+        self.ids1.clear();
+        self.eids1.clear();
+        self.wh1.clear(target1.max(65536));
+        self.vals1 = TIER1_VAL;
+        self.args1_len = TIER1_ARGS;
+        self.rows1 = TIER1_ROW;
+        self.unique = 0;
+    }
+
+    /// Reset both Tier 0 and Tier 1 in place, zeroing active memos and
+    /// releasing any over-limit slab pages back to the OS.
+    pub(super) fn reset_in_place(&mut self) {
+        if std::env::var_os("AITP_HC_HEAPS").is_some() {
+            eprintln!(
+                "HEAP gen {} vals0={} vals1={} rows0={} rows1={} args0={} subs={}",
+                self.generation,
+                self.vals0,
+                self.vals1 - TIER1_VAL,
+                self.rows0,
+                self.rows1 - TIER1_ROW,
+                self.args0_len,
+                self.sub_list.len()
+            );
+        }
+        HEAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.reset_tier1();
+        let old_vals0 = self.vals0 as usize;
+        let old_rows0 = self.rows0 as usize;
+        let old_args0 = self.args0_len as usize;
+        let keep_vals0 = (self.soft0 as usize).next_multiple_of(1024);
+        let keep_rows0 = (self.soft0 as usize).next_multiple_of(1024);
+        let keep_args0 = (self.soft0 as usize * 2 + self.soft0 as usize / 2).next_multiple_of(4096);
+        #[cfg(target_os = "linux")]
+        {
+            self.memo.zero_range(0, old_vals0.min(keep_vals0));
+            if old_vals0 > keep_vals0 {
+                self.val.release_range(keep_vals0, old_vals0 - keep_vals0);
+                self.memo.release_range(keep_vals0, old_vals0 - keep_vals0);
+            }
+            if old_rows0 > keep_rows0 {
+                self.env.release_range(keep_rows0, old_rows0 - keep_rows0);
+            }
+            if old_args0 > keep_args0 {
+                self.args.release_range(keep_args0, old_args0 - keep_args0);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (keep_vals0, keep_rows0, keep_args0, old_rows0, old_args0);
+            self.memo.zero_range(0, old_vals0);
+        }
+        let target0 = self.ids0.init_slots;
+        self.ids0.clear();
+        self.eids0.clear();
+        self.wh0.clear(target0 / 2);
+        self.sub_list.clear();
+        self.sub_map.clear();
+        if !self.sub_cache.is_empty() {
+            self.sub_cache.fill((0, 0));
+        }
+        self.roots.clear();
+        self.limit = 0;
+        self.generation += 1;
+        self.init_base();
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_value0(&mut self) -> V {
+        let id = self.vals0;
+        if id < TIER1_VAL - 1 {
+            self.vals0 = id + 1;
+            id
+        } else {
+            TIER1_VAL - 1
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_value1(&mut self) -> V {
+        let id = self.vals1;
+        if id < MAX_VALS - 1 {
+            self.vals1 = id + 1;
+            id
+        } else {
+            MAX_VALS - 1
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_args0(&mut self, n: u32) -> u32 {
+        let start = self.args0_len;
+        if let Some(end) = start.checked_add(n)
+            && end <= TIER1_ARGS
+        {
+            self.args0_len = end;
+            start
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_args1(&mut self, n: u32) -> u32 {
+        let start = self.args1_len;
+        if let Some(end) = start.checked_add(n)
+            && end <= MAX_ARGS
+        {
+            self.args1_len = end;
+            start
+        } else {
+            TIER1_ARGS
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_row0(&mut self) -> Env {
+        let id = self.rows0;
+        if id < TIER1_ROW - 1 {
+            self.rows0 = id + 1;
+            id
+        } else {
+            TIER1_ROW - 1
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_row1(&mut self) -> Env {
+        let id = self.rows1;
+        if id < MAX_ROWS - 1 {
+            self.rows1 = id + 1;
+            id
+        } else {
+            MAX_ROWS - 1
+        }
+    }
+
+    /// Recompute the hash of an already-stored value (used only on cold
+    /// `FlatIndex::grow`).
+    #[inline]
+    pub(super) fn value_hash(val: *const Val, args: *const V, id: u32) -> u32 {
+        // SAFETY: `id` is an initialized entry in `val` (and `args` for App).
+        match unsafe { *val.add(id as usize) } {
+            Val::App(f, start, n) => {
+                let xs = unsafe { std::slice::from_raw_parts(args.add(start as usize), n as usize) };
+                super::app_hash_t1(f, xs).0
+            }
+            t => super::fingerprint(t),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn find_row_or_slot(&self, slot: V, parent: Env, is_t1: bool) -> Result<Env, usize> {
+        let env = self.env.ptr();
+        let eids = if is_t1 { &self.eids1 } else { &self.eids0 };
+        eids.find_or_slot(super::row_hash(slot, parent), |row| {
+            // SAFETY: a published row.
+            unsafe { *env.add(row as usize) }.matches(slot, parent)
+        })
+    }
+
+    /// The root row of substitution `sub` (always Tier 0, `top == 0`).
+    #[inline]
+    pub(super) fn root(&mut self, sub: u32) -> Env {
+        let env = self.roots[sub as usize];
+        if env != 0 {
+            return env;
+        }
+        let id = self.alloc_row0();
+        // SAFETY: `id < TIER1_ROW`.
+        unsafe {
+            self.env.ptr().add(id as usize).write(Binding::new(0, id, id, id, sub));
+        }
+        self.roots[sub as usize] = id;
+        id
+    }
+
+    /// Fast direct-mapped lookup of the root row for `(params, levels)`.
+    #[inline(always)]
+    pub(super) fn root_for(&mut self, params: Params, levels: Levels) -> Env {
+        let key = u64::from(params.raw()) | (u64::from(levels.raw()) << 32);
+        if key == 0 {
+            return 0;
+        }
+        let slot = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SUB_CACHE_BITS)) as usize;
+        // SAFETY: `init_base` allocates `sub_cache` with length `SUB_CACHE_LEN`.
+        let &(k, env) = unsafe { self.sub_cache.get_unchecked(slot) };
+        if k == key {
+            return env;
+        }
+        self.root_for_slow(params, levels, key, slot)
+    }
+
+    #[inline(never)]
+    fn root_for_slow(&mut self, params: Params, levels: Levels, key: u64, slot: usize) -> Env {
+        let sub = self.bind(params, levels);
+        let env = if sub == 0 { 0 } else { self.root(sub) };
+        unsafe {
+            *self.sub_cache.get_unchecked_mut(slot) = (key, env);
+        }
+        env
+    }
+
+    /// The number of the substitution of `levels` for `params`.
+    #[inline]
+    pub(super) fn bind(&mut self, params: Params, levels: Levels) -> u32 {
+        if let Some(&s) = self.sub_map.get(&(params, levels)) {
+            return s;
+        }
+        let s = self.sub_list.len() as u32;
+        assert!(s <= Binding::MAX_SUBS, "hc substitution limit exceeded");
+        self.sub_list.push((params, levels));
+        self.roots.push(0);
+        self.sub_map.insert((params, levels), s);
+        s
+    }
+
+    #[inline(always)]
+    pub(super) fn sub(&self, sub: u32) -> (Params, Levels) {
+        self.sub_list[sub as usize]
+    }
+
+    /// A fresh unique local number.
+    #[inline(always)]
+    pub(super) fn unique(&mut self) -> u32 {
+        self.unique += 1;
+        self.unique
+    }
+}

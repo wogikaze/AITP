@@ -1,5 +1,5 @@
 //! Natural number literals: Lean's native operations on them
-//! (`arithmetic`), and their storage for the NbE checker (`store`), where
+//! (`arithmetic`), and their storage (`store`), where
 //! large computed numbers may be evicted and computed again from their
 //! recipe (`recipe`).
 
@@ -10,4 +10,4 @@ pub mod store;
 mod tests;
 
 pub use arithmetic::{MAX_BITS, NatOp, NatResult, NatValue};
-pub use store::{NatError, NatId, NatOutcome, NatStore};
+pub use store::{NatId, NatOutcome, NatStore};

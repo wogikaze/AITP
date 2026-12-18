@@ -5,7 +5,7 @@
 # compiler from this very source, so it always fits: no LLVM version to
 # match, no profile to keep fresh. Writes target/arena-build/aitp.
 #
-# Usage: scripts/arena-build.sh [TRAINING_INPUT]
+# Usage: scripts/arena-build.sh [--attribution|--stacks] [TRAINING_INPUT]
 #
 # Without TRAINING_INPUT the build exports Lean's Init module with the
 # leanexport of $LEAN_TOOLCHAIN (default: the Lean of the arena's init test)
@@ -93,8 +93,25 @@ if [[ -n $static_dir ]]; then
     fi
 fi
 
+mode=arena
 dest=$root/target/arena-build
-build=(cargo build --release --locked --bin aitp --target "$host" --target-dir "$dest")
+features=()
+if [[ ${1:-} == --attribution || ${1:-} == --stacks ]]; then
+    mode=${1#--}
+    shift
+    if [[ $mode == attribution ]]; then
+        dest=$root/target/profile-build
+        features=(--features attribution)
+    else
+        dest=$root/target/stacks-build
+    fi
+    [[ $link == "static non-PIE glibc" ]] || { echo "attribution requires static non-PIE glibc" >&2; exit 1; }
+    export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
+    RUSTFLAGS="$RUSTFLAGS -Cforce-frame-pointers=yes"
+else
+    export CARGO_PROFILE_RELEASE_STRIP=true
+fi
+build=(cargo build "${features[@]}" --release --locked --bin aitp --target "$host" --target-dir "$dest")
 
 input=${1:-}
 if [[ -z $input ]]; then
@@ -130,3 +147,17 @@ if [[ $link == static* ]] && grep -qa 'ld-linux' <(head -c 4096 "$dest/aitp"); t
 fi
 echo "arena-build: rustc $(rustc -vV | sed -n 's/^release: //p') (LLVM $llvm), $link, PGO trained on $(basename "$input"), $mismatched mismatched functions" >&2
 (( mismatched == 0 )) || exit 1
+# Keep the provenance beside the binary. The collector verifies its digest.
+python3 - "$dest/aitp" "$mode" "$input" "$link" "$work" <<'PYMETA'
+import hashlib, json, os, subprocess, sys
+binary, mode, training, link, work = sys.argv[1:]
+def digest(path):
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+metadata = dict(mode=mode, rustc=subprocess.check_output(['rustc', '-vV'], text=True),
+                rustflags=os.environ['RUSTFLAGS'].replace(work, '<work>') + ' -Cprofile-use=<work>/aitp.profdata',
+                link=link, pgo=True, training_sha256=digest(training),
+                pgo_repeat=int(os.environ.get('PGO_REPEAT') or '3'), sha256=digest(binary))
+with open(binary + '.json', 'w') as f:
+    json.dump(metadata, f, indent=2)
+PYMETA

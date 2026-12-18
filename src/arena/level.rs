@@ -1,6 +1,7 @@
 use super::name::Name;
 use crate::hash::HashMap;
 use serde::Deserialize;
+use super::intern::SharedLayer;
 use std::{cell::RefCell, sync::Arc};
 
 const PARAM_BIT: u32 = 1u32 << 31;
@@ -9,7 +10,7 @@ const LIST_LEN_SHIFT: u32 = 28;
 const LIST_INDEX_MASK: u32 = (1u32 << LIST_LEN_SHIFT) - 1;
 
 /// Deserializable universe level syntax (used only for the custom NDJSON format).
-/// All kernel, NbE, and export hot paths use the 4-byte `Copy` handle [`Univ`].
+/// All kernel, hash-consed checker, and export hot paths use the 4-byte `Copy` handle [`Univ`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -69,6 +70,10 @@ pub(crate) struct LevelTable {
     base_len: u32,
     nodes: Vec<LevelNode>,
     ids: HashMap<LevelNode, u32>,
+    /// On a frozen table: the entries every thread adds over it.
+    layer: Option<Arc<SharedLayer<LevelNode>>>,
+    /// On a layer over such a table: where entries go (`ids` caches them).
+    shared: Option<Arc<SharedLayer<LevelNode>>>,
 }
 
 impl LevelTable {
@@ -78,6 +83,8 @@ impl LevelTable {
             base_len: 0,
             nodes: Vec::with_capacity(64),
             ids: HashMap::default(),
+            layer: None,
+            shared: None,
         };
         // Pre-populate index 0 = Zero, index 1 = Succ(Zero) so Univ::ZERO and
         // Univ::ONE are valid on every thread without any interner lookup.
@@ -91,9 +98,11 @@ impl LevelTable {
     fn overlay(base: Arc<LevelTable>) -> Self {
         Self {
             base_len: base.len(),
+            shared: base.layer.clone(),
             base: Some(base),
             nodes: Vec::new(),
             ids: HashMap::default(),
+            layer: None,
         }
     }
 
@@ -116,6 +125,11 @@ impl LevelTable {
         if let Some(id) = self.find(&node) {
             return id;
         }
+        if let Some(shared) = &self.shared {
+            let id = shared.intern(&node, || node);
+            self.ids.insert(node, id);
+            return id;
+        }
         crate::diag::count(crate::diag::Counter::LevelsCreated);
         let id = self.len();
         debug_assert!(id < PARAM_BIT, "universe level table overflow");
@@ -128,7 +142,10 @@ impl LevelTable {
     fn get(&self, id: u32) -> LevelNode {
         match &self.base {
             Some(base) if id < self.base_len => base.get(id),
-            _ => self.nodes[(id - self.base_len) as usize],
+            _ => match &self.shared {
+                Some(shared) => shared.get(id),
+                None => self.nodes[(id - self.base_len) as usize],
+            },
         }
     }
 }
@@ -141,6 +158,9 @@ pub(crate) struct LevelListTable {
     lists: Vec<&'static [Univ]>,
     ids: HashMap<&'static [Univ], u32>,
     chunks: Vec<Vec<Univ>>,
+    /// As in [`LevelTable`].
+    layer: Option<Arc<SharedLayer<&'static [Univ]>>>,
+    shared: Option<Arc<SharedLayer<&'static [Univ]>>>,
 }
 
 impl LevelListTable {
@@ -151,6 +171,8 @@ impl LevelListTable {
             lists: Vec::with_capacity(64),
             ids: HashMap::default(),
             chunks: Vec::new(),
+            layer: None,
+            shared: None,
         };
         let empty: &'static [Univ] = &[];
         t.lists.push(empty);
@@ -161,10 +183,12 @@ impl LevelListTable {
     fn overlay(base: Arc<LevelListTable>) -> Self {
         Self {
             base_len: base.len(),
+            shared: base.layer.clone(),
             base: Some(base),
             lists: Vec::new(),
             ids: HashMap::default(),
             chunks: Vec::new(),
+            layer: None,
         }
     }
 
@@ -207,6 +231,13 @@ impl LevelListTable {
         if let Some(id) = self.find(slice) {
             return id;
         }
+        if let Some(shared) = &self.shared {
+            // Shared entries live as long as the process.
+            let id = shared.intern(slice, || &*Box::leak(slice.to_vec().into_boxed_slice()));
+            let stored = shared.get(id);
+            self.ids.insert(stored, id);
+            return id;
+        }
         crate::diag::count(crate::diag::Counter::LevelsCreated);
         let id = self.len();
         debug_assert!(id <= LIST_INDEX_MASK, "universe level list table overflow");
@@ -223,7 +254,10 @@ impl LevelListTable {
         }
         match &self.base {
             Some(base) if id < self.base_len => base.get(id),
-            _ => self.lists[(id - self.base_len) as usize],
+            _ => match &self.shared {
+                Some(shared) => shared.get(id),
+                None => self.lists[(id - self.base_len) as usize],
+            },
         }
     }
 }
@@ -264,6 +298,12 @@ impl Univ {
     #[inline]
     pub(crate) fn raw(self) -> u32 {
         self.0
+    }
+
+    /// The value whose [`Self::raw`] is `raw`.
+    #[inline(always)]
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
     }
 
     #[inline(always)]
@@ -430,6 +470,12 @@ impl Levels {
         self.0
     }
 
+    /// The value whose [`Self::raw`] is `raw`.
+    #[inline(always)]
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
     #[inline(always)]
     pub fn as_slice(self) -> &'static [Univ] {
         if self.0 == 0 {
@@ -515,7 +561,19 @@ pub(crate) fn freeze_levels() -> FrozenLevels {
     BASE_LEVEL_LISTS.set((std::ptr::null(), 0));
     let nodes = LEVEL_NODES.with(|t| {
         let mut table = t.borrow_mut();
-        let frozen = Arc::new(std::mem::replace(&mut *table, LevelTable::new()));
+        if table.shared.is_some()
+            && let Some(base) = table.base.clone()
+        {
+            // Already a layer every thread shares: freezing again changes
+            // nothing.
+            if base.base.is_none() {
+                BASE_LEVEL_NODES.set((base.nodes.as_ptr(), base.nodes.len() as u32));
+            }
+            return base;
+        }
+        let mut frozen = std::mem::replace(&mut *table, LevelTable::new());
+        frozen.layer = Some(Arc::new(SharedLayer::new(frozen.len())));
+        let frozen = Arc::new(frozen);
         if frozen.base.is_none() {
             BASE_LEVEL_NODES.set((frozen.nodes.as_ptr(), frozen.nodes.len() as u32));
         }
@@ -524,7 +582,17 @@ pub(crate) fn freeze_levels() -> FrozenLevels {
     });
     let lists = LEVEL_LISTS.with(|t| {
         let mut table = t.borrow_mut();
-        let frozen = Arc::new(std::mem::replace(&mut *table, LevelListTable::new()));
+        if table.shared.is_some()
+            && let Some(base) = table.base.clone()
+        {
+            if base.base.is_none() {
+                BASE_LEVEL_LISTS.set((base.lists.as_ptr(), base.lists.len() as u32));
+            }
+            return base;
+        }
+        let mut frozen = std::mem::replace(&mut *table, LevelListTable::new());
+        frozen.layer = Some(Arc::new(SharedLayer::new(frozen.len())));
+        let frozen = Arc::new(frozen);
         if frozen.base.is_none() {
             BASE_LEVEL_LISTS.set((frozen.lists.as_ptr(), frozen.lists.len() as u32));
         }

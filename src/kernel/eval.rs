@@ -242,10 +242,10 @@ impl Kernel {
             State::Pending(expr, env) => (*expr, env.clone()),
         };
         let mut head = expr;
-        while let Node::App(fun, _) = *self.arena.get(head) {
+        while let Node::App(fun, _) = self.arena.get(head) {
             head = fun;
         }
-        match *self.arena.get(head) {
+        match self.arena.get(head) {
             Node::Const(name, _) => self.is_constructor(&name),
             Node::Nat(_) | Node::String(_) => true,
             Node::Bvar(idx) if depth > 0 => match lookup(&env, idx) {
@@ -404,23 +404,23 @@ impl Kernel {
     }
 
     fn classify_constructor(&self, ctor: &Name) -> Option<(usize, usize, bool)> {
-        let mut ty = self.env.get(ctor)?.ty;
-        while let Node::Pi(_, body) = self.arena.get(ty) {
+        let mut ty = self.raw_constant(ctor)?.ty;
+        while let Node::Pi(_, body) = &self.arena.get(ty) {
             ty = *body;
         }
         let (head, _) = self.arena.application_shape(ty);
-        let Node::Const(inductive, _) = self.arena.get(head) else {
+        let Node::Const(inductive, _) = &self.arena.get(head) else {
             return None;
         };
         let recursor = self
             .recursors
             .get(&Name::from(format!("{}s3:rec", inductive.as_str())))?;
         let &(_, _, fields) = recursor.rules.iter().find(|(name, _, _)| name == ctor)?;
-        let mut sort = self.env.get(inductive)?.ty;
-        while let Node::Pi(_, body) = self.arena.get(sort) {
+        let mut sort = self.raw_constant(inductive)?.ty;
+        while let Node::Pi(_, body) = &self.arena.get(sort) {
             sort = *body;
         }
-        let Node::Sort(level) = *self.arena.get(sort) else {
+        let Node::Sort(level) = self.arena.get(sort) else {
             return None;
         };
         fn never_zero(level: crate::arena::level::Univ) -> bool {
@@ -436,7 +436,7 @@ impl Kernel {
     }
 
     pub(super) fn is_bool_constant(&self, id: ExprId) -> bool {
-        matches!(self.arena.get(id), Node::Const(name, levels)
+        matches!(&self.arena.get(id), Node::Const(name, levels)
             if levels.is_empty() && matches!(name.as_str(), BOOL_TRUE | BOOL_FALSE))
     }
 
@@ -495,7 +495,7 @@ impl Kernel {
         if let Some(op) = self.native_operation(name) {
             return Kind::Head(HeadKind::Native(op));
         }
-        if let Some(value) = self.env.get(name).and_then(|decl| decl.value) {
+        if let Some(value) = self.raw_constant(name).and_then(|decl| decl.value) {
             return Kind::Unfold(value);
         }
         match self.resolve_theorem_value(name) {
@@ -550,7 +550,7 @@ impl Kernel {
         self.tick(depth)?;
         loop {
             self.eval_step()?;
-            let step = match self.arena.get(expr) {
+            let step = match &self.arena.get(expr) {
                 &Node::App(fun, arg) => {
                     stack.push(Thunk::new(arg, env.clone()));
                     expr = fun;
@@ -703,7 +703,7 @@ impl Kernel {
                     return Ok(Step::Done(value));
                 }
                 // As in the kernel, fall back to the definition.
-                let Some(value) = self.env.get(name).and_then(|decl| decl.value) else {
+                let Some(value) = self.raw_constant(name).and_then(|decl| decl.value) else {
                     return stuck();
                 };
                 let mut stack = args;
@@ -921,7 +921,7 @@ impl Kernel {
             return result;
         }
         let result = (|| {
-            let decl = self.env.get(name)?;
+            let decl = self.raw_constant(name)?;
             if decl.params.is_empty() {
                 return Some(true);
             }
@@ -929,7 +929,7 @@ impl Kernel {
             let mut ty = decl.ty;
             let mut found = crate::hash::HashSet::default();
             for _ in 0..args {
-                let Node::Pi(domain, body) = *self.arena.get(ty) else {
+                let Node::Pi(domain, body) = self.arena.get(ty) else {
                     return Some(false);
                 };
                 self.collect_level_params(domain, &mut found);
@@ -966,7 +966,7 @@ impl Kernel {
             if !seen.insert(id) {
                 continue;
             }
-            match *self.arena.get(id) {
+            match self.arena.get(id) {
                 Node::Sort(u) => level(u, found),
                 Node::Const(_, levels) => levels.iter().copied().for_each(|u| level(u, found)),
                 Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => pending.extend([a, b]),
@@ -981,7 +981,7 @@ impl Kernel {
     fn resolve_alias(&self, mut thunk: Thunk) -> Thunk {
         loop {
             let next = match &*thunk.0.borrow() {
-                State::Pending(expr, env) => match self.arena.get(*expr) {
+                State::Pending(expr, env) => match &self.arena.get(*expr) {
                     Node::Bvar(index) => lookup(env, *index).ok(),
                     _ => None,
                 },
@@ -1029,7 +1029,7 @@ impl Kernel {
         {
             return true;
         }
-        match (self.arena.get(a).clone(), self.arena.get(b).clone()) {
+        match (self.arena.get(a), self.arena.get(b)) {
             (Node::Bvar(i), _) => lookup(env_a, i).is_ok_and(|x| {
                 let y = Thunk::new(b, env_b.clone());
                 self.same_syntax(&x, &y, budget)

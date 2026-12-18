@@ -1,4 +1,4 @@
-//! Natural numbers for the NbE checker, kept once each.
+//! Natural numbers for the fast evaluator, kept once each.
 //!
 //! Numbers below 2^31 live in the identifier itself. Larger ones are entries:
 //! a machine word, a literal of the input (read from its expression node, not
@@ -278,7 +278,7 @@ impl NatStore {
 
     /// A number of the input, given by its literal node.
     pub fn input(&mut self, term: ExprId, arena: &Arena) -> NatId {
-        let Node::Nat(value) = *arena.get(term) else {
+        let Node::Nat(value) = arena.get(term) else {
             panic!("not a natural number literal");
         };
         if let Some(small) = value.to_u64() {
@@ -595,11 +595,4 @@ impl NatStore {
         }
     }
 
-    /// Decimal digits, for diagnostics.
-    pub fn display(&mut self, id: NatId, arena: &Arena) -> String {
-        match self.value(id, arena) {
-            Ok(value) => value.to_string(),
-            Err(_) => "<evicted>".into(),
-        }
-    }
 }

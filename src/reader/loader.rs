@@ -71,12 +71,20 @@ pub(crate) fn madvise_dontneed(ptr: *const u8, length: usize) {
     let aligned_start = begin.div_ceil(page) * page;
     let aligned_end = end / page * page;
     if aligned_end > aligned_start {
-        unsafe {
-            let _ = madvise(
-                aligned_start as *mut std::ffi::c_void,
-                aligned_end - aligned_start,
-                MADV_DONTNEED,
-            );
+        let bytes = aligned_end - aligned_start;
+        #[cfg(feature = "attribution")]
+        let before = crate::attribution::detailed()
+            .then(|| crate::residency::present(aligned_start, bytes));
+        let _rc = unsafe {
+            madvise(aligned_start as *mut std::ffi::c_void, bytes, MADV_DONTNEED)
+        };
+        #[cfg(feature = "attribution")]
+        if let Some(resident) = before {
+            let after = crate::residency::present(aligned_start, bytes);
+            crate::attribution::memory(serde_json::json!({
+                "event":"dontneed", "bytes":bytes, "rc":_rc,
+                "before_resident_bytes":resident, "after_resident_bytes":after
+            }));
         }
     }
 }
@@ -103,6 +111,8 @@ impl MappedFile {
         if len == 0 {
             return None;
         }
+        #[cfg(feature = "attribution")]
+        let map_start = std::time::Instant::now();
         let ptr = unsafe {
             mmap(
                 std::ptr::null_mut(),
@@ -113,12 +123,16 @@ impl MappedFile {
                 0,
             )
         };
+        #[cfg(feature = "attribution")]
+        crate::attribution::timed_map(map_start.elapsed().as_nanos() as u64);
         if ptr.is_null() || ptr as isize == -1 {
             return None;
         }
         unsafe {
             let _ = madvise(ptr, len, MADV_SEQUENTIAL);
         }
+        #[cfg(feature = "attribution")]
+        crate::attribution::mapping(len, true);
         Some(Self {
             ptr: ptr as *mut u8,
             len,
@@ -149,6 +163,8 @@ impl Drop for MappedFile {
     fn drop(&mut self) {
         unsafe {
             let _ = munmap(self.ptr as *mut std::ffi::c_void, self.len);
+            #[cfg(feature = "attribution")]
+            crate::attribution::mapping(self.len, false);
         }
     }
 }
@@ -442,6 +458,7 @@ pub(crate) fn resolve_names_parallel(
             let start = (total_in * w) / n_workers;
             let end = (total_in * (w + 1)) / n_workers;
             scope.spawn(move || {
+                crate::sampler::register();
                 let mut buckets: [Vec<(u32, &'static str)>; STR_SHARDS] =
                     std::array::from_fn(|_| Vec::new());
                 let mut slabs: Vec<Vec<u8>> = Vec::new();
@@ -525,6 +542,7 @@ pub(crate) fn resolve_names_parallel(
             let formatted = &formatted;
             let next_shard = &next_shard;
             scope.spawn(move || {
+                crate::sampler::register();
                 loop {
                     let sh = next_shard.fetch_add(1, Ordering::Relaxed);
                     if sh >= STR_SHARDS {
@@ -594,6 +612,7 @@ pub(crate) fn resolve_names_parallel(
         for _ in 0..n_workers.min(STR_SHARDS) {
             let next_shard = &next_shard;
             scope.spawn(move || {
+                crate::sampler::register();
                 loop {
                     let sh = next_shard.fetch_add(1, Ordering::Relaxed);
                     if sh >= STR_SHARDS {
@@ -739,12 +758,12 @@ pub(crate) fn precheck_simple_inductive_ro(
     // Walk `telescope(raw.ty, p + n)` on `&Arena`.
     let mut cur = ExprId::from_raw(raw.ty + 1)?;
     for _ in 0..(p + n) {
-        let Node::Pi(_, body) = *arena.get(cur) else {
+        let Node::Pi(_, body) = arena.get(cur) else {
             return None;
         };
         cur = body;
     }
-    let Node::Sort(level) = *arena.get(cur) else {
+    let Node::Sort(level) = arena.get(cur) else {
         return None;
     };
     let target = resolved_names[raw.name as usize];
@@ -754,7 +773,7 @@ pub(crate) fn precheck_simple_inductive_ro(
         domains_buf.clear();
         let mut ccur = ExprId::from_raw(ct + 1)?;
         for _ in 0..(p + cf) {
-            let Node::Pi(dom, body) = *arena.get(ccur) else {
+            let Node::Pi(dom, body) = arena.get(ccur) else {
                 return None;
             };
             domains_buf.push(dom);
@@ -769,7 +788,7 @@ pub(crate) fn precheck_simple_inductive_ro(
                 if !seen.insert(id) {
                     continue;
                 }
-                match *arena.get(id) {
+                match arena.get(id) {
                     Node::Const(name, _) if name == target => {
                         found = true;
                         break;
@@ -801,11 +820,11 @@ pub(crate) fn precheck_simple_inductive_ro(
             // For `n == 0`, verify `cresult` is `target p_0 ... p_{p-1}`.
             let mut head = ccur;
             let mut argc = 0usize;
-            while let Node::App(f, a) = *arena.get(head) {
+            while let Node::App(f, a) = arena.get(head) {
                 if argc >= p {
                     return None;
                 }
-                if *arena.get(a) != Node::Bvar(argc) {
+                if arena.get(a) != Node::Bvar(argc) {
                     return None;
                 }
                 head = f;
@@ -814,7 +833,7 @@ pub(crate) fn precheck_simple_inductive_ro(
             if argc != p {
                 return None;
             }
-            let Node::Const(hname, _) = *arena.get(head) else {
+            let Node::Const(hname, _) = arena.get(head) else {
                 return None;
             };
             if hname != target {

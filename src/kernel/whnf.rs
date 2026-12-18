@@ -55,7 +55,7 @@ impl Kernel {
         }
         let (head, arity) = self.arena.application_shape(id);
         if arity != 2
-            || !matches!(self.arena.get(head), Node::Const(name, levels)
+            || !matches!(&self.arena.get(head), Node::Const(name, levels)
             if name.as_str() == "s9:Decidables6:decide" && levels.is_empty())
         {
             return Ok(None);
@@ -68,7 +68,7 @@ impl Kernel {
         self.erase_decidable = false;
         match value {
             Ok(value)
-                if matches!(self.arena.get(value), Node::Const(name, levels)
+                if matches!(&self.arena.get(value), Node::Const(name, levels)
                 if levels.is_empty() && matches!(name.as_str(), "s4:Bools4:true" | "s4:Bools5:false")) =>
             {
                 Ok(Some(value))
@@ -87,7 +87,7 @@ impl Kernel {
         delta: bool,
         depth: usize,
     ) -> Result<ExprId> {
-        let Node::String(value) = *self.arena.get(term) else {
+        let Node::String(value) = self.arena.get(term) else {
             return Ok(term);
         };
         let expanded = self.string_constructor(value.as_str())?;
@@ -100,7 +100,7 @@ impl Kernel {
 
     fn is_immediate_whnf(&self, id: ExprId) -> bool {
         matches!(
-            self.arena.get(id),
+            &self.arena.get(id),
             Node::Bvar(_)
                 | Node::Nat(_)
                 | Node::String(_)
@@ -193,7 +193,7 @@ impl Kernel {
                 id = body;
                 continue;
             }
-            match self.arena.get(id).clone() {
+            match self.arena.get(id) {
                 Node::ErasedProof => {
                     return Err(Error::new("erased proof demanded during reduction".into()));
                 }
@@ -228,7 +228,7 @@ impl Kernel {
                     let Some(value) = self.unfold_value(&name) else {
                         return Ok(id);
                     };
-                    let params = self.env[&name].params.clone();
+                    let params = self.raw_constant(&name).expect("constant not found in environment").params;
                     crate::diag::count(crate::diag::Counter::Delta);
                     id = self.instantiate_levels(value, &params, &levels, depth + 1)?;
                 }
@@ -257,7 +257,7 @@ impl Kernel {
                     if self.erase_decidable {
                         let (head, arity) = self.arena.application_shape(id);
                         if arity == 2
-                            && matches!(self.arena.get(head), Node::Const(name, _) if matches!(name.as_str(), "s9:Decidables6:isTrue" | "s9:Decidables7:isFalse"))
+                            && matches!(&self.arena.get(head), Node::Const(name, _) if matches!(name.as_str(), "s9:Decidables6:isTrue" | "s9:Decidables7:isFalse"))
                         {
                             let erased = self.intern(Node::ErasedProof);
                             return Ok(self.apply(head, [erased, erased]));
@@ -272,14 +272,14 @@ impl Kernel {
                         continue;
                     }
                     let (head, _) = self.arena.application_shape(id);
-                    if let Node::Const(name, levels) = self.arena.get(head).clone() {
+                    if let Node::Const(name, levels) = self.arena.get(head) {
                         if !delta {
                             return Ok(id);
                         }
                         let Some(value) = self.unfold_value(&name) else {
                             return Ok(id);
                         };
-                        let params = self.env[&name].params.clone();
+                        let params = self.raw_constant(&name).expect("constant not found in environment").params;
                         crate::diag::count(crate::diag::Counter::Delta);
                         let fun = self.instantiate_levels(value, &params, &levels, depth + 1)?;
                         let (_, mut args) = self.spine(id, depth + 1)?;
@@ -292,7 +292,7 @@ impl Kernel {
                     } else {
                         self.cheap_whnf(head, depth + 1)?
                     };
-                    if self.arena.expr_eq(fun, head) && !matches!(self.arena.get(fun), Node::Lam(..)) {
+                    if self.arena.expr_eq(fun, head) && !matches!(&self.arena.get(fun), Node::Lam(..)) {
                         return Ok(id);
                     }
                     let (_, mut args) = self.spine(id, depth + 1)?;
@@ -307,8 +307,8 @@ impl Kernel {
         let mut locals = Vec::new();
         let first = self.locals.len();
         loop {
-            let (ty, arg, body) = match *self.arena.get(term) {
-                Node::App(fun, arg) => match *self.arena.get(fun) {
+            let (ty, arg, body) = match self.arena.get(term) {
+                Node::App(fun, arg) => match self.arena.get(fun) {
                     Node::Lam(ty, body) => {
                         crate::diag::count(crate::diag::Counter::Beta);
                         (ty, arg, body)
@@ -352,7 +352,7 @@ impl Kernel {
         let budget = self.fuel;
         self.fuel = budget.min(1024);
         let result = (|| -> Result<Option<ExprId>> {
-            match self.arena.get(head).clone() {
+            match self.arena.get(head) {
                 Node::Const(name, _)
                     if self.recursors.contains_key(&name) || self.quotients.contains(&name) =>
                 {
@@ -425,7 +425,7 @@ impl Kernel {
     /// environment, while theorem values are kept separately so that checking
     /// them does not expose them as ordinary definitions.
     pub(super) fn unfold_value(&self, name: &crate::arena::name::Name) -> Option<ExprId> {
-        self.env.get(name).and_then(|decl| decl.value)
+        self.raw_constant(name).and_then(|decl| decl.value)
     }
 
     /// Reduce a recursor's major premise, unfolding theorem values as Lean's
@@ -436,13 +436,13 @@ impl Kernel {
         let mut current = self.whnf(id, depth)?;
         loop {
             let (head, _) = self.arena.application_shape(current);
-            let Node::Const(name, levels) = self.arena.get(head).clone() else {
+            let Node::Const(name, levels) = self.arena.get(head) else {
                 break;
             };
             let Some(value) = self.resolve_theorem_value(&name)? else {
                 break;
             };
-            let params = self.env[&name].params.clone();
+            let params = self.raw_constant(&name).expect("constant not found in environment").params;
             crate::diag::count(crate::diag::Counter::Delta);
             let fun = self.instantiate_levels(value, &params, &levels, depth + 1)?;
             let (_, mut args) = self.spine(current, depth + 1)?;
@@ -455,7 +455,7 @@ impl Kernel {
 
     /// Whether `head` is a constant with a definition to unfold.
     pub(super) fn is_delta_head(&self, head: ExprId) -> bool {
-        matches!(self.arena.get(head), Node::Const(name, _)
+        matches!(&self.arena.get(head), Node::Const(name, _)
             if self.unfold_value(name).is_some())
     }
 
@@ -468,7 +468,7 @@ impl Kernel {
         depth: usize,
     ) -> Result<Option<ExprId>> {
         let (head, arity) = self.arena.application_shape(term);
-        let Node::Proj(name, index, value) = self.arena.get(head).clone() else {
+        let Node::Proj(name, index, value) = self.arena.get(head) else {
             return Ok(None);
         };
         let structure = self.whnf(value, depth + 1)?;
@@ -487,7 +487,7 @@ impl Kernel {
 
     pub(super) fn unfold_head(&mut self, term: ExprId, depth: usize) -> Result<Option<ExprId>> {
         let (head, arity) = self.arena.application_shape(term);
-        let expansion = match self.arena.get(head) {
+        let expansion = match &self.arena.get(head) {
             Node::Proj(..) => true,
             Node::Const(name, _) => {
                 self.unfold_value(name).is_some() || self.recursors.contains_key(name)
@@ -502,7 +502,7 @@ impl Kernel {
         } else {
             self.spine(term, depth)?.1
         };
-        let unfolded = match self.arena.get(head).clone() {
+        let unfolded = match self.arena.get(head) {
             Node::Proj(name, index, value) => {
                 let Some(value) = self.unfold_head(value, depth + 1)? else {
                     return Ok(None);
@@ -511,7 +511,7 @@ impl Kernel {
             }
             Node::Const(name, levels) => {
                 if let Some(value) = self.unfold_value(&name) {
-                    let params = self.env[&name].params.clone();
+                    let params = self.raw_constant(&name).expect("constant not found in environment").params;
                     crate::diag::count(crate::diag::Counter::Delta);
                     self.instantiate_levels(value, &params, &levels, depth + 1)?
                 } else if let Some(rec) = self.recursors.get(&name)
