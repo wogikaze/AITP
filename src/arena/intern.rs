@@ -103,6 +103,24 @@ impl StrInterner {
         self.base.is_none() && self.values.is_empty()
     }
 
+    /// Release the reverse string->id hash shards on a large base table before
+    /// freezing, keeping only the specified IDs indexed (e.g. special kernel
+    /// constants and recursor/inductive names) while preserving `values` and
+    /// backing byte slabs intact for O(1) `Name::as_str()`.
+    pub(crate) fn prune_index(&mut self, keep_ids: &[u32]) {
+        if self.base.is_some() || self.values.len() < 16_384 {
+            return;
+        }
+        for s in self.shards.iter_mut() {
+            *s = HashMap::default();
+        }
+        for &id in keep_ids {
+            if let Some(&s) = self.values.get(id as usize) {
+                self.shards[str_shard(s)].insert(s, id);
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn flat_base_values(&self) -> (*const &'static str, u32) {
         if self.base.is_none() {

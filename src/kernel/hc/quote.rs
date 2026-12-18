@@ -34,12 +34,6 @@ impl Kernel {
             if let Some(&e) = done.get(&v) {
                 return Ok(Some(e));
             }
-            let origin = self.h_memo_origin(v);
-            if origin != 0 {
-                let e = expr(origin);
-                done.insert(v, e);
-                return Ok(Some(e));
-            }
         }
         self.h_start()?;
         let e = match self.h_node(v) {
@@ -80,7 +74,7 @@ impl Kernel {
                     self.h_finish();
                     return Ok(None);
                 };
-                let x = self.h_eigen(d, self.h_scope_top(s))?;
+                let x = self.h_eigen(d, self.h_scope_top(s));
                 let Local(id, _) = self.h_node(x) else { unreachable!() };
                 let body = self.h_inst(s, x)?;
                 stack.push(id);

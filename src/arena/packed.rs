@@ -97,10 +97,34 @@ pub(crate) fn as_lam(word: u64) -> Option<(ExprId, ExprId)> {
     (word >> 62 == 1).then(|| (id(word >> ID_BITS & ID_MASK), id(word & ID_MASK)))
 }
 
+/// A Pi's domain and body, if `word` is one.
+#[inline(always)]
+pub(crate) fn as_pi(word: u64) -> Option<(ExprId, ExprId)> {
+    (word >> 62 == 2).then(|| (id(word >> ID_BITS & ID_MASK), id(word & ID_MASK)))
+}
+
 /// A bound variable's index, if `word` is one.
 #[inline(always)]
 pub(crate) fn as_bvar(word: u64) -> Option<u64> {
     (word >> KIND_SHIFT == (OTHER | BVAR << KIND_SHIFT) >> KIND_SHIFT).then_some(word & PAYLOAD)
+}
+
+/// A constant's name and levels, if `word` is a packed constant.
+#[inline(always)]
+pub(crate) fn as_const(word: u64) -> Option<(Name, Levels)> {
+    (word >> KIND_SHIFT == (OTHER | CONST << KIND_SHIFT) >> KIND_SHIFT).then(|| {
+        let payload = word & PAYLOAD;
+        (
+            Name::from_raw((payload >> 32) as u32),
+            Levels::from_raw(payload as u32),
+        )
+    })
+}
+
+/// Whether `word` points into a [`WideStore`].
+#[inline(always)]
+pub(crate) fn is_wide(word: u64) -> bool {
+    word >> KIND_SHIFT == (OTHER | WIDE << KIND_SHIFT) >> KIND_SHIFT
 }
 
 #[inline(always)]

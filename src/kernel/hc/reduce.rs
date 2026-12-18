@@ -5,42 +5,56 @@ use crate::kernel::natural::arithmetic::{self, NatOp, NatResult, NatValue};
 
 impl Kernel {
     /// Apply the source body `e` (under `env`) to arguments, passing over
-    /// its leading binders without building closures.
-    fn h_apply_source(&mut self, mut e: ExprId, mut env: Env, args: &[V]) -> R<V> {
+    /// its leading binders without building closures or unused environment rows.
+    fn h_apply_source(&mut self, mut e: ExprId, env: Env, args: &[V]) -> R<V> {
         let mut i = 0;
         while i < args.len() {
             let Some((_, body)) = self.arena.lam(e) else {
                 break;
             };
             hc_count!(Counter::Beta);
-            env = self.h_extend(env, args[i], body)?;
             e = body;
             i += 1;
         }
-        let body = self.h_eval(e, env)?;
-        Ok(self.h_apps(body, &args[i..])?)
+        let body = self.h_eval_with_args(env, &args[..i], e)?;
+        Ok(self.h_apps(body, &args[i..]))
     }
 
     fn h_apply_rule(
         &mut self,
-        rhs: ExprId,
+        mut rhs: ExprId,
         root: Env,
         prefix: &[V],
         fields: &[V],
         tail: &[V],
     ) -> R<V> {
         hc_count!(Counter::Iota);
-        let mut env = root;
-        let mut rhs = rhs;
-        for &arg in prefix.iter().chain(fields) {
+        let need = prefix.len() + fields.len();
+        for _ in 0..need {
             let Some((_, body)) = self.arena.lam(rhs) else {
                 stop!()
             };
             hc_count!(Counter::Beta);
-            env = self.h_extend(env, arg, body)?;
             rhs = body;
         }
-        let result = self.h_apply_source(rhs, env, tail)?;
+        let mut extra = 0;
+        while extra < tail.len() {
+            let Some((_, body)) = self.arena.lam(rhs) else {
+                break;
+            };
+            hc_count!(Counter::Beta);
+            rhs = body;
+            extra += 1;
+        }
+        let mut all = Args::from_slice(prefix);
+        for &a in fields {
+            all.push(a);
+        }
+        for &a in &tail[..extra] {
+            all.push(a);
+        }
+        let body = self.h_eval_with_args(root, all.as_slice(), rhs)?;
+        let result = self.h_apps(body, &tail[extra..]);
         self.h_core(result)
     }
 
@@ -121,10 +135,19 @@ impl Kernel {
                     f = self.h_core(f)?;
                     match self.h_node(f) {
                         Lam(_, s) if s.0 & ABS == 0 => {
-                            let body = expr(s.0);
+                            let mut body = expr(s.0);
                             hc_count!(Counter::Beta);
-                            let env = self.h_extend(s.1, x, body)?;
-                            let y = self.h_apply_source(body, env, &xs[i + 1..])?;
+                            let mut j = i + 1;
+                            while j < xs.len() {
+                                let Some((_, next)) = self.arena.lam(body) else {
+                                    break;
+                                };
+                                hc_count!(Counter::Beta);
+                                body = next;
+                                j += 1;
+                            }
+                            let v = self.h_eval_with_args(s.1, &xs[i..j], body)?;
+                            let y = self.h_apps(v, &xs[j..]);
                             return self.h_core(y);
                         }
                         Lam(_, s) => {
@@ -132,7 +155,7 @@ impl Kernel {
                             f = self.h_inst(s, x)?;
                         }
                         _ => {
-                            let r = self.h_apps(f, &xs[i..])?;
+                            let r = self.h_apps(f, &xs[i..]);
                             if r == t {
                                 return Ok(t);
                             }
@@ -168,8 +191,8 @@ impl Kernel {
                 .is_some_and(|fc| fc.flags & FLAG_QUOTIENT != 0)
             && let [_, _, a] = *self.h_slice(q)
         {
-            let f = self.h_app(xs[function], a)?;
-            let r = self.h_apps(f, &xs[arity..])?;
+            let f = self.h_app(xs[function], a);
+            let r = self.h_apps(f, &xs[arity..]);
             return self.h_core(r);
         }
         Ok(t)
@@ -193,7 +216,7 @@ impl Kernel {
         if fc.params.len() != us.len() {
             stop!();
         }
-        let root = self.h_root(fc.params, us)?;
+        let root = self.h_root(fc.params, us);
         let major = self.h_whnf(xs[pos])?;
         let major = self.h_expand_literal(major)?;
         if let Const(k, _) = self.h_node(self.h_head(major)) {
@@ -228,7 +251,7 @@ impl Kernel {
             let (np, ni) = (rec.num_params, rec.num_indices);
             let mut env = root;
             for &p in &xs[..np] {
-                env = self.h_push(env, p)?;
+                env = self.h_push(env, p);
             }
             for (offset, &index) in k_indices.iter().take(ni).enumerate() {
                 let expected = self.h_eval(index, env)?;
@@ -254,7 +277,7 @@ impl Kernel {
             }
         }
         if let Some(sort) = structure_sort {
-            let sub = (*self.h_row(root)).sub;
+            let sub = (*self.h_row(root)).sub();
             let u = self.h_univ(sort, sub)?;
             if self.h_zero(u)? {
                 return Ok(t);
@@ -262,7 +285,7 @@ impl Kernel {
         }
         let mut fields = Args::new();
         for i in 0..arity {
-            fields.push(self.h_v(Proj(structure, i as u32, major))?);
+            fields.push(self.h_v(Proj(structure, i as u32, major)));
         }
         self.h_apply_rule(rhs, root, &xs[..before], fields.as_slice(), &xs[pos + 1..])
     }
@@ -308,7 +331,7 @@ impl Kernel {
         if params.len() != us.len() {
             stop!();
         }
-        let root = self.h_root(params, us)?;
+        let root = self.h_root(params, us);
         let args = self.h_args_of(t);
         hc_count!(Counter::Unfold);
         observe!(attr::hist("unfold", || n.as_str()););
@@ -403,7 +426,7 @@ impl Kernel {
                 && let Some(k) = self.fast_eval_nat_expr(e)
             {
                 super::NAT_COMPUTED.fetch_add(1, Relaxed);
-                let r = self.h_v(Nat(k))?;
+                let r = self.h_v(Nat(k));
                 self.h_set_wh(x, r);
                 return Ok(Some(k));
             }
@@ -450,7 +473,7 @@ impl Kernel {
                 Some(k) if k < u64::MAX => NatLit::from_u64(k + 1),
                 _ => NatLit::from_big(y.to_biguint() + 1u32),
             };
-            return Ok(Some(self.h_v(Nat(r))?));
+            return Ok(Some(self.h_v(Nat(r))));
         }
         if len != 2 {
             return Ok(None);
@@ -473,8 +496,8 @@ impl Kernel {
             && let Some(r) = arithmetic::compute_small(op, a, b)
         {
             return Ok(match r {
-                NatValue::Small(n) => self.h_v(Nat(NatLit::from_u64(n)))?,
-                NatValue::Big(n) => self.h_v(Nat(NatLit::from_big(n)))?,
+                NatValue::Small(n) => self.h_v(Nat(NatLit::from_u64(n))),
+                NatValue::Big(n) => self.h_v(Nat(NatLit::from_big(n))),
                 NatValue::Bool(b) => self.h_boolean(b)?,
             });
         }
@@ -482,7 +505,7 @@ impl Kernel {
             stop!()
         };
         Ok(match r {
-            NatResult::Nat(n) => self.h_v(Nat(NatLit::from_big(n)))?,
+            NatResult::Nat(n) => self.h_v(Nat(NatLit::from_big(n))),
             NatResult::Bool(b) => self.h_boolean(b)?,
         })
     }
@@ -493,7 +516,7 @@ impl Kernel {
         if self.fast_const(n).is_none() {
             stop!();
         }
-        Ok(self.h_v(Const(n, Levels::EMPTY))?)
+        Ok(self.h_v(Const(n, Levels::EMPTY)))
     }
 
     /// A literal as a constructor application.
@@ -509,11 +532,11 @@ impl Kernel {
         }
         let names = self.hc_names();
         if n.is_zero() {
-            return Ok(self.h_v(Const(names.zero, Levels::EMPTY))?);
+            return Ok(self.h_v(Const(names.zero, Levels::EMPTY)));
         }
-        let pred = self.h_v(Nat(n.pred()))?;
-        let succ = self.h_v(Const(names.succ, Levels::EMPTY))?;
-        Ok(self.h_app(succ, pred)?)
+        let pred = self.h_v(Nat(n.pred()));
+        let succ = self.h_v(Const(names.succ, Levels::EMPTY));
+        Ok(self.h_app(succ, pred))
     }
 
     /// A string literal as `String.ofList` of its characters.
@@ -522,21 +545,21 @@ impl Kernel {
         if self.fast_const(of_list).is_none() {
             stop!();
         }
-        let of_list = self.h_v(Const(of_list, Levels::EMPTY))?;
-        let ch = self.h_v(Const(Name::new("s4:Char"), Levels::EMPTY))?;
-        let of_nat = self.h_v(Const(Name::new("s4:Chars5:ofNat"), Levels::EMPTY))?;
+        let of_list = self.h_v(Const(of_list, Levels::EMPTY));
+        let ch = self.h_v(Const(Name::new("s4:Char"), Levels::EMPTY));
+        let of_nat = self.h_v(Const(Name::new("s4:Chars5:ofNat"), Levels::EMPTY));
         let u0 = Levels::from_univs(&[Univ::ZERO]);
-        let nil = self.h_v(Const(Name::new("s4:Lists3:nil"), u0))?;
-        let cons = self.h_v(Const(Name::new("s4:Lists4:cons"), u0))?;
-        let mut tail = self.h_app(nil, ch)?;
+        let nil = self.h_v(Const(Name::new("s4:Lists3:nil"), u0));
+        let cons = self.h_v(Const(Name::new("s4:Lists4:cons"), u0));
+        let mut tail = self.h_app(nil, ch);
         for c in s.as_str().chars().rev() {
             self.h_start()?;
             self.h_finish();
-            let code = self.h_v(Nat(NatLit::from_u64(u64::from(u32::from(c)))))?;
-            let value = self.h_app(of_nat, code)?;
-            tail = self.h_apps(cons, &[ch, value, tail])?;
+            let code = self.h_v(Nat(NatLit::from_u64(u64::from(u32::from(c)))));
+            let value = self.h_app(of_nat, code);
+            tail = self.h_apps(cons, &[ch, value, tail]);
         }
-        let s = self.h_app(of_list, tail)?;
+        let s = self.h_app(of_list, tail);
         self.h_whnf(s)
     }
 }

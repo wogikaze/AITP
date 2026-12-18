@@ -1,46 +1,60 @@
-//! The hash-consed heap: values, their memos, argument lists and
-//! environment rows, shared by every worker of a parallel check.
+//! Single-owner, non-atomic, in-place-resetting hash-consed heap.
 //!
-//! Tables are reserved address space many times the heap's size, mapped
-//! as they are written, so entries never move: a value, once published, is
-//! read without a lock. A new entry is written in full, then published by
-//! a compare-and-swap onto the hash chain that hash-conses it; a thread
-//! that loses the race checks the entries that won, and its own stays
-//! unreachable if one is equal. Memos are atomic words: any results two
-//! threads compute for a value are equally valid.
-//!
-//! A heap that has grown past its size is retired: declarations that
-//! start later move to a fresh one (`HeapSlot`), and the old one is freed
-//! when the last declaration using it ends. A declaration that fills even
-//! the reserved space stops and starts over on a heap of its own.
+//! Each worker thread owns its `Heap` exclusively: zero atomics, zero locks,
+//! zero second-generation copy during reset. Large virtual tables are reserved
+//! via `MAP_NORESERVE` so only touched pages become resident, and resetting
+//! zeroes active memos in place while releasing any over-limit pages with
+//! `MADV_DONTNEED`.
 
-use super::{ANC, Binding, Env, Memo, PackedVal, V, Val};
+use super::{Binding, Env, Memo, V, Val};
 use crate::arena::level::Levels;
 use crate::arena::name::Params;
 use crate::hash::HashMap;
 use std::alloc::Layout;
 #[cfg(not(target_os = "linux"))]
 use std::alloc::{alloc_zeroed, dealloc};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU64;
 
-/// A fixed-capacity table of zero-initialised entries. Memory beyond the
-/// entries written is reserved, not resident.
+/// 24-bit entry ID + 8-bit hash fingerprint packed into 4 bytes.
+const ID_BITS: u32 = 24;
+const ID_MASK: u32 = (1 << ID_BITS) - 1;
+const TAG_SHIFT: u32 = ID_BITS;
+
+/// Virtual capacities (zero physical RAM until touched) and safety ceilings
+/// split into two non-overlapping tiers within the same virtual slabs:
+/// - Tier 0 (closed values, `top == 0`, bit 23 = 0): survives Tier 1 resets
+/// - Tier 1 (open values, `top != 0`, bit 23 = 1): small scratch buffer reset
+///   frequently without disturbing Tier 0 memos, types, or equalities.
+const MAX_VALS: u32 = 1 << ID_BITS; // 16,777,216
+pub(super) const TIER1_VAL: u32 = 1 << (ID_BITS - 1); // 8,388,608
+pub(super) const HARD_VALS0: u32 = TIER1_VAL - (1 << 19);
+pub(super) const HARD_VALS1: u32 = MAX_VALS - (1 << 19);
+
+const MAX_ARGS: u32 = 1 << 26; // 67,108,864
+const TIER1_ARGS: u32 = 1 << 25; // 33,554,432
+pub(super) const HARD_ARGS0: u32 = TIER1_ARGS - (1 << 21);
+pub(super) const HARD_ARGS1: u32 = MAX_ARGS - (1 << 21);
+
+const MAX_ROWS: u32 = 1 << 23; // 8,388,608
+pub(super) const TIER1_ROW: u32 = 1 << 22; // 4,194,304
+pub(super) const HARD_ROWS0: u32 = TIER1_ROW - (1 << 18);
+pub(super) const HARD_ROWS1: u32 = MAX_ROWS - (1 << 18);
+
+const SUB_CACHE_BITS: u32 = 10; // 1,024 entries × 16 B = 16 KiB
+const SUB_CACHE_LEN: usize = 1 << SUB_CACHE_BITS;
+
+/// A fixed-capacity virtual table of zero-initialised entries. Memory beyond
+/// the entries written is reserved, not resident.
 pub(super) struct Slab<T> {
     ptr: *mut T,
     cap: usize,
 }
 
-// SAFETY: entries are written once before their index is published with
-// release ordering, and read only after an acquiring load of that index.
+// SAFETY: a `Slab<T>` is uniquely owned by one `Heap` / worker thread (`Hc`),
+// and may be moved between threads when a kernel is sent to a worker.
 unsafe impl<T: Send> Send for Slab<T> {}
-unsafe impl<T: Sync> Sync for Slab<T> {}
 
 impl<T> Slab<T> {
-    /// Room for `cap` entries, all zero: all-zero bytes are a valid `T` for
-    /// every table here (plain integers, atomics and `Val`'s first variant).
-    /// Pages stay unmapped until written, and go back to the system when the
-    /// slab is dropped.
     fn new(cap: usize) -> Self {
         let cap = cap.max(1);
         let layout = Layout::array::<T>(cap).expect("heap table size");
@@ -69,62 +83,42 @@ impl<T> Slab<T> {
         }
     }
 
-    #[inline(always)]
-    fn slice(&self) -> &[T] {
-        // SAFETY: `cap` zero-initialised entries.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.cap) }
-    }
-
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.cap
-    }
-
-    /// Zero the first `n` entries (at most all).
-    fn zero(&mut self, n: usize) {
-        // SAFETY: within the slab.
-        unsafe { std::ptr::write_bytes(self.ptr, 0, n.min(self.cap)) };
-    }
-
-    /// Move the pages of the first `n` entries to `dst`, as its entries
-    /// from `at` on: they keep their contents, written or not, and this
-    /// slab keeps its range, with no pages (reading zeros again). `n` and
-    /// `at` must end on page boundaries and fit `dst`; whatever `dst` had
-    /// there is gone. Pages that cannot move (before Linux 5.7, say)
-    /// leave `dst` as it was there; true if any moved.
-    #[cfg(target_os = "linux")]
-    fn give(&mut self, n: usize, dst: &Slab<T>, at: usize) -> bool {
-        let size = std::mem::size_of::<T>();
-        let bytes = n * size;
-        if bytes == 0 || n > self.cap || at + n > dst.cap || bytes % 4096 != 0 || at * size % 4096 != 0 {
-            return false;
+    /// Zero entries `start..start + len`.
+    #[inline]
+    pub(super) fn zero_range(&mut self, start: usize, len: usize) {
+        let end = start.saturating_add(len).min(self.cap);
+        if end > start {
+            // SAFETY: within the slab.
+            unsafe { std::ptr::write_bytes(self.ptr.add(start), 0, end - start) };
         }
-        // SAFETY: both ranges lie in our own mappings; nothing reads or
-        // writes either while it moves (the caller's promise).
-        unsafe { move_pages(self.ptr.cast(), dst.ptr.add(at).cast(), bytes) }
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn give(&mut self, _n: usize, _dst: &Slab<T>, _at: usize) -> bool {
-        false
-    }
-
-    /// Give the slab's pages back to the system: its entries read zero.
-    fn release(&mut self) {
+    /// Release pages for entries `start..start + len` back to the OS.
+    /// `start` must be aligned so `start * size_of::<T>()` is a 4 KiB multiple.
+    pub(super) fn release_range(&mut self, start: usize, len: usize) {
         #[cfg(target_os = "linux")]
-        // SAFETY: our own mapping, which nothing else uses now.
-        unsafe {
-            libc::madvise(self.ptr.cast(), self.cap * std::mem::size_of::<T>(), libc::MADV_DONTNEED);
+        {
+            let elem = std::mem::size_of::<T>();
+            let start_bytes = start.min(self.cap) * elem;
+            debug_assert_eq!(start_bytes % 4096, 0);
+            let end_bytes = (start.saturating_add(len).min(self.cap) * elem)
+                .next_multiple_of(4096)
+                .min(self.cap * elem);
+            if end_bytes > start_bytes {
+                // SAFETY: page-aligned subrange of our uniquely owned mapping.
+                unsafe {
+                    libc::madvise(
+                        self.ptr.cast::<u8>().add(start_bytes).cast(),
+                        end_bytes - start_bytes,
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
         }
         #[cfg(not(target_os = "linux"))]
-        self.zero(self.cap);
-    }
-
-    /// Zero entries `at..at + n` of a slab others may be writing elsewhere.
-    fn zero_range(&self, at: usize, n: usize) {
-        debug_assert!(at + n <= self.cap);
-        // SAFETY: within the slab, in entries no one else writes now.
-        unsafe { std::ptr::write_bytes(self.ptr.add(at), 0, n) };
+        {
+            let _ = (start, len);
+        }
     }
 
     #[inline(always)]
@@ -136,107 +130,44 @@ impl<T> Slab<T> {
 impl<T> Drop for Slab<T> {
     fn drop(&mut self) {
         let layout = Layout::array::<T>(self.cap).expect("heap table size");
-        // SAFETY: allocated in `new` with this layout.
         #[cfg(target_os = "linux")]
+        // SAFETY: allocated in `new` with this layout.
         unsafe {
             libc::munmap(self.ptr.cast(), layout.size());
         }
         #[cfg(not(target_os = "linux"))]
+        // SAFETY: allocated in `new` with this layout.
         unsafe {
-            dealloc(self.ptr.cast(), layout)
-        };
-    }
-}
-
-/// The heap's tables are full: the declaration starts over on a fresh heap.
-pub(super) struct Full;
-
-/// Move the pages of `bytes` at `src` to `dst`, leaving `src` mapped with
-/// no pages. Before Linux 6.17 a move cannot span mappings, and a failed
-/// move onto a fixed address unmaps it first: so each piece moves first to
-/// an address of the system's choice, where it is one mapping, and from
-/// there onto `dst`. Pieces that cannot move leave `dst` as it was, or
-/// mapped afresh. True if any piece moved.
-///
-/// # Safety
-/// Both ranges are page-aligned private anonymous memory of ours that
-/// nothing touches meanwhile.
-#[cfg(target_os = "linux")]
-unsafe fn move_pages(src: *mut u8, dst: *mut u8, bytes: usize) -> bool {
-    const PAGE: usize = 4096;
-    let q = unsafe { libc::mremap(src.cast(), bytes, bytes, libc::MREMAP_MAYMOVE | libc::MREMAP_DONTUNMAP) };
-    if q == libc::MAP_FAILED {
-        if bytes <= PAGE {
-            return false;
+            dealloc(self.ptr.cast(), layout);
         }
-        let half = (bytes / 2).next_multiple_of(PAGE);
-        // SAFETY: the two halves of the same ranges.
-        let a = unsafe { move_pages(src, dst, half) };
-        let b = unsafe { move_pages(src.add(half), dst.add(half), bytes - half) };
-        return a || b;
-    }
-    let r = unsafe { libc::mremap(q, bytes, bytes, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, dst.cast::<libc::c_void>()) };
-    if r != libc::MAP_FAILED {
-        return true;
-    }
-    // `dst` may be unmapped by now: map it afresh.
-    unsafe {
-        libc::munmap(q, bytes);
-        let m = libc::mmap(
-            dst.cast(),
-            bytes,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
-            -1,
-            0,
-        );
-        assert!(m != libc::MAP_FAILED, "cannot map the hc heap again");
-    }
-    false
-}
-
-/// A table whose pages can go back to the system.
-trait Release {
-    fn release(&mut self);
-}
-
-impl<T> Release for Slab<T> {
-    fn release(&mut self) {
-        Slab::release(self);
     }
 }
 
-/// Open addressing from values or keys to 32-bit words, for memos few
-/// values have. An entry is `key << 32 | word`; key 0 marks an empty slot.
-/// A full table keeps what it has and refuses more.
+/// Open addressing from values to 32-bit words, for memo fields few values
+/// have. An entry is `key << 32 | word`; key 0 marks an empty slot.
+#[derive(Default)]
 pub(super) struct SideMap {
-    entries: Slab<AtomicU64>,
+    entries: Vec<u64>,
+    len: usize,
 }
 
 impl SideMap {
-    const PROBES: usize = 32;
-
-    fn reset(&mut self) {
-        let n = self.entries.len();
-        self.entries.zero(n);
-    }
-
-    fn new(slots: usize) -> Self {
-        let slots = slots.next_power_of_two().max(1024);
-        Self { entries: Slab::new(slots) }
+    #[inline(always)]
+    fn slot(&self, key: u32) -> usize {
+        (u64::from(key).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize
+            & (self.entries.len() - 1)
     }
 
     #[inline(always)]
-    fn slot(&self, key: u32) -> usize {
-        (u64::from(key).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & (self.entries.len() - 1)
-    }
-
-    #[inline]
     pub(super) fn get(&self, key: u32) -> u32 {
+        if self.entries.is_empty() {
+            return 0;
+        }
         let mask = self.entries.len() - 1;
         let mut at = self.slot(key);
-        for _ in 0..Self::PROBES {
-            let e = self.entries.slice()[at].load(Acquire);
+        loop {
+            // SAFETY: `at` is masked to `self.entries.len()`.
+            let e = unsafe { *self.entries.get_unchecked(at) };
             if e >> 32 == u64::from(key) {
                 return e as u32;
             }
@@ -245,281 +176,49 @@ impl SideMap {
             }
             at = (at + 1) & mask;
         }
-        0
     }
 
-    /// Whether the entry is now in the table.
-    pub(super) fn insert(&self, key: u32, word: u32) -> bool {
+    pub(super) fn insert(&mut self, key: u32, word: u32) -> bool {
         debug_assert!(key != 0);
+        if (self.len + 1) * 8 >= self.entries.len() * 5 {
+            let size = (self.entries.len() * 2).max(1024);
+            let old = std::mem::replace(&mut self.entries, super::zeroed_table(size));
+            self.len = 0;
+            for e in old {
+                if e != 0 {
+                    self.insert((e >> 32) as u32, e as u32);
+                }
+            }
+        }
         let mask = self.entries.len() - 1;
         let mut at = self.slot(key);
-        let entry = u64::from(key) << 32 | u64::from(word);
-        for _ in 0..Self::PROBES {
-            let e = self.entries.slice()[at].load(Acquire);
-            if e >> 32 == u64::from(key) {
-                self.entries.slice()[at].store(entry, Release);
+        loop {
+            // SAFETY: `at` is masked to `self.entries.len()`.
+            let e = unsafe { *self.entries.get_unchecked(at) };
+            if e == 0 {
+                self.len += 1;
+                unsafe {
+                    *self.entries.get_unchecked_mut(at) = u64::from(key) << 32 | u64::from(word);
+                }
                 return true;
             }
-            if e == 0 {
-                match self.entries.slice()[at].compare_exchange(0, entry, Release, Acquire) {
-                    Ok(_) => return true,
-                    Err(now) if now >> 32 == u64::from(key) => {
-                        self.entries.slice()[at].store(entry, Release);
-                        return true;
-                    }
-                    Err(_) => {}
+            if e >> 32 == u64::from(key) {
+                unsafe {
+                    *self.entries.get_unchecked_mut(at) = u64::from(key) << 32 | u64::from(word);
                 }
+                return true;
             }
             at = (at + 1) & mask;
         }
-        false
-    }
-}
-
-/// 24-bit entry ID + 8-bit hash fingerprint packed into 4 bytes (half the
-/// memory and cache footprint of 8-byte chains; supports up to 16.7M entries).
-const CHAIN_ID_BITS: u32 = 24;
-const CHAIN_ID_MASK: u32 = (1 << CHAIN_ID_BITS) - 1;
-const CHAIN_TAG_SHIFT: u32 = CHAIN_ID_BITS;
-
-/// Hash chains over the entries of a table: each bucket holds the first
-/// entry with its hash, each entry the next with its hash, so a walk reads
-/// an entry only when its 8-bit tag matches.
-struct Chains {
-    buckets: Slab<AtomicU32>,
-    /// By entry: `(hash << 24) | next` of the entry after it.
-    links: Slab<u32>,
-    shift: u32,
-}
-
-impl Chains {
-    fn reset(&mut self) {
-        let n = self.buckets.len();
-        self.buckets.zero(n);
     }
 
-    fn new(buckets: usize, entries: usize) -> Self {
-        let buckets = buckets.next_power_of_two().max(1024);
-        Self { buckets: Slab::new(buckets), links: Slab::new(entries), shift: shift_for(buckets) }
-    }
-
-    /// The entry `same` recognises among those hashed `hash` (0 if none).
-    #[inline(always)]
-    fn find(&self, hash: u32, same: impl Fn(u32) -> bool) -> u32 {
-        // SAFETY: as in `find_or_add`.
-        let bucket = unsafe { self.buckets.slice().get_unchecked((hash >> self.shift) as usize) };
-        let links = self.links.ptr();
-        let tag = hash << CHAIN_TAG_SHIFT;
-        let mut at = bucket.load(Acquire);
-        while at != 0 {
-            let id = at & CHAIN_ID_MASK;
-            if (at & !CHAIN_ID_MASK) == tag && same(id) {
-                return id;
-            }
-            // SAFETY: a published entry's link, written before it was.
-            at = unsafe { *links.add(id as usize) };
-        }
-        0
-    }
-
-    /// The entry `same` recognises among those hashed `hash`, or the one
-    /// `make` adds (given nothing equal is there).
-    #[inline]
-    fn find_or_add(
-        &self,
-        hash: u32,
-        same: impl Fn(u32) -> bool,
-        make: impl FnOnce() -> Result<u32, Full>,
-    ) -> Result<u32, Full> {
-        // SAFETY: the shift leaves fewer bits than the bucket count's.
-        let bucket = unsafe { self.buckets.slice().get_unchecked((hash >> self.shift) as usize) };
-        let links = self.links.ptr();
-        let tag = hash << CHAIN_TAG_SHIFT;
-        let mut head = bucket.load(Acquire);
-        let mut seen = 0u32;
-        let mut make = Some(make);
-        let mut mine = 0u32;
-        loop {
-            // Entries pushed since `seen`, the head last checked.
-            let mut at = head;
-            while at != seen && at != 0 {
-                let id = at & CHAIN_ID_MASK;
-                if (at & !CHAIN_ID_MASK) == tag && same(id) {
-                    return Ok(id);
-                }
-                // SAFETY: a published entry's link, written before it was.
-                at = unsafe { *links.add(id as usize) };
-            }
-            if mine == 0 {
-                mine = (make.take().expect("made once"))()?;
-            }
-            debug_assert!(mine <= CHAIN_ID_MASK);
-            // SAFETY: an unpublished entry's link.
-            unsafe { *links.add(mine as usize) = head };
-            let entry = tag | mine;
-            match bucket.compare_exchange(head, entry, Release, Acquire) {
-                Ok(_) => return Ok(mine),
-                Err(now) => {
-                    seen = head;
-                    head = now;
-                }
-            }
-        }
-    }
-}
-
-/// Universe substitutions: parameters and their values, numbered.
-struct Subs {
-    map: HashMap<(Params, Levels), u32>,
-    len: u32,
-}
-
-/// A heap's tables, kept for the next heap of the same size when the heap
-/// is freed: writing them again is cheaper than faulting fresh pages in.
-pub(super) struct Tables {
-    soft: u32,
-    pub(super) val: Slab<PackedVal>,
-    pub(super) memo: Slab<Memo>,
-    pub(super) args: Slab<V>,
-    pub(super) env: Slab<Binding>,
-    /// The child of each row whose slot is the placeholder (0 if none yet).
-    pub(super) pads: Slab<AtomicU32>,
-    /// Values by fingerprint.
-    ids: Chains,
-    /// Rows by slot and parent.
-    eids: Chains,
-    /// Weak head normal forms (`Memo::core` has `SIDE`).
-    pub(super) wh: SideMap,
-    /// Closed base expressions values are the values of (`Memo::delta`
-    /// has `SIDE`).
-    pub(super) origin: SideMap,
-    sub_list: Slab<(Params, Levels)>,
-    /// The root row of each substitution (0 if none yet).
-    roots: Slab<AtomicU32>,
-    /// Entries used, to clear on reuse: values, rows, substitutions.
-    used: (u32, u32, u32),
-    /// Arguments used.
-    args_used: u32,
-}
-
-impl Tables {
-    /// Tables for a heap of `soft` values whose indexes have `buckets`
-    /// buckets.
-    fn new(soft: u32, buckets: usize) -> Self {
-        let val_cap = soft.saturating_mul(ROOM).min(CHAIN_ID_MASK) as usize;
-        let row_cap = val_cap.saturating_mul(2).min(CHAIN_ID_MASK as usize);
-        let args_cap = val_cap.saturating_mul(4).min(u32::MAX as usize / 2);
-        let sub_cap = (soft as usize / 8).max(4096);
-        Self {
-            soft,
-            val: Slab::new(val_cap),
-            memo: Slab::new(val_cap),
-            args: Slab::new(args_cap),
-            env: Slab::new(row_cap),
-            pads: Slab::new(row_cap),
-            ids: Chains::new(buckets, val_cap),
-            eids: Chains::new(buckets, row_cap),
-            wh: SideMap::new(soft as usize / 2),
-            origin: SideMap::new(soft as usize / 8),
-            sub_list: Slab::new(sub_cap),
-            roots: Slab::new(sub_cap),
-            used: (0, 0, 0),
-            args_used: 0,
-        }
-    }
-
-    /// Back to all zeros where a heap reads before it writes.
-    fn reset(&mut self) {
-        let (vals, rows, subs) = self.used;
-        self.memo.zero(vals as usize);
-        self.pads.zero(rows as usize);
-        self.roots.zero(subs as usize);
-        self.ids.reset();
-        self.eids.reset();
-        self.wh.reset();
-        self.origin.reset();
-        self.used = (0, 0, 0);
-        self.args_used = 0;
-    }
-}
-
-/// Tables of freed heaps, and where their pages go.
-#[derive(Default)]
-pub(super) struct Pool {
-    /// A freed heap's tables, for the next heap of the same size. Its
-    /// tables filled in order have given their pages to `current`.
-    spare: Mutex<Vec<Tables>>,
-    /// The slot's current heap.
-    current: Mutex<std::sync::Weak<Heap>>,
-}
-
-/// Entries a worker reserves at a time, so that workers do not contend
-/// for the heap's counters.
-const BLOCK: u32 = 256;
-
-/// A worker's reserved entries: next and end of values, rows, arguments.
-#[derive(Default)]
-pub(super) struct Cursor {
-    val: (u32, u32),
-    row: (u32, u32),
-    args: (u32, u32),
-}
-
-/// A heap.
-pub(super) struct Heap {
-    /// Which heap of its slot this is.
-    pub(super) generation: u64,
-    /// Values past which the heap retires.
-    pub(super) soft: u32,
-    t: std::mem::ManuallyDrop<Tables>,
-    pool: Arc<Pool>,
-    // Counters, each on its own cache line.
-    vals: Padded,
-    args_len: Padded,
-    rows: Padded,
-    val_cap: u32,
-    args_cap: u32,
-    row_cap: u32,
-    subs: Mutex<Subs>,
-    sub_cap: u32,
-    /// Held to hand out entries, and to give a freed heap's pages to the
-    /// entries no one has yet.
-    fill: Mutex<()>,
-    /// Locals unique in the heap.
-    unique: AtomicU32,
-    /// The highest visibility limit of the declarations the heap served.
-    pub(super) limit: AtomicU32,
-}
-
-#[repr(align(128))]
-#[derive(Default)]
-struct Padded(AtomicU32);
-
-impl std::ops::Deref for Heap {
-    type Target = Tables;
-    #[inline(always)]
-    fn deref(&self) -> &Tables {
-        &self.t
-    }
-}
-
-impl Drop for Heap {
-    fn drop(&mut self) {
-        // SAFETY: taken once, here.
-        let mut t = unsafe { std::mem::ManuallyDrop::take(&mut self.t) };
-        t.used = (
-            self.values().min(self.val_cap),
-            self.row_count().min(self.row_cap),
-            self.subs().min(self.sub_cap),
-        );
-        t.args_used = self.args_count().min(self.args_cap);
-        let current = self.pool.current.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
-        if let Some(current) = current {
-            current.take_pages(&mut t);
-        }
-        let mut spare = self.pool.spare.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.is_empty() {
-            spare.push(t);
+    fn clear(&mut self, max_slots: usize) {
+        if self.entries.len() > max_slots && max_slots >= 1024 {
+            self.entries = Vec::new();
+            self.len = 0;
+        } else if self.len != 0 {
+            self.entries.fill(0);
+            self.len = 0;
         }
     }
 }
@@ -529,446 +228,642 @@ fn shift_for(slots: usize) -> u32 {
     slots.leading_zeros() + 1 - (usize::BITS - 32)
 }
 
-/// Values a heap has room for, as a multiple of its size: declarations
-/// under way when it retires keep adding to it. Its indexes have a bucket
-/// per value of its size, so chains stay this short; a declaration that
-/// needs more starts over on a heap of its own.
-const ROOM: u32 = 4;
+/// Single-array linear-probing open-addressing index over values (`4 B/slot`).
+/// Pre-sized lazily to the heap's target capacity so `grow` rarely fires.
+pub(super) struct FlatIndex {
+    entries: Vec<u32>,
+    shift: u32,
+    init_slots: usize,
+}
+
+impl FlatIndex {
+    fn new(init_slots: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            shift: 0,
+            init_slots: init_slots.next_power_of_two().max(16384),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn ensure_table(&mut self) {
+        if self.entries.is_empty() {
+            let n = self.init_slots;
+            self.entries = super::zeroed_table(n);
+            self.shift = shift_for(n);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn find_or_slot(&self, hash: u32, same: impl Fn(u32) -> bool) -> Result<u32, usize> {
+        let len = self.entries.len();
+        debug_assert!(len > 0);
+        let mask = len - 1;
+        let tag = hash << TAG_SHIFT;
+        let mut pos = (hash >> self.shift) as usize;
+        loop {
+            // SAFETY: `pos` is masked to `self.entries.len()`.
+            let slot = unsafe { *self.entries.get_unchecked(pos) };
+            if slot == 0 {
+                return Err(pos);
+            }
+            let diff = slot ^ tag;
+            if diff <= ID_MASK && same(diff) {
+                return Ok(diff);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, rehash: impl Fn(u32) -> u32) {
+        let n = if self.entries.is_empty() {
+            16384
+        } else {
+            self.entries.len() * 2
+        };
+        let mut dest: Vec<u32> = super::zeroed_table(n);
+        let shift = shift_for(n);
+        let mask = n - 1;
+        for &slot in &self.entries {
+            if slot == 0 {
+                continue;
+            }
+            let id = slot & ID_MASK;
+            let h = rehash(id);
+            let mut j = (h >> shift) as usize;
+            while unsafe { *dest.get_unchecked(j) } != 0 {
+                j = (j + 1) & mask;
+            }
+            unsafe { *dest.get_unchecked_mut(j) = (h << TAG_SHIFT) | id };
+        }
+        self.entries = dest;
+        self.shift = shift;
+    }
+
+    #[inline]
+    pub(super) fn insert_at(
+        &mut self,
+        pos: usize,
+        count: u32,
+        id: u32,
+        hash: u32,
+        rehash: impl Fn(u32) -> u32,
+    ) {
+        debug_assert!(id != 0 && id <= ID_MASK);
+        if (count as usize) * 8 < self.entries.len() * 5 {
+            // SAFETY: `pos` came from `find_or_slot` on the unchanged table.
+            unsafe { *self.entries.get_unchecked_mut(pos) = (hash << TAG_SHIFT) | id };
+            return;
+        }
+        self.grow(rehash);
+        let mask = self.entries.len() - 1;
+        let mut p = (hash >> self.shift) as usize;
+        while unsafe { *self.entries.get_unchecked(p) } != 0 {
+            p = (p + 1) & mask;
+        }
+        unsafe { *self.entries.get_unchecked_mut(p) = (hash << TAG_SHIFT) | id };
+    }
+
+    fn clear(&mut self) {
+        if self.entries.len() > self.init_slots {
+            self.entries = super::zeroed_table(self.init_slots);
+            self.shift = shift_for(self.init_slots);
+        } else if !self.entries.is_empty() {
+            self.entries.fill(0);
+        }
+    }
+}
+
+/// Single-array linear-probing open-addressing index over environment rows
+/// (`4 B/slot`, 24-bit row ID + 8-bit hash fingerprint tag). Pre-sized lazily
+/// to avoid repeated rehashing.
+pub(super) struct FlatRowIndex {
+    entries: Vec<u32>,
+    len: u32,
+    shift: u32,
+    init_slots: usize,
+}
+
+impl FlatRowIndex {
+    fn new(init_slots: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            len: 0,
+            shift: 0,
+            init_slots: init_slots.next_power_of_two().max(16384),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn ensure_table(&mut self) {
+        if self.entries.is_empty() {
+            let n = self.init_slots;
+            self.entries = super::zeroed_table(n);
+            self.shift = shift_for(n);
+            self.len = 0;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn find_or_slot(&self, hash: u32, same: impl Fn(u32) -> bool) -> Result<Env, usize> {
+        let len = self.entries.len();
+        debug_assert!(len > 0);
+        let mask = len - 1;
+        let tag = hash << TAG_SHIFT;
+        let mut pos = (hash >> self.shift) as usize;
+        loop {
+            // SAFETY: `pos` is masked to `self.entries.len()`.
+            let slot = unsafe { *self.entries.get_unchecked(pos) };
+            if slot == 0 {
+                return Err(pos);
+            }
+            let diff = slot ^ tag;
+            if diff <= ID_MASK && same(diff) {
+                return Ok(diff);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, env: *const Binding) {
+        let n = if self.entries.is_empty() {
+            self.init_slots
+        } else {
+            self.entries.len() * 2
+        };
+        let mut dest: Vec<u32> = super::zeroed_table(n);
+        let shift = shift_for(n);
+        let mask = n - 1;
+        for &slot in &self.entries {
+            if slot == 0 {
+                continue;
+            }
+            let row = slot & ID_MASK;
+            // SAFETY: every published row in the index is initialized in `env`.
+            let b = unsafe { *env.add(row as usize) };
+            let h = super::row_hash(b.slot(), b.parent());
+            let mut j = (h >> shift) as usize;
+            while unsafe { *dest.get_unchecked(j) } != 0 {
+                j = (j + 1) & mask;
+            }
+            unsafe { *dest.get_unchecked_mut(j) = (h << TAG_SHIFT) | row };
+        }
+        self.entries = dest;
+        self.shift = shift;
+    }
+
+    #[inline]
+    pub(super) fn insert_at(&mut self, pos: usize, row: Env, hash: u32, env: *const Binding) {
+        debug_assert!(row != 0 && row <= ID_MASK);
+        self.len += 1;
+        let tagged = (hash << TAG_SHIFT) | row;
+        if (self.len as usize) * 4 < self.entries.len() * 3 {
+            // SAFETY: `pos` came from `find_or_slot` on the unchanged table.
+            unsafe { *self.entries.get_unchecked_mut(pos) = tagged };
+            return;
+        }
+        self.grow(env);
+        let mask = self.entries.len() - 1;
+        let mut p = (hash >> self.shift) as usize;
+        while unsafe { *self.entries.get_unchecked(p) } != 0 {
+            p = (p + 1) & mask;
+        }
+        unsafe { *self.entries.get_unchecked_mut(p) = tagged };
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        if self.entries.len() > self.init_slots {
+            self.entries = super::zeroed_table(self.init_slots);
+            self.shift = shift_for(self.init_slots);
+        } else if !self.entries.is_empty() {
+            self.entries.fill(0);
+        }
+    }
+}
+
+/// Heaps reset.
+pub(in crate::kernel) static HEAPS: AtomicU64 = AtomicU64::new(0);
+
+/// A single-owner, non-atomic, 2-tier in-place-resetting hash-consed heap.
+/// Tier 0 holds closed values (`top == 0`); Tier 1 holds open values (`top != 0`)
+/// and resets independently in-place without disturbing Tier 0.
+pub(super) struct Heap {
+    pub(super) generation: u64,
+    pub(super) soft0: u32,
+    pub(super) soft1: u32,
+    pub(super) val: Slab<Val>,
+    pub(super) memo: Slab<Memo>,
+    pub(super) top1: Slab<u32>,
+    pub(super) args: Slab<V>,
+    pub(super) env: Slab<Binding>,
+    pub(super) env_top1: Slab<u32>,
+    pub(super) ids0: FlatIndex,
+    pub(super) ids1: FlatIndex,
+    pub(super) eids0: FlatRowIndex,
+    pub(super) eids1: FlatRowIndex,
+    pub(super) wh0: SideMap,
+    pub(super) wh1: SideMap,
+    sub_list: Vec<(Params, Levels)>,
+    sub_map: HashMap<(Params, Levels), u32>,
+    sub_cache: Box<[(u64, Env)]>,
+    roots: Vec<Env>,
+    pub(super) vals0: u32,
+    pub(super) vals1: u32,
+    pub(super) args0_len: u32,
+    pub(super) args1_len: u32,
+    pub(super) rows0: u32,
+    pub(super) rows1: u32,
+    unique: u32,
+    /// The highest visibility limit of the declarations this heap has served.
+    pub(super) limit: u32,
+}
 
 impl Heap {
-    /// A heap that retires past `soft` values, on tables from `pool` if it
-    /// has some of that size.
-    pub(super) fn new(generation: u64, soft: u32, buckets: usize, pool: Arc<Pool>) -> Self {
-        let soft = soft.max(1024);
-        let buckets = buckets.next_power_of_two().max(1024);
-        let reused = {
-            let mut p = pool.spare.lock().unwrap_or_else(|e| e.into_inner());
-            p.retain(|t| t.soft == soft && t.ids.buckets.len() == buckets);
-            p.pop()
-        };
-        let t = match reused {
-            Some(mut t) => {
-                t.reset();
-                t
-            }
-            None => Tables::new(soft, buckets),
-        };
-        let h = Self {
-            generation,
-            soft,
-            val_cap: t.val.len() as u32,
-            row_cap: t.env.len() as u32,
-            args_cap: t.args.len() as u32,
-            sub_cap: t.roots.len() as u32,
-            t: std::mem::ManuallyDrop::new(t),
-            pool,
-            vals: Padded::default(),
-            args_len: Padded::default(),
-            rows: Padded::default(),
-            subs: Mutex::new(Subs { map: HashMap::default(), len: 0 }),
-            fill: Mutex::new(()),
-            unique: AtomicU32::new(0),
-            limit: AtomicU32::new(0),
-        };
-        h.init();
-        h
-    }
-
-    /// Reset a uniquely owned heap in place without allocating a second
-    /// generation (used by private per-worker heaps).
-    pub(super) fn reset_in_place(&mut self) {
-        self.t.used = (
-            self.values().min(self.val_cap),
-            self.row_count().min(self.row_cap),
-            self.subs().min(self.sub_cap),
-        );
-        self.t.args_used = self.args_count().min(self.args_cap);
-        self.t.reset();
-        self.vals.0.store(0, Relaxed);
-        self.rows.0.store(0, Relaxed);
-        self.args_len.0.store(0, Relaxed);
-        self.unique.store(0, Relaxed);
-        self.limit.store(0, Relaxed);
-        {
-            let subs = self.subs.get_mut().unwrap_or_else(|e| e.into_inner());
-            subs.map.clear();
-            subs.len = 0;
+    pub(super) fn new(soft: u32) -> Self {
+        let soft0 = soft.max(4096);
+        let soft1_cap = if soft0 >= 480_000 { 96_000 } else { 76_000 };
+        let soft1 = (soft0 / 4).clamp(16_384, soft1_cap);
+        let init_val0 = ((soft0 as usize) * 8 / 5 + 1).next_power_of_two().max(16384);
+        let init_row0 = ((soft0 as usize) + 1).next_power_of_two().max(16384);
+        let init_val1 = ((soft1 as usize) * 8 / 5 + 1).next_power_of_two().max(16384);
+        let init_row1 = ((soft1 as usize) * 4 / 3 + 1).next_power_of_two().max(16384);
+        Self {
+            generation: 0,
+            soft0,
+            soft1,
+            val: Slab::new(MAX_VALS as usize),
+            memo: Slab::new(MAX_VALS as usize),
+            top1: Slab::new(TIER1_VAL as usize),
+            args: Slab::new(MAX_ARGS as usize),
+            env: Slab::new(MAX_ROWS as usize),
+            env_top1: Slab::new(TIER1_ROW as usize),
+            ids0: FlatIndex::new(init_val0),
+            ids1: FlatIndex::new(init_val1),
+            eids0: FlatRowIndex::new(init_row0),
+            eids1: FlatRowIndex::new(init_row1),
+            wh0: SideMap::default(),
+            wh1: SideMap::default(),
+            sub_list: Vec::new(),
+            sub_map: HashMap::default(),
+            sub_cache: Box::new([]),
+            roots: Vec::new(),
+            vals0: 0,
+            vals1: TIER1_VAL,
+            args0_len: 0,
+            args1_len: TIER1_ARGS,
+            rows0: 0,
+            rows1: TIER1_ROW,
+            unique: 0,
+            limit: 0,
         }
-        self.init();
     }
 
-    fn init(&self) {
+    /// Initialize base entries (`PLACEHOLDER`, root env 0, empty sub 0) on
+    /// first use so idle kernels allocate zero index memory.
+    #[inline]
+    pub(super) fn ensure_ready(&mut self) {
+        if self.vals0 == 0 {
+            self.init_base();
+        }
+    }
+
+    fn init_base(&mut self) {
         // Value 0 marks an absent memo; value 1 is the interned `Sort 0`,
         // also the placeholder of unread environment slots. Row 0 is the
         // empty environment, substitution 0 the empty one.
         let sort = Val::Sort(crate::arena::level::Univ::ZERO);
-        let psort = sort.pack();
-        // SAFETY: not yet published.
-        unsafe { self.val.ptr().write(psort) };
-        self.vals.0.store(2, Relaxed);
-        let mut cur = Cursor { val: (1, 2), ..Cursor::default() };
-        let one = self
-            .intern(&mut cur, || 0, super::fingerprint(sort), |_| false, |id, _| {
-                // SAFETY: a reserved, unpublished slot.
-                unsafe { self.val.ptr().add(id as usize).write(psort) };
-                Ok(())
-            })
-            .ok();
-        debug_assert_eq!(one, Some(super::PLACEHOLDER));
-        // SAFETY: not yet published; reused tables hold an old heap's row.
-        unsafe { self.env.ptr().write(Binding { slot: 0, sub: 0, anc: [0; ANC], top: 0, vmax: 0 }) };
-        self.rows.0.store(1, Relaxed);
-        let mut subs = self.subs.lock().unwrap();
-        subs.map.insert((Params::EMPTY, Levels::EMPTY), 0);
-        subs.len = 1;
+        let hash = super::fingerprint(sort);
+        // SAFETY: indices 0 and 1 are below `MAX_VALS` / `MAX_ROWS`.
+        unsafe {
+            self.val.ptr().write(sort);
+            self.val.ptr().add(1).write(sort);
+            self.env.ptr().write(Binding::new(0, 0, 0, 0, 0));
+        }
+        self.vals0 = 2;
+        self.vals1 = TIER1_VAL;
+        self.args0_len = 0;
+        self.args1_len = TIER1_ARGS;
+        self.rows0 = 1;
+        self.rows1 = TIER1_ROW;
+        self.unique = 0;
+        self.ids0.ensure_table();
+        self.ids1.ensure_table();
+        self.eids0.ensure_table();
+        self.eids1.ensure_table();
+        if self.sub_cache.is_empty() {
+            self.sub_cache = vec![(0u64, 0u32); SUB_CACHE_LEN].into_boxed_slice();
+        }
+        let pos = self.ids0.find_or_slot(hash, |_| false).unwrap_err();
+        self.ids0.insert_at(pos, 1, super::PLACEHOLDER, hash, |_| hash);
+        self.sub_list.push((Params::EMPTY, Levels::EMPTY));
+        self.sub_map.insert((Params::EMPTY, Levels::EMPTY), 0);
+        self.roots.push(0);
     }
 
     #[inline(always)]
     pub(super) fn values(&self) -> u32 {
-        self.vals.0.load(Relaxed)
+        self.vals0 + (self.vals1 - TIER1_VAL)
     }
 
     #[inline(always)]
-    pub(super) fn row_count(&self) -> u32 {
-        self.rows.0.load(Relaxed)
+    pub(super) fn valid_value(&self, v: V) -> bool {
+        if (v & TIER1_VAL) != 0 {
+            v < self.vals1
+        } else {
+            v < self.vals0
+        }
     }
 
+    #[inline(always)]
+    pub(super) fn valid_row(&self, env: Env) -> bool {
+        if (env & TIER1_ROW) != 0 {
+            env < self.rows1
+        } else {
+            env < self.rows0
+        }
+    }
+
+    #[cfg(feature = "attribution")]
     #[inline(always)]
     pub(super) fn args_count(&self) -> u32 {
-        self.args_len.0.load(Relaxed)
+        self.args0_len + (self.args1_len - TIER1_ARGS)
     }
 
-    /// Whether declarations that start now should move to a fresh heap.
-    pub(super) fn retiring(&self) -> bool {
-        self.values() > self.soft || self.row_count() > 2 * self.soft
-    }
-
-    /// Take `n` entries (at least `BLOCK`) of `counter` below `cap` into
-    /// a worker's range.
-    #[cold]
-    fn refill(&self, counter: &Padded, cap: u32, range: &mut (u32, u32), n: u32) -> Result<(), Full> {
-        let _fill = self.fill.lock().unwrap_or_else(|e| e.into_inner());
-        let take = n.max(BLOCK);
-        let start = counter.0.fetch_add(take, Relaxed);
-        if u64::from(start) + u64::from(take) > u64::from(cap) {
-            *range = (0, 0);
-            return Err(Full);
-        }
-        *range = (start, start + take);
-        Ok(())
-    }
-
-    /// Reserve a value slot numbered above `need`.
-    #[inline]
-    fn reserve_value(&self, cur: &mut Cursor, need: u32) -> Result<u32, Full> {
-        if cur.val.0 == cur.val.1 || cur.val.0 <= need {
-            // The counter is past every number given out, `need` included.
-            self.refill(&self.vals, self.val_cap, &mut cur.val, BLOCK)?;
-        }
-        cur.val.0 += 1;
-        Ok(cur.val.0 - 1)
-    }
-
-    /// The value equal to the one `write` makes, which `same` recognises
-    /// by its index, hashed `hash`: an existing one, or a new one `write`
-    /// fills in, given its index. A new value is numbered above `need()`,
-    /// the highest number it contains, so that a value never contains one
-    /// numbered above it: then a value numbered below a fresh local cannot
-    /// contain it. `need` runs only for a new value.
-    #[inline]
-    pub(super) fn intern(
-        &self,
-        cur: &mut Cursor,
-        need: impl FnOnce() -> u32,
-        hash: u32,
-        same: impl Fn(u32) -> bool,
-        write: impl FnOnce(u32, &mut Cursor) -> Result<(), Full>,
-    ) -> Result<V, Full> {
-        self.ids.find_or_add(hash, same, || {
-            let id = self.reserve_value(cur, need())?;
-            write(id, cur)?;
-            Ok(id)
-        })
-    }
-
-    /// The value `same` recognises among those hashed `hash` (0 if none).
     #[inline(always)]
-    pub(super) fn find(&self, hash: u32, same: impl Fn(u32) -> bool) -> V {
-        self.ids.find(hash, same)
+    pub(super) fn subs(&self) -> u32 {
+        self.sub_list.len() as u32
     }
 
-    /// Room for `n` arguments: the index of the first.
-    #[inline]
-    pub(super) fn reserve_args(&self, cur: &mut Cursor, n: u32) -> Result<u32, Full> {
-        if cur.args.1 - cur.args.0 < n {
-            self.refill(&self.args_len, self.args_cap, &mut cur.args, n.max(4 * BLOCK))?;
-        }
-        cur.args.0 += n;
-        Ok(cur.args.0 - n)
-    }
-
-    /// Reserve a row.
-    #[inline]
-    pub(super) fn reserve_row(&self, cur: &mut Cursor) -> Result<Env, Full> {
-        if cur.row.0 == cur.row.1 {
-            self.refill(&self.rows, self.row_cap, &mut cur.row, BLOCK)?;
-        }
-        cur.row.0 += 1;
-        Ok(cur.row.0 - 1)
-    }
-
-    /// The row binding `slot` under `parent`: an existing one, or row
-    /// `make` writes.
-    #[inline]
-    pub(super) fn intern_row(
-        &self,
-        cur: &mut Cursor,
-        slot: V,
-        parent: Env,
-        make: impl FnOnce(Env) -> Result<(), Full>,
-    ) -> Result<Env, Full> {
-        let env = self.env.ptr();
-        self.eids.find_or_add(
-            super::row_hash(slot, parent),
-            |row| {
-                // SAFETY: a published row.
-                let b = unsafe { &*env.add(row as usize) };
-                b.slot == slot && b.anc[0] == parent
-            },
-            || {
-                let id = self.reserve_row(cur)?;
-                make(id)?;
-                Ok(id)
-            },
-        )
-    }
-
-    /// The row binding `slot` under `parent`, if there is one (0 if not).
     #[inline(always)]
-    pub(super) fn find_row(&self, slot: V, parent: Env) -> Env {
+    pub(super) fn over_soft0(&self) -> bool {
+        self.vals0 > self.soft0 || self.rows0 > self.soft0 + (self.soft0 >> 2)
+    }
+
+    #[inline(always)]
+    pub(super) fn over_soft1(&self) -> bool {
+        (self.vals1 - TIER1_VAL) > self.soft1
+            || (self.rows1 - TIER1_ROW) > self.soft1 + (self.soft1 >> 2)
+    }
+
+    /// Reset only Tier 1 (open values & open env rows) in place, keeping 100%
+    /// of Tier 0 closed values, memos, types, WHNFs, and substitutions intact.
+    pub(super) fn reset_tier1(&mut self) {
+        let old_vals1 = (self.vals1 - TIER1_VAL) as usize;
+        let old_rows1 = (self.rows1 - TIER1_ROW) as usize;
+        let old_args1 = (self.args1_len - TIER1_ARGS) as usize;
+        let keep_vals1 = (self.soft1 as usize).next_multiple_of(1024);
+        let keep_rows1 = (self.soft1 as usize).next_multiple_of(1024);
+        let keep_args1 = (self.soft1 as usize * 2 + self.soft1 as usize / 2).next_multiple_of(4096);
+        #[cfg(target_os = "linux")]
+        {
+            self.memo.zero_range(TIER1_VAL as usize, old_vals1.min(keep_vals1));
+            if old_vals1 > keep_vals1 {
+                self.val.release_range(TIER1_VAL as usize + keep_vals1, old_vals1 - keep_vals1);
+                self.memo.release_range(TIER1_VAL as usize + keep_vals1, old_vals1 - keep_vals1);
+                self.top1.release_range(keep_vals1, old_vals1 - keep_vals1);
+            }
+            if old_rows1 > keep_rows1 {
+                self.env.release_range(TIER1_ROW as usize + keep_rows1, old_rows1 - keep_rows1);
+                self.env_top1.release_range(keep_rows1, old_rows1 - keep_rows1);
+            }
+            if old_args1 > keep_args1 {
+                self.args.release_range(TIER1_ARGS as usize + keep_args1, old_args1 - keep_args1);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (keep_vals1, keep_rows1, keep_args1, old_rows1, old_args1);
+            self.memo.zero_range(TIER1_VAL as usize, old_vals1);
+        }
+        let target1 = self.ids1.init_slots;
+        self.ids1.clear();
+        self.eids1.clear();
+        self.wh1.clear(target1.max(65536));
+        self.vals1 = TIER1_VAL;
+        self.args1_len = TIER1_ARGS;
+        self.rows1 = TIER1_ROW;
+        self.unique = 0;
+    }
+
+    /// Reset both Tier 0 and Tier 1 in place, zeroing active memos and
+    /// releasing any over-limit slab pages back to the OS.
+    pub(super) fn reset_in_place(&mut self) {
+        if std::env::var_os("AITP_HC_HEAPS").is_some() {
+            eprintln!(
+                "HEAP gen {} vals0={} vals1={} rows0={} rows1={} args0={} subs={}",
+                self.generation,
+                self.vals0,
+                self.vals1 - TIER1_VAL,
+                self.rows0,
+                self.rows1 - TIER1_ROW,
+                self.args0_len,
+                self.sub_list.len()
+            );
+        }
+        HEAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.reset_tier1();
+        let old_vals0 = self.vals0 as usize;
+        let old_rows0 = self.rows0 as usize;
+        let old_args0 = self.args0_len as usize;
+        let keep_vals0 = (self.soft0 as usize).next_multiple_of(1024);
+        let keep_rows0 = (self.soft0 as usize).next_multiple_of(1024);
+        let keep_args0 = (self.soft0 as usize * 2 + self.soft0 as usize / 2).next_multiple_of(4096);
+        #[cfg(target_os = "linux")]
+        {
+            self.memo.zero_range(0, old_vals0.min(keep_vals0));
+            if old_vals0 > keep_vals0 {
+                self.val.release_range(keep_vals0, old_vals0 - keep_vals0);
+                self.memo.release_range(keep_vals0, old_vals0 - keep_vals0);
+            }
+            if old_rows0 > keep_rows0 {
+                self.env.release_range(keep_rows0, old_rows0 - keep_rows0);
+            }
+            if old_args0 > keep_args0 {
+                self.args.release_range(keep_args0, old_args0 - keep_args0);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (keep_vals0, keep_rows0, keep_args0, old_rows0, old_args0);
+            self.memo.zero_range(0, old_vals0);
+        }
+        let target0 = self.ids0.init_slots;
+        self.ids0.clear();
+        self.eids0.clear();
+        self.wh0.clear(target0 / 2);
+        self.sub_list.clear();
+        self.sub_map.clear();
+        if !self.sub_cache.is_empty() {
+            self.sub_cache.fill((0, 0));
+        }
+        self.roots.clear();
+        self.limit = 0;
+        self.generation += 1;
+        self.init_base();
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_value0(&mut self) -> V {
+        let id = self.vals0;
+        if id < TIER1_VAL - 1 {
+            self.vals0 = id + 1;
+            id
+        } else {
+            TIER1_VAL - 1
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_value1(&mut self) -> V {
+        let id = self.vals1;
+        if id < MAX_VALS - 1 {
+            self.vals1 = id + 1;
+            id
+        } else {
+            MAX_VALS - 1
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_args0(&mut self, n: u32) -> u32 {
+        let start = self.args0_len;
+        if let Some(end) = start.checked_add(n)
+            && end <= TIER1_ARGS
+        {
+            self.args0_len = end;
+            start
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_args1(&mut self, n: u32) -> u32 {
+        let start = self.args1_len;
+        if let Some(end) = start.checked_add(n)
+            && end <= MAX_ARGS
+        {
+            self.args1_len = end;
+            start
+        } else {
+            TIER1_ARGS
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_row0(&mut self) -> Env {
+        let id = self.rows0;
+        if id < TIER1_ROW - 1 {
+            self.rows0 = id + 1;
+            id
+        } else {
+            TIER1_ROW - 1
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_row1(&mut self) -> Env {
+        let id = self.rows1;
+        if id < MAX_ROWS - 1 {
+            self.rows1 = id + 1;
+            id
+        } else {
+            MAX_ROWS - 1
+        }
+    }
+
+    /// Recompute the hash of an already-stored value (used only on cold
+    /// `FlatIndex::grow`).
+    #[inline]
+    pub(super) fn value_hash(val: *const Val, args: *const V, id: u32) -> u32 {
+        // SAFETY: `id` is an initialized entry in `val` (and `args` for App).
+        match unsafe { *val.add(id as usize) } {
+            Val::App(f, start, n) => {
+                let xs = unsafe { std::slice::from_raw_parts(args.add(start as usize), n as usize) };
+                super::app_hash_t1(f, xs).0
+            }
+            t => super::fingerprint(t),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn find_row_or_slot(&self, slot: V, parent: Env, is_t1: bool) -> Result<Env, usize> {
         let env = self.env.ptr();
-        self.eids.find(super::row_hash(slot, parent), |row| {
+        let eids = if is_t1 { &self.eids1 } else { &self.eids0 };
+        eids.find_or_slot(super::row_hash(slot, parent), |row| {
             // SAFETY: a published row.
-            let b = unsafe { &*env.add(row as usize) };
-            b.slot == slot && b.anc[0] == parent
+            unsafe { *env.add(row as usize) }.matches(slot, parent)
         })
     }
 
-    /// The root row of substitution `sub`.
-    pub(super) fn root(&self, cur: &mut Cursor, sub: u32) -> Result<Env, Full> {
-        // SAFETY: `sub` was given out by `bind`, below its capacity.
-        let cell = unsafe { &*self.roots.ptr().add(sub as usize) };
-        let env = cell.load(Acquire);
+    /// The root row of substitution `sub` (always Tier 0, `top == 0`).
+    #[inline]
+    pub(super) fn root(&mut self, sub: u32) -> Env {
+        let env = self.roots[sub as usize];
         if env != 0 {
-            return Ok(env);
+            return env;
         }
-        let id = self.reserve_row(cur)?;
-        // SAFETY: a fresh row.
+        let id = self.alloc_row0();
+        // SAFETY: `id < TIER1_ROW`.
         unsafe {
-            self.env.ptr().add(id as usize).write(Binding { slot: 0, sub, anc: [id; ANC], top: 0, vmax: 0 });
+            self.env.ptr().add(id as usize).write(Binding::new(0, id, id, id, sub));
         }
-        match cell.compare_exchange(0, id, Release, Acquire) {
-            Ok(_) => Ok(id),
-            Err(now) => Ok(now),
+        self.roots[sub as usize] = id;
+        id
+    }
+
+    /// Fast direct-mapped lookup of the root row for `(params, levels)`.
+    #[inline(always)]
+    pub(super) fn root_for(&mut self, params: Params, levels: Levels) -> Env {
+        let key = u64::from(params.raw()) | (u64::from(levels.raw()) << 32);
+        if key == 0 {
+            return 0;
         }
+        let slot = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SUB_CACHE_BITS)) as usize;
+        // SAFETY: `init_base` allocates `sub_cache` with length `SUB_CACHE_LEN`.
+        let &(k, env) = unsafe { self.sub_cache.get_unchecked(slot) };
+        if k == key {
+            return env;
+        }
+        self.root_for_slow(params, levels, key, slot)
+    }
+
+    #[inline(never)]
+    fn root_for_slow(&mut self, params: Params, levels: Levels, key: u64, slot: usize) -> Env {
+        let sub = self.bind(params, levels);
+        let env = if sub == 0 { 0 } else { self.root(sub) };
+        unsafe {
+            *self.sub_cache.get_unchecked_mut(slot) = (key, env);
+        }
+        env
     }
 
     /// The number of the substitution of `levels` for `params`.
-    pub(super) fn bind(&self, params: Params, levels: Levels) -> Result<u32, Full> {
-        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&s) = subs.map.get(&(params, levels)) {
-            return Ok(s);
-        }
-        let s = subs.len;
-        if s >= self.sub_cap {
-            drop(subs);
-            return Err(Full);
-        }
-        // SAFETY: below capacity; published under the lock and through rows.
-        unsafe { self.sub_list.ptr().add(s as usize).write((params, levels)) };
-        subs.len += 1;
-        subs.map.insert((params, levels), s);
-        Ok(s)
-    }
-
     #[inline]
+    pub(super) fn bind(&mut self, params: Params, levels: Levels) -> u32 {
+        if let Some(&s) = self.sub_map.get(&(params, levels)) {
+            return s;
+        }
+        let s = self.sub_list.len() as u32;
+        assert!(s <= Binding::MAX_SUBS, "hc substitution limit exceeded");
+        self.sub_list.push((params, levels));
+        self.roots.push(0);
+        self.sub_map.insert((params, levels), s);
+        s
+    }
+
+    #[inline(always)]
     pub(super) fn sub(&self, sub: u32) -> (Params, Levels) {
-        // SAFETY: `sub` was given out by `bind`.
-        unsafe { *self.sub_list.ptr().add(sub as usize) }
-    }
-
-    pub(super) fn subs(&self) -> u32 {
-        self.subs.lock().unwrap_or_else(|e| e.into_inner()).len
-    }
-
-    /// Take the pages of a freed heap's tables that fill in order, as
-    /// entries past those handed out: faulting fresh pages in costs more
-    /// than moving written ones, and a freed heap's pages kept for reuse
-    /// would count twice in the resident set. Entries that must read zero
-    /// before they are written are zeroed.
-    fn take_pages(&self, t: &mut Tables) {
-        // Entries per page boundary common to every table moved.
-        const UNIT: usize = 1024;
-        let up = |n: u32| (n as usize).next_multiple_of(UNIT);
-        let _fill = self.fill.lock().unwrap_or_else(|e| e.into_inner());
-        // Only as many entries as the heap is likely to fill before it
-        // retires: pages past those would stay resident unused.
-        let want = |used: u32, cap: u32, per_value: f64| {
-            let end = (f64::from(self.soft) * per_value * 1.1) as usize;
-            (up(used), end.min(cap as usize))
-        };
-        let (vals, rows, _) = t.used;
-        let (at, end) = want(self.vals.0.load(Relaxed), self.val_cap, 1.0);
-        let n = up(vals).min(end.saturating_sub(at) / UNIT * UNIT);
-        if n > 0 {
-            t.val.give(n, &self.val, at);
-            t.ids.links.give(n, &self.ids.links, at);
-            if t.memo.give(n, &self.memo, at) {
-                self.memo.zero_range(at, n);
-            }
-        }
-        let (at, end) = want(self.rows.0.load(Relaxed), self.row_cap, 1.0);
-        let n = up(rows).min(end.saturating_sub(at) / UNIT * UNIT);
-        if n > 0 {
-            t.env.give(n, &self.env, at);
-            t.eids.links.give(n, &self.eids.links, at);
-            if t.pads.give(n, &self.pads, at) {
-                self.pads.zero_range(at, n);
-            }
-        }
-        let (at, end) = want(self.args_len.0.load(Relaxed), self.args_cap, 3.0);
-        let n = up(t.args_used).min(end.saturating_sub(at) / UNIT * UNIT);
-        if n > 0 {
-            t.args.give(n, &self.args, at);
-        }
-        // What was not given goes back to the system: the next heap that
-        // takes these tables gets pages from the heap freed before it.
-        for slab in [&mut t.val as &mut dyn Release, &mut t.memo, &mut t.args, &mut t.env, &mut t.pads, &mut t.ids.links, &mut t.eids.links] {
-            slab.release();
-        }
-        t.used.0 = 0;
-        t.used.1 = 0;
+        self.sub_list[sub as usize]
     }
 
     /// A fresh unique local number.
-    pub(super) fn unique(&self) -> u32 {
-        self.unique.fetch_add(1, Relaxed) + 1
-    }
-}
-
-/// Heaps retired.
-pub(in crate::kernel) static HEAPS: AtomicU64 = AtomicU64::new(0);
-
-/// Where the workers of a parallel check find the current heap.
-pub(in crate::kernel) struct HeapSlot {
-    current: Mutex<Option<Arc<Heap>>>,
-    generation: AtomicU64,
-    max: u32,
-    /// The size of the first heap.
-    start: u32,
-    pool: Arc<Pool>,
-    /// Whether the heaps' indexes have a bucket for every value they can
-    /// hold.
-    dense: bool,
-    /// True when a single worker exclusively owns the heap (so `current` does
-    /// not hold a second `Arc` reference and `reset_in_place` always succeeds).
-    private: bool,
-}
-
-impl HeapSlot {
-    pub(in crate::kernel) fn new(max: u32) -> Self {
-        Self::make(max, 1 << 16, false, false)
-    }
-
-    /// A private slot owned by one worker; its heaps reset in place once they
-    /// reach `max`, avoiding a second resident generation.
-    pub(in crate::kernel) fn private(max: u32) -> Self {
-        Self::make(max, 1 << 16, false, true)
-    }
-
-    /// A slot whose heaps all have `size` values.
-    pub(super) fn fixed(size: u32) -> Self {
-        Self::make(size, size, true, false)
-    }
-
-    fn make(max: u32, start: u32, dense: bool, private: bool) -> Self {
-        let pool = Arc::new(Pool::default());
-        let size = start.min(max);
-        let first = Arc::new(Heap::new(0, size, Self::buckets(size, dense), pool.clone()));
-        *pool.current.lock().unwrap() = Arc::downgrade(&first);
-        Self {
-            current: Mutex::new(Some(first)),
-            generation: AtomicU64::new(0),
-            max,
-            start,
-            pool,
-            dense,
-            private,
-        }
-    }
-
     #[inline(always)]
-    pub(in crate::kernel) fn max(&self) -> u32 {
-        self.max
-    }
-
-    /// The index buckets of a heap of `size` values: one per value it can
-    /// hold if it never retires (a declaration's own heap, which fills up
-    /// in one go), else one per value of its size.
-    fn buckets(size: u32, dense: bool) -> usize {
-        if dense { size as usize * ROOM as usize } else { size as usize }
-    }
-
-    /// The size of the heap of a generation: small first, so that small
-    /// inputs stay small, doubling up to `max`.
-    fn size(generation: u64, max: u32) -> u32 {
-        let start = 1u64 << 16;
-        (start << generation.min(32)).min(u64::from(max)) as u32
-    }
-
-    #[inline(always)]
-    pub(super) fn generation(&self) -> u64 {
-        self.generation.load(Acquire)
-    }
-
-    pub(super) fn current(&self) -> Arc<Heap> {
-        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if self.private {
-            guard.take().expect("private heap already taken")
-        } else {
-            guard.as_ref().expect("shared heap").clone()
-        }
-    }
-
-    /// Retire `old` if it is still the current heap; the current heap.
-    pub(super) fn retire(&self, old: &Heap) -> Arc<Heap> {
-        let start = self.start;
-        self.replace(old, |next| Self::size(next, self.max).max(start))
-    }
-
-    fn replace(&self, old: &Heap, size: impl FnOnce(u64) -> u32) -> Arc<Heap> {
-        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if self.private {
-            HEAPS.fetch_add(1, Relaxed);
-            let next = old.generation + 1;
-            let size = size(next);
-            let fresh = Arc::new(Heap::new(next, size, Self::buckets(size, self.dense), self.pool.clone()));
-            *self.pool.current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&fresh);
-            self.generation.store(next, Release);
-            return fresh;
-        }
-        let cur = current.as_mut().expect("shared heap");
-        if cur.generation == old.generation {
-            HEAPS.fetch_add(1, Relaxed);
-            if std::env::var_os("AITP_HC_HEAPS").is_some() {
-                eprintln!("HEAP gen {} values {} rows {} args {} subs {}", old.generation, old.values(), old.row_count(), old.args_count(), old.subs());
-            }
-            let next = old.generation + 1;
-            let size = size(next);
-            *cur = Arc::new(Heap::new(next, size, Self::buckets(size, self.dense), self.pool.clone()));
-            *self.pool.current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(cur);
-            self.generation.store(next, Release);
-        }
-        cur.clone()
+    pub(super) fn unique(&mut self) -> u32 {
+        self.unique += 1;
+        self.unique
     }
 }

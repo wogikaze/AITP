@@ -66,8 +66,6 @@ fn default_threads(size: usize, skip: bool) -> usize {
     let all = std::thread::available_parallelism().map_or(1, |n| n.get().min(24));
     if skip || size == 0 {
         all.min(8)
-    } else if size >= (256 << 20) {
-        all.min(8)
     } else if size >= (16 << 20) {
         all.min(4)
     } else if size >= (1 << 20) {
@@ -635,7 +633,11 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
 
 /// Check deferred declarations on `threads` threads; the failure of the
 /// earliest failing one, as checking them in order would report.
-pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usize) -> Option<Error> {
+pub(crate) fn check_parallel(
+    kernel: &mut Kernel,
+    mut tasks: Vec<Task>,
+    threads: usize,
+) -> Option<Error> {
     crate::profile_span!("parallel_check");
     use std::sync::{
         Mutex,
@@ -648,7 +650,10 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
     }
     let seed = {
         crate::profile_span!("scheduler_seed");
-        kernel.seed()
+        kernel.compact_arena(&mut tasks);
+        let seed = kernel.seed();
+        kernel.release_hc();
+        seed
     };
     // With `AITP_ORDER=namespace`, group tasks by their first two namespace
     // components (preserving first-seen group order and file order within
@@ -656,9 +661,9 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
     // checker keeps its heap while the visibility limit only moves forward,
     // and nearby declarations share the most. `first_fail_idx` still tracks
     // the earliest original index so verdicts remain deterministic.
-    let order: Vec<usize> = if tasks.len() >= 256
-        && std::env::var("AITP_ORDER").is_ok_and(|v| v == "namespace")
-    {
+    let namespace_order = tasks.len() >= 256
+        && std::env::var("AITP_ORDER").is_ok_and(|v| v == "namespace");
+    let order: Vec<usize> = if namespace_order {
         let mut group_id: crate::hash::HashMap<&'static str, usize> =
             crate::hash::HashMap::default();
         let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -680,11 +685,11 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
     } else {
         (0..tasks.len()).collect()
     };
-    // Each worker checks a contiguous part of `order`, so related
-    // declarations meet the same session and their order only moves
-    // forward (a session ends when it goes back). A worker that runs out
-    // takes the second half of the largest part left.
+    let use_sliding = !namespace_order && !std::env::var("AITP_SLIDING").is_ok_and(|v| v == "0");
+    let eager_metas = seed.arena_nodes() < 2_000_000
+        || std::env::var("AITP_EAGER_METAS").is_ok_and(|v| v == "1");
     let parts: Mutex<Vec<std::ops::Range<usize>>> = Mutex::new(Vec::new());
+    let next_pos = AtomicUsize::new(0);
     let worker_ids = AtomicUsize::new(0);
     // A declaration identical to an earlier one (kind, universe parameters,
     // type and value) is well typed if that one is, as the environment only
@@ -736,12 +741,155 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
         "event":"scheduler", "workers":worker_count, "tasks":tasks.len(),
         "task_bytes":tasks.capacity() * size_of::<Task>(),
     }));
-    *parts.lock().unwrap() = (0..worker_count)
-        .map(|w| order.len() * w / worker_count..order.len() * (w + 1) / worker_count)
-        .collect();
+    let active_lo: Vec<AtomicUsize> = (0..worker_count).map(|_| AtomicUsize::new(usize::MAX)).collect();
+    let active_hi: Vec<AtomicUsize> = (0..worker_count).map(|_| AtomicUsize::new(0)).collect();
+    // Gap eviction: whenever ~1M expressions have been checked across all
+    // workers, evict every range in `[EVICT_PRELUDE_IE .. max_claimed]` that
+    // lies outside all workers' active `[lo..hi]` windows. This drops both
+    // completed gaps behind fast workers (even if one worker stalls on a slow
+    // proof) AND earlier cold pages re-faulted by cross-module unfolds.
+    const WAVE_ALIGN: usize = 65_536;
+    const EVICT_MARGIN_IE: usize = WAVE_ALIGN;
+    const EVICT_STEP_IE: usize = WAVE_ALIGN;
+    let arena_total = seed.arena_nodes();
+    let evict_start = seed.evict_start_ie().max(WAVE_ALIGN).min(arena_total);
+    let max_claimed_ie = AtomicUsize::new(evict_start);
+    let checked_since_evict = AtomicUsize::new(0);
+    let evict_lock = Mutex::new(());
+    let metas_filled_to = Mutex::new(evict_start);
+    if use_sliding && !eager_metas && seed.evict_start_ie() == 0 {
+        // Uncompacted arena: fill prelude metadata once before workers start.
+        seed.fill_arena_metas_range(0, evict_start);
+    }
+    if !use_sliding {
+        *parts.lock().unwrap() = (0..worker_count)
+            .map(|w| order.len() * w / worker_count..order.len() * (w + 1) / worker_count)
+            .collect();
+    }
     let claim = |worker: usize, size: usize| -> Option<std::ops::Range<usize>> {
         #[cfg(feature = "attribution")]
         let wait = std::time::Instant::now();
+        if use_sliding {
+            loop {
+                let cur = next_pos.load(Relaxed);
+                if cur >= order.len() {
+                    active_lo[worker].store(usize::MAX, Relaxed);
+                    active_hi[worker].store(0, Relaxed);
+                    return None;
+                }
+                let rem = order.len() - cur;
+                let step = if rem < size * worker_count * 2 {
+                    (rem / (worker_count * 2)).max(16).min(size)
+                } else {
+                    size
+                }
+                .min(rem);
+                if next_pos
+                    .compare_exchange_weak(cur, cur + step, Relaxed, Relaxed)
+                    .is_ok()
+                {
+                    let mut max_proof_ie = 0usize;
+                    for &i in &order[cur..cur + step] {
+                        let m = tasks[i].max_expr_index();
+                        if m >= evict_start && m > max_proof_ie {
+                            max_proof_ie = m;
+                        }
+                    }
+                    let delta = if max_proof_ie >= evict_start {
+                        let hi_ie = max_proof_ie
+                            .saturating_add(1)
+                            .next_multiple_of(WAVE_ALIGN)
+                            .min(arena_total);
+                        let prev_max = max_claimed_ie.fetch_max(hi_ie, Relaxed);
+                        let lo_ie = prev_max
+                            .min(hi_ie)
+                            .saturating_sub(EVICT_MARGIN_IE)
+                            .max(evict_start);
+                        active_lo[worker].store(lo_ie, std::sync::atomic::Ordering::Release);
+                        active_hi[worker].store(hi_ie, std::sync::atomic::Ordering::Release);
+                        if !eager_metas {
+                            let fill_range = {
+                                let mut filled = metas_filled_to.lock().unwrap();
+                                if hi_ie > *filled {
+                                    let from = *filled;
+                                    *filled = hi_ie;
+                                    Some((from, hi_ie))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((from, to)) = fill_range {
+                                seed.fill_arena_metas_range(from, to);
+                            }
+                        }
+                        hi_ie.saturating_sub(prev_max)
+                    } else {
+                        active_lo[worker].store(usize::MAX, std::sync::atomic::Ordering::Release);
+                        active_hi[worker].store(0, std::sync::atomic::Ordering::Release);
+                        0
+                    };
+                    if delta > 0
+                        && checked_since_evict.fetch_add(delta, Relaxed) + delta >= EVICT_STEP_IE
+                        && let Ok(_guard) = evict_lock.try_lock()
+                    {
+                        checked_since_evict.store(0, Relaxed);
+                        let limit = max_claimed_ie.load(Relaxed);
+                        let mut busy = [(0usize, 0usize); 32];
+                        let mut n_busy = 0usize;
+                        for w in 0..worker_count.min(32) {
+                            let alo = active_lo[w].load(std::sync::atomic::Ordering::Acquire);
+                            let ahi = active_hi[w].load(std::sync::atomic::Ordering::Acquire);
+                            if alo < ahi {
+                                busy[n_busy] = (alo, ahi);
+                                n_busy += 1;
+                            }
+                        }
+                        busy[..n_busy].sort_unstable();
+                        let pre_rss = if std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1") {
+                            std::fs::read_to_string("/proc/self/status").ok().map(|st| {
+                                let pick = |k: &str| {
+                                    st.lines().find(|l| l.starts_with(k)).unwrap_or("").trim().to_string()
+                                };
+                                format!("pre={} {}", pick("RssFile:"), pick("VmHWM:"))
+                            })
+                        } else {
+                            None
+                        };
+                        let mut cursor = evict_start;
+                        let mut evicted_ie = 0usize;
+                        for &(alo, ahi) in &busy[..n_busy] {
+                            let end = alo.min(limit) & !511;
+                            if end > cursor {
+                                seed.evict_arena_range(cursor, end);
+                                evicted_ie += end - cursor;
+                            }
+                            cursor = cursor.max(ahi);
+                        }
+                        if limit > cursor {
+                            let end = limit & !511;
+                            if end > cursor {
+                                seed.evict_arena_range(cursor, end);
+                                evicted_ie += end - cursor;
+                            }
+                        }
+                        if let Some(pre) = pre_rss {
+                            if let Ok(st) = std::fs::read_to_string("/proc/self/status") {
+                                let pick = |k: &str| {
+                                    st.lines().find(|l| l.starts_with(k)).unwrap_or("").trim().to_string()
+                                };
+                                eprintln!(
+                                    "[aitp evict] limit={} ev={} {} | post={} {} {} {}",
+                                    limit, evicted_ie, pre, pick("VmRSS:"), pick("VmHWM:"), pick("RssAnon:"), pick("RssFile:")
+                                );
+                            }
+                        }
+                    }
+                    #[cfg(feature = "attribution")]
+                    crate::attribution::queued(wait.elapsed().as_nanos() as u64);
+                    return Some(cur..cur + step);
+                }
+            }
+        }
         let mut parts = parts.lock().unwrap();
         #[cfg(feature = "attribution")]
         crate::attribution::queued(wait.elapsed().as_nanos() as u64);
@@ -810,10 +958,12 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                             total: worker_count,
                         };
                         diag::worker_thread();
-                        // Each worker first computes its share of the node
-                        // metadata loading left for later; other workers
-                        // compute what they need before then on demand.
-                        seed.fill_arena_metas(next_slice.fetch_add(1, Relaxed), worker_count);
+                        // Small arenas compute metadata eagerly; large arenas
+                        // compute it lazily on demand so completed pages can be
+                        // evicted behind the file-order sliding window.
+                        if eager_metas {
+                            seed.fill_arena_metas(next_slice.fetch_add(1, Relaxed), worker_count);
+                        }
                         let mut kernel = Some(Kernel::from_seed(&seed, Some(WORKER_RECURSION)));
                         let mut since_renewal = 0;
                         // Each worker takes runs of consecutive declarations,
@@ -822,7 +972,14 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                         let worker = worker_ids.fetch_add(1, Relaxed);
                         #[cfg(feature = "attribution")]
                         crate::attribution::worker(worker);
-                        let chunk = chunk_override().or_else(|| force.then_some(1)).unwrap_or(16);
+                        let default_chunk = if use_sliding {
+                            (tasks.len() / (worker_count * 24)).clamp(64, 768)
+                        } else {
+                            16
+                        };
+                        let chunk = chunk_override()
+                            .or_else(|| force.then_some(1))
+                            .unwrap_or(default_chunk);
                         let mut claimed = 0..0;
                         let mut local_done = 0usize;
                         let cost = crate::declcost::enabled().then(crate::declcost::Counter::new);

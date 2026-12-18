@@ -13,7 +13,7 @@ impl Kernel {
         // Disjoint declarations share canonical universe parameters, so
         // that they share values.
         let canon = self.h_canonical(params.len());
-        let ctx = self.h_root(Params::from_names(params), canon)?;
+        let ctx = self.h_root(Params::from_names(params), canon);
         let tyv = self.h_eval(ty, ctx)?;
         let level = self.h_sort(tyv)?;
         if theorem && !self.h_zero(level)? {
@@ -40,30 +40,37 @@ impl Kernel {
 
     /// The type of a value already known to be well typed: for conversion
     /// only, never as evidence that a part of a declaration is well typed.
+    #[inline(always)]
     pub(super) fn h_known_type(&mut self, v: V) -> R<V> {
         let ty = self.h_memo_ty(v);
-        hc_count!(if ty != 0 { Counter::TyHit } else { Counter::TyMiss });
         if ty != 0 {
+            hc_count!(Counter::TyHit);
             return Ok(ty & !ABS);
         }
+        hc_count!(Counter::TyMiss);
+        self.h_known_type_miss(v)
+    }
+
+    #[inline(never)]
+    fn h_known_type_miss(&mut self, v: V) -> R<V> {
         self.h_start()?;
         let t = match self.h_node(v) {
             Local(_, ty) => ty,
-            Sort(l) => self.h_v(Sort(Univ::succ(l)))?,
+            Sort(l) => self.h_v_sort(Univ::succ(l)),
             Const(n, us) => self.h_const_type(n, us)?,
-            App(..) => self.h_infer_app::<false>(v)?,
+            App(f, start, n) => self.h_infer_app::<false>(f, start, n)?,
             Pi(d, s) => {
-                let x = self.h_eigen(d, self.h_top(v))?;
+                let x = self.h_eigen(d, self.h_top(v));
                 let b = self.h_inst(s, x)?;
                 let u = self.h_known_sort(d)?;
                 let w = self.h_known_sort(b)?;
-                self.h_v(Sort(Univ::imax(u, w)))?
+                self.h_v_sort(Univ::imax(u, w))
             }
             Lam(d, s) => {
-                let x = self.h_eigen(d, self.h_top(v))?;
+                let x = self.h_eigen(d, self.h_top(v));
                 let b = self.h_inst(s, x)?;
                 let ty = self.h_known_type(b)?;
-                self.h_abstract_pi(x, ty)?
+                self.h_abstract_pi(x, ty)
             }
             Let(_, _, b) => self.h_known_type(b)?,
             Proj(n, i, x) => self.h_project_type(n, i, x, true)?,
@@ -87,28 +94,73 @@ impl Kernel {
 
     /// Whether `t` (a type) is a proposition.
     pub(super) fn h_prop(&mut self, t: V) -> R<bool> {
+        match self.h_node(t) {
+            Sort(_) => return Ok(false),
+            Const(n, _) => {
+                if let Some(fc) = self.fast_const(n) {
+                    if fc.flags & FLAG_NEVER_PROP != 0 {
+                        return Ok(false);
+                    }
+                    if fc.prop_arity == 1 {
+                        return Ok(true);
+                    }
+                }
+            }
+            App(f, _, len) => {
+                if let Const(n, _) = self.h_node(f)
+                    && let Some(fc) = self.fast_const(n)
+                {
+                    if fc.flags & FLAG_NEVER_PROP != 0 {
+                        if (fc.flags & FLAG_INDUCTIVE) != 0
+                            || (fc.prop_arity != 0 && len < u32::from(fc.prop_arity))
+                        {
+                            return Ok(false);
+                        }
+                    } else if fc.prop_arity != 0 && len + 1 == u32::from(fc.prop_arity) {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => {}
+        }
         let l = self.h_known_sort(t)?;
         self.h_zero(l)
     }
 
+    #[inline(always)]
     pub(super) fn h_check(&mut self, v: V, t: V) -> R<()> {
         let known = self.h_memo_ty(v);
-        hc_count!(if matches!(known, 1..ABS) { Counter::TyHit } else { Counter::TyMiss });
         if t == known {
+            hc_count!(Counter::TyHit);
             return Ok(());
         }
-        if !matches!(known, 1..ABS) {
-            if matches!(self.h_node(v), Lam(..) | Let(..)) {
-                let hit = self.hc.checked_binders.get(v);
-                hc_count!(if hit.is_some() { Counter::CheckedBindersHit } else { Counter::CheckedBindersMiss });
-                if let Some(prev) = hit
-                    && self.h_eq(prev, t)?
-                {
-                    return Ok(());
-                }
-            }
+        self.h_check_miss(v, t, known)
+    }
+
+    #[inline(never)]
+    fn h_check_miss(&mut self, v: V, t: V, known: V) -> R<()> {
+        hc_count!(if matches!(known, 1..ABS) { Counter::TyHit } else { Counter::TyMiss });
+        let ty = if matches!(known, 1..ABS) {
+            known
+        } else {
             match self.h_node(v) {
+                Local(_, ty) => {
+                    if ty == t {
+                        return Ok(());
+                    }
+                    ty
+                }
                 Lam(d, s) => {
+                    if let Some(&prev) = lookup!(
+                        "checked_binders",
+                        CheckedBindersHit,
+                        CheckedBindersMiss,
+                        self.hc.checked_binders,
+                        &v
+                    ) && self.h_eq(prev, t)?
+                    {
+                        return Ok(());
+                    }
                     let (e, r) = self.h_pi(t)?;
                     if d != e {
                         self.h_sort(d)?;
@@ -116,7 +168,7 @@ impl Kernel {
                             stop!();
                         }
                     }
-                    let x = self.h_eigen(d, merge(self.h_top(v), self.h_top(t)))?;
+                    let x = self.h_eigen(d, merge(self.h_top(v), self.h_top(t)));
                     let rhs = self.h_inst(s, x)?;
                     let out = self.h_inst(r, x)?;
                     self.h_start()?;
@@ -126,6 +178,16 @@ impl Kernel {
                     return Ok(());
                 }
                 Let(d, x, b) => {
+                    if let Some(&prev) = lookup!(
+                        "checked_binders",
+                        CheckedBindersHit,
+                        CheckedBindersMiss,
+                        self.hc.checked_binders,
+                        &v
+                    ) && self.h_eq(prev, t)?
+                    {
+                        return Ok(());
+                    }
                     self.h_sort(d)?;
                     self.h_check(x, d)?;
                     self.h_start()?;
@@ -134,10 +196,9 @@ impl Kernel {
                     self.hc.checked_binders.insert(v, t);
                     return Ok(());
                 }
-                _ => {}
+                _ => self.h_infer(v)?,
             }
-        }
-        let ty = self.h_infer(v)?;
+        };
         if !self.h_eq(ty, t)? {
             if super::debug() {
                 eprintln!(
@@ -170,7 +231,7 @@ impl Kernel {
             stop!();
         }
         let (params, Some(ty)) = (fc.params, fc.ty) else { stop!() };
-        let root = self.h_root(params, us)?;
+        let root = self.h_root(params, us);
         self.h_eval(ty, root)
     }
 
@@ -179,7 +240,7 @@ impl Kernel {
         if !self.has_nat() || self.fast_const(nat).is_none() {
             stop!();
         }
-        Ok(self.h_v(Const(nat, Levels::EMPTY))?)
+        Ok(self.h_v_const(nat, Levels::EMPTY))
     }
 
     fn h_string_type(&mut self) -> R<V> {
@@ -187,15 +248,12 @@ impl Kernel {
         if self.fast_const(string).is_none() {
             stop!();
         }
-        Ok(self.h_v(Const(string, Levels::EMPTY))?)
+        Ok(self.h_v_const(string, Levels::EMPTY))
     }
 
     /// The type of an application, carrying the function's telescope as
     /// syntax and an environment so that only its result is built.
-    fn h_infer_app<const VERIFY: bool>(&mut self, v: V) -> R<V> {
-        let App(f, start, n) = self.h_node(v) else {
-            unreachable!()
-        };
+    fn h_infer_app<const VERIFY: bool>(&mut self, f: V, start: u32, n: u32) -> R<V> {
         let mut i = start as usize;
         let end = i + n as usize;
         let mut ty = if VERIFY {
@@ -215,85 +273,67 @@ impl Kernel {
                 continue;
             }
             let mut e = expr(scope.0);
-            let mut env = self.h_extend(scope.1, arg, e)?;
+            if !VERIFY {
+                let start_i = i - 1;
+                while i < end {
+                    let Some((_, b)) = self.arena.pi(e) else {
+                        break;
+                    };
+                    e = b;
+                    i += 1;
+                }
+                ty = self.h_eval_with_args_range(scope.1, start_i, i, e)?;
+                continue;
+            }
+            let mut env = self.h_extend(scope.1, arg, e);
             while i < end {
-                let Node::Pi(d, b) = self.arena.get(e) else {
+                let Some((d, b)) = self.arena.pi(e) else {
                     break;
                 };
                 let x = self.h_arg(i);
                 i += 1;
-                if VERIFY {
-                    let d = self.h_eval(d, env)?;
-                    self.h_check(x, d)?;
-                }
+                let d = self.h_eval(d, env)?;
+                self.h_check(x, d)?;
                 e = b;
-                env = self.h_extend(env, x, e)?;
+                env = self.h_extend(env, x, e);
             }
             ty = self.h_eval(e, env)?;
         }
         Ok(ty)
     }
 
+    #[inline(always)]
     pub(super) fn h_infer(&mut self, v: V) -> R<V> {
         let m = self.h_memo_ty(v);
-        hc_count!(if m != 0 && m & ABS == 0 { Counter::TyHit } else { Counter::TyMiss });
         if m != 0 && m & ABS == 0 {
+            hc_count!(Counter::TyHit);
             return Ok(m);
         }
-        let origin = self.h_memo_origin(v);
-        if origin != 0 {
-            return self.h_infer_shared(v, origin);
-        }
+        hc_count!(Counter::TyMiss);
         self.h_infer_here(v)
     }
 
-    /// The type of the value of a closed base expression: a check another
-    /// kernel already made of the expression stands, under any visibility
-    /// limit at least the one it was made under.
     #[inline(never)]
-    fn h_infer_shared(&mut self, v: V, origin: u32) -> R<V> {
-        let e = expr(origin);
-        let shared = self.shared_meta.clone();
-        if let Some(shared) = &shared
-            && shared.is_checked_closed(e, self.order_limit).is_some()
-        {
-            SHARED_HITS.fetch_add(1, Relaxed);
-            let ty = self.h_known_type(v)?;
-            self.h_set_ty(v, ty);
-            return Ok(ty);
-        }
-        let ty = self.h_infer_here(v)?;
-        if !self.allow_unsafe
-            && !self.allow_partial
-            && let Some(shared) = &shared
-            && let Some(limit) = self.order_limit
-            && !matches!(self.h_node(v), Const(..) | Sort(_) | Local(..) | Nat(_) | Str(_))
-        {
-            shared.mark_checked_closed(e, limit);
-        }
-        Ok(ty)
-    }
-
     fn h_infer_here(&mut self, v: V) -> R<V> {
         self.h_start()?;
         let ty = match self.h_node(v) {
             Local(_, ty) => ty,
-            Sort(l) => self.h_v(Sort(Univ::succ(l)))?,
+            Sort(l) => self.h_v_sort(Univ::succ(l)),
             Const(n, us) => self.h_const_type(n, us)?,
-            App(..) => self.h_infer_app::<true>(v)?,
+            App(f, start, n) => self.h_infer_app::<true>(f, start, n)?,
             Pi(domain, s) => {
                 let u = self.h_sort(domain)?;
-                let x = self.h_eigen(domain, self.h_top(v))?;
+                let x = self.h_eigen(domain, self.h_top(v));
                 let body = self.h_inst(s, x)?;
                 let w = self.h_sort(body)?;
-                self.h_v(Sort(Univ::imax(u, w)))?
+                self.h_v_sort(Univ::imax(u, w))
             }
             Lam(domain, s) => {
                 self.h_sort(domain)?;
-                let x = self.h_eigen(domain, self.h_top(v))?;
+                let x = self.h_eigen(domain, self.h_top(v));
                 let body = self.h_inst(s, x)?;
                 let ty = self.h_infer(body)?;
-                self.h_abstract_pi(x, ty)?
+                self.h_abstract_pi(x, ty)
             }
             Let(t, x, b) => {
                 self.h_sort(t)?;
@@ -345,11 +385,11 @@ impl Kernel {
                 }
                 return Ok(field);
             }
-            let p = self.h_v(Proj(n, j, x))?;
+            let p = self.h_v(Proj(n, j, x));
             let body = self.h_inst(s, p)?;
             if proof && !self.h_prop(field)? {
                 // A later field of a proposition may not depend on data.
-                let y = self.h_local(field)?;
+                let y = self.h_local(field);
                 let alternate = self.h_inst(s, y)?;
                 if !self.h_same_syntax(body, alternate)? {
                     stop!();

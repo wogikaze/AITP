@@ -36,42 +36,42 @@ fn map<K, T>(m: &HashMap<K, T>) -> Value {
 
 impl Hc {
     pub(super) fn tables(&self) -> Value {
-        let h = &*self.heap;
-        let n = h.values() as usize;
-        let rows = h.row_count() as usize;
+        let h = &self.heap;
+        let n = h.vals0 as usize;
+        let rows = h.rows0 as usize;
         let raw = |len: usize, size: usize, ptr: usize| {
             let mut row = json!({"len":len, "payload_bytes":len * size});
             crate::residency::describe(&mut row, ptr, len * size);
             row
         };
         let mut tables = json!({
-            "generation":h.generation, "shared":self.shared,
-            "val":raw(n, size_of::<PackedVal>(), self.val as usize),
+            "generation":h.generation, "shared":false,
+            "val":raw(n, size_of::<Val>(), self.val as usize),
             "memo":raw(n, size_of::<Memo>(), self.memo as usize),
             "args":raw(h.args_count() as usize, 4, self.args as usize),
             "env":raw(rows, size_of::<Binding>(), self.env as usize),
-            "eval":table::<(u64,V,u32)>(self.eval.used, &self.eval.slots),
-            "free":vec_table(&self.free),
-            "replaced":table::<ReplaceSlot>(self.replaced.used, &self.replaced.slots),
-            "equal":table::<EqSet>(self.equal.used, &self.equal.sets),
-            "checked_binders":table::<(V,V,u32)>(self.checked_binders.used, &self.checked_binders.slots),
-            "univ":table::<(u64,u32,u32)>(self.univ_done.used, &self.univ_done.slots),
-            "levels":table::<(u64,u32,u32)>(self.levels_done.used, &self.levels_done.slots),
-            "univ_eq":table::<(u64,u32,u32)>(self.univ_eq.used, &self.univ_eq.slots),
-            "subs":table::<(u64,u32,u32)>(self.subs.used, &self.subs.slots),
+            "eval":table::<(u64,V)>(self.eval.used, &self.eval.slots),
+            "free_keys":vec_table(&self.free.keys),
+            "free_vals":vec_table(&self.free.vals),
+            "replaced":map(&self.replaced),
+            "equal0":table::<u64>(self.equal0.len(), &self.equal0.entries),
+            "equal1":table::<u64>(self.equal1.len(), &self.equal1.entries),
+            "checked_binders":map(&self.checked_binders),
+            "univ":table::<(u64,u32)>(self.univ_done.len(), &self.univ_done.slots),
+            "levels":table::<(u64,u32)>(self.levels_done.len(), &self.levels_done.slots),
+            "univ_eq":map(&self.univ_eq),
             "ctors":map(&self.ctors), "canon":vec_table(&self.canon)
         });
         if attr::detailed() && crate::residency::sampling() {
-            let mut c = [0usize; 4];
-            // SAFETY: the first `n` entries were written (or are zero).
-            for m in unsafe { std::slice::from_raw_parts(self.memo, n) } {
-                let words = [m.ty.load(Relaxed), m.core.load(Relaxed) & !SIDE,
-                             m.delta.load(Relaxed) & !SIDE, m.top.load(Relaxed)];
+            let mut c = [0usize; 3];
+            let slice = unsafe { std::slice::from_raw_parts(self.memo, n) };
+            for m in slice {
+                let words = [m.ty, m.core & !SIDE, m.delta & !SIDE];
                 for (i, v) in words.into_iter().enumerate() {
                     c[i] += usize::from(v != 0);
                 }
             }
-            tables["memo"]["nonzero"] = json!({"ty":c[0], "core":c[1], "delta":c[2], "top":c[3]});
+            tables["memo"]["nonzero"] = json!({"ty":c[0], "core":c[1], "delta":c[2]});
         }
         tables
     }

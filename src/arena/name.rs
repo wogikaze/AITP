@@ -99,6 +99,14 @@ pub(crate) fn freeze_names() -> std::sync::Arc<super::intern::StrInterner> {
     frozen
 }
 
+pub(crate) fn prune_name_index(keep: &[Name]) {
+    NAMES.with(|t| {
+        let mut table = t.borrow_mut();
+        let ids: Vec<u32> = keep.iter().map(|n| n.raw()).collect();
+        table.prune_index(&ids);
+    });
+}
+
 pub(crate) fn adopt_names(base: std::sync::Arc<super::intern::StrInterner>) {
     BASE_NAME_VALUES.set((std::ptr::null(), 0));
     let flat = base.flat_base_values();
@@ -240,7 +248,7 @@ impl Params {
     pub const EMPTY: Self = Self(0);
 
     #[inline(always)]
-    pub(crate) const fn raw(self) -> u32 {
+    pub(crate) fn raw(self) -> u32 {
         self.0
     }
 
