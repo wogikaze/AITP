@@ -1500,11 +1500,23 @@ impl Kernel {
     }
 
     #[inline(always)]
-    fn h_slot(&self, env: Env, i: u32) -> R<V> {
-        if i >= env {
-            stop!();
+    fn h_slot(&self, mut env: Env, i: u32) -> R<V> {
+        // Row numbers say nothing of depth: workers number rows from blocks
+        // of their own, so a row may be numbered below its parent. A walk
+        // past the outermost binder reaches a root (slot 0), which links to
+        // itself; stopping there bounds the walk by the depth.
+        let mut n = i;
+        while n >= ANC as u32 {
+            let row = self.h_row(env);
+            if row.slot == 0 {
+                stop!();
+            }
+            env = row.anc[ANC - 1];
+            n -= ANC as u32;
         }
-        let env = self.h_outer(env, i);
+        if n != 0 {
+            env = (*self.h_row(env)).anc[(n - 1) as usize];
+        }
         let v = (*self.h_row(env)).slot;
         if v == 0 {
             stop!();
