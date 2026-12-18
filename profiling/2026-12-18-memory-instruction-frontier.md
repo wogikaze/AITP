@@ -71,3 +71,31 @@ Expression nodes 211 MB and their metadata 105 MB; allocator ~130 MB:
 evaluation caches 8 × 4 MB, task list 21 MB, declaration tables, the
 loader's per-worker name buffers (freed after loading); the heaps the
 rest. Loading alone (no check) peaks at 301 MB.
+
+## Proof nodes in a file (tried 2026-12-18, branch `spill-wip`)
+
+Load into a temporary table, classify the nodes as `ndjson_blocks::analyze`
+does (proof nodes: reached only from one theorem's value inside its
+segment), write the shared nodes densely first and the proof nodes after
+them, `pwrite` the proof nodes to an `O_TMPFILE` on disk and map it there
+read-only (`MAP_PRIVATE`), as kefir does; drop a theorem's proof pages
+(and their metadata, recomputed if read again) once it is checked. VM,
+arena build, 8 threads, against 40a54df:
+
+| test | instructions | wall | RSS |
+|---|---|---|---|
+| init | 15.52 → 16.42G | 0.81 → 1.05 s | 344 → 328 MB |
+| navier-stokes-euler | 68.93 → 72.82G | 3.37 → 4.08 s | 748 → 579 MB |
+| std | 26.92 → 28.33G | 1.41 → 1.89 s | 430 → 380 MB |
+| cedar | 42.51 → 44.71G | 2.28 → 2.71 s | 557 → 480 MB |
+
+Not kept: +5–6% instructions (classification and renumbering ~0.7G on
+init, proof metadata computed lazily ~0.3G) and +20–35% wall. System time
+doubles (NSE 1.5 → 3.7 s) whatever the release frequency (per theorem,
+every 500 or 5000 theorems: same), so it comes from reading proof nodes
+through 4 KiB file pages (faults, no huge pages), not from `madvise`.
+Writing proof nodes straight into a shared file mapping instead of
+`pwrite` was worse still (0.87 s of page faults while loading NSE on
+WSL). A cheaper classification that skips the in-segment propagation
+lets shared nodes reach proof nodes, and the eager metadata fill then
+pulls most proof pages back in (no RSS gain).
