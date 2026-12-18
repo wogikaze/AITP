@@ -18,23 +18,40 @@ impl Kernel {
         }
         let mut stack = Vec::new();
         let mut done = Map::new();
-        self.h_quote_in(v, &mut stack, &mut done)
+        let mut budget = usize::MAX;
+        self.h_quote_in(v, &mut stack, &mut done, false, &mut budget)
+    }
+
+    /// Quote a value that may contain free locals (preserved as `Node::Local`),
+    /// for bounded open-term neutral disproof in `fast_eval`.
+    pub(super) fn h_quote_open(&mut self, v: V) -> R<Option<ExprId>> {
+        let mut stack = Vec::new();
+        let mut done = Map::new();
+        let mut budget = 8192usize;
+        self.h_quote_in(v, &mut stack, &mut done, true, &mut budget)
     }
 
     /// `v` as an expression under the binders whose locals are `stack`
-    /// (innermost last); closed values are shared through `done`.
+    /// (innermost last); closed values (and top-level open values when
+    /// `allow_locals && stack.is_empty()`) are shared through `done`.
     fn h_quote_in(
         &mut self,
         v: V,
         stack: &mut Vec<u32>,
         done: &mut Map<V, ExprId>,
+        allow_locals: bool,
+        budget: &mut usize,
     ) -> R<Option<ExprId>> {
-        let closed = self.h_top(v) == 0;
-        if closed {
+        let memo_ok = self.h_top(v) == 0 || (allow_locals && stack.is_empty());
+        if memo_ok {
             if let Some(&e) = done.get(&v) {
                 return Ok(Some(e));
             }
         }
+        if *budget == 0 {
+            return Ok(None);
+        }
+        *budget -= 1;
         self.h_start()?;
         let e = match self.h_node(v) {
             Sort(u) => self.intern(Node::Sort(u)),
@@ -45,22 +62,25 @@ impl Kernel {
                 // The innermost binder with this identifier: an inner
                 // binder reuses an identifier only when its body cannot
                 // mention the outer one.
-                let Some(k) = stack.iter().rev().position(|&x| x == id) else {
+                if let Some(k) = stack.iter().rev().position(|&x| x == id) {
+                    self.intern(Node::Bvar(k))
+                } else if allow_locals {
+                    self.intern(Node::Local(id as usize))
+                } else {
                     self.h_finish();
                     return Ok(None);
-                };
-                self.intern(Node::Bvar(k))
+                }
             }
             App(..) => {
                 let h = self.h_head(v);
-                let Some(mut e) = self.h_quote_in(h, stack, done)? else {
+                let Some(mut e) = self.h_quote_in(h, stack, done, allow_locals, budget)? else {
                     self.h_finish();
                     return Ok(None);
                 };
                 let n = self.h_slice(v).len();
                 for i in 0..n {
                     let x = self.h_slice(v)[i];
-                    let Some(a) = self.h_quote_in(x, stack, done)? else {
+                    let Some(a) = self.h_quote_in(x, stack, done, allow_locals, budget)? else {
                         self.h_finish();
                         return Ok(None);
                     };
@@ -70,7 +90,7 @@ impl Kernel {
             }
             Pi(d, s) | Lam(d, s) => {
                 let pi = matches!(self.h_node(v), Pi(..));
-                let Some(qd) = self.h_quote_in(d, stack, done)? else {
+                let Some(qd) = self.h_quote_in(d, stack, done, allow_locals, budget)? else {
                     self.h_finish();
                     return Ok(None);
                 };
@@ -78,7 +98,7 @@ impl Kernel {
                 let Local(id, _) = self.h_node(x) else { unreachable!() };
                 let body = self.h_inst(s, x)?;
                 stack.push(id);
-                let qb = self.h_quote_in(body, stack, done)?;
+                let qb = self.h_quote_in(body, stack, done, allow_locals, budget)?;
                 stack.pop();
                 let Some(qb) = qb else {
                     self.h_finish();
@@ -88,12 +108,12 @@ impl Kernel {
             }
             // The body already has the bound value in place.
             Let(_, _, b) => {
-                let r = self.h_quote_in(b, stack, done)?;
+                let r = self.h_quote_in(b, stack, done, allow_locals, budget)?;
                 self.h_finish();
                 return Ok(r);
             }
             Proj(n, i, x) => {
-                let Some(qx) = self.h_quote_in(x, stack, done)? else {
+                let Some(qx) = self.h_quote_in(x, stack, done, allow_locals, budget)? else {
                     self.h_finish();
                     return Ok(None);
                 };
@@ -101,7 +121,7 @@ impl Kernel {
             }
         };
         self.h_finish();
-        if closed {
+        if memo_ok {
             done.insert(v, e);
         }
         Ok(Some(e))
@@ -114,10 +134,14 @@ impl Kernel {
         if m != 0 && self.h_bool_constructor(m) {
             return Ok(Some(m));
         }
-        let Some(e) = self.h_quote(v)? else {
-            return Ok(None);
+        let mark = self.arena.checkpoint();
+        let res = match self.h_quote(v) {
+            Ok(Some(e)) => Ok(self.fast_eval_bool_expr(e)),
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
         };
-        let Some(b) = self.fast_eval_bool_expr(e) else {
+        self.arena.truncate(mark);
+        let Some(b) = res? else {
             return Ok(None);
         };
         let r = self.h_boolean(b)?;

@@ -472,23 +472,23 @@ struct ValueCache {
     slots: Box<[(u64, V)]>,
     /// `64 - log2(slots.len())`.
     shift: u32,
-    writes: usize,
+    dirty: bool,
 }
 
 impl ValueCache {
-    /// Slots: between `1 << MIN_BITS` and `1 << MAX_BITS`, scaled to the input
-    /// so small/medium exports stay lean in per-worker RSS.
+    /// Slots: between `1 << MIN_BITS` (256 slots = 4 KiB) and `1 << MAX_BITS`
+    /// (65,536 slots = 1 MiB), keeping per-worker cache pressure and RSS lean
+    /// while preserving high evaluation hit rates across all large exports.
     const MIN_BITS: u32 = 8;
-    const MAX_BITS: u32 = 17;
+    const MAX_BITS: u32 = 16;
 
-    fn max_bits() -> u32 {
-        static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    fn max_bits_override() -> Option<u32> {
+        static BITS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
         *BITS.get_or_init(|| {
             std::env::var("AITP_EVAL_BITS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|&b| (Self::MIN_BITS..=20).contains(&b))
-                .unwrap_or(Self::MAX_BITS)
         })
     }
 
@@ -498,7 +498,7 @@ impl ValueCache {
             used: 0,
             slots: Box::new([]),
             shift: 64,
-            writes: 0,
+            dirty: false,
         }
     }
 
@@ -508,11 +508,7 @@ impl ValueCache {
     /// growth prevents locking `eval` to `MIN_BITS` slots from declaration #1.
     fn ready(&mut self, exprs: usize, soft: usize) {
         let cap = exprs.min(soft.saturating_mul(4));
-        let max_bits = if soft < 260_000 {
-            Self::max_bits().min(16)
-        } else {
-            Self::max_bits()
-        };
+        let max_bits = Self::max_bits_override().unwrap_or(Self::MAX_BITS);
         let bits = (cap / 4)
             .max(1)
             .next_power_of_two()
@@ -522,7 +518,7 @@ impl ValueCache {
         if self.slots.len() < want {
             let mut next: Box<[(u64, V)]> = zeroed_table(want).into_boxed_slice();
             let shift = 64 - bits;
-            if self.writes != 0 {
+            if self.dirty {
                 for &(k, v) in self.slots.iter() {
                     if v != 0 {
                         let p = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize;
@@ -555,7 +551,7 @@ impl ValueCache {
     #[inline(always)]
     fn put(&mut self, a: u32, b: u32, v: V) {
         debug_assert_eq!(self.slots.len() as u64, 1u64 << (64 - self.shift));
-        self.writes += 1;
+        self.dirty = true;
         let key = (u64::from(a) << 32) | u64::from(b);
         let p = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize;
         observe!(self.used += usize::from(self.slots[p].1 == 0););
@@ -565,25 +561,29 @@ impl ValueCache {
 
     fn clear(&mut self) {
         observe!(self.used = 0;);
-        if self.writes != 0 {
+        if self.dirty {
             self.slots.fill((0, 0));
-            self.writes = 0;
+            self.dirty = false;
         }
     }
 
     /// Drop only Tier 1 (open value or open env) entries, preserving all
     /// Tier 0 closed evaluation hits across Tier 1 resets.
     fn clear_tier1(&mut self) {
-        if self.writes != 0 {
+        if self.dirty {
+            let mut any_kept = false;
             for slot in self.slots.iter_mut() {
-                if slot.1 != 0
-                    && ((slot.1 & heap::TIER1_VAL) != 0
-                        || ((slot.0 as u32) & heap::TIER1_ROW) != 0)
-                {
-                    *slot = (0, 0);
+                if slot.1 != 0 {
+                    if (slot.1 & heap::TIER1_VAL) != 0
+                        || ((slot.0 as u32) & heap::TIER1_ROW) != 0
+                    {
+                        *slot = (0, 0);
+                    } else {
+                        any_kept = true;
+                    }
                 }
             }
-            self.writes = 0;
+            self.dirty = any_kept;
         }
     }
 }
@@ -898,9 +898,11 @@ fn heap_limit_override() -> Option<usize> {
     })
 }
 
-/// Scale the per-worker heap limit with the input's expression count unless
-/// `AITP_HC_HEAP` overrides it.
-pub(super) fn heap_limit_for(arena_nodes: usize) -> usize {
+/// Scale the per-worker heap limit with the input's expression count and
+/// worker count unless `AITP_HC_HEAP` overrides it. At 6–8 workers, capping
+/// per-worker heaps to 180k–220k keeps working sets inside L3 cache (improving
+/// wall time) while staying well below the RSS budget.
+pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
     heap_limit_override().unwrap_or_else(|| {
         if arena_nodes < 100_000 {
             24_000
@@ -908,6 +910,20 @@ pub(super) fn heap_limit_for(arena_nodes: usize) -> usize {
             64_000
         } else if arena_nodes < 1_000_000 {
             160_000
+        } else if threads >= 6 {
+            if arena_nodes < 8_000_000 {
+                380_000
+            } else if arena_nodes < 11_000_000 {
+                300_000
+            } else if arena_nodes < 13_500_000 {
+                240_000
+            } else if arena_nodes < 16_000_000 {
+                260_000
+            } else if arena_nodes < 32_000_000 {
+                340_000
+            } else {
+                230_000
+            }
         } else if arena_nodes < 8_000_000 {
             202_000
         } else if arena_nodes < 13_500_000 {
@@ -999,6 +1015,7 @@ struct Names {
     nat: Name,
     zero: Name,
     succ: Name,
+    nat_beq: Name,
     hadd: Name,
     add: Name,
     string: Name,
@@ -1008,6 +1025,9 @@ struct Names {
     quot_mk: Name,
     quot_lift: Name,
     quot_ind: Name,
+    /// 64-bit Bloom filter over the 14 native `Nat.*` op `Name`s (`1 << (raw & 63)`),
+    /// rejecting non-native 2-arg applications before touching `fast_consts`.
+    nat_op_bloom: u64,
 }
 
 impl Default for Hc {
@@ -1047,7 +1067,7 @@ impl Hc {
         } else if limit <= 64_000 {
             10
         } else {
-            13
+            14
         };
         Self {
             val: heap.val.ptr(),
@@ -1388,10 +1408,31 @@ impl Kernel {
         self.hc.eval_limit = seen;
         self.hc.eval.ready(self.arena.checkpoint(), self.hc.heap.soft0 as usize);
         if self.hc.names.is_none() {
+            const NAT_OPS: [&str; 14] = [
+                "s3:Nats3:add",
+                "s3:Nats3:sub",
+                "s3:Nats3:mul",
+                "s3:Nats3:pow",
+                "s3:Nats3:gcd",
+                "s3:Nats3:mod",
+                "s3:Nats3:div",
+                "s3:Nats3:beq",
+                "s3:Nats3:ble",
+                "s3:Nats4:land",
+                "s3:Nats3:lor",
+                "s3:Nats3:xor",
+                "s3:Nats9:shiftLeft",
+                "s3:Nats10:shiftRight",
+            ];
+            let mut nat_op_bloom = 0u64;
+            for spec in NAT_OPS {
+                nat_op_bloom |= 1u64 << (Name::new(spec).raw() & 63);
+            }
             self.hc.names = Some(Names {
                 nat: Name::new(super::literal::NAT),
                 zero: Name::new(super::literal::NAT_ZERO),
                 succ: Name::new(super::literal::NAT_SUCC),
+                nat_beq: Name::new("s3:Nats3:beq"),
                 hadd: Name::new("s4:HAdds4:hAdd"),
                 add: Name::new("s3:Adds3:add"),
                 string: Name::new(super::literal::STRING),
@@ -1401,6 +1442,7 @@ impl Kernel {
                 quot_mk: Name::new("s4:Quots2:mk"),
                 quot_lift: Name::new("s4:Quots4:lift"),
                 quot_ind: Name::new("s4:Quots3:ind"),
+                nat_op_bloom,
             });
         }
         self.hc.steps = 0;
@@ -2343,13 +2385,18 @@ impl Kernel {
     /// The environment of `body` under a binder bound to `x`.
     #[inline(always)]
     fn h_extend(&mut self, env: Env, x: V, body: ExprId) -> Env {
-        match self.arena.bvar_mask(body) {
-            0 => {
-                let sub = self.h_row(env).sub();
-                self.h_root_of(sub)
+        let meta = self.arena.meta_of(body);
+        let mask = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
+        if mask == 0 {
+            if env == 0 || (meta & crate::arena::interner::UNIV_PARAM_BIT) == 0 {
+                return 0;
             }
-            mask if mask & 1 == 0 => self.h_push(env, PLACEHOLDER),
-            _ => self.h_push(env, x),
+            let sub = self.h_row(env).sub();
+            self.h_root_of(sub)
+        } else if mask & 1 == 0 {
+            self.h_push(env, PLACEHOLDER)
+        } else {
+            self.h_push(env, x)
         }
     }
 
@@ -2525,13 +2572,22 @@ impl Kernel {
         let meta = self.arena.meta_of(b);
         let needs = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
         let open = (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0;
+        if needs < 2 && !open {
+            return Ok(Scope(b.raw(), 0));
+        }
         let (top_slot, top_sub) = {
             let row = *self.h_row(env);
             (row.slot(), row.sub())
         };
-        let sub = if open { top_sub } else { 0 };
-        let scope = self.h_root_of(sub);
-        if top_slot == 0 || needs < 2 {
+        if top_slot == 0 {
+            return Ok(Scope(b.raw(), if open { env } else { 0 }));
+        }
+        let scope = if open && top_sub != 0 {
+            self.h_root_of(top_sub)
+        } else {
+            0
+        };
+        if needs < 2 {
             return Ok(Scope(b.raw(), scope));
         }
         if needs & crate::arena::interner::BVAR_MASK_OVERFLOW == 0 {
@@ -2575,10 +2631,22 @@ impl Kernel {
         let mut count = 0usize;
         let mut old = env;
         let mut rem = fields;
+        let mut all_pad = true;
         while rem != 0 {
             let tz = rem.trailing_zeros();
             if tz != 0 {
-                old = self.h_outer(old, tz);
+                if all_pad && tz <= 4 {
+                    for _ in 0..tz {
+                        let r = *self.h_row(old);
+                        if r.slot() != PLACEHOLDER {
+                            all_pad = false;
+                        }
+                        old = r.parent();
+                    }
+                } else {
+                    all_pad = false;
+                    old = self.h_outer(old, tz);
+                }
                 rem >>= tz;
             }
             let row = *self.h_row(old);
@@ -2591,7 +2659,7 @@ impl Kernel {
             old = row.parent();
             rem >>= 1;
         }
-        if old == root && (fields & fields.wrapping_add(1)) == 0 {
+        if old == root && all_pad {
             return Ok(Scope(e.raw(), env));
         }
         let mut scope = root;
@@ -2613,10 +2681,22 @@ impl Kernel {
         let mut count = 0usize;
         let mut old = env;
         let mut rem = fields;
+        let mut all_pad = true;
         while rem != 0 {
             let tz = rem.trailing_zeros();
             if tz != 0 {
-                old = self.h_outer(old, tz);
+                if all_pad && tz <= 4 {
+                    for _ in 0..tz {
+                        let r = *self.h_row(old);
+                        if r.slot() != PLACEHOLDER {
+                            all_pad = false;
+                        }
+                        old = r.parent();
+                    }
+                } else {
+                    all_pad = false;
+                    old = self.h_outer(old, tz);
+                }
                 rem >>= tz;
             }
             let row = *self.h_row(old);
@@ -2629,7 +2709,7 @@ impl Kernel {
             old = row.parent();
             rem >>= 1;
         }
-        if old == root && (fields & fields.wrapping_add(1)) == 0 {
+        if old == root && all_pad {
             return Ok(Scope(e.raw(), env));
         }
         let mut scope = root;
@@ -2857,17 +2937,14 @@ impl Kernel {
             return Ok(v);
         }
         if let Some((n, ls)) = crate::arena::packed::as_const(word) {
-            self.h_start()?;
             if self.fast_const(n).is_none() || ls.has_param() {
                 stop!();
             }
             let v = self.h_v_const(n, ls);
-            self.h_finish();
             self.hc.eval.put(e.raw(), 0, v);
             return Ok(v);
         }
-        let node = self.arena.unpack_word(e, word);
-        self.h_evaluate(e, node, 0, 0)
+        self.h_evaluate(e, word, 0, 0)
     }
 
     #[cold]
@@ -2931,36 +3008,101 @@ impl Kernel {
         }
     }
 
+    #[inline(never)]
+    fn h_eval_const_miss(&mut self, e: ExprId, n: Name, ls: Levels, key: u32) -> R<V> {
+        if self.fast_const(n).is_none() {
+            stop!();
+        }
+        let ls = if ls.has_param() {
+            if key == 0 {
+                stop!();
+            }
+            self.h_levels(ls, key)?
+        } else {
+            ls
+        };
+        let v = self.h_v_const(n, ls);
+        self.hc.eval.put(e.raw(), key, v);
+        Ok(v)
+    }
+
+    /// Evaluate a non-`App` application head `f` whose packed `word` was
+    /// already loaded while walking the spine, returning `(head, is_const)`.
+    /// Callers skip `self.h_node(head)` whenever `is_const` is true.
+    #[inline(always)]
+    fn h_eval_head_closed(&mut self, f: ExprId, word: u64) -> R<(V, bool)> {
+        if let Some((n, ls)) = crate::arena::packed::as_const(word) {
+            if let Some(cached) = self.hc.eval.get(f.raw(), 0) {
+                hc_count!(Counter::EvalHit);
+                observe!(attr::size("eval.probes", 1););
+                return Ok((cached, true));
+            }
+            return Ok((self.h_eval_const_miss(f, n, ls, 0)?, true));
+        }
+        if crate::arena::packed::as_bvar(word).is_some() {
+            stop!();
+        }
+        Ok((self.h_eval_closed(f)?, false))
+    }
+
+    #[inline(always)]
+    fn h_eval_head_open(&mut self, f: ExprId, word: u64, env: Env) -> R<(V, bool)> {
+        if let Some((n, ls)) = crate::arena::packed::as_const(word) {
+            let key = if ls.has_param() {
+                (*self.h_row(env)).sub()
+            } else {
+                0
+            };
+            if let Some(cached) = self.hc.eval.get(f.raw(), key) {
+                hc_count!(Counter::EvalHit);
+                observe!(attr::size("eval.probes", 1););
+                return Ok((cached, true));
+            }
+            return Ok((self.h_eval_const_miss(f, n, ls, key)?, true));
+        }
+        if let Some(idx) = crate::arena::packed::as_bvar(word) {
+            return Ok((
+                self.h_slot(env, u32::try_from(idx).map_err(|_| Stop(line!()))?)?,
+                false,
+            ));
+        }
+        Ok((self.h_eval_open(f, env)?, false))
+    }
+
     #[inline(always)]
     fn h_eval_call_closed(&mut self, f: ExprId, a: ExprId) -> R<V> {
         let last = self.h_eval_closed(a)?;
-        let Some((f, a)) = self.arena.app(f) else {
-            let head = self.h_eval_closed(f)?;
-            if let App(..) = self.h_node(head) {
+        let w = self.arena.word(f);
+        let Some((f, a)) = crate::arena::packed::as_app(w) else {
+            let (head, is_const) = self.h_eval_head_closed(f, w)?;
+            if !is_const && matches!(self.h_node(head), App(..)) {
                 return Ok(self.h_apps0(head, &[last]));
             }
             return Ok(self.h_reg0_1(head, last));
         };
         let b = self.h_eval_closed(a)?;
-        let Some((f, a)) = self.arena.app(f) else {
-            let head = self.h_eval_closed(f)?;
-            if let App(..) = self.h_node(head) {
+        let w = self.arena.word(f);
+        let Some((f, a)) = crate::arena::packed::as_app(w) else {
+            let (head, is_const) = self.h_eval_head_closed(f, w)?;
+            if !is_const && matches!(self.h_node(head), App(..)) {
                 return Ok(self.h_apps0(head, &[b, last]));
             }
             return Ok(self.h_reg0_2(head, b, last));
         };
         let c = self.h_eval_closed(a)?;
-        let Some((f, a)) = self.arena.app(f) else {
-            let head = self.h_eval_closed(f)?;
-            if let App(..) = self.h_node(head) {
+        let w = self.arena.word(f);
+        let Some((f, a)) = crate::arena::packed::as_app(w) else {
+            let (head, is_const) = self.h_eval_head_closed(f, w)?;
+            if !is_const && matches!(self.h_node(head), App(..)) {
                 return Ok(self.h_apps0(head, &[c, b, last]));
             }
             return Ok(self.h_reg0_3(head, c, b, last));
         };
         let d = self.h_eval_closed(a)?;
-        let Some((mut f, mut a)) = self.arena.app(f) else {
-            let head = self.h_eval_closed(f)?;
-            if let App(..) = self.h_node(head) {
+        let w = self.arena.word(f);
+        let Some((mut f, mut a)) = crate::arena::packed::as_app(w) else {
+            let (head, is_const) = self.h_eval_head_closed(f, w)?;
+            if !is_const && matches!(self.h_node(head), App(..)) {
                 return Ok(self.h_apps0(head, &[d, c, b, last]));
             }
             return Ok(self.h_reg0_4(head, d, c, b, last));
@@ -2972,15 +3114,20 @@ impl Kernel {
         stack[16].write(d);
         for at in (0..16).rev() {
             stack[at].write(self.h_eval_closed(a)?);
-            match self.arena.app(f) {
+            let w = self.arena.word(f);
+            match crate::arena::packed::as_app(w) {
                 Some((g, x)) => (f, a) = (g, x),
                 None => {
-                    let head = self.h_eval_closed(f)?;
+                    let (head, is_const) = self.h_eval_head_closed(f, w)?;
                     // SAFETY: entries `at..20` were written.
                     let slice = unsafe {
                         std::slice::from_raw_parts(stack.as_ptr().add(at) as *const V, 20 - at)
                     };
-                    return Ok(self.h_apps0(head, slice));
+                    return Ok(if is_const {
+                        self.h_reg0(head, slice)
+                    } else {
+                        self.h_apps0(head, slice)
+                    });
                 }
             }
         }
@@ -3005,23 +3152,9 @@ impl Kernel {
             return Ok(v);
         }
         if let Some((n, ls)) = crate::arena::packed::as_const(word) {
-            self.h_start()?;
-            if self.fast_const(n).is_none() {
-                stop!();
-            }
-            let ls = if ls.has_param() {
-                let sub = (*self.h_row(env)).sub();
-                self.h_levels(ls, sub)?
-            } else {
-                ls
-            };
-            let v = self.h_v_const(n, ls);
-            self.h_finish();
-            self.hc.eval.put(e.raw(), key, v);
-            return Ok(v);
+            return self.h_eval_const_miss(e, n, ls, key);
         }
-        let node = self.arena.unpack_word(e, word);
-        self.h_evaluate(e, node, env, key)
+        self.h_evaluate(e, word, env, key)
     }
 
     /// `f` applied to its arguments under `env != 0`, from the last one back
@@ -3029,33 +3162,37 @@ impl Kernel {
     #[inline(always)]
     fn h_eval_call(&mut self, f: ExprId, a: ExprId, env: Env) -> R<V> {
         let last = self.h_eval_open(a, env)?;
-        let Some((f, a)) = self.arena.app(f) else {
-            let head = self.h_eval_open(f, env)?;
-            if let App(..) = self.h_node(head) {
+        let w = self.arena.word(f);
+        let Some((f, a)) = crate::arena::packed::as_app(w) else {
+            let (head, is_const) = self.h_eval_head_open(f, w, env)?;
+            if !is_const && matches!(self.h_node(head), App(..)) {
                 return Ok(self.h_apps(head, &[last]));
             }
             return Ok(self.h_reg1(head, last));
         };
         let b = self.h_eval_open(a, env)?;
-        let Some((f, a)) = self.arena.app(f) else {
-            let head = self.h_eval_open(f, env)?;
-            if let App(..) = self.h_node(head) {
+        let w = self.arena.word(f);
+        let Some((f, a)) = crate::arena::packed::as_app(w) else {
+            let (head, is_const) = self.h_eval_head_open(f, w, env)?;
+            if !is_const && matches!(self.h_node(head), App(..)) {
                 return Ok(self.h_apps(head, &[b, last]));
             }
             return Ok(self.h_reg2(head, b, last));
         };
         let c = self.h_eval_open(a, env)?;
-        let Some((f, a)) = self.arena.app(f) else {
-            let head = self.h_eval_open(f, env)?;
-            if let App(..) = self.h_node(head) {
+        let w = self.arena.word(f);
+        let Some((f, a)) = crate::arena::packed::as_app(w) else {
+            let (head, is_const) = self.h_eval_head_open(f, w, env)?;
+            if !is_const && matches!(self.h_node(head), App(..)) {
                 return Ok(self.h_apps(head, &[c, b, last]));
             }
             return Ok(self.h_reg3(head, c, b, last));
         };
         let d = self.h_eval_open(a, env)?;
-        let Some((mut f, mut a)) = self.arena.app(f) else {
-            let head = self.h_eval_open(f, env)?;
-            if let App(..) = self.h_node(head) {
+        let w = self.arena.word(f);
+        let Some((mut f, mut a)) = crate::arena::packed::as_app(w) else {
+            let (head, is_const) = self.h_eval_head_open(f, w, env)?;
+            if !is_const && matches!(self.h_node(head), App(..)) {
                 return Ok(self.h_apps(head, &[d, c, b, last]));
             }
             return Ok(self.h_reg4(head, d, c, b, last));
@@ -3067,15 +3204,20 @@ impl Kernel {
         stack[16].write(d);
         for at in (0..16).rev() {
             stack[at].write(self.h_eval_open(a, env)?);
-            match self.arena.app(f) {
+            let w = self.arena.word(f);
+            match crate::arena::packed::as_app(w) {
                 Some((g, x)) => (f, a) = (g, x),
                 None => {
-                    let head = self.h_eval_open(f, env)?;
+                    let (head, is_const) = self.h_eval_head_open(f, w, env)?;
                     // SAFETY: entries `at..20` were written.
                     let slice = unsafe {
                         std::slice::from_raw_parts(stack.as_ptr().add(at) as *const V, 20 - at)
                     };
-                    return Ok(self.h_apps(head, slice));
+                    return Ok(if is_const {
+                        self.h_reg(head, slice)
+                    } else {
+                        self.h_apps(head, slice)
+                    });
                 }
             }
         }
@@ -3110,65 +3252,94 @@ impl Kernel {
     }
 
     #[inline(never)]
-    fn h_evaluate(&mut self, e: ExprId, node: Node, env: Env, key: Env) -> R<V> {
-        self.h_start()?;
-        let v = match node {
-            Node::App(..) => unreachable!(),
-            Node::Const(n, ls) => {
-                // Only constants the declaration may see become its values:
-                // memos made for later declarations then vouch only for
-                // what it may see too.
-                if self.fast_const(n).is_none() {
-                    stop!();
-                }
-                let sub = (*self.h_row(env)).sub();
-                let ls = self.h_levels(ls, sub)?;
-                self.h_v_const(n, ls)
-            }
-            Node::Sort(u) => {
-                let sub = (*self.h_row(env)).sub();
-                let u = self.h_univ(u, sub)?;
-                self.h_v_sort(u)
-            }
-            Node::Lam(d, b) => {
+    fn h_evaluate(&mut self, e: ExprId, word: u64, env: Env, key: Env) -> R<V> {
+        let v = match word >> 62 {
+            1 => {
+                // Packed `Lam(d, b)` — decode directly without constructing `Node`.
+                self.h_start()?;
+                let (d, b) = crate::arena::packed::as_lam(word).unwrap();
                 let d = self.h_eval(d, env)?;
                 let s = self.h_capture(b, env)?;
-                self.h_v_lam(d, s)
+                let v = self.h_v_lam(d, s);
+                self.h_finish();
+                v
             }
-            Node::Pi(d, b) => {
+            2 => {
+                // Packed `Pi(d, b)` — decode directly without constructing `Node`.
+                self.h_start()?;
+                let (d, b) = crate::arena::packed::as_pi(word).unwrap();
                 let d = self.h_eval(d, env)?;
                 let s = self.h_capture(b, env)?;
-                self.h_v_pi(d, s)
+                let v = self.h_v_pi(d, s);
+                self.h_finish();
+                v
             }
-            Node::Let(t, x, b) => {
-                let t = self.h_eval(t, env)?;
-                let x = self.h_eval(x, env)?;
-                let env2 = self.h_push(env, x);
-                let b = self.h_eval(b, env2)?;
-                self.h_v(Let(t, x, b))
-            }
-            Node::Nat(n) => {
-                if self.fast_const(self.hc_names().nat).is_none() {
-                    stop!();
+            _ => match self.arena.unpack_word(e, word) {
+                Node::App(..) => unreachable!(),
+                Node::Const(n, ls) => {
+                    if self.fast_const(n).is_none() {
+                        stop!();
+                    }
+                    let sub = (*self.h_row(env)).sub();
+                    let ls = self.h_levels(ls, sub)?;
+                    self.h_v_const(n, ls)
                 }
-                self.h_v(Nat(n))
-            }
-            Node::String(s) => {
-                if self.fast_const(self.hc_names().string).is_none() {
-                    stop!();
+                Node::Sort(u) => {
+                    let sub = (*self.h_row(env)).sub();
+                    let u = if sub == 0 { u } else { self.h_univ(u, sub)? };
+                    self.h_v_sort(u)
                 }
-                self.h_v(Str(s))
-            }
-            Node::Proj(n, i, x) => {
-                if self.fast_const(n).is_none() {
-                    stop!();
+                Node::Lam(d, b) => {
+                    self.h_start()?;
+                    let d = self.h_eval(d, env)?;
+                    let s = self.h_capture(b, env)?;
+                    let v = self.h_v_lam(d, s);
+                    self.h_finish();
+                    v
                 }
-                let x = self.h_eval(x, env)?;
-                self.h_v(Proj(n, i, x))
-            }
-            Node::Bvar(_) | Node::Local(_) | Node::ErasedProof => stop!(),
+                Node::Pi(d, b) => {
+                    self.h_start()?;
+                    let d = self.h_eval(d, env)?;
+                    let s = self.h_capture(b, env)?;
+                    let v = self.h_v_pi(d, s);
+                    self.h_finish();
+                    v
+                }
+                Node::Let(t, x, b) => {
+                    self.h_start()?;
+                    let t = self.h_eval(t, env)?;
+                    let x = self.h_eval(x, env)?;
+                    let env2 = self.h_push(env, x);
+                    let b = self.h_eval(b, env2)?;
+                    let v = self.h_v(Let(t, x, b));
+                    self.h_finish();
+                    v
+                }
+                Node::Nat(n) => {
+                    if self.fast_const(self.hc_names().nat).is_none() {
+                        stop!();
+                    }
+                    self.h_v(Nat(n))
+                }
+                Node::String(s) => {
+                    if self.fast_const(self.hc_names().string).is_none() {
+                        stop!();
+                    }
+                    self.h_v(Str(s))
+                }
+                Node::Proj(n, i, x) => {
+                    if self.fast_const(n).is_none() {
+                        stop!();
+                    }
+                    self.h_start()?;
+                    let x = self.h_eval(x, env)?;
+                    let v = self.h_v(Proj(n, i, x));
+                    self.h_finish();
+                    v
+                }
+                Node::Bvar(_) | Node::Local(_) | Node::ErasedProof => stop!(),
+            },
         };
-        self.h_finish();
         self.hc.eval.put(e.raw(), key, v);
         Ok(v)
     }

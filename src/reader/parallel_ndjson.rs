@@ -2471,7 +2471,8 @@ fn load_parallel_file_with(
         .collect();
 
     let long_edge_dist = crate::arena::interner::long_edge_distance();
-    let long_edge_bits: Vec<std::sync::atomic::AtomicU64> = if total_ie >= 1_000_000 && long_edge_dist > 0 {
+    let long_edge_bits: Vec<std::sync::atomic::AtomicU64> =
+        if total_ie >= crate::arena::interner::compact_min_nodes() && long_edge_dist > 0 {
         (0..total_ie.div_ceil(64))
             .map(|_| std::sync::atomic::AtomicU64::new(0))
             .collect()

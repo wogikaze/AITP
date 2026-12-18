@@ -60,8 +60,12 @@ impl Kernel {
             Const(n, us) => self.h_const_type(n, us)?,
             App(f, start, n) => self.h_infer_app::<false>(f, start, n)?,
             Pi(d, s) => {
-                let x = self.h_eigen(d, self.h_top(v));
-                let b = self.h_inst(s, x)?;
+                let b = if s.0 & ABS == 0 && (self.arena.meta_of(expr(s.0)) & 1) == 0 {
+                    self.h_inst(s, PLACEHOLDER)?
+                } else {
+                    let x = self.h_eigen(d, self.h_top(v));
+                    self.h_inst(s, x)?
+                };
                 let u = self.h_known_sort(d)?;
                 let w = self.h_known_sort(b)?;
                 self.h_v_sort(Univ::imax(u, w))
@@ -168,7 +172,15 @@ impl Kernel {
                             stop!();
                         }
                     }
-                    let x = self.h_eigen(d, merge(self.h_top(v), self.h_top(t)));
+                    let x = if s.0 & ABS == 0
+                        && r.0 & ABS == 0
+                        && (self.arena.meta_of(expr(s.0)) & 1) == 0
+                        && (self.arena.meta_of(expr(r.0)) & 1) == 0
+                    {
+                        PLACEHOLDER
+                    } else {
+                        self.h_eigen(d, merge(self.h_top(v), self.h_top(t)))
+                    };
                     let rhs = self.h_inst(s, x)?;
                     let out = self.h_inst(r, x)?;
                     self.h_start()?;
@@ -323,8 +335,12 @@ impl Kernel {
             App(f, start, n) => self.h_infer_app::<true>(f, start, n)?,
             Pi(domain, s) => {
                 let u = self.h_sort(domain)?;
-                let x = self.h_eigen(domain, self.h_top(v));
-                let body = self.h_inst(s, x)?;
+                let body = if s.0 & ABS == 0 && (self.arena.meta_of(expr(s.0)) & 1) == 0 {
+                    self.h_inst(s, PLACEHOLDER)?
+                } else {
+                    let x = self.h_eigen(domain, self.h_top(v));
+                    self.h_inst(s, x)?
+                };
                 let w = self.h_sort(body)?;
                 self.h_v_sort(Univ::imax(u, w))
             }

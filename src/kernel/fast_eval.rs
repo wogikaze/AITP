@@ -68,10 +68,16 @@ const MAX_IR_NODES: usize = 200_000;
 
 /// Bit 31 == 0: index into `Heap::nodes`.
 /// Bit 31 == 1, Bit 30 == 0: unboxed `Nat` in `0..SMALL_NAT_LIMIT` (`2^30`).
-/// Bit 31 == 1, Bit 30 == 1: special immediate (`ERASED`, `BOOL_TRUE`, `BOOL_FALSE`).
+/// Bit 31 == 1, Bit 30 == 1: special immediate (`ERASED`, `BOOL_TRUE`,
+/// `BOOL_FALSE`, `STUCK`, neutral head tags, or `Local(id)`).
 const H_IMM_BIT: u32 = 0x8000_0000;
 const H_SPECIAL_MASK: u32 = 0xC000_0000;
 const SMALL_NAT_LIMIT: u32 = 1 << 30;
+const H_LOCAL_BASE: u32 = 0xC000_0000;
+const H_LOCAL_MAX: u32 = 0x2000_0000;
+/// `0xE000_0000 | id` (`id < 0x1000_0000`): `Nat.rec` directly blocked on `Local(id)`.
+const H_NAT_REC_LOCAL_BASE: u32 = 0xE000_0000;
+const H_NAT_REC_LOCAL_MAX: u32 = 0x1000_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct H(u32);
@@ -81,10 +87,70 @@ impl H {
     const BOOL_TRUE: H = H(0xFFFF_FFFE);
     const BOOL_FALSE: H = H(0xFFFF_FFFD);
     const STUCK: H = H(0xFFFF_FFFC);
+    /// Irreducible neutral `Bool.rec` blocked on a local/opaque-neutral major.
+    const NEUTRAL_BOOL_REC: H = H(0xFFFF_FFFB);
+    /// Irreducible neutral `Nat.rec` blocked on a local/opaque-neutral major.
+    const NEUTRAL_NAT_REC: H = H(0xFFFF_FFFA);
+    /// Irreducible neutral `List.rec` blocked on a local/opaque-neutral major.
+    const NEUTRAL_LIST_REC: H = H(0xFFFF_FFF9);
+    /// Irreducible neutral `Proj` of a stuck recursor/local (applied to 0+ args).
+    const NEUTRAL_PROJ: H = H(0xFFFF_FFF8);
+    /// Irreducible neutral `Decidable.rec` blocked on a non-`Prop` neutral major.
+    const NEUTRAL_DECIDABLE_REC: H = H(0xFFFF_FFF7);
+    /// Opaque theorem/axiom value (never unfolded by Lean's kernel; excluded
+    /// from `is_local_neutral()` so a `Prop` proof cannot trigger non-Prop
+    /// neutral elimination).
+    const NEUTRAL_OPAQUE: H = H(0xFFFF_FFF6);
 
     #[inline(always)]
     const fn is_imm(self) -> bool {
         (self.0 & H_IMM_BIT) != 0
+    }
+
+    #[inline(always)]
+    const fn local(id: u32) -> Self {
+        debug_assert!(id < H_LOCAL_MAX);
+        H(H_LOCAL_BASE | id)
+    }
+
+    #[inline(always)]
+    const fn as_local(self) -> Option<u32> {
+        if self.0 >= H_LOCAL_BASE && self.0 < H_LOCAL_BASE + H_LOCAL_MAX {
+            Some(self.0 - H_LOCAL_BASE)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    const fn neutral_nat_rec_for(major: H) -> Self {
+        if let Some(id) = major.as_local()
+            && id < H_NAT_REC_LOCAL_MAX
+        {
+            H(H_NAT_REC_LOCAL_BASE | id)
+        } else {
+            Self::NEUTRAL_NAT_REC
+        }
+    }
+
+    #[inline(always)]
+    const fn as_nat_rec_local(self) -> Option<u32> {
+        if self.0 >= H_NAT_REC_LOCAL_BASE && self.0 < H_NAT_REC_LOCAL_BASE + H_NAT_REC_LOCAL_MAX {
+            Some(self.0 - H_NAT_REC_LOCAL_BASE)
+        } else {
+            None
+        }
+    }
+
+    /// True iff `self` is a provably irreducible non-`Prop` neutral term (free
+    /// `Local`, stuck `Proj`, or stuck `Bool.rec` / `Nat.rec` / `List.rec`),
+    /// so it can never reduce to a canonical constructor. Excludes
+    /// `NEUTRAL_OPAQUE` so opaque `Prop` theorems cannot masquerade as
+    /// non-reducible values under proof irrelevance.
+    #[inline(always)]
+    const fn is_local_neutral(self) -> bool {
+        (self.0 >= H_LOCAL_BASE && self.0 < H_NAT_REC_LOCAL_BASE + H_NAT_REC_LOCAL_MAX)
+            || (self.0 >= Self::NEUTRAL_DECIDABLE_REC.0 && self.0 <= Self::NEUTRAL_BOOL_REC.0)
     }
 
     #[inline(always)]
@@ -195,6 +261,8 @@ enum Ir {
         drop_mask: u64,
         fallback_lam: IrId,
     },
+    /// Free local variable preserved for open-term neutral disproof.
+    Local(u32),
     Stuck,
 }
 
@@ -211,6 +279,9 @@ enum DefKind {
         /// Safe to memoize on small pure data arguments (level-free `def` with
         /// `1 <= arity <= 4`).
         pure_memo: bool,
+        /// Remaining consecutive non-small-argument calls before `pure_memo`
+        /// backs off for this definition (`0` = disabled).
+        memo_budget: u8,
         /// Small non-recursive definition eligible for compile-time inlining.
         inline_ok: bool,
     },
@@ -226,6 +297,7 @@ enum DefKind {
         is_nat_rec: bool,
         is_bool_rec: bool,
         is_list_rec: bool,
+        is_decidable_rec: bool,
         /// For a K-like recursor (`Eq.rec`): its constructor's indices,
         /// compiled over the parameters (`Bvar(0)` is the last parameter).
         k_indices: Option<Rc<[IrId]>>,
@@ -240,6 +312,9 @@ enum DefKind {
         fn_idx: u16,
     },
     QuotMk,
+    /// Visible constant with no definition body (theorem, axiom, opaque, or
+    /// inductive type): never unfolded by Lean's kernel.
+    Opaque,
     Stuck,
 }
 
@@ -272,6 +347,10 @@ struct Compiler {
     ir_free: Vec<(u16, u64)>,
     /// Active recursive resolutions (prevents caching incomplete optimizations).
     resolving_depth: u32,
+    /// When true (only in `fast_eval_disprove_open`), preserve constructor proof
+    /// fields so opaque theorem proofs (e.g. `WellFounded`) propagate as
+    /// `NEUTRAL_OPAQUE` rather than `ERASED`.
+    keep_proof_fields: bool,
     bool_true_def: u32,
     bool_false_def: u32,
     bool_rec_def: u32,
@@ -284,6 +363,9 @@ struct Compiler {
     bool_true_ir: IrId,
     bool_false_ir: IrId,
     stuck_ir: IrId,
+    /// Lazily compiled real Lean bodies for `NatOp` constants, used only when
+    /// open-term neutral disproof passes a neutral/local argument to a native op.
+    native_fallbacks: [Option<Option<(u16, IrId)>>; 16],
 }
 
 impl Compiler {
@@ -302,6 +384,7 @@ impl Compiler {
             analysis: Vec::with_capacity(1024),
             ir_free: Vec::with_capacity(1024),
             resolving_depth: 0,
+            keep_proof_fields: false,
             bool_true_def: 0,
             bool_false_def: 0,
             bool_rec_def: 0,
@@ -314,6 +397,7 @@ impl Compiler {
             bool_true_ir: IrId(0),
             bool_false_ir: IrId(0),
             stuck_ir: IrId(0),
+            native_fallbacks: [None; 16],
         };
         c.bool_true_def = c.intern_def(Name::new(BOOL_TRUE));
         c.bool_false_def = c.intern_def(Name::new(BOOL_FALSE));
@@ -426,6 +510,7 @@ impl Compiler {
                 | Ir::Nat(_)
                 | Ir::Bool(_)
                 | Ir::Const(_)
+                | Ir::Local(_)
                 | Ir::Stuck => {}
             }
         }
@@ -465,7 +550,8 @@ impl Compiler {
             Ir::Bool(true) => return self.bool_true_ir,
             Ir::Bool(false) => return self.bool_false_ir,
             Ir::Stuck => return self.stuck_ir,
-            Ir::SmallNat(_) | Ir::Nat(_) | Ir::Const(_) => 0,
+            _ if self.ir.len() >= MAX_IR_NODES => return self.stuck_ir,
+            Ir::SmallNat(_) | Ir::Nat(_) | Ir::Const(_) | Ir::Local(_) => 0,
             Ir::Bvar(idx) => {
                 self.capture_overflow |= idx == u16::MAX;
                 idx.saturating_add(1)
@@ -529,6 +615,9 @@ impl Compiler {
     fn push_app(&mut self, head: IrId, args: &[IrId]) -> IrId {
         if args.is_empty() {
             return head;
+        }
+        if self.ir.len() >= MAX_IR_NODES {
+            return self.stuck_ir;
         }
         let Ok(len) = u16::try_from(args.len()) else {
             return self.push_ir(Ir::Stuck);
@@ -607,6 +696,7 @@ impl Compiler {
                 | Ir::Nat(_)
                 | Ir::Bool(_)
                 | Ir::Const(_)
+                | Ir::Local(_)
                 | Ir::Stuck => {}
             }
         }
@@ -698,6 +788,7 @@ impl Compiler {
                 | Ir::Nat(_)
                 | Ir::Bool(_)
                 | Ir::Const(_)
+                | Ir::Local(_)
                 | Ir::Stuck => {}
             }
         }
@@ -713,6 +804,7 @@ impl Compiler {
         match self.ir[id.0 as usize] {
             Ir::Erased
             | Ir::Stuck
+            | Ir::Local(_)
             | Ir::Bvar(_)
             | Ir::SmallNat(_)
             | Ir::Nat(_)
@@ -756,6 +848,9 @@ impl Compiler {
     fn shift_ir(&mut self, id: IrId, cutoff: u16, delta: i32) -> IrId {
         if delta == 0 || self.ir_capture[id.0 as usize] <= cutoff {
             return id;
+        }
+        if self.ir.len() >= MAX_IR_NODES {
+            return self.stuck_ir;
         }
         match self.ir[id.0 as usize] {
             Ir::Bvar(idx) => {
@@ -930,6 +1025,7 @@ impl Compiler {
             | Ir::Nat(_)
             | Ir::Bool(_)
             | Ir::Const(_)
+            | Ir::Local(_)
             | Ir::Stuck => id,
         }
     }
@@ -946,10 +1042,12 @@ impl Compiler {
             in_lam: bool,
             uses: &mut [u32],
             under_lam: &mut [bool],
+            budget: &mut usize,
         ) {
-            if (c.ir_capture[id.0 as usize] as usize) <= depth {
+            if *budget == 0 || (c.ir_capture[id.0 as usize] as usize) <= depth {
                 return;
             }
+            *budget -= 1;
             match c.ir[id.0 as usize] {
                 Ir::Bvar(idx) => {
                     let i = idx as usize;
@@ -969,69 +1067,75 @@ impl Compiler {
                     args_start,
                     args_len,
                 } => {
-                    walk(c, head, arity, depth, in_lam, uses, under_lam);
+                    walk(c, head, arity, depth, in_lam, uses, under_lam, budget);
                     let s = args_start as usize;
                     for i in 0..args_len as usize {
-                        walk(c, c.ir_args[s + i], arity, depth, in_lam, uses, under_lam);
+                        walk(c, c.ir_args[s + i], arity, depth, in_lam, uses, under_lam, budget);
                     }
                 }
                 Ir::Lam {
                     arity: la, body, ..
                 } => {
-                    walk(c, body, arity, depth + la as usize, true, uses, under_lam);
+                    walk(c, body, arity, depth + la as usize, true, uses, under_lam, budget);
                 }
                 Ir::Let { val, body } => {
-                    walk(c, val, arity, depth, in_lam, uses, under_lam);
-                    walk(c, body, arity, depth + 1, in_lam, uses, under_lam);
+                    walk(c, val, arity, depth, in_lam, uses, under_lam, budget);
+                    walk(c, body, arity, depth + 1, in_lam, uses, under_lam, budget);
                 }
                 Ir::Proj { target, .. } => {
-                    walk(c, target, arity, depth, in_lam, uses, under_lam);
+                    walk(c, target, arity, depth, in_lam, uses, under_lam, budget);
                 }
                 Ir::IfBool {
                     cond,
                     on_false,
                     on_true,
                 } => {
-                    walk(c, cond, arity, depth, in_lam, uses, under_lam);
-                    walk(c, on_false, arity, depth, in_lam, uses, under_lam);
-                    walk(c, on_true, arity, depth, in_lam, uses, under_lam);
+                    walk(c, cond, arity, depth, in_lam, uses, under_lam, budget);
+                    walk(c, on_false, arity, depth, in_lam, uses, under_lam, budget);
+                    walk(c, on_true, arity, depth, in_lam, uses, under_lam, budget);
                 }
                 Ir::CaseNat {
                     target,
                     on_zero,
                     on_succ,
                 } => {
-                    walk(c, target, arity, depth, in_lam, uses, under_lam);
-                    walk(c, on_zero, arity, depth, in_lam, uses, under_lam);
-                    walk(c, on_succ, arity, depth + 1, in_lam, uses, under_lam);
+                    walk(c, target, arity, depth, in_lam, uses, under_lam, budget);
+                    walk(c, on_zero, arity, depth, in_lam, uses, under_lam, budget);
+                    walk(c, on_succ, arity, depth + 1, in_lam, uses, under_lam, budget);
                 }
                 Ir::CaseList {
                     target,
                     on_nil,
                     on_cons,
                 } => {
-                    walk(c, target, arity, depth, in_lam, uses, under_lam);
-                    walk(c, on_nil, arity, depth, in_lam, uses, under_lam);
-                    walk(c, on_cons, arity, depth + 2, in_lam, uses, under_lam);
+                    walk(c, target, arity, depth, in_lam, uses, under_lam, budget);
+                    walk(c, on_nil, arity, depth, in_lam, uses, under_lam, budget);
+                    walk(c, on_cons, arity, depth + 2, in_lam, uses, under_lam, budget);
                 }
                 Ir::Native2 { a, b, .. } => {
-                    walk(c, a, arity, depth, in_lam, uses, under_lam);
-                    walk(c, b, arity, depth, in_lam, uses, under_lam);
+                    walk(c, a, arity, depth, in_lam, uses, under_lam, budget);
+                    walk(c, b, arity, depth, in_lam, uses, under_lam, budget);
                 }
                 Ir::EtaWrap { fallback_lam, .. } => {
-                    walk(c, fallback_lam, arity, depth, in_lam, uses, under_lam);
+                    walk(c, fallback_lam, arity, depth, in_lam, uses, under_lam, budget);
                 }
                 Ir::Erased
                 | Ir::SmallNat(_)
                 | Ir::Nat(_)
                 | Ir::Bool(_)
                 | Ir::Const(_)
+                | Ir::Local(_)
                 | Ir::Stuck => {}
             }
         }
         let mut uses = vec![0u32; arity];
         let mut under_lam = vec![false; arity];
-        walk(self, body, arity, 0, false, &mut uses, &mut under_lam);
+        let mut budget = 16_384usize;
+        walk(self, body, arity, 0, false, &mut uses, &mut under_lam, &mut budget);
+        if budget == 0 {
+            uses.fill(2);
+            under_lam.fill(true);
+        }
         (uses, under_lam)
     }
 
@@ -1048,6 +1152,9 @@ impl Compiler {
         debug_assert_eq!(ar, args.len());
         if ar == 0 {
             return body;
+        }
+        if self.ir.len() >= MAX_IR_NODES {
+            return self.stuck_ir;
         }
         let (uses, under_lam) = self.count_param_uses(body, ar);
 
@@ -1089,6 +1196,9 @@ impl Compiler {
         ) -> IrId {
             if (c.ir_capture[id.0 as usize] as usize) <= depth {
                 return id;
+            }
+            if c.ir.len() >= MAX_IR_NODES {
+                return c.stuck_ir;
             }
             match c.ir[id.0 as usize] {
                 Ir::Bvar(idx) => {
@@ -1213,6 +1323,7 @@ impl Compiler {
                 | Ir::Nat(_)
                 | Ir::Bool(_)
                 | Ir::Const(_)
+                | Ir::Local(_)
                 | Ir::Stuck => id,
             }
         }
@@ -1285,6 +1396,9 @@ impl Compiler {
     }
 
     fn compile_expr(&mut self, kernel: &Kernel, nats: &mut NatStore, expr: ExprId) -> IrId {
+        if self.ir.len() >= MAX_IR_NODES {
+            return self.stuck_ir;
+        }
         if let Some(&id) = self.expr_cache.get(&expr) {
             return id;
         }
@@ -1380,9 +1494,14 @@ impl Compiler {
                 }
             }
             Node::String(value) => self.compile_string(kernel, value.as_str()),
-            Node::Sort(_) | Node::Pi(..) | Node::Local(_) | Node::ErasedProof => {
-                self.push_ir(Ir::Stuck)
+            Node::Local(id) => {
+                if id < H_LOCAL_MAX as usize {
+                    self.push_ir(Ir::Local(id as u32))
+                } else {
+                    self.push_ir(Ir::Stuck)
+                }
             }
+            Node::Sort(_) | Node::Pi(..) | Node::ErasedProof => self.push_ir(Ir::Stuck),
         };
         self.expr_cache.insert(expr, id);
         id
@@ -1432,7 +1551,7 @@ impl Compiler {
     /// recursor projection lowering.
     fn opt_ir(&mut self, kernel: &mut Kernel, nats: &mut NatStore, id: IrId, depth: u8) -> IrId {
         if self.ir.len() >= MAX_IR_NODES {
-            return id;
+            return self.stuck_ir;
         }
         if depth > 0 && self.resolving_depth == 0 && self.ir_capture[id.0 as usize] == 0 {
             return self.opt_ir(kernel, nats, id, 0);
@@ -1442,7 +1561,7 @@ impl Compiler {
             return cached;
         }
         let out = self.opt_ir_inner(kernel, nats, id, depth);
-        if cacheable {
+        if cacheable && self.ir.len() < MAX_IR_NODES {
             self.opt_cache.insert(id, out);
             self.opt_cache.insert(out, out);
         }
@@ -1463,6 +1582,7 @@ impl Compiler {
             | Ir::Nat(_)
             | Ir::Bool(_)
             | Ir::EtaWrap { .. }
+            | Ir::Local(_)
             | Ir::Stuck => id,
             Ir::Const(def_id) => {
                 self.resolve_def(kernel, nats, def_id);
@@ -2328,6 +2448,10 @@ impl Compiler {
             DefKind::Unresolved(name) => name,
             _ => return,
         };
+        if self.ir.len() >= MAX_IR_NODES {
+            self.defs[def_id as usize] = DefKind::Stuck;
+            return;
+        }
         if kernel.visible_constant(&name).is_none()
             || kernel.unsafe_constants.contains(&name)
             || kernel.partial_constants.contains(&name)
@@ -2507,6 +2631,12 @@ impl Compiler {
                 }
                 _ => None,
             };
+            let is_decidable_rec = name.as_str() == "s9:Decidables3:rec"
+                && before == 4
+                && major_at == 4
+                && ctor_params == 1
+                && rules.len() == 2
+                && k_indices.is_none();
             self.resolving_depth -= 1;
             self.defs[def_id as usize] = DefKind::Rec {
                 before,
@@ -2515,6 +2645,7 @@ impl Compiler {
                 is_nat_rec,
                 is_bool_rec,
                 is_list_rec,
+                is_decidable_rec,
                 k_indices,
                 used_mask,
                 rules,
@@ -2529,14 +2660,11 @@ impl Compiler {
                 self.defs[def_id as usize] = DefKind::Stuck;
                 return;
             };
-            let mut proof_mask = 0u64;
-            if let Some(fields) = kernel.ensure_proof_fields(name) {
-                for (i, &is_proof) in fields.iter().enumerate() {
-                    if is_proof && i < 64 {
-                        proof_mask |= 1u64 << i;
-                    }
-                }
-            }
+            let proof_mask = if !self.keep_proof_fields {
+                kernel.fast_proof_mask(name, num_params as usize, num_fields as usize)
+            } else {
+                0
+            };
             self.defs[def_id as usize] = DefKind::Ctor {
                 num_params,
                 num_fields,
@@ -2570,11 +2698,66 @@ impl Compiler {
                 body: body_ir,
                 used_mask,
                 pure_memo,
+                memo_budget: if pure_memo { 16 } else { 0 },
                 inline_ok,
             };
             return;
         }
-        self.defs[def_id as usize] = DefKind::Stuck;
+        self.defs[def_id as usize] = DefKind::Opaque;
+    }
+
+    /// Lazily compile the real Lean definition body of a native `Nat` op for
+    /// open-term neutral evaluation (when a native op receives a neutral/local
+    /// argument).
+    fn resolve_native_fallback(
+        &mut self,
+        kernel: &mut Kernel,
+        nats: &mut NatStore,
+        op: NatOp,
+    ) -> Option<(u16, IrId)> {
+        let slot = op as usize;
+        if let Some(cached) = self.native_fallbacks[slot] {
+            return cached;
+        }
+        let spec = match op {
+            NatOp::Add => "s3:Nats3:add",
+            NatOp::Sub => "s3:Nats3:sub",
+            NatOp::Mul => "s3:Nats3:mul",
+            NatOp::Div => "s3:Nats3:div",
+            NatOp::Mod => "s3:Nats3:mod",
+            NatOp::Gcd => "s3:Nats3:gcd",
+            NatOp::Pow => "s3:Nats3:pow",
+            NatOp::Shl => "s3:Nats9:shiftLeft",
+            NatOp::Shr => "s3:Nats10:shiftRight",
+            NatOp::And => "s3:Nats4:land",
+            NatOp::Or => "s3:Nats3:lor",
+            NatOp::Xor => "s3:Nats3:xor",
+            NatOp::Beq => "s3:Nats3:beq",
+            NatOp::Ble => "s3:Nats3:ble",
+        };
+        let name = Name::new(spec);
+        let result = if let Some(constant) = kernel.visible_constant(&name)
+            && !kernel.unsafe_constants.contains(&name)
+            && !kernel.partial_constants.contains(&name)
+            && let Some(mut body) = constant.value
+        {
+            let mut arity = 0u16;
+            while arity < u16::MAX
+                && let Node::Lam(_, next) = kernel.arena.get(body)
+            {
+                arity += 1;
+                body = next;
+            }
+            self.resolving_depth += 1;
+            let raw_body = self.compile_expr(kernel, nats, body);
+            let body_ir = self.opt_ir(kernel, nats, raw_body, 0);
+            self.resolving_depth -= 1;
+            Some((arity, body_ir))
+        } else {
+            None
+        };
+        self.native_fallbacks[slot] = Some(result);
+        result
     }
 
     fn references_def(&self, id: IrId, target_def: u32) -> bool {
@@ -2637,6 +2820,7 @@ impl Compiler {
             | Ir::Nat(_)
             | Ir::Bool(_)
             | Ir::EtaWrap { .. }
+            | Ir::Local(_)
             | Ir::Stuck => false,
         }
     }
@@ -2705,11 +2889,19 @@ impl Heap {
         H(idx)
     }
 
-    #[inline]
+    #[inline(always)]
     fn push_args(&mut self, slice: &[H]) -> (u32, u16) {
-        let len = u16::try_from(slice.len()).expect("argument slice exceeds u16::MAX");
+        let n = slice.len();
+        let len = u16::try_from(n).expect("argument slice exceeds u16::MAX");
         let start = self.args.len() as u32;
-        self.args.extend_from_slice(slice);
+        if n <= 4 {
+            self.args.reserve(n);
+            for &h in slice {
+                self.args.push(h);
+            }
+        } else {
+            self.args.extend_from_slice(slice);
+        }
         (start, len)
     }
 
@@ -3258,11 +3450,13 @@ impl FastEvalState {
             || self.has_nat != has_nat
             || self.has_bool != has_bool
             || order_regressed
-            || self.compiler.ir.len() > 262_144
+            || self.compiler.ir.len() >= MAX_IR_NODES
             || self.compiler.defs.len() > 8_192
             || self.nats.bytes() > (8 << 20);
         if need_full_reset {
+            let keep_proof_fields = self.compiler.keep_proof_fields;
             self.compiler = Compiler::new();
+            self.compiler.keep_proof_fields = keep_proof_fields;
             self.nats.clear();
             self.cafs.clear();
             self.closed_cafs.clear();
@@ -3353,6 +3547,13 @@ struct Machine<'a> {
     closed_cafs_touched: Vec<u32>,
     /// GC-rooted worklist for `disprove_equal`.
     compare_roots: Vec<H>,
+    /// Bloom filter of closure handles already applied at least once since the
+    /// last GC/reset, so one-shot closures skip `clo_memo` lookup & insertion.
+    clo_seen: [u64; 32],
+    gc_mask: u64,
+    /// When true, free `Local`s and opaque theorems propagate as neutral values
+    /// (used exclusively by `fast_eval_disprove_open`).
+    allow_locals: bool,
     steps: u64,
     step_limit: u64,
     saved_env_len: usize,
@@ -3391,6 +3592,9 @@ impl<'a> Machine<'a> {
             closed_cafs: st.closed_cafs,
             closed_cafs_touched: st.closed_cafs_touched,
             compare_roots: st.compare_roots,
+            clo_seen: [0; 32],
+            gc_mask: if gc_node_limit() <= 256 { 0 } else { 255 },
+            allow_locals: false,
             steps: 0,
             step_limit: FAST_STEP_LIMIT,
             saved_env_len: st.env_len,
@@ -3466,6 +3670,36 @@ impl<'a> Machine<'a> {
         th
     }
 
+    #[cold]
+    #[inline(never)]
+    fn try_enter_closed_caf(&mut self, ir: IrId) -> Option<H> {
+        let idx = ir.0 as usize;
+        if let Some(Some(existing)) = self.closed_cafs.get(idx).copied() {
+            let h = self.heap.deref(existing);
+            let same_unforced = !h.is_imm()
+                && matches!(
+                    self.heap.nodes[h.0 as usize],
+                    Obj::Thunk { ir: th_ir, .. } if th_ir == ir
+                );
+            if !same_unforced {
+                return Some(h);
+            }
+            return None;
+        }
+        if idx >= self.closed_cafs.len() {
+            self.closed_cafs.resize(idx + 1, None);
+        }
+        let th = self.heap.alloc(Obj::Thunk {
+            ir,
+            env_start: 0,
+            env_len: 0,
+        });
+        self.closed_cafs[idx] = Some(th);
+        self.closed_cafs_touched.push(ir.0);
+        self.frames.push(Frame::UpdateThunk(th));
+        None
+    }
+
     #[inline(always)]
     fn ensure_resolved(&mut self, def_id: u32) {
         if matches!(
@@ -3480,31 +3714,65 @@ impl<'a> Machine<'a> {
     #[inline(always)]
     fn tick(&mut self) -> R<()> {
         self.steps += 1;
-        if self.steps > self.step_limit || self.frames.len() > MAX_FRAME_DEPTH {
+        if (self.steps & 255) == 0
+            && (self.steps > self.step_limit || self.frames.len() > MAX_FRAME_DEPTH - 256)
+        {
             return Err(Stuck);
         }
         Ok(())
     }
 
-    #[inline]
-    fn maybe_gc(&mut self) {
-        let mask = if gc_node_limit() <= 256 { 0 } else { 63 };
-        if (self.steps & mask) == 0 && self.heap.needs_gc() {
-            self.heap.collect(
-                &mut self.arg_stack,
-                &mut self.frames,
-                &mut self.clo_memo_keys,
-                &mut self.rec_memo_keys,
-                &mut self.cur_env,
-                &mut self.env_save,
-                &mut self.cafs,
-                &mut self.closed_cafs,
-                &self.closed_cafs_touched,
-                &mut self.rec_memo,
-                &mut self.clo_memo,
-                &mut self.compare_roots,
-            );
+    #[inline(always)]
+    fn maybe_gc(&mut self) -> R<()> {
+        if (self.steps & self.gc_mask) == 0 && self.heap.needs_gc() {
+            return self.collect_gc_checked();
         }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_gc_checked(&mut self) -> R<()> {
+        self.collect_gc();
+        if self.heap.nodes.len() > (1 << 24) {
+            return Err(Stuck);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn save_env(&mut self, need: usize) -> usize {
+        let env_base = self.env_save.len();
+        let start = self.cur_env.len() - need;
+        if need <= 4 {
+            self.env_save.reserve(need);
+            for i in 0..need {
+                self.env_save.push(self.cur_env[start + i]);
+            }
+        } else {
+            self.env_save.extend_from_slice(&self.cur_env[start..]);
+        }
+        env_base
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_gc(&mut self) {
+        self.heap.collect(
+            &mut self.arg_stack,
+            &mut self.frames,
+            &mut self.clo_memo_keys,
+            &mut self.rec_memo_keys,
+            &mut self.cur_env,
+            &mut self.env_save,
+            &mut self.cafs,
+            &mut self.closed_cafs,
+            &self.closed_cafs_touched,
+            &mut self.rec_memo,
+            &mut self.clo_memo,
+            &mut self.compare_roots,
+        );
+        self.clo_seen = [0; 32];
     }
 
     #[inline(always)]
@@ -3790,6 +4058,7 @@ impl<'a> Machine<'a> {
         match self.compiler.ir[arg_ir.0 as usize] {
             Ir::Erased => Some(H::ERASED),
             Ir::Stuck => Some(H::STUCK),
+            Ir::Local(id) => Some(H::local(id)),
             Ir::Bvar(idx) => Some(self.cur_env[self.cur_env.len() - 1 - idx as usize]),
             Ir::SmallNat(n) => Some(H::small_nat(n)),
             Ir::Bool(b) => Some(H::from_bool(b)),
@@ -3822,18 +4091,10 @@ impl<'a> Machine<'a> {
     #[inline]
     fn make_thunk(&mut self, ir: IrId) -> H {
         let node = self.compiler.ir[ir.0 as usize];
-        if !self.cur_env.is_empty()
-            && self.compiler.ir_capture[ir.0 as usize] == 0
-            && matches!(
-                node,
-                Ir::App { .. } | Ir::Lam { .. } | Ir::Let { .. } | Ir::Proj { .. }
-            )
-        {
-            return self.get_or_init_closed_ir(ir);
-        }
         match node {
             Ir::Erased => H::ERASED,
             Ir::Stuck => H::STUCK,
+            Ir::Local(id) => H::local(id),
             Ir::Bvar(idx) => {
                 let len = self.cur_env.len();
                 self.cur_env[len - 1 - idx as usize]
@@ -3868,7 +4129,12 @@ impl<'a> Machine<'a> {
                 arity,
                 body,
                 capture,
-            } => self.eval_lam(arity, body, capture),
+            } => {
+                if !self.cur_env.is_empty() && self.compiler.ir_capture[ir.0 as usize] == 0 {
+                    return self.get_or_init_closed_ir(ir);
+                }
+                self.eval_lam(arity, body, capture)
+            }
             Ir::EtaWrap {
                 arity,
                 outer_var,
@@ -3909,6 +4175,9 @@ impl<'a> Machine<'a> {
                 args_start,
                 args_len,
             } => {
+                if !self.cur_env.is_empty() && self.compiler.ir_capture[ir.0 as usize] == 0 {
+                    return self.get_or_init_closed_ir(ir);
+                }
                 if let Ir::Const(def_id) = self.compiler.ir[head.0 as usize] {
                     // Fold `Nat.succ n` directly to unboxed `H::small_nat(n + 1)`!
                     if def_id == self.compiler.nat_succ_def
@@ -3927,22 +4196,34 @@ impl<'a> Machine<'a> {
                         DefKind::Ctor {
                             num_params,
                             num_fields,
-                            ..
+                            proof_mask,
                         } if args_len == num_params + num_fields && args_len <= 16 => {
                             let count = args_len as usize;
-                            let mut buf = [H::ERASED; 16];
+                            let np = num_params as usize;
+                            let mut buf = [std::mem::MaybeUninit::<H>::uninit(); 16];
+                            for slot in buf.iter_mut().take(np) {
+                                slot.write(H::ERASED);
+                            }
                             let mut cheap = true;
-                            for (i, slot) in buf.iter_mut().enumerate().take(count) {
+                            for i in np..count {
+                                let fi = i - np;
+                                if fi < 64 && ((proof_mask >> fi) & 1) != 0 {
+                                    buf[i].write(H::ERASED);
+                                    continue;
+                                }
                                 let arg_ir = self.compiler.ir_args[args_start as usize + i];
                                 if let Some(h) = self.try_cheap_arg(arg_ir) {
-                                    *slot = h;
+                                    buf[i].write(h);
                                 } else {
                                     cheap = false;
                                     break;
                                 }
                             }
                             if cheap {
-                                let (as_start, as_len) = self.heap.push_args(&buf[..count]);
+                                let slice = unsafe {
+                                    std::slice::from_raw_parts(buf.as_ptr() as *const H, count)
+                                };
+                                let (as_start, as_len) = self.heap.push_args(slice);
                                 return self.heap.alloc(Obj::App {
                                     def_id,
                                     args_start: as_start,
@@ -3958,19 +4239,22 @@ impl<'a> Machine<'a> {
                             ..
                         } if args_len < arity && args_len <= 16 => {
                             let count = args_len as usize;
-                            let mut buf = [H::ERASED; 16];
+                            let mut buf = [std::mem::MaybeUninit::<H>::uninit(); 16];
                             let mut cheap = true;
                             for (i, slot) in buf.iter_mut().enumerate().take(count) {
                                 let arg_ir = self.compiler.ir_args[args_start as usize + i];
                                 if let Some(h) = self.try_cheap_arg(arg_ir) {
-                                    *slot = h;
+                                    slot.write(h);
                                 } else {
                                     cheap = false;
                                     break;
                                 }
                             }
                             if cheap {
-                                let (env_start, env_len) = self.heap.push_args(&buf[..count]);
+                                let slice = unsafe {
+                                    std::slice::from_raw_parts(buf.as_ptr() as *const H, count)
+                                };
+                                let (env_start, env_len) = self.heap.push_args(slice);
                                 if pure_memo {
                                     return self.heap.alloc(Obj::App {
                                         def_id,
@@ -3988,6 +4272,20 @@ impl<'a> Machine<'a> {
                         }
                         _ => {}
                     }
+                }
+                let need =
+                    (self.compiler.ir_capture[ir.0 as usize] as usize).min(self.cur_env.len());
+                let slice = &self.cur_env[self.cur_env.len() - need..];
+                let (env_start, env_len) = self.heap.push_args(slice);
+                self.heap.alloc(Obj::Thunk {
+                    ir,
+                    env_start,
+                    env_len,
+                })
+            }
+            Ir::Let { .. } | Ir::Proj { .. } => {
+                if !self.cur_env.is_empty() && self.compiler.ir_capture[ir.0 as usize] == 0 {
+                    return self.get_or_init_closed_ir(ir);
                 }
                 let need =
                     (self.compiler.ir_capture[ir.0 as usize] as usize).min(self.cur_env.len());
@@ -4495,9 +4793,9 @@ impl<'a> Machine<'a> {
     fn run_whnf(&mut self, start: H) -> R<H> {
         let mut mode = EvalMode::Force(start);
         loop {
-            self.tick()?;
             match mode {
                 EvalMode::Force(mut h) => {
+                    self.tick()?;
                     h = self.heap.deref(h);
                     if h == H::ERASED || h == H::STUCK {
                         return Err(Stuck);
@@ -4514,9 +4812,18 @@ impl<'a> Machine<'a> {
                         } => {
                             self.frames.push(Frame::UpdateThunk(h));
                             self.cur_env.clear();
-                            let s = env_start as usize;
-                            self.cur_env
-                                .extend_from_slice(&self.heap.args[s..s + env_len as usize]);
+                            let el = env_len as usize;
+                            if el > 0 {
+                                let s = env_start as usize;
+                                if el <= 4 {
+                                    self.cur_env.reserve(el);
+                                    for i in 0..el {
+                                        self.cur_env.push(self.heap.args[s + i]);
+                                    }
+                                } else {
+                                    self.cur_env.extend_from_slice(&self.heap.args[s..s + el]);
+                                }
+                            }
                             mode = EvalMode::Eval(ir);
                         }
                         Obj::Nat(_) | Obj::Clo { .. } => {
@@ -4529,7 +4836,10 @@ impl<'a> Machine<'a> {
                         } => {
                             self.ensure_resolved(def_id);
                             match &self.compiler.defs[def_id as usize] {
-                                DefKind::Ctor { .. } | DefKind::QuotMk | DefKind::Stuck => {
+                                DefKind::Ctor { .. }
+                                | DefKind::QuotMk
+                                | DefKind::Opaque
+                                | DefKind::Stuck => {
                                     mode = EvalMode::Return(h);
                                 }
                                 &DefKind::Def { arity, .. } if args_len < arity => {
@@ -4557,41 +4867,9 @@ impl<'a> Machine<'a> {
                 }
 
                 EvalMode::Eval(ir) => {
-                    self.maybe_gc();
+                    self.tick()?;
+                    self.maybe_gc()?;
                     let node = self.compiler.ir[ir.0 as usize];
-                    if !self.cur_env.is_empty()
-                        && self.compiler.ir_capture[ir.0 as usize] == 0
-                        && matches!(
-                            node,
-                            Ir::App { .. } | Ir::Lam { .. } | Ir::Let { .. } | Ir::Proj { .. }
-                        )
-                    {
-                        let idx = ir.0 as usize;
-                        if let Some(Some(existing)) = self.closed_cafs.get(idx).copied() {
-                            let h = self.heap.deref(existing);
-                            let same_unforced = !h.is_imm()
-                                && matches!(
-                                    self.heap.nodes[h.0 as usize],
-                                    Obj::Thunk { ir: th_ir, .. } if th_ir == ir
-                                );
-                            if !same_unforced {
-                                mode = EvalMode::Return(h);
-                                continue;
-                            }
-                        } else {
-                            if idx >= self.closed_cafs.len() {
-                                self.closed_cafs.resize(idx + 1, None);
-                            }
-                            let th = self.heap.alloc(Obj::Thunk {
-                                ir,
-                                env_start: 0,
-                                env_len: 0,
-                            });
-                            self.closed_cafs[idx] = Some(th);
-                            self.closed_cafs_touched.push(ir.0);
-                            self.frames.push(Frame::UpdateThunk(th));
-                        }
-                    }
                     match node {
                         Ir::Erased => return Err(Stuck),
                         Ir::Bvar(idx) => {
@@ -4622,6 +4900,13 @@ impl<'a> Machine<'a> {
                             body,
                             capture,
                         } => {
+                            if !self.cur_env.is_empty()
+                                && self.compiler.ir_capture[ir.0 as usize] == 0
+                                && let Some(h) = self.try_enter_closed_caf(ir)
+                            {
+                                mode = EvalMode::Return(h);
+                                continue;
+                            }
                             let clo = self.eval_lam(arity, body, capture);
                             mode = EvalMode::Return(clo);
                         }
@@ -4635,6 +4920,13 @@ impl<'a> Machine<'a> {
                             mode = EvalMode::Return(clo);
                         }
                         Ir::Let { val, body } => {
+                            if !self.cur_env.is_empty()
+                                && self.compiler.ir_capture[ir.0 as usize] == 0
+                                && let Some(h) = self.try_enter_closed_caf(ir)
+                            {
+                                mode = EvalMode::Return(h);
+                                continue;
+                            }
                             let th = self.make_thunk(val);
                             self.cur_env.push(th);
                             mode = EvalMode::Eval(body);
@@ -4646,6 +4938,13 @@ impl<'a> Machine<'a> {
                             field_idx,
                             target,
                         } => {
+                            if !self.cur_env.is_empty()
+                                && self.compiler.ir_capture[ir.0 as usize] == 0
+                                && let Some(h) = self.try_enter_closed_caf(ir)
+                            {
+                                mode = EvalMode::Return(h);
+                                continue;
+                            }
                             // Fast-path: `target` is a `Bvar` already evaluated to `ctor_def`!
                             if let Ir::Bvar(idx) = self.compiler.ir[target.0 as usize] {
                                 let h = self
@@ -4676,6 +4975,23 @@ impl<'a> Machine<'a> {
                             mode = EvalMode::Eval(target);
                         }
                         Ir::Native2 { op, a, b } => {
+                            if self.allow_locals && op == NatOp::Beq {
+                                // `Nat.beq x y` matches on `y` in both `0` and `succ`
+                                // branches, so an irreducible neutral `y` makes the
+                                // whole `Nat.beq` stuck on `Nat.rec` without evaluating `x`.
+                                let b_neutral = match self.compiler.ir[b.0 as usize] {
+                                    Ir::Local(_) => true,
+                                    Ir::Bvar(idx) => self
+                                        .heap
+                                        .deref(self.cur_env[self.cur_env.len() - 1 - idx as usize])
+                                        .is_local_neutral(),
+                                    _ => false,
+                                };
+                                if b_neutral {
+                                    mode = EvalMode::Return(H::NEUTRAL_NAT_REC);
+                                    continue;
+                                }
+                            }
                             let xa = self.try_imm_small_nat(a);
                             let yb = self.try_imm_small_nat(b);
                             match (xa, yb) {
@@ -4703,10 +5019,7 @@ impl<'a> Machine<'a> {
                                 (None, None) => {
                                     let need = (self.compiler.ir_capture[b.0 as usize] as usize)
                                         .min(self.cur_env.len());
-                                    let env_base = self.env_save.len();
-                                    self.env_save.extend_from_slice(
-                                        &self.cur_env[self.cur_env.len() - need..],
-                                    );
+                                    let env_base = self.save_env(need);
                                     self.frames.push(Frame::Native2B {
                                         op,
                                         b_ir: b,
@@ -4731,9 +5044,7 @@ impl<'a> Machine<'a> {
                                 .max(self.compiler.ir_capture[on_true.0 as usize])
                                 as usize;
                             let need = need.min(self.cur_env.len());
-                            let env_base = self.env_save.len();
-                            self.env_save
-                                .extend_from_slice(&self.cur_env[self.cur_env.len() - need..]);
+                            let env_base = self.save_env(need);
                             self.frames.push(Frame::IfBool {
                                 on_false,
                                 on_true,
@@ -4760,9 +5071,7 @@ impl<'a> Machine<'a> {
                                 .max(self.compiler.ir_capture[on_succ.0 as usize].saturating_sub(1))
                                 as usize;
                             let need = need.min(self.cur_env.len());
-                            let env_base = self.env_save.len();
-                            self.env_save
-                                .extend_from_slice(&self.cur_env[self.cur_env.len() - need..]);
+                            let env_base = self.save_env(need);
                             self.frames.push(Frame::CaseNat {
                                 on_zero,
                                 on_succ,
@@ -4807,9 +5116,7 @@ impl<'a> Machine<'a> {
                                 .max(self.compiler.ir_capture[on_cons.0 as usize].saturating_sub(2))
                                 as usize;
                             let need = need.min(self.cur_env.len());
-                            let env_base = self.env_save.len();
-                            self.env_save
-                                .extend_from_slice(&self.cur_env[self.cur_env.len() - need..]);
+                            let env_base = self.save_env(need);
                             self.frames.push(Frame::CaseList {
                                 on_nil,
                                 on_cons,
@@ -4822,6 +5129,13 @@ impl<'a> Machine<'a> {
                             args_start,
                             args_len,
                         } => {
+                            if !self.cur_env.is_empty()
+                                && self.compiler.ir_capture[ir.0 as usize] == 0
+                                && let Some(h) = self.try_enter_closed_caf(ir)
+                            {
+                                mode = EvalMode::Return(h);
+                                continue;
+                            }
                             let arg_base = self.arg_stack.len();
                             let count = args_len as usize;
                             if let Ir::Const(def_id) = self.compiler.ir[head.0 as usize] {
@@ -4838,40 +5152,92 @@ impl<'a> Machine<'a> {
                                     }
                                 }
                                 self.ensure_resolved(def_id);
-                                if let DefKind::Ctor {
-                                    num_params,
-                                    num_fields,
-                                    ..
-                                } = self.compiler.defs[def_id as usize]
-                                    && count == num_params as usize + num_fields as usize
-                                {
-                                    let (as_start, as_len) = if count <= 16 {
-                                        let mut buf = [H::ERASED; 16];
+                                match self.compiler.defs[def_id as usize] {
+                                    DefKind::Ctor {
+                                        num_params,
+                                        num_fields,
+                                        proof_mask,
+                                    } if count == num_params as usize + num_fields as usize => {
+                                        let np = num_params as usize;
+                                        let (as_start, as_len) = if count <= 16 {
+                                            let mut buf = [std::mem::MaybeUninit::<H>::uninit(); 16];
+                                            for slot in buf.iter_mut().take(np) {
+                                                slot.write(H::ERASED);
+                                            }
+                                            for i in np..count {
+                                                let fi = i - np;
+                                                let h = if fi < 64 && ((proof_mask >> fi) & 1) != 0 {
+                                                    H::ERASED
+                                                } else {
+                                                    let arg_ir =
+                                                        self.compiler.ir_args[args_start as usize + i];
+                                                    self.make_thunk(arg_ir)
+                                                };
+                                                buf[i].write(h);
+                                            }
+                                            let slice = unsafe {
+                                                std::slice::from_raw_parts(
+                                                    buf.as_ptr() as *const H,
+                                                    count,
+                                                )
+                                            };
+                                            self.heap.push_args(slice)
+                                        } else {
+                                            for i in 0..count {
+                                                let h = if i < np
+                                                    || (i - np < 64
+                                                        && ((proof_mask >> (i - np)) & 1) != 0)
+                                                {
+                                                    H::ERASED
+                                                } else {
+                                                    let arg_ir =
+                                                        self.compiler.ir_args[args_start as usize + i];
+                                                    self.make_thunk(arg_ir)
+                                                };
+                                                self.arg_stack.push(h);
+                                            }
+                                            let r = self.heap.push_args(&self.arg_stack[arg_base..]);
+                                            self.arg_stack.truncate(arg_base);
+                                            r
+                                        };
+                                        let val = self.heap.alloc(Obj::App {
+                                            def_id,
+                                            args_start: as_start,
+                                            args_len: as_len,
+                                        });
+                                        mode = EvalMode::Return(val);
+                                        continue;
+                                    }
+                                    DefKind::Def {
+                                        arity,
+                                        body,
+                                        used_mask,
+                                        memo_budget: 0,
+                                        ..
+                                    } if count == arity as usize && count <= 16 => {
+                                        let mut buf = [std::mem::MaybeUninit::<H>::uninit(); 16];
                                         for (i, slot) in buf.iter_mut().enumerate().take(count) {
-                                            let arg_ir =
-                                                self.compiler.ir_args[args_start as usize + i];
-                                            *slot = self.make_thunk(arg_ir);
+                                            let h = if i < 64 && ((used_mask >> i) & 1) == 0 {
+                                                H::ERASED
+                                            } else {
+                                                let arg_ir =
+                                                    self.compiler.ir_args[args_start as usize + i];
+                                                self.make_thunk(arg_ir)
+                                            };
+                                            slot.write(h);
                                         }
-                                        self.heap.push_args(&buf[..count])
-                                    } else {
-                                        for i in 0..count {
-                                            let arg_ir =
-                                                self.compiler.ir_args[args_start as usize + i];
-                                            let th = self.make_thunk(arg_ir);
-                                            self.arg_stack.push(th);
-                                        }
-                                        let r = self.heap.push_args(&self.arg_stack[arg_base..]);
-                                        self.arg_stack.truncate(arg_base);
-                                        r
-                                    };
-                                    self.erase_ctor_fields(def_id, as_start, count);
-                                    let val = self.heap.alloc(Obj::App {
-                                        def_id,
-                                        args_start: as_start,
-                                        args_len: as_len,
-                                    });
-                                    mode = EvalMode::Return(val);
-                                    continue;
+                                        let slice = unsafe {
+                                            std::slice::from_raw_parts(
+                                                buf.as_ptr() as *const H,
+                                                count,
+                                            )
+                                        };
+                                        self.cur_env.clear();
+                                        self.cur_env.extend_from_slice(slice);
+                                        mode = EvalMode::Eval(body);
+                                        continue;
+                                    }
+                                    _ => {}
                                 }
                                 for i in 0..count {
                                     let arg_ir = self.compiler.ir_args[args_start as usize + i];
@@ -4913,6 +5279,12 @@ impl<'a> Machine<'a> {
                                 arg_count: count,
                             });
                             mode = EvalMode::Eval(head);
+                        }
+                        Ir::Local(id) => {
+                            if !self.allow_locals {
+                                return Err(Stuck);
+                            }
+                            mode = EvalMode::Return(H::local(id));
                         }
                         Ir::Stuck => return Err(Stuck),
                     }
@@ -4964,6 +5336,11 @@ impl<'a> Machine<'a> {
                             env_base,
                         } => {
                             val = self.heap.deref(val);
+                            if self.allow_locals && val.is_local_neutral() {
+                                self.env_save.truncate(env_base);
+                                mode = EvalMode::Return(H::NEUTRAL_BOOL_REC);
+                                continue;
+                            }
                             let yes = if let Some(b) = val.as_bool() {
                                 b
                             } else if !val.is_imm()
@@ -4983,9 +5360,7 @@ impl<'a> Machine<'a> {
                             } else {
                                 return Err(Stuck);
                             };
-                            self.cur_env.clear();
-                            self.cur_env.extend_from_slice(&self.env_save[env_base..]);
-                            self.env_save.truncate(env_base);
+                            self.restore_env(env_base);
                             mode = EvalMode::Eval(if yes { on_true } else { on_false });
                         }
                         Frame::CaseNat {
@@ -4994,6 +5369,11 @@ impl<'a> Machine<'a> {
                             env_base,
                         } => {
                             val = self.heap.deref(val);
+                            if self.allow_locals && val.is_local_neutral() {
+                                self.env_save.truncate(env_base);
+                                mode = EvalMode::Return(H::neutral_nat_rec_for(val));
+                                continue;
+                            }
                             let pred = if let Some(n) = val.as_small_nat() {
                                 if n == 0 {
                                     None
@@ -5036,9 +5416,7 @@ impl<'a> Machine<'a> {
                                     _ => return Err(Stuck),
                                 }
                             };
-                            self.cur_env.clear();
-                            self.cur_env.extend_from_slice(&self.env_save[env_base..]);
-                            self.env_save.truncate(env_base);
+                            self.restore_env(env_base);
                             if let Some(p) = pred {
                                 self.cur_env.push(p);
                                 mode = EvalMode::Eval(on_succ);
@@ -5052,6 +5430,11 @@ impl<'a> Machine<'a> {
                             env_base,
                         } => {
                             val = self.heap.deref(val);
+                            if self.allow_locals && val.is_local_neutral() {
+                                self.env_save.truncate(env_base);
+                                mode = EvalMode::Return(H::NEUTRAL_LIST_REC);
+                                continue;
+                            }
                             if val.is_imm() {
                                 return Err(Stuck);
                             }
@@ -5061,9 +5444,7 @@ impl<'a> Machine<'a> {
                                     args_len: 1,
                                     ..
                                 } if def_id == self.compiler.list_nil_def => {
-                                    self.cur_env.clear();
-                                    self.cur_env.extend_from_slice(&self.env_save[env_base..]);
-                                    self.env_save.truncate(env_base);
+                                    self.restore_env(env_base);
                                     mode = EvalMode::Eval(on_nil);
                                 }
                                 Obj::App {
@@ -5074,9 +5455,7 @@ impl<'a> Machine<'a> {
                                     let s = args_start as usize;
                                     let hd = self.heap.args[s + 1];
                                     let tl = self.heap.args[s + 2];
-                                    self.cur_env.clear();
-                                    self.cur_env.extend_from_slice(&self.env_save[env_base..]);
-                                    self.env_save.truncate(env_base);
+                                    self.restore_env(env_base);
                                     self.cur_env.push(hd);
                                     self.cur_env.push(tl);
                                     mode = EvalMode::Eval(on_cons);
@@ -5091,6 +5470,10 @@ impl<'a> Machine<'a> {
                             field_idx,
                         } => {
                             val = self.heap.deref(val);
+                            if self.allow_locals && val.is_local_neutral() {
+                                mode = EvalMode::Return(H::NEUTRAL_PROJ);
+                                continue;
+                            }
                             if val.is_imm() {
                                 return Err(Stuck);
                             }
@@ -5156,6 +5539,15 @@ impl<'a> Machine<'a> {
                             succs,
                         } => {
                             val = self.heap.deref(val);
+                            if self.allow_locals && val.is_local_neutral() {
+                                self.cur_env.clear();
+                                self.cur_env.extend_from_slice(&self.env_save[env_base..]);
+                                self.env_save.truncate(env_base);
+                                let first_h = self.wrap_nat_succs(val, succs)?;
+                                let b_th = self.make_thunk(b_ir);
+                                mode = self.eval_native_fallback(op, first_h, b_th)?;
+                                continue;
+                            }
                             let (first_small, first_big) = if let Some(n) = val.as_small_nat() {
                                 let x = (n as u64).checked_add(succs).ok_or(Stuck)?;
                                 (Some(x), None)
@@ -5197,9 +5589,7 @@ impl<'a> Machine<'a> {
                                     _ => return Err(Stuck),
                                 }
                             };
-                            self.cur_env.clear();
-                            self.cur_env.extend_from_slice(&self.env_save[env_base..]);
-                            self.env_save.truncate(env_base);
+                            self.restore_env(env_base);
                             self.frames.push(Frame::NativeSecond {
                                 op,
                                 first_small,
@@ -5210,6 +5600,11 @@ impl<'a> Machine<'a> {
                         }
                         Frame::NativeFirst { op, second, succs } => {
                             val = self.heap.deref(val);
+                            if self.allow_locals && val.is_local_neutral() {
+                                let first_h = self.wrap_nat_succs(val, succs)?;
+                                mode = self.eval_native_fallback(op, first_h, second)?;
+                                continue;
+                            }
                             if let Some(n) = val.as_small_nat() {
                                 let first_u64 = (n as u64).checked_add(succs).ok_or(Stuck)?;
                                 // Fast path: if `second` is already a small Nat, finish immediately!
@@ -5284,6 +5679,18 @@ impl<'a> Machine<'a> {
                             succs,
                         } => {
                             val = self.heap.deref(val);
+                            if self.allow_locals && val.is_local_neutral() {
+                                let first_h = if let Some(x) = first_small {
+                                    self.make_nat_u64(x)
+                                } else if let Some(id) = first_big {
+                                    self.heap.alloc(Obj::Nat(id))
+                                } else {
+                                    return Err(Stuck);
+                                };
+                                let second_h = self.wrap_nat_succs(val, succs)?;
+                                mode = self.eval_native_fallback(op, first_h, second_h)?;
+                                continue;
+                            }
                             let (second_small, second_big) = if let Some(n) = val.as_small_nat() {
                                 let y = (n as u64).checked_add(succs).ok_or(Stuck)?;
                                 (Some(y), None)
@@ -5362,6 +5769,206 @@ impl<'a> Machine<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn wrap_nat_succs(&mut self, mut h: H, succs: u64) -> R<H> {
+        if succs > 64 {
+            return Err(Stuck);
+        }
+        for _ in 0..succs {
+            let (s, l) = self.heap.push_args(&[h]);
+            h = self.heap.alloc(Obj::App {
+                def_id: self.compiler.nat_succ_def,
+                args_start: s,
+                args_len: l,
+            });
+        }
+        Ok(h)
+    }
+
+    /// Unfold a native `Nat` operation's actual Lean definition body when
+    /// open-term neutral evaluation passes a neutral/local argument.
+    #[cold]
+    #[inline(never)]
+    fn eval_native_fallback(&mut self, op: NatOp, arg0: H, arg1: H) -> R<EvalMode> {
+        let Some((arity, body)) =
+            self.compiler
+                .resolve_native_fallback(self.kernel, &mut self.nats, op)
+        else {
+            return Err(Stuck);
+        };
+        match arity {
+            0 => {
+                let arg_base = self.arg_stack.len();
+                self.arg_stack.push(arg0);
+                self.arg_stack.push(arg1);
+                self.frames.push(Frame::Apply {
+                    arg_base,
+                    arg_count: 2,
+                });
+                self.cur_env.clear();
+                Ok(EvalMode::Eval(body))
+            }
+            1 => {
+                let arg_base = self.arg_stack.len();
+                self.arg_stack.push(arg1);
+                self.frames.push(Frame::Apply {
+                    arg_base,
+                    arg_count: 1,
+                });
+                self.cur_env.clear();
+                self.cur_env.push(arg0);
+                Ok(EvalMode::Eval(body))
+            }
+            2 => {
+                self.cur_env.clear();
+                self.cur_env.push(arg0);
+                self.cur_env.push(arg1);
+                Ok(EvalMode::Eval(body))
+            }
+            _ => Err(Stuck),
+        }
+    }
+
+    /// Classify a WHNF of `Bool` or `Nat` type into a canonical irreducible
+    /// head tag for open-term disproof. Returns `None` for any ambiguous or
+    /// opaque head (`NEUTRAL_OPAQUE`, closures, etc.).
+    fn open_head_tag(&self, h: H) -> Option<u64> {
+        // Tag encoding:
+        // 0 = Bool.false, 1 = Bool.true, 2 = Nat.zero, 3 = Nat.succ,
+        // 4 = NEUTRAL_BOOL_REC, 5 = NEUTRAL_NAT_REC, 6 = NEUTRAL_LIST_REC,
+        // 7 = NEUTRAL_PROJ, (1 << 32) | id = Local(id).
+        if let Some(b) = h.as_bool() {
+            return Some(u64::from(b));
+        }
+        if let Some(n) = h.as_small_nat() {
+            return Some(if n == 0 { 2 } else { 3 });
+        }
+        if let Some(id) = h.as_local() {
+            return Some((1u64 << 32) | u64::from(id));
+        }
+        if let Some(id) = h.as_nat_rec_local() {
+            return Some((2u64 << 32) | u64::from(id));
+        }
+        if h == H::NEUTRAL_BOOL_REC {
+            return Some(4);
+        }
+        if h == H::NEUTRAL_NAT_REC {
+            return Some(5);
+        }
+        if h == H::NEUTRAL_LIST_REC {
+            return Some(6);
+        }
+        if h == H::NEUTRAL_PROJ {
+            return Some(7);
+        }
+        if h == H::NEUTRAL_DECIDABLE_REC {
+            return Some(8);
+        }
+        if h.is_imm() {
+            return None;
+        }
+        match self.heap.nodes[h.0 as usize] {
+            Obj::Nat(id) => Some(if self.nats.is_zero(id) { 2 } else { 3 }),
+            Obj::App {
+                def_id, args_len, ..
+            } => {
+                if def_id == self.compiler.bool_false_def && args_len == 0 {
+                    Some(0)
+                } else if def_id == self.compiler.bool_true_def && args_len == 0 {
+                    Some(1)
+                } else if def_id == self.compiler.nat_zero_def && args_len == 0 {
+                    Some(2)
+                } else if def_id == self.compiler.nat_succ_def && args_len == 1 {
+                    Some(3)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn disprove_open_equal(&mut self, a: H, b: H) -> bool {
+        self.compare_roots.clear();
+        self.compare_roots.push(a);
+        self.compare_roots.push(b);
+        let Ok(va) = self.run_whnf(a) else {
+            self.compare_roots.clear();
+            return false;
+        };
+        self.compare_roots[0] = va;
+        let b = self.compare_roots[1];
+        let Ok(vb) = self.run_whnf(b) else {
+            self.compare_roots.clear();
+            return false;
+        };
+        let va = self.heap.deref(self.compare_roots[0]);
+        let vb = self.heap.deref(vb);
+        self.compare_roots.clear();
+        let (Some(ta), Some(tb)) = (self.open_head_tag(va), self.open_head_tag(vb)) else {
+            return false;
+        };
+        if ta != tb {
+            // Generic `NEUTRAL_NAT_REC` (5) is inconclusive against a specific
+            // local-major `Nat.rec` (`(2 << 32) | id`).
+            if (ta == 5 && (tb >> 32) == 2) || (tb == 5 && (ta >> 32) == 2) {
+                return false;
+            }
+            return true;
+        }
+        // Both are `Nat.succ` (tag 3) or concrete literals: compare numeric values if both are concrete.
+        if ta == 3
+            && let (Some(na), Some(nb)) = (self.extract_nat_head(va), self.extract_nat_head(vb))
+        {
+            return match (na, nb) {
+                (NatHead::Small(x), NatHead::Small(y)) => x != y,
+                (NatHead::Small(x), NatHead::Big(id)) | (NatHead::Big(id), NatHead::Small(x)) => {
+                    let x_id = self.nats.small(u64::from(x));
+                    !self.nats.equal(x_id, id, &self.kernel.arena).unwrap_or(true)
+                }
+                (NatHead::Big(p), NatHead::Big(q)) => {
+                    !self.nats.equal(p, q, &self.kernel.arena).unwrap_or(true)
+                }
+                _ => false,
+            };
+        }
+        false
+    }
+
+    /// Inline helper replacing `arg_stack.drain(arg_base..arg_base + consume)`
+    /// on the hot top-of-stack application path without calling `memmove` for
+    /// small tails.
+    #[inline(always)]
+    fn drop_front_args(&mut self, arg_base: usize, consume: usize) {
+        let src = arg_base + consume;
+        let len = self.arg_stack.len();
+        let tail = len - src;
+        if tail <= 4 {
+            for i in 0..tail {
+                self.arg_stack[arg_base + i] = self.arg_stack[src + i];
+            }
+        } else {
+            self.arg_stack.copy_within(src..len, arg_base);
+        }
+        self.arg_stack.truncate(arg_base + tail);
+    }
+
+    #[inline(always)]
+    fn restore_env(&mut self, env_base: usize) {
+        let len = self.env_save.len() - env_base;
+        self.cur_env.clear();
+        if len <= 4 {
+            self.cur_env.reserve(len);
+            for i in 0..len {
+                self.cur_env.push(self.env_save[env_base + i]);
+            }
+        } else {
+            self.cur_env.extend_from_slice(&self.env_save[env_base..]);
+        }
+        self.env_save.truncate(env_base);
+    }
+
     fn dispatch_def(
         &mut self,
         def_id: u32,
@@ -5373,6 +5980,7 @@ impl<'a> Machine<'a> {
                 arity,
                 body,
                 pure_memo,
+                memo_budget,
                 ..
             } => {
                 if arity == 0 {
@@ -5387,7 +5995,7 @@ impl<'a> Machine<'a> {
                 }
                 let arity_usize = arity as usize;
                 if arg_count >= arity_usize {
-                    if pure_memo && arity_usize <= 4 {
+                    if memo_budget > 0 && arity_usize <= 4 {
                         let mut key_args = [SmallVal::None; 4];
                         let mut all_small = true;
                         for (i, slot) in key_args.iter_mut().enumerate().take(arity_usize) {
@@ -5399,6 +6007,12 @@ impl<'a> Machine<'a> {
                             }
                         }
                         if all_small {
+                            if memo_budget < 16
+                                && let DefKind::Def { memo_budget: mb, .. } =
+                                    &mut self.compiler.defs[def_id as usize]
+                            {
+                                *mb = 16;
+                            }
                             let key = MemoKey {
                                 def_id,
                                 arity: arity as u8,
@@ -5410,7 +6024,7 @@ impl<'a> Machine<'a> {
                                     self.arg_stack.truncate(arg_base);
                                     return Ok(EvalMode::Return(res));
                                 } else {
-                                    self.arg_stack.drain(arg_base..arg_base + arity_usize);
+                                    self.drop_front_args(arg_base, arity_usize);
                                     return self.apply_value(
                                         res,
                                         arg_base,
@@ -5424,7 +6038,7 @@ impl<'a> Machine<'a> {
                                 self.cur_env.extend_from_slice(
                                     &self.arg_stack[arg_base..arg_base + arity_usize],
                                 );
-                                self.arg_stack.drain(arg_base..arg_base + arity_usize);
+                                self.drop_front_args(arg_base, arity_usize);
                                 self.frames.push(Frame::Apply {
                                     arg_base,
                                     arg_count: rem,
@@ -5441,14 +6055,25 @@ impl<'a> Machine<'a> {
                             self.memo_keys.push(key);
                             self.frames.push(Frame::MemoFinish);
                             return Ok(EvalMode::Eval(body));
+                        } else if let DefKind::Def { memo_budget: mb, .. } =
+                            &mut self.compiler.defs[def_id as usize]
+                        {
+                            *mb = mb.saturating_sub(1);
                         }
                     }
 
                     self.cur_env.clear();
-                    self.cur_env
-                        .extend_from_slice(&self.arg_stack[arg_base..arg_base + arity_usize]);
+                    if arity_usize <= 4 {
+                        self.cur_env.reserve(arity_usize);
+                        for i in 0..arity_usize {
+                            self.cur_env.push(self.arg_stack[arg_base + i]);
+                        }
+                    } else {
+                        self.cur_env
+                            .extend_from_slice(&self.arg_stack[arg_base..arg_base + arity_usize]);
+                    }
                     if arg_count > arity_usize {
-                        self.arg_stack.drain(arg_base..arg_base + arity_usize);
+                        self.drop_front_args(arg_base, arity_usize);
                         self.frames.push(Frame::Apply {
                             arg_base,
                             arg_count: arg_count - arity_usize,
@@ -5494,7 +6119,10 @@ impl<'a> Machine<'a> {
                     if major == H::ERASED || major == H::STUCK {
                         return Err(Stuck);
                     }
-                    if is_nat_rec || major.as_bool().is_some() {
+                    if is_nat_rec
+                        || major.as_bool().is_some()
+                        || (self.allow_locals && major.is_local_neutral())
+                    {
                         return self.finish_rec(def_id, major, arg_base, arg_count);
                     }
                 } else if let Obj::App {
@@ -5518,6 +6146,14 @@ impl<'a> Machine<'a> {
                 }
                 let a = self.heap.deref(self.arg_stack[arg_base]);
                 let b = self.heap.deref(self.arg_stack[arg_base + 1]);
+                if self.allow_locals && op == NatOp::Beq && b.is_local_neutral() {
+                    if arg_count > 2 {
+                        self.drop_front_args(arg_base, 2);
+                        return self.apply_value(H::NEUTRAL_NAT_REC, arg_base, arg_count - 2);
+                    }
+                    self.arg_stack.truncate(arg_base);
+                    return Ok(EvalMode::Return(H::NEUTRAL_NAT_REC));
+                }
                 if let (Some(x), Some(y)) = (a.as_small_nat(), b.as_small_nat()) {
                     let res = self.finish_small_native(op, x as u64, y as u64)?;
                     if arg_count > 2 {
@@ -5559,6 +6195,14 @@ impl<'a> Machine<'a> {
                 });
                 Ok(EvalMode::Force(major))
             }
+            DefKind::Opaque => {
+                if self.allow_locals {
+                    self.arg_stack.truncate(arg_base);
+                    return Ok(EvalMode::Return(H::NEUTRAL_OPAQUE));
+                }
+                let app = self.make_app_from_stack(def_id, arg_base);
+                Ok(EvalMode::Return(app))
+            }
             DefKind::Ctor { .. } | DefKind::QuotMk | DefKind::Stuck => {
                 let app = self.make_app_from_stack(def_id, arg_base);
                 Ok(EvalMode::Return(app))
@@ -5573,6 +6217,10 @@ impl<'a> Machine<'a> {
         }
         let fun = self.heap.deref(fun);
         if fun.is_imm() {
+            if self.allow_locals && (fun.is_local_neutral() || fun == H::NEUTRAL_OPAQUE) {
+                self.arg_stack.truncate(arg_base);
+                return Ok(EvalMode::Return(fun));
+            }
             return Err(Stuck);
         }
         match self.heap.nodes[fun.0 as usize] {
@@ -5586,7 +6234,17 @@ impl<'a> Machine<'a> {
                 let es = env_start as usize;
                 let el = env_len as usize;
                 if arg_count >= arity_usize {
-                    if (1..=4).contains(&arity_usize) && !self.clo_memo_bodies.contains(&body) {
+                    let seen = if (1..=4).contains(&arity_usize) {
+                        let bit_idx = (fun.0 as usize) & 2047;
+                        let word = &mut self.clo_seen[bit_idx >> 6];
+                        let mask = 1u64 << (bit_idx & 63);
+                        let was_seen = (*word & mask) != 0;
+                        *word |= mask;
+                        was_seen
+                    } else {
+                        false
+                    };
+                    if seen && !self.clo_memo_bodies.contains(&body) {
                         let mut key_args = [SmallVal::None; 4];
                         let mut all_small = true;
                         for (i, slot) in key_args.iter_mut().enumerate().take(arity_usize) {
@@ -5609,7 +6267,7 @@ impl<'a> Machine<'a> {
                                     self.arg_stack.truncate(arg_base);
                                     return Ok(EvalMode::Return(res));
                                 } else {
-                                    self.arg_stack.drain(arg_base..arg_base + arity_usize);
+                                    self.drop_front_args(arg_base, arity_usize);
                                     return self.apply_value(
                                         res,
                                         arg_base,
@@ -5624,7 +6282,7 @@ impl<'a> Machine<'a> {
                                     &self.arg_stack[arg_base..arg_base + arity_usize],
                                 );
                                 if arg_count > arity_usize {
-                                    self.arg_stack.drain(arg_base..arg_base + arity_usize);
+                                    self.drop_front_args(arg_base, arity_usize);
                                     self.frames.push(Frame::Apply {
                                         arg_base,
                                         arg_count: arg_count - arity_usize,
@@ -5640,11 +6298,22 @@ impl<'a> Machine<'a> {
                         }
                     }
                     self.cur_env.clear();
-                    self.cur_env.extend_from_slice(&self.heap.args[es..es + el]);
-                    self.cur_env
-                        .extend_from_slice(&self.arg_stack[arg_base..arg_base + arity_usize]);
+                    let need = el + arity_usize;
+                    if need <= 6 {
+                        self.cur_env.reserve(need);
+                        for i in 0..el {
+                            self.cur_env.push(self.heap.args[es + i]);
+                        }
+                        for i in 0..arity_usize {
+                            self.cur_env.push(self.arg_stack[arg_base + i]);
+                        }
+                    } else {
+                        self.cur_env.extend_from_slice(&self.heap.args[es..es + el]);
+                        self.cur_env
+                            .extend_from_slice(&self.arg_stack[arg_base..arg_base + arity_usize]);
+                    }
                     if arg_count > arity_usize {
-                        self.arg_stack.drain(arg_base..arg_base + arity_usize);
+                        self.drop_front_args(arg_base, arity_usize);
                         self.frames.push(Frame::Apply {
                             arg_base,
                             arg_count: arg_count - arity_usize,
@@ -5702,24 +6371,44 @@ impl<'a> Machine<'a> {
         arg_count: usize,
     ) -> R<EvalMode> {
         let major = self.heap.deref(major);
-        let (before, major_at, ctor_params, is_nat_rec, is_list_rec) =
+        let (before, major_at, ctor_params, is_nat_rec, is_bool_rec, is_list_rec, is_decidable_rec) =
             match &self.compiler.defs[rec_def as usize] {
                 &DefKind::Rec {
                     before,
                     major_at,
                     ctor_params,
                     is_nat_rec,
+                    is_bool_rec,
                     is_list_rec,
+                    is_decidable_rec,
                     ..
                 } => (
                     before as usize,
                     major_at as usize,
                     ctor_params as usize,
                     is_nat_rec,
+                    is_bool_rec,
                     is_list_rec,
+                    is_decidable_rec,
                 ),
                 _ => return Err(Stuck),
             };
+        if self.allow_locals && major.is_local_neutral() {
+            self.arg_stack.truncate(arg_base);
+            if is_bool_rec {
+                return Ok(EvalMode::Return(H::NEUTRAL_BOOL_REC));
+            }
+            if is_nat_rec {
+                return Ok(EvalMode::Return(H::neutral_nat_rec_for(major)));
+            }
+            if is_list_rec {
+                return Ok(EvalMode::Return(H::NEUTRAL_LIST_REC));
+            }
+            if is_decidable_rec {
+                return Ok(EvalMode::Return(H::NEUTRAL_DECIDABLE_REC));
+            }
+            return Err(Stuck);
+        }
 
         // Direct fast-path for `Nat.rec` (`before == 3, major_at == 3`): avoids
         // `rule_ir` lookup, `tmp_args`, and `Thunk` env-copying!
@@ -6361,6 +7050,8 @@ pub(super) fn closed_pair_key(a: ExprId, b: ExprId) -> (ExprId, ExprId) {
 
 impl Kernel {
     fn with_fast_eval<T>(&mut self, f: impl FnOnce(&mut Machine<'_>) -> T) -> T {
+        debug_assert!(!self.in_fast_eval);
+        self.in_fast_eval = true;
         let mut boxed = self
             .fast_eval
             .take()
@@ -6370,13 +7061,15 @@ impl Kernel {
         let out = f(&mut machine);
         let (kernel, st) = machine.into_state();
         kernel.fast_eval = Some(Box::new(st));
+        kernel.in_fast_eval = false;
         out
     }
 
     /// Evaluate a closed `ExprId` of Boolean type to `Some(true)` (`Bool.true`)
     /// or `Some(false)` (`Bool.false`), returning `None` if stuck/unsupported.
     pub(super) fn fast_eval_bool_expr(&mut self, expr: ExprId) -> Option<bool> {
-        if !fast_eval_enabled()
+        if self.in_fast_eval
+            || !fast_eval_enabled()
             || !self.is_canonical_bool()
             || self.arena.highest_bvar(expr).is_some()
             || self.arena.highest_local(expr).is_some()
@@ -6404,7 +7097,8 @@ impl Kernel {
     /// Evaluate a closed `ExprId` of type `Nat` to a literal, returning
     /// `None` if stuck, unsupported or too long.
     pub(super) fn fast_eval_nat_expr(&mut self, expr: ExprId) -> Option<crate::arena::lit::NatLit> {
-        if !fast_eval_enabled()
+        if self.in_fast_eval
+            || !fast_eval_enabled()
             || !self.is_canonical_bool()
             || self.arena.highest_bvar(expr).is_some()
             || self.arena.highest_local(expr).is_some()
@@ -6441,7 +7135,13 @@ impl Kernel {
     /// distinct literals or distinct constructors of a non-`Prop` inductive at
     /// the same non-proof data path.
     pub(super) fn fast_eval_disprove_closed(&mut self, a: ExprId, b: ExprId) -> bool {
-        self.fast_eval_disprove_closed_inner(a, b, None).0
+        self.fast_eval_disprove_closed_inner(a, b, None, true).0
+    }
+
+    /// Same as [`Self::fast_eval_disprove_closed`], without caching the
+    /// `ExprId` pair in `self.refuted_closed` (for temporary quoted terms).
+    pub(super) fn fast_eval_disprove_closed_uncached(&mut self, a: ExprId, b: ExprId) -> bool {
+        self.fast_eval_disprove_closed_inner(a, b, None, false).0
     }
 
 
@@ -6458,8 +7158,10 @@ impl Kernel {
         a: ExprId,
         b: ExprId,
         budget: Option<u64>,
+        cache: bool,
     ) -> (bool, u64) {
-        if !fast_eval_enabled()
+        if self.in_fast_eval
+            || !fast_eval_enabled()
             || self.arena.highest_bvar(a).is_some()
             || self.arena.highest_bvar(b).is_some()
             || self.arena.highest_local(a).is_some()
@@ -6467,7 +7169,7 @@ impl Kernel {
         {
             return (false, 0);
         }
-        if self.known_refuted_closed(a, b) {
+        if cache && self.known_refuted_closed(a, b) {
             return (true, 0);
         }
         crate::profile_span!("fast_eval_disprove");
@@ -6500,10 +7202,64 @@ impl Kernel {
             let refuted = machine.disprove_equal(ha, hb);
             (refuted, machine.steps)
         });
-        if refuted {
+        if cache && refuted {
             self.refuted_closed.insert(closed_pair_key(a, b));
         }
         (refuted, steps)
+    }
+
+    /// Return `true` only when two open `Bool` or `Nat` expressions (containing
+    /// free `Node::Local`s, no loose `Bvar`s) provably WHNF to distinct
+    /// irreducible heads (distinct constructors, or distinct stuck non-Prop
+    /// non-structure recursor/projection/local heads).
+    pub(super) fn fast_eval_disprove_open(&mut self, a: ExprId, b: ExprId) -> bool {
+        if self.in_fast_eval
+            || !fast_eval_enabled()
+            || !self.is_canonical_bool()
+            || !self.has_nat()
+            || self.arena.highest_bvar(a).is_some()
+            || self.arena.highest_bvar(b).is_some()
+        {
+            return false;
+        }
+        crate::profile_span!("fast_eval_disprove_open");
+        self.in_fast_eval = true;
+        let mut boxed = self.fast_eval_open.take().unwrap_or_else(|| {
+            let mut st = FastEvalState::new();
+            st.compiler.keep_proof_fields = true;
+            Box::new(st)
+        });
+        boxed.prepare_for(self);
+        let mut machine = Machine::from_state(self, *boxed);
+        machine.allow_locals = true;
+        machine.step_limit = 3_000_000;
+        let raw_a = machine
+            .compiler
+            .compile_expr(machine.kernel, &mut machine.nats, a);
+        let ir_a = machine
+            .compiler
+            .opt_ir(machine.kernel, &mut machine.nats, raw_a, 0);
+        let raw_b = machine
+            .compiler
+            .compile_expr(machine.kernel, &mut machine.nats, b);
+        let ir_b = machine
+            .compiler
+            .opt_ir(machine.kernel, &mut machine.nats, raw_b, 0);
+        let ha = machine.heap.alloc(Obj::Thunk {
+            ir: ir_a,
+            env_start: 0,
+            env_len: 0,
+        });
+        let hb = machine.heap.alloc(Obj::Thunk {
+            ir: ir_b,
+            env_start: 0,
+            env_len: 0,
+        });
+        let refuted = machine.disprove_open_equal(ha, hb);
+        let (kernel, st) = machine.into_state();
+        kernel.fast_eval_open = Some(Box::new(st));
+        kernel.in_fast_eval = false;
+        refuted
     }
 
 }
@@ -6675,5 +7431,38 @@ mod tests {
         // Open terms must never be disproved.
         let b0 = kernel.intern(Node::Bvar(0));
         assert!(!kernel.fast_eval_disprove_closed(b0, n1));
+    }
+
+    #[test]
+    fn fast_eval_disprove_open_soundness() {
+        let mut kernel = Kernel::default();
+        let mut m = Machine::new(&mut kernel);
+        m.allow_locals = true;
+        // Neutral tag round-trips and opacity invariant.
+        let loc1 = H::local(1);
+        let loc2 = H::local(2);
+        assert!(loc1.is_local_neutral());
+        assert_eq!(loc1.as_local(), Some(1));
+        assert!(!H::NEUTRAL_OPAQUE.is_local_neutral());
+        assert_eq!(m.open_head_tag(H::NEUTRAL_OPAQUE), None);
+        let nr1 = H::neutral_nat_rec_for(loc1);
+        let nr2 = H::neutral_nat_rec_for(loc2);
+        let nr_gen = H::neutral_nat_rec_for(H::NEUTRAL_PROJ);
+        assert_eq!(nr1.as_nat_rec_local(), Some(1));
+        assert_eq!(nr2.as_nat_rec_local(), Some(2));
+        assert_eq!(nr_gen, H::NEUTRAL_NAT_REC);
+        // Distinct locals / distinct local-major Nat.rec / neutral vs constructor are disproved.
+        assert!(m.disprove_open_equal(loc1, loc2));
+        assert!(m.disprove_open_equal(loc1, H::BOOL_TRUE));
+        assert!(m.disprove_open_equal(nr1, nr2));
+        assert!(m.disprove_open_equal(nr1, H::small_nat(0)));
+        assert!(m.disprove_open_equal(H::NEUTRAL_PROJ, H::BOOL_FALSE));
+        // Equal heads, generic NEUTRAL_NAT_REC vs local-major Nat.rec, or opaque heads are conservative (`false`).
+        assert!(!m.disprove_open_equal(loc1, loc1));
+        assert!(!m.disprove_open_equal(nr1, nr1));
+        assert!(!m.disprove_open_equal(nr1, H::NEUTRAL_NAT_REC));
+        assert!(!m.disprove_open_equal(H::NEUTRAL_NAT_REC, nr2));
+        assert!(!m.disprove_open_equal(H::NEUTRAL_OPAQUE, H::BOOL_TRUE));
+        assert!(!m.disprove_open_equal(H::NEUTRAL_PROJ, H::NEUTRAL_PROJ));
     }
 }

@@ -205,6 +205,7 @@ impl Kernel {
         let before = rec.num_params + rec.num_motives + rec.num_minors;
         let pos = before + rec.num_indices;
         let constructor_params = rec.constructor_params;
+        let multi_non_k = rec.rules.len() >= 2 && rec.k_indices.is_none();
         let xs = self.h_args_of(t);
         let xs = xs.as_slice();
         if pos >= xs.len() || rec.rules.is_empty() {
@@ -217,7 +218,15 @@ impl Kernel {
             stop!();
         }
         let root = self.h_root(fc.params, us);
-        let major = self.h_whnf(xs[pos])?;
+        let major_arg = xs[pos];
+        let major = if multi_non_k && self.has_nat() && self.h_top(major_arg) != 0 {
+            let Some(m) = self.h_whnf_major(major_arg)? else {
+                return Ok(t);
+            };
+            m
+        } else {
+            self.h_whnf(major_arg)?
+        };
         let major = self.h_expand_literal(major)?;
         if let Const(k, _) = self.h_node(self.h_head(major)) {
             let rec = &self.recursors[&name];
@@ -402,6 +411,63 @@ impl Kernel {
         Ok(v)
     }
 
+    /// Reduce an open major premise for a multi-constructor non-K recursor.
+    /// Returns `Ok(None)` without unfolding `Nat.beq` when canonical `Nat.beq`
+    /// has an irreducible `Local` argument (it can never reduce to `Bool.true`
+    /// or `Bool.false`), avoiding exponential evaluation of the other argument.
+    fn h_whnf_major(&mut self, t: V) -> R<Option<V>> {
+        let cached = self.h_memo_wh(t);
+        if cached != 0 {
+            observe!(self.decision(t, None, "", "wh.hit", "cached"););
+            return Ok(Some(cached));
+        }
+        self.h_start()?;
+        let mut v = self.h_core(t)?;
+        let mut anchor = v;
+        let mut steps = 0u64;
+        loop {
+            let prev = self.h_memo_wh(v);
+            if prev != 0 {
+                v = prev;
+                break;
+            }
+            if let Some(n) = self.h_reduce_nat(v)? {
+                v = n;
+                break;
+            }
+            if let App(f, s, 2) = self.h_node(v)
+                && let Const(n, ls) = self.h_node(f)
+                && ls.is_empty()
+                && n == self.hc_names().nat_beq
+                && self
+                    .fast_const(n)
+                    .is_some_and(|fc| fc.native_op == Some(NatOp::Beq))
+            {
+                let a = unsafe { *self.hc.args.add(s as usize) };
+                let b = unsafe { *self.hc.args.add(s as usize + 1) };
+                if matches!(self.h_node(a), Local(..)) || matches!(self.h_node(b), Local(..)) {
+                    self.h_finish();
+                    return Ok(None);
+                }
+            }
+            let next = self.h_delta(v, "whnf")?;
+            if next == v {
+                break;
+            }
+            v = self.h_core(next)?;
+            if v == anchor {
+                break;
+            }
+            steps += 1;
+            if steps.is_power_of_two() {
+                anchor = v;
+            }
+        }
+        self.h_finish();
+        self.h_set_wh(t, v);
+        Ok(Some(v))
+    }
+
     // -----------------------------------------------------------------------
     // Natural number literals
 
@@ -420,15 +486,22 @@ impl Kernel {
             if let Some(k) = self.h_bounded_number(x)? {
                 return Ok(Some(k));
             }
-            self.hc.computations -= 1;
-            super::NAT_COMPUTATIONS.fetch_add(1, Relaxed);
-            if let Some(e) = self.h_quote(x)?
-                && let Some(k) = self.fast_eval_nat_expr(e)
-            {
-                super::NAT_COMPUTED.fetch_add(1, Relaxed);
-                let r = self.h_v(Nat(k));
-                self.h_set_wh(x, r);
-                return Ok(Some(k));
+            if self.h_memo_wh(x) == 0 {
+                self.hc.computations -= 1;
+                super::NAT_COMPUTATIONS.fetch_add(1, Relaxed);
+                let mark = self.arena.checkpoint();
+                let res = match self.h_quote(x) {
+                    Ok(Some(e)) => Ok(self.fast_eval_nat_expr(e)),
+                    Ok(None) => Ok(None),
+                    Err(err) => Err(err),
+                };
+                self.arena.truncate(mark);
+                if let Some(k) = res? {
+                    super::NAT_COMPUTED.fetch_add(1, Relaxed);
+                    let r = self.h_v(Nat(k));
+                    self.h_set_wh(x, r);
+                    return Ok(Some(k));
+                }
             }
         }
         let n = self.h_whnf(x)?;
@@ -462,18 +535,32 @@ impl Kernel {
             };
             return Ok(Some(self.h_v(Nat(r))));
         }
-        if len != 2 {
+        if len != 2 || ((names.nat_op_bloom >> (n.raw() & 63)) & 1) == 0 {
             return Ok(None);
         }
         let Some(op) = self.fast_const(n).and_then(|fc| fc.native_op) else {
             return Ok(None);
         };
         let (a, b) = (self.h_slice(v)[0], self.h_slice(v)[1]);
-        let Some(x) = self.h_number(a)? else {
+        if matches!(self.h_node(a), Local(..)) || matches!(self.h_node(b), Local(..)) {
             return Ok(None);
-        };
-        let Some(y) = self.h_number(b)? else {
-            return Ok(None);
+        }
+        let (x, y) = if self.h_top(a) == 0 && self.h_top(b) != 0 {
+            let Some(y) = self.h_number(b)? else {
+                return Ok(None);
+            };
+            let Some(x) = self.h_number(a)? else {
+                return Ok(None);
+            };
+            (x, y)
+        } else {
+            let Some(x) = self.h_number(a)? else {
+                return Ok(None);
+            };
+            let Some(y) = self.h_number(b)? else {
+                return Ok(None);
+            };
+            (x, y)
         };
         Ok(Some(self.h_nat_op(op, x, y)?))
     }

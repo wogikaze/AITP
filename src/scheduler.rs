@@ -66,10 +66,8 @@ fn default_threads(size: usize, skip: bool) -> usize {
     let all = std::thread::available_parallelism().map_or(1, |n| n.get().min(24));
     if skip || size == 0 {
         all.min(8)
-    } else if size >= (16 << 20) {
-        all.min(4)
     } else if size >= (2 << 20) {
-        2
+        all.min(8)
     } else {
         1
     }
@@ -648,7 +646,7 @@ pub(crate) fn check_parallel(
     let seed = {
         crate::profile_span!("scheduler_seed");
         kernel.compact_arena(&mut tasks);
-        let seed = kernel.seed();
+        let seed = kernel.seed(threads);
         kernel.release_hc();
         seed
     };
@@ -683,7 +681,8 @@ pub(crate) fn check_parallel(
         (0..tasks.len()).collect()
     };
     let use_sliding = !namespace_order && !std::env::var("AITP_SLIDING").is_ok_and(|v| v == "0");
-    let eager_metas = seed.arena_nodes() < 2_000_000
+    let eager_metas = seed.evict_start_ie() == 0
+        || seed.arena_nodes() < 2_000_000
         || std::env::var("AITP_EAGER_METAS").is_ok_and(|v| v == "1");
     let parts: Mutex<Vec<std::ops::Range<usize>>> = Mutex::new(Vec::new());
     let next_pos = AtomicUsize::new(0);
@@ -731,7 +730,7 @@ pub(crate) fn check_parallel(
     let worker_count = if force {
         threads.min(tasks.len().max(1))
     } else {
-        threads.min(tasks.len().div_ceil(128).max(1))
+        threads.min(tasks.len().div_ceil(64).max(1))
     };
     #[cfg(feature = "attribution")]
     crate::attribution::memory(serde_json::json!({
@@ -752,7 +751,7 @@ pub(crate) fn check_parallel(
     let evict_start = seed.evict_start_ie().max(WAVE_ALIGN).min(arena_total);
     let max_claimed_ie = AtomicUsize::new(evict_start);
     let checked_since_evict = AtomicUsize::new(0);
-    let evict_lock = Mutex::new(());
+    let evict_lock = Mutex::new((evict_start, 0u32));
     let metas_filled_to = Mutex::new(evict_start);
     if use_sliding && !eager_metas && seed.evict_start_ie() == 0 {
         // Uncompacted arena: fill prelude metadata once before workers start.
@@ -775,8 +774,15 @@ pub(crate) fn check_parallel(
                     return None;
                 }
                 let rem = order.len() - cur;
-                let step = if rem < size * worker_count * 2 {
-                    (rem / (worker_count * 2)).max(16).min(size)
+                let small_file = order.len() < 10_000;
+                let step = if small_file && rem <= worker_count * 128 {
+                    1
+                } else if !small_file && rem <= worker_count * 4 {
+                    1
+                } else if rem < size * worker_count * 2 {
+                    let min_step = if small_file { 1 } else { 16 };
+                    let div = if small_file { 4 } else { 2 };
+                    (rem / (worker_count * div)).max(min_step).min(size)
                 } else {
                     size
                 }
@@ -827,7 +833,7 @@ pub(crate) fn check_parallel(
                     };
                     if delta > 0
                         && checked_since_evict.fetch_add(delta, Relaxed) + delta >= EVICT_STEP_IE
-                        && let Ok(_guard) = evict_lock.try_lock()
+                        && let Ok(mut evicted_floor) = evict_lock.try_lock()
                     {
                         checked_since_evict.store(0, Relaxed);
                         let limit = max_claimed_ie.load(Relaxed);
@@ -852,8 +858,25 @@ pub(crate) fn check_parallel(
                         } else {
                             None
                         };
-                        let mut cursor = evict_start;
+                        let (ref mut evicted_floor, ref mut sweep_count) = *evicted_floor;
+                        *sweep_count = sweep_count.wrapping_add(1);
+                        let full_sweep = (*sweep_count & 7) == 0;
+                        let floor = if full_sweep { evict_start } else { *evicted_floor };
+                        let safe_prefix = if n_busy > 0 {
+                            busy[0].0.min(limit)
+                        } else {
+                            limit
+                        } & !511;
+                        let mut cursor = floor;
                         let mut evicted_ie = 0usize;
+                        if safe_prefix > cursor {
+                            seed.evict_arena_range(cursor, safe_prefix);
+                            evicted_ie += safe_prefix - cursor;
+                            if safe_prefix > *evicted_floor {
+                                *evicted_floor = safe_prefix;
+                            }
+                            cursor = safe_prefix;
+                        }
                         for &(alo, ahi) in &busy[..n_busy] {
                             let end = alo.min(limit) & !511;
                             if end > cursor {
@@ -970,7 +993,8 @@ pub(crate) fn check_parallel(
                         #[cfg(feature = "attribution")]
                         crate::attribution::worker(worker);
                         let default_chunk = if use_sliding {
-                            (tasks.len() / (worker_count * 24)).clamp(64, 768)
+                            let min_chunk = if tasks.len() < 10_000 { 16 } else { 64 };
+                            (tasks.len() / (worker_count * 24)).clamp(min_chunk, 768)
                         } else {
                             16
                         };

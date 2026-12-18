@@ -20,6 +20,23 @@ unsafe extern "C" {
     fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
 }
 
+/// Minimum expression count for splitting the arena into RAM-resident
+/// persistent expressions and disk-backed evictable proof-only expressions.
+/// Below this threshold the entire arena fits comfortably in anonymous THP RAM
+/// within the RSS budget, avoiding compaction and `O_TMPFILE` page-fault costs.
+/// Set `AITP_COMPACT_FORCE=1` (used in one PGO training pass) to exercise the
+/// compacted path from 1M nodes.
+pub(crate) fn compact_min_nodes() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        if std::env::var("AITP_COMPACT_FORCE").is_ok_and(|v| v == "1") {
+            1_000_000
+        } else {
+            16_000_000
+        }
+    })
+}
+
 /// A single large `mmap` slab: either anonymous (optionally 2 MiB THP-advised)
 /// or backed by an unnamed temporary file (`O_TMPFILE` on a real disk
 /// filesystem) so completed expression ranges can be evicted from RSS via
@@ -29,8 +46,13 @@ struct BulkSlab {
     bytes: usize,
     #[cfg(target_os = "linux")]
     file_backed: bool,
-    /// Byte offset within `ptr..ptr+bytes` where the file-backed VMA starts
-    /// (`0` for a pure file-backed slab; `p_bytes` for a contiguous anon+file split slab).
+    /// Whether `[file_offset..bytes)` may be evicted via `MADV_DONTNEED`.
+    /// True for file-backed slabs (where data survives in the file) and for
+    /// split anonymous metadata slabs (where zeroed slots recompute lazily).
+    #[cfg(target_os = "linux")]
+    evictable: bool,
+    /// Byte offset within `ptr..ptr+bytes` where the evictable VMA starts
+    /// (`0` for a pure file-backed slab; `p_bytes` for a contiguous split slab).
     #[cfg(target_os = "linux")]
     file_offset: usize,
 }
@@ -84,7 +106,55 @@ impl BulkSlab {
             ptr: ptr as *mut u8,
             bytes: aligned_bytes,
             file_backed: false,
+            evictable: false,
             file_offset: 0,
+        })
+    }
+
+    /// Allocate ONE contiguous anonymous VMA `[0..p_bytes + q_bytes)` with
+    /// 2 MiB THP on `[0..p_bytes)` and regular 4 KiB evictable anonymous pages
+    /// on `[p_bytes..)` (for lazily-recomputable metadata where `MADV_DONTNEED`
+    /// drops pages back to zero with zero disk/ext4 overhead).
+    #[cfg(target_os = "linux")]
+    fn alloc_split_anon(p_bytes: usize, q_bytes: usize) -> Option<Self> {
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const MAP_PRIVATE: i32 = 2;
+        const MAP_ANONYMOUS: i32 = 0x20;
+        const MADV_HUGEPAGE: i32 = 14;
+        const MADV_NOHUGEPAGE: i32 = 15;
+        if p_bytes == 0 || q_bytes == 0 || (p_bytes & 4095) != 0 || (q_bytes & 4095) != 0 {
+            return None;
+        }
+        let total = p_bytes.checked_add(q_bytes)?;
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                total,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr.is_null() || ptr as isize == -1 {
+            return None;
+        }
+        if p_bytes >= (2 << 20) {
+            unsafe {
+                let _ = madvise(ptr, p_bytes, MADV_HUGEPAGE);
+            }
+        }
+        unsafe {
+            let q_ptr = (ptr as *mut u8).add(p_bytes) as *mut std::ffi::c_void;
+            let _ = madvise(q_ptr, q_bytes, MADV_NOHUGEPAGE);
+        }
+        Some(Self {
+            ptr: ptr as *mut u8,
+            bytes: total,
+            file_backed: false,
+            evictable: true,
+            file_offset: p_bytes,
         })
     }
 
@@ -105,7 +175,6 @@ impl BulkSlab {
         const MAP_FIXED: i32 = 0x10;
         const MAP_ANONYMOUS: i32 = 0x20;
         const MAP_NORESERVE: i32 = 0x4000;
-        const MADV_RANDOM: i32 = 1;
         const MADV_HUGEPAGE: i32 = 14;
         const O_TMPFILE: i32 = 0o20000000 | 0o200000;
         if p_bytes == 0 || q_bytes == 0 || (p_bytes & 4095) != 0 || (q_bytes & 4095) != 0 {
@@ -129,6 +198,9 @@ impl BulkSlab {
             .or_else(|| open(std::path::Path::new(".")))?;
         file.set_len(q_bytes as u64).ok()?;
         let fd = file.into_raw_fd();
+        unsafe {
+            let _ = libc::fallocate(fd, 0, 0, q_bytes as libc::off_t);
+        }
         let base = unsafe {
             mmap(
                 std::ptr::null_mut(),
@@ -183,15 +255,11 @@ impl BulkSlab {
             }
             return None;
         }
-        // Disable kernel readahead/fault-around on the evictable proof slab so
-        // checking doesn't pull 10-14 MB of extra RssFile pages ahead of workers.
-        unsafe {
-            let _ = madvise(q_target, q_bytes, MADV_RANDOM);
-        }
         Some(Self {
             ptr: base as *mut u8,
             bytes: total,
             file_backed: true,
+            evictable: true,
             file_offset: p_bytes,
         })
     }
@@ -248,6 +316,9 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
         .or_else(|| open(std::path::Path::new(".")))?;
     file.set_len(bytes as u64).ok()?;
     let fd = file.into_raw_fd();
+    unsafe {
+        let _ = libc::fallocate(fd, 0, 0, bytes as libc::off_t);
+    }
     let ptr = unsafe { mmap(std::ptr::null_mut(), bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
     // The mapping keeps the file alive.
     unsafe { close(fd) };
@@ -258,6 +329,7 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
         ptr: ptr as *mut u8,
         bytes,
         file_backed: true,
+        evictable: true,
         file_offset: 0,
     })
 }
@@ -1113,7 +1185,8 @@ impl Arena {
     pub(crate) fn prepare_unindexed_batch(&mut self, add: usize) -> (usize, ArenaNodeWriter) {
         assert!(self.unindexed && self.base.is_none());
         let start = self.nodes.len;
-        self.nodes.prepare_extend(add, true);
+        self.nodes
+            .prepare_extend(add, start + add >= compact_min_nodes());
         let (evict_base, evict_bytes) = self.file_evict_window();
         let writer = ArenaNodeWriter {
             ptrs: self.nodes.ptrs.as_ptr(),
@@ -1176,13 +1249,15 @@ impl Arena {
     ///   windows can be evicted with `MADV_DONTNEED` without re-faulting on
     ///   later constant lookups.
     ///
-    /// Returns `(remap, p, p_aligned)` where `remap[old_index]` is the 1-based
-    /// raw `ExprId` of the remapped node (`new_index + 1`).
+    /// Returns `(remap, p, p_aligned, old_garbage)` where `remap[old_index]` is
+    /// the 1-based raw `ExprId` of the remapped node (`new_index + 1`), and
+    /// `old_garbage` holds the evicted pre-compaction slabs so the caller can
+    /// drop them concurrently with table remapping / metadata filling.
     pub(crate) fn compact_persistent(
         &mut self,
         roots: &[ExprId],
         pre_long_edges: Option<Vec<u64>>,
-    ) -> Option<(Vec<u32>, usize, usize)> {
+    ) -> Option<(Vec<u32>, usize, usize, Box<dyn std::any::Any + Send>)> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (roots, pre_long_edges);
@@ -1192,11 +1267,13 @@ impl Arena {
         {
             if self.base.is_some()
                 || !self.unindexed
-                || self.nodes.len < 1_000_000
+                || self.nodes.len < compact_min_nodes()
                 || !file_slabs_enabled()
             {
                 return None;
             }
+            let timing = std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1");
+            let t_cp0 = std::time::Instant::now();
             let n = self.nodes.len;
             let mut bits = vec![0u64; n.div_ceil(64)];
             let mark = |bits: &mut [u64], idx: usize| -> bool {
@@ -1318,35 +1395,56 @@ impl Arena {
                 }
             } else {
                 let num_words = bits.len();
+                let node_ptrs = self.nodes.ptrs.as_slice();
+                let mut cur_chunk = usize::MAX;
+                let mut src: *const u64 = std::ptr::null();
                 for w_idx in (0..num_words).rev() {
                     let mut w = unsafe { *bits_ptr.add(w_idx) };
-                    while w != 0 {
-                        let bit = 63 - w.leading_zeros() as usize;
-                        w ^= 1u64 << bit;
-                        let i = (w_idx << 6) | bit;
-                        let word = *self.nodes.get(i);
-                        if (word >> 62) < 3 {
-                            let a = ((word >> 31) & ID_MASK) as usize - 1;
-                            let b = (word & ID_MASK) as usize - 1;
-                            if mark_fast(a) {
-                                if a >= i {
-                                    worklist.push(a);
-                                } else if (a >> 6) == w_idx {
-                                    w |= 1u64 << (a & 63);
+                    if w != 0 {
+                        let c = w_idx >> (CHUNK_BITS - 6);
+                        if c != cur_chunk {
+                            cur_chunk = c;
+                            src = unsafe { *node_ptrs.get_unchecked(c) };
+                        }
+                        let c_off = (w_idx & ((CHUNK >> 6) - 1)) << 6;
+                        while w != 0 {
+                            let bit = 63 - w.leading_zeros() as usize;
+                            w ^= 1u64 << bit;
+                            let i = (w_idx << 6) | bit;
+                            let word = unsafe { *src.add(c_off | bit) };
+                            if (word >> 62) < 3 {
+                                let a = ((word >> 31) & ID_MASK) as usize - 1;
+                                let b = (word & ID_MASK) as usize - 1;
+                                if mark_fast(a) {
+                                    if a >= i {
+                                        worklist.push(a);
+                                    } else if (a >> 6) == w_idx {
+                                        w |= 1u64 << (a & 63);
+                                    }
                                 }
-                            }
-                            if mark_fast(b) {
-                                if b >= i {
-                                    worklist.push(b);
-                                } else if (b >> 6) == w_idx {
-                                    w |= 1u64 << (b & 63);
+                                if mark_fast(b) {
+                                    if b >= i {
+                                        worklist.push(b);
+                                    } else if (b >> 6) == w_idx {
+                                        w |= 1u64 << (b & 63);
+                                    }
                                 }
-                            }
-                        } else if super::packed::is_wide(word) {
-                            match unpack(word, &self.wide) {
-                                Node::Let(a, b, c) => {
-                                    for id in [a, b, c] {
-                                        let idx = id.index();
+                            } else if super::packed::is_wide(word) {
+                                match unpack(word, &self.wide) {
+                                    Node::Let(a, b, c) => {
+                                        for id in [a, b, c] {
+                                            let idx = id.index();
+                                            if mark_fast(idx) {
+                                                if idx >= i {
+                                                    worklist.push(idx);
+                                                } else if (idx >> 6) == w_idx {
+                                                    w |= 1u64 << (idx & 63);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Node::Proj(_, _, a) => {
+                                        let idx = a.index();
                                         if mark_fast(idx) {
                                             if idx >= i {
                                                 worklist.push(idx);
@@ -1355,30 +1453,20 @@ impl Arena {
                                             }
                                         }
                                     }
-                                }
-                                Node::Proj(_, _, a) => {
-                                    let idx = a.index();
-                                    if mark_fast(idx) {
-                                        if idx >= i {
-                                            worklist.push(idx);
-                                        } else if (idx >> 6) == w_idx {
-                                            w |= 1u64 << (idx & 63);
-                                        }
-                                    }
-                                }
-                                Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                                    for id in [a, b] {
-                                        let idx = id.index();
-                                        if mark_fast(idx) {
-                                            if idx >= i {
-                                                worklist.push(idx);
-                                            } else if (idx >> 6) == w_idx {
-                                                w |= 1u64 << (idx & 63);
+                                    Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
+                                        for id in [a, b] {
+                                            let idx = id.index();
+                                            if mark_fast(idx) {
+                                                if idx >= i {
+                                                    worklist.push(idx);
+                                                } else if (idx >> 6) == w_idx {
+                                                    w |= 1u64 << (idx & 63);
+                                                }
                                             }
                                         }
                                     }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }
@@ -1431,7 +1519,43 @@ impl Arena {
                 }
             }
             self.evict_nodes_range(0, evict_hi);
-            let p: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+            let dt_l1 = t_cp0.elapsed().as_secs_f64();
+            let t_cp1 = std::time::Instant::now();
+            let n_threads = std::thread::available_parallelism()
+                .map_or(1, |p| p.get())
+                .min(8);
+            // Partition `bits` into page-aligned word ranges (16 words = 1024
+            // nodes = 4096 bytes of `remap`) so parallel threads touch disjoint
+            // pages during both popcount and uninitialized `remap` fill.
+            let num_words = bits.len();
+            let remap_workers = if num_words >= 2048 { n_threads } else { 1 };
+            let mut ranges = Vec::with_capacity(remap_workers);
+            for t in 0..remap_workers {
+                let lo = ((t * num_words) / remap_workers) & !15;
+                let hi = if t + 1 == remap_workers {
+                    num_words
+                } else {
+                    (((t + 1) * num_words) / remap_workers) & !15
+                };
+                ranges.push(lo..hi);
+            }
+            let mut p_counts = vec![0usize; remap_workers];
+            if remap_workers <= 1 {
+                p_counts[0] = bits.iter().map(|w| w.count_ones() as usize).sum();
+            } else {
+                let bits_ref = bits.as_slice();
+                std::thread::scope(|scope| {
+                    for (slot, range) in p_counts.iter_mut().zip(ranges.iter().cloned()) {
+                        scope.spawn(move || {
+                            *slot = bits_ref[range]
+                                .iter()
+                                .map(|w| w.count_ones() as usize)
+                                .sum();
+                        });
+                    }
+                });
+            }
+            let p: usize = p_counts.iter().sum();
             let q = n - p;
             if q < CHUNK * 2 {
                 return None;
@@ -1448,81 +1572,168 @@ impl Arena {
             let p_meta_bytes = p_chunks * CHUNK * 4;
             let q_meta_bytes = q_chunks * CHUNK * 4;
             let nodes_slab = BulkSlab::alloc_split(p_node_bytes, q_node_bytes)?;
-            let metas_slab = BulkSlab::alloc_split(p_meta_bytes, q_meta_bytes)?;
+            let metas_slab = BulkSlab::alloc_split_anon(p_meta_bytes, q_meta_bytes)?;
 
             // Store 1-based raw `ExprId` (`dst + 1`) directly in `remap` so
             // Loop 3 and callers skip `+ 1` on every child reference.
-            let mut remap = vec![0u32; n];
-            let mut next_p = 1u32;
-            let mut next_q = (p_aligned + 1) as u32;
-            let remap_ptr = remap.as_mut_ptr();
-            for (w_idx, &word) in bits.iter().enumerate() {
-                let base = w_idx << 6;
-                let lim = (n - base).min(64);
-                if word == 0 {
-                    let mut q = next_q;
-                    for b in 0..lim {
-                        unsafe {
-                            *remap_ptr.add(base + b) = q;
+            let mut remap: Vec<u32> = Vec::with_capacity(n);
+            let remap_addr = remap.as_mut_ptr() as usize;
+            let fill_remap_range = |bits_slice: &[u64],
+                                    range: std::ops::Range<usize>,
+                                    mut next_p: u32,
+                                    mut next_q: u32,
+                                    remap_ptr: *mut u32| {
+                for w_idx in range {
+                    let word = bits_slice[w_idx];
+                    let base = w_idx << 6;
+                    let lim = (n - base).min(64);
+                    if word == 0 {
+                        let mut q_id = next_q;
+                        for b in 0..lim {
+                            unsafe {
+                                remap_ptr.add(base + b).write(q_id);
+                            }
+                            q_id += 1;
                         }
-                        q += 1;
-                    }
-                    next_q = q;
-                } else if word == u64::MAX {
-                    let mut p = next_p;
-                    for b in 0..lim {
-                        unsafe {
-                            *remap_ptr.add(base + b) = p;
+                        next_q = q_id;
+                    } else if word == u64::MAX {
+                        let mut p_id = next_p;
+                        for b in 0..lim {
+                            unsafe {
+                                remap_ptr.add(base + b).write(p_id);
+                            }
+                            p_id += 1;
                         }
-                        p += 1;
-                    }
-                    next_p = p;
-                } else {
-                    let mut w = word;
-                    for b in 0..lim {
-                        let is_p = (w & 1) as u32;
-                        w >>= 1;
-                        let dst_raw = if is_p != 0 { next_p } else { next_q };
-                        unsafe {
-                            *remap_ptr.add(base + b) = dst_raw;
+                        next_p = p_id;
+                    } else {
+                        let mut w = word;
+                        for b in 0..lim {
+                            let is_p = (w & 1) as u32;
+                            w >>= 1;
+                            let dst_raw = if is_p != 0 { next_p } else { next_q };
+                            unsafe {
+                                remap_ptr.add(base + b).write(dst_raw);
+                            }
+                            next_p += is_p;
+                            next_q += 1 - is_p;
                         }
-                        next_p += is_p;
-                        next_q += 1 - is_p;
                     }
                 }
+            };
+            if remap_workers <= 1 {
+                fill_remap_range(
+                    &bits,
+                    0..num_words,
+                    1u32,
+                    (p_aligned + 1) as u32,
+                    remap.as_mut_ptr(),
+                );
+            } else {
+                let mut starts = Vec::with_capacity(remap_workers);
+                let mut acc_p = 1u32;
+                let mut acc_q = (p_aligned + 1) as u32;
+                for (t, range) in ranges.iter().enumerate() {
+                    starts.push((range.clone(), acc_p, acc_q));
+                    let node_lo = range.start << 6;
+                    let node_hi = (range.end << 6).min(n);
+                    let nodes_in_range = node_hi.saturating_sub(node_lo);
+                    let pc = p_counts[t];
+                    let qc = nodes_in_range - pc;
+                    acc_p += pc as u32;
+                    acc_q += qc as u32;
+                }
+                let bits_ref = bits.as_slice();
+                std::thread::scope(|scope| {
+                    for (range, sp, sq) in starts {
+                        scope.spawn(move || {
+                            fill_remap_range(bits_ref, range, sp, sq, remap_addr as *mut u32);
+                        });
+                    }
+                });
+            }
+            // SAFETY: every index `0..n` was written exactly once above.
+            unsafe {
+                remap.set_len(n);
             }
             drop(bits);
+            let dt_l2 = t_cp1.elapsed().as_secs_f64();
+            let t_cp2 = std::time::Instant::now();
 
             let dst_nodes_base = nodes_slab.ptr as *mut u64;
             let q_nodes_ptr = unsafe { nodes_slab.ptr.add(p_node_bytes) };
             let new_wide = Box::new(WideStore::default());
             const MADV_DONTNEED: i32 = 4;
-            let mut old_evict = 0usize;
-            let mut q_evict = 0usize;
             let remap_slice = remap.as_slice();
             let r_ptr = remap_slice.as_ptr();
-            let total_chunks = n.div_ceil(CHUNK);
-            let n_threads = std::thread::available_parallelism()
-                .map_or(1, |p| p.get())
-                .min(4);
             const WAVE_CHUNKS: usize = 8;
+            const SUB_BITS: u32 = 16;
+            const SUB_LEN: usize = 1 << SUB_BITS;
+            const SUBS_PER_CHUNK: usize = CHUNK >> SUB_BITS;
+            let total_subs = n.div_ceil(SUB_LEN);
+            let wave_subs = WAVE_CHUNKS * SUBS_PER_CHUNK;
+            let num_waves = total_subs.div_ceil(wave_subs);
             let dst_addr = dst_nodes_base as usize;
+            let q_nodes_addr = q_nodes_ptr as usize;
             let r_addr = r_ptr as usize;
             let src_ptrs = self.nodes.ptrs.as_slice();
             let src_ptrs_addr = src_ptrs.as_ptr() as usize;
             let old_wide = &*self.wide;
             let new_wide_ref = &*new_wide;
-            let mut wave_start = 0usize;
-            while wave_start < total_chunks {
-                let wave_end = (wave_start + WAVE_CHUNKS).min(total_chunks);
-                let workers = n_threads.min(wave_end - wave_start);
-                if workers <= 1 {
-                    for c in wave_start..wave_end {
-                        let c_start = c << CHUNK_BITS;
-                        let c_len = (n - c_start).min(CHUNK);
-                        let src = src_ptrs[c];
-                        for off in 0..c_len {
-                            let i = c_start + off;
+            let evict_wave = |wave_start_ie: usize,
+                              wave_end_ie: usize,
+                              old_evict: &mut usize,
+                              q_evict: &mut usize| {
+                let old_end = wave_end_ie.saturating_sub(262_144);
+                if old_end > *old_evict {
+                    self.evict_nodes_range(*old_evict, old_end);
+                    *old_evict = old_end;
+                }
+                // `remap` is monotonically increasing on `q` nodes, so the last
+                // `q` node in `[0..wave_end_ie)` bounds all completed `q` writes.
+                let mut q_written = *q_evict;
+                let mut probe = wave_end_ie;
+                while probe > wave_start_ie {
+                    probe -= 1;
+                    let dst = (unsafe { *(r_addr as *const u32).add(probe) } as usize) - 1;
+                    if dst >= p_aligned {
+                        q_written = dst - p_aligned + 1;
+                        break;
+                    }
+                }
+                let q_end = q_written.saturating_sub(262_144);
+                if q_end > *q_evict {
+                    let lo = (*q_evict * 8).next_multiple_of(4096);
+                    let hi = (q_end * 8) & !4095;
+                    if hi > lo && hi <= q_node_bytes {
+                        unsafe {
+                            let _ = madvise(
+                                (q_nodes_addr as *mut u8).add(lo) as *mut std::ffi::c_void,
+                                hi - lo,
+                                MADV_DONTNEED,
+                            );
+                        }
+                    }
+                    *q_evict = q_end;
+                }
+            };
+            let workers = n_threads.min(total_subs.max(1));
+            if workers <= 1 {
+                let mut old_evict = 0usize;
+                let mut q_evict = 0usize;
+                let map_id = |id: ExprId| -> ExprId {
+                    unsafe { ExprId::from_raw_unchecked(*r_ptr.add(id.index())) }
+                };
+                for w in 0..num_waves {
+                    let s_lo = w * wave_subs;
+                    let s_hi = (s_lo + wave_subs).min(total_subs);
+                    for s in s_lo..s_hi {
+                        let s_start = s << SUB_BITS;
+                        let s_len = (n - s_start).min(SUB_LEN);
+                        let c = s_start >> CHUNK_BITS;
+                        let c_off = s_start & (CHUNK - 1);
+                        let src = unsafe { src_ptrs[c].add(c_off) };
+                        for off in 0..s_len {
+                            let i = s_start + off;
                             let dst = (unsafe { *r_ptr.add(i) } as usize) - 1;
                             let word = unsafe { *src.add(off) };
                             let tag = word >> 62;
@@ -1533,9 +1744,6 @@ impl Arena {
                                 let b_new = u64::from(unsafe { *r_ptr.add(b_old) });
                                 (tag << 62) | (a_new << 31) | b_new
                             } else if super::packed::is_wide(word) {
-                                let map_id = |id: ExprId| -> ExprId {
-                                    unsafe { ExprId::from_raw_unchecked(*r_ptr.add(id.index())) }
-                                };
                                 let mapped = match unpack(word, old_wide) {
                                     Node::Let(a, b, c) => Node::Let(map_id(a), map_id(b), map_id(c)),
                                     Node::Proj(nm, k, x) => Node::Proj(nm, k, map_id(x)),
@@ -1553,27 +1761,51 @@ impl Arena {
                             }
                         }
                     }
-                } else {
-                    let next_c = std::sync::atomic::AtomicUsize::new(wave_start);
-                    std::thread::scope(|scope| {
-                        for _ in 0..workers {
-                            let next_c = &next_c;
-                            scope.spawn(move || {
-                                let dst_base = dst_addr as *mut u64;
-                                let rp = r_addr as *const u32;
-                                let map_id = |id: ExprId| -> ExprId {
-                                    unsafe { ExprId::from_raw_unchecked(*rp.add(id.index())) }
-                                };
+                    evict_wave(
+                        s_lo << SUB_BITS,
+                        (s_hi << SUB_BITS).min(n),
+                        &mut old_evict,
+                        &mut q_evict,
+                    );
+                }
+            } else {
+                // Single persistent thread pool across all waves with 64K-node
+                // tiles for balanced dynamic scheduling and one barrier per wave.
+                let wave_next: Vec<std::sync::atomic::AtomicUsize> = (0..num_waves)
+                    .map(|w| std::sync::atomic::AtomicUsize::new(w * wave_subs))
+                    .collect();
+                let barrier = std::sync::Barrier::new(workers);
+                std::thread::scope(|scope| {
+                    for tid in 0..workers {
+                        let wave_next = &wave_next;
+                        let barrier = &barrier;
+                        let evict_wave = &evict_wave;
+                        scope.spawn(move || {
+                            let dst_base = dst_addr as *mut u64;
+                            let rp = r_addr as *const u32;
+                            let map_id = |id: ExprId| -> ExprId {
+                                unsafe { ExprId::from_raw_unchecked(*rp.add(id.index())) }
+                            };
+                            let mut old_evict = 0usize;
+                            let mut q_evict = 0usize;
+                            for w in 0..num_waves {
+                                let s_lo = w * wave_subs;
+                                let s_hi = (s_lo + wave_subs).min(total_subs);
+                                let next_s = &wave_next[w];
                                 loop {
-                                    let c = next_c.fetch_add(1, Ordering::Relaxed);
-                                    if c >= wave_end {
+                                    let s = next_s.fetch_add(1, Ordering::Relaxed);
+                                    if s >= s_hi {
                                         break;
                                     }
-                                    let c_start = c << CHUNK_BITS;
-                                    let c_len = (n - c_start).min(CHUNK);
-                                    let src = unsafe { *(src_ptrs_addr as *const *const u64).add(c) };
-                                    for off in 0..c_len {
-                                        let i = c_start + off;
+                                    let s_start = s << SUB_BITS;
+                                    let s_len = (n - s_start).min(SUB_LEN);
+                                    let c = s_start >> CHUNK_BITS;
+                                    let c_off = s_start & (CHUNK - 1);
+                                    let src = unsafe {
+                                        (*(src_ptrs_addr as *const *const u64).add(c)).add(c_off)
+                                    };
+                                    for off in 0..s_len {
+                                        let i = s_start + off;
                                         let dst = (unsafe { *rp.add(i) } as usize) - 1;
                                         let word = unsafe { *src.add(off) };
                                         let tag = word >> 62;
@@ -1606,44 +1838,19 @@ impl Arena {
                                         }
                                     }
                                 }
-                            });
-                        }
-                    });
-                }
-                let wave_end_ie = (wave_end << CHUNK_BITS).min(n);
-                let old_end = wave_end_ie.saturating_sub(262_144);
-                if old_end > old_evict {
-                    self.evict_nodes_range(old_evict, old_end);
-                    old_evict = old_end;
-                }
-                // `remap` is monotonically increasing on `q` nodes, so the last
-                // `q` node in `[0..wave_end_ie)` bounds all completed `q` writes.
-                let mut q_written = q_evict;
-                let mut probe = wave_end_ie;
-                while probe > (wave_start << CHUNK_BITS) {
-                    probe -= 1;
-                    let dst = (unsafe { *r_ptr.add(probe) } as usize) - 1;
-                    if dst >= p_aligned {
-                        q_written = dst - p_aligned + 1;
-                        break;
+                                barrier.wait();
+                                if tid == 0 {
+                                    evict_wave(
+                                        s_lo << SUB_BITS,
+                                        (s_hi << SUB_BITS).min(n),
+                                        &mut old_evict,
+                                        &mut q_evict,
+                                    );
+                                }
+                            }
+                        });
                     }
-                }
-                let q_end = q_written.saturating_sub(262_144);
-                if q_end > q_evict {
-                    let lo = (q_evict * 8).next_multiple_of(4096);
-                    let hi = (q_end * 8) & !4095;
-                    if hi > lo && hi <= q_node_bytes {
-                        unsafe {
-                            let _ = madvise(
-                                q_nodes_ptr.add(lo) as *mut std::ffi::c_void,
-                                hi - lo,
-                                MADV_DONTNEED,
-                            );
-                        }
-                    }
-                    q_evict = q_end;
-                }
-                wave_start = wave_end;
+                });
             }
             // Pad [p..p_aligned) with inert leaves and ready metadata.
             let pad_word = pack(Node::ErasedProof).unwrap();
@@ -1654,8 +1861,15 @@ impl Arena {
                     (*p_metas_base.add(dst)).store(META_READY_BIT, Ordering::Relaxed);
                 }
             }
-            // Evict the entire proof-only node sub-VMA before checking begins.
+            // Disable fault-around and evict the entire proof-only node sub-VMA
+            // before checking begins so workers only fault active proof pages.
+            const MADV_RANDOM: i32 = 1;
             unsafe {
+                let _ = madvise(
+                    q_nodes_ptr as *mut std::ffi::c_void,
+                    q_node_bytes,
+                    MADV_RANDOM,
+                );
                 let _ = madvise(
                     q_nodes_ptr as *mut std::ffi::c_void,
                     q_node_bytes,
@@ -1673,23 +1887,37 @@ impl Arena {
                 meta_ptrs.push(unsafe { (metas_slab.ptr as *const AtomicU32).add(c * CHUNK) });
             }
 
-            self.nodes = Chunked {
-                chunks: Vec::new(),
-                bulk_slabs: vec![nodes_slab],
-                bulk_chunks: total_new_chunks,
-                ptrs: node_ptrs,
-                len: new_len,
-            };
-            self.metas = ChunkedMeta {
-                chunks: Vec::new(),
-                bulk_slabs: vec![metas_slab],
-                bulk_chunks: total_new_chunks,
-                ptrs: meta_ptrs,
-                len: new_len,
-            };
-            self.wide = new_wide;
+            let dt_l3 = t_cp2.elapsed().as_secs_f64();
+            let old_nodes = std::mem::replace(
+                &mut self.nodes,
+                Chunked {
+                    chunks: Vec::new(),
+                    bulk_slabs: vec![nodes_slab],
+                    bulk_chunks: total_new_chunks,
+                    ptrs: node_ptrs,
+                    len: new_len,
+                },
+            );
+            let old_metas = std::mem::replace(
+                &mut self.metas,
+                ChunkedMeta {
+                    chunks: Vec::new(),
+                    bulk_slabs: vec![metas_slab],
+                    bulk_chunks: total_new_chunks,
+                    ptrs: meta_ptrs,
+                    len: new_len,
+                },
+            );
+            let old_wide = std::mem::replace(&mut self.wide, new_wide);
             self.evict_start_ie = p_aligned;
-            Some((remap, p, p_aligned))
+            if timing {
+                eprintln!(
+                    "[aitp cp_sub] l1={:.3}s l2_alloc_remap={:.3}s l3_copy={:.3}s",
+                    dt_l1, dt_l2, dt_l3,
+                );
+            }
+            let old_garbage: Box<dyn std::any::Any + Send> = Box::new((old_nodes, old_metas, old_wide));
+            Some((remap, p, p_aligned, old_garbage))
         }
     }
 
@@ -1739,7 +1967,7 @@ impl Arena {
             }
             const MADV_DONTNEED: i32 = 4;
             if let Some(s) = self.metas.bulk_slabs.last()
-                && s.file_backed
+                && s.evictable
             {
                 let base_ie = self.evict_start_ie;
                 let s_ie = start_ie.max(base_ie);
@@ -2223,6 +2451,53 @@ impl Arena {
         let start = width * slice + slice.min(extra);
         let end = start + width + usize::from(slice < extra);
         self.fill_base_metas_range(start, end);
+    }
+
+    /// Compute metadata in parallel across `start..end` using a sliding
+    /// wavefront of 64K-node tiles so children in earlier tiles are almost
+    /// always ready before later tiles reach them.
+    pub(crate) fn fill_base_metas_parallel(&self, start: usize, end: usize) {
+        if self.base.is_some() || !self.unindexed {
+            return;
+        }
+        let end = end.min(self.metas.len);
+        let len = end.saturating_sub(start);
+        if len < 393_216 {
+            self.fill_base_metas_range(start, end);
+            return;
+        }
+        // Pre-fill the prelude sequentially so early tiles are ready before
+        // workers fan out, then run a lock-free parallel pass that defers any
+        // cross-tile unready child rather than recursing across threads.
+        let prelude_end = (start + 262_144).min(end);
+        self.fill_base_metas_range(start, prelude_end);
+        let par_start = prelude_end;
+        let par_len = end - par_start;
+        const TILE: usize = 65_536;
+        let total_tiles = par_len.div_ceil(TILE);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |p| p.get())
+            .min(8)
+            .min(total_tiles);
+        if workers <= 1 {
+            self.fill_base_metas_range(par_start, end);
+            return;
+        }
+        let next_tile = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next_tile = &next_tile;
+                scope.spawn(move || loop {
+                    let t = next_tile.fetch_add(1, Ordering::Relaxed);
+                    if t >= total_tiles {
+                        break;
+                    }
+                    let lo = par_start + t * TILE;
+                    let hi = (lo + TILE).min(end);
+                    self.fill_base_metas_range(lo, hi);
+                });
+            }
+        });
     }
 
     /// Compute metadata linearly over `start..end` of an unindexed base arena.

@@ -295,20 +295,29 @@ impl Kernel {
     /// - `2`: native `Nat` op (`Nat.succ` or `fc.native_op.is_some()`)
     /// - `1`: `HAdd.hAdd`/`Add.add` applied to `Nat`
     /// - `0`: neither
-    #[inline(always)]
+    #[inline]
     fn h_numeric_kind(&self, v: V) -> u8 {
         let App(f, s, len) = self.h_node(v) else {
             return 0;
         };
+        if len != 1 && len != 2 && len != 4 && len != 6 {
+            return 0;
+        }
         let Const(k, ls) = self.h_node(f) else {
             return 0;
         };
         let names = self.hc_names();
         if ls.is_empty() {
-            if (len == 1 && k == names.succ)
-                || (len == 2 && self.fast_const(k).is_some_and(|fc| fc.native_op.is_some()))
-            {
-                return 2;
+            if len == 1 {
+                return if k == names.succ { 2 } else { 0 };
+            }
+            if len == 2 {
+                if ((names.nat_op_bloom >> (k.raw() & 63)) & 1) != 0
+                    && self.fast_const(k).is_some_and(|fc| fc.native_op.is_some())
+                {
+                    return 2;
+                }
+                return 0;
             }
         }
         if (k == names.hadd && len == 6) || (k == names.add && len == 4) {
@@ -412,30 +421,9 @@ impl Kernel {
             if a == b {
                 return Ok(true);
             }
-            // `x + k` against `y + l`: compare offsets before comparing
-            // arguments or evaluating, so that equal bases need neither.
-            let ka = self.h_numeric_kind(a);
-            let kb = self.h_numeric_kind(b);
-            let na = ka == 2;
-            let nb = kb == 2;
-            if ka != 0 && kb != 0 {
-                match self.h_cancel_offsets(a, b)? {
-                    Offsets::Decided(r) => return Ok(r),
-                    Offsets::Bases(x, y) => {
-                        // A different (equivalent) problem: the earlier forms
-                        // of each side no longer stand for the new sides.
-                        a = x;
-                        b = y;
-                        orig_a = x;
-                        orig_b = y;
-                        self.hc.compare_path.truncate(path_base);
-                        path_len = 0;
-                        continue;
-                    }
-                    Offsets::Unknown => {}
-                }
-            }
             let mut congr_failed = false;
+            // Fast-return leaf & binder heads before scanning for numeric
+            // offsets (`h_numeric_kind` is only ever non-zero for `App`).
             match (self.h_node(a), self.h_node(b)) {
                 (Sort(l), Sort(r)) => return self.h_univ_eq(l, r),
                 (Pi(d, s), Pi(e, t)) | (Lam(d, s), Lam(e, t)) => {
@@ -443,22 +431,45 @@ impl Kernel {
                 }
                 (Nat(i), Nat(j)) => return Ok(nat_eq(i, j)),
                 (Str(i), Str(j)) => return Ok(i.as_str() == j.as_str()),
-                // An inductive type has no definition to unfold.
-                (App(f, ..), App(g, ..))
-                    if f == g
-                        && !self.hc.speculating
-                        && matches!(self.h_node(f), Const(k, _) if self.is_inductive(k)) =>
-                {
-                    return self.h_eq_args(a, b);
-                }
-                (App(..), App(..))
-                    if self.h_head(a) == self.h_head(b)
-                        && !matches!(self.h_node(self.h_head(a)), Lam(..) | Let(..) | Local(..)) =>
-                {
-                    match self.h_speculate(a, b, true)? {
-                        Some(true) => return Ok(true),
-                        Some(false) => congr_failed = true,
-                        None => {}
+                (App(..), App(..)) => {
+                    // `x + k` against `y + l`: compare offsets before comparing
+                    // arguments or evaluating, so that equal bases need neither.
+                    let ka = self.h_numeric_kind(a);
+                    if ka != 0 {
+                        let kb = self.h_numeric_kind(b);
+                        if kb != 0 {
+                            match self.h_cancel_offsets(a, b)? {
+                                Offsets::Decided(r) => return Ok(r),
+                                Offsets::Bases(x, y) => {
+                                    a = x;
+                                    b = y;
+                                    orig_a = x;
+                                    orig_b = y;
+                                    self.hc.compare_path.truncate(path_base);
+                                    path_len = 0;
+                                    continue;
+                                }
+                                Offsets::Unknown => {}
+                            }
+                        }
+                    }
+                    let (App(f, ..), App(g, ..)) = (self.h_node(a), self.h_node(b)) else {
+                        unreachable!()
+                    };
+                    // An inductive type has no definition to unfold.
+                    if f == g {
+                        if !self.hc.speculating
+                            && matches!(self.h_node(f), Const(k, _) if self.is_inductive(k))
+                        {
+                            return self.h_eq_args(a, b);
+                        }
+                        if !matches!(self.h_node(f), Lam(..) | Let(..) | Local(..)) {
+                            match self.h_speculate(a, b, true)? {
+                                Some(true) => return Ok(true),
+                                Some(false) => congr_failed = true,
+                                None => {}
+                            }
+                        }
                     }
                 }
                 (Proj(n, i, x), Proj(m, j, y))
@@ -564,18 +575,53 @@ impl Kernel {
             if !disproved_checked
                 && !self.hc.speculating
                 && proof_tested
-                && self.hc.steps - start_steps >= 32_768
-                && self.h_top(orig_a) == 0
-                && self.h_top(orig_b) == 0
-                && (self.h_head(orig_a) != self.h_head(orig_b)
-                    || self.hc.steps - start_steps >= 131_072)
+                && self.hc.steps - start_steps >= 2048
             {
-                disproved_checked = true;
-                if let Some(ea) = self.h_quote(orig_a)?
-                    && let Some(eb) = self.h_quote(orig_b)?
-                    && self.fast_eval_disprove_closed(ea, eb)
-                {
-                    return Ok(false);
+                if self.h_top(orig_a) == 0 && self.h_top(orig_b) == 0 {
+                    if self.hc.steps - start_steps >= 32_768
+                        && (self.h_head(orig_a) != self.h_head(orig_b)
+                            || self.hc.steps - start_steps >= 131_072)
+                    {
+                        disproved_checked = true;
+                        let mark = self.arena.checkpoint();
+                        let res = match self.h_quote(orig_a) {
+                            Ok(Some(ea)) => match self.h_quote(orig_b) {
+                                Ok(Some(eb)) => Ok(self.fast_eval_disprove_closed_uncached(ea, eb)),
+                                Ok(None) => Ok(false),
+                                Err(err) => Err(err),
+                            },
+                            Ok(None) => Ok(false),
+                            Err(err) => Err(err),
+                        };
+                        self.arena.truncate(mark);
+                        if res? {
+                            return Ok(false);
+                        }
+                    }
+                } else if self.h_head(a) != self.h_head(b) {
+                    disproved_checked = true;
+                    let ty = self.h_known_type(a)?;
+                    let names = self.hc_names();
+                    let is_bool_or_nat = matches!(
+                        self.h_node(ty),
+                        Const(k, ls) if ls.is_empty() && (k == names.bool_ty || k == names.nat)
+                    );
+                    if is_bool_or_nat {
+                        let mark = self.arena.checkpoint();
+                        let res = match self.h_quote_open(a) {
+                            Ok(Some(ea)) => match self.h_quote_open(b) {
+                                Ok(Some(eb)) => Ok(self.fast_eval_disprove_open(ea, eb)),
+                                Ok(None) => Ok(false),
+                                Err(err) => Err(err),
+                            },
+                            Ok(None) => Ok(false),
+                            Err(err) => Err(err),
+                        };
+                        self.arena.truncate(mark);
+                        if res? {
+                            return Ok(false);
+                        }
+                    }
                 }
             }
             #[cfg(feature = "profile")]
@@ -635,6 +681,8 @@ impl Kernel {
                 }
                 _ => {}
             }
+            let na = self.h_numeric_kind(a) == 2;
+            let nb = self.h_numeric_kind(b) == 2;
             if na && !nb && hb.is_some() {
                 observe!(self.decision(a, Some(b), "right", "nat", "continue"););
                 b = self.h_delta(b, "right")?;

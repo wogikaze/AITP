@@ -354,6 +354,12 @@ pub struct Kernel {
     hc: hc::Hc,
     /// Persistent per-worker compiled IR & reusable buffers for `fast_eval`.
     fast_eval: Option<Box<fast_eval::FastEvalState>>,
+    /// Separate per-worker `fast_eval` state (with `keep_proof_fields = true`)
+    /// for bounded open-term neutral disproof.
+    fast_eval_open: Option<Box<fast_eval::FastEvalState>>,
+    /// Guard preventing re-entrant `fast_eval` invocation (e.g. when
+    /// `resolve_def` calls `ensure_proof_fields` → `evaluate_decision`).
+    in_fast_eval: bool,
     /// The arena length while the hash-consed checker last ran: its values
     /// refer to no node at or above it, so a truncation to here or above
     /// leaves the heap valid.
@@ -741,30 +747,108 @@ impl Kernel {
 
     /// Recompute `proj_arg`/`branch_arg` hints on `local_fast` entries whose
     /// body scan was deferred during parallel loading (in declaration order so
-    /// multi-hop `branch_arg`/`proj_arg` propagation stays exact).
+    /// multi-hop `branch_arg`/`proj_arg` propagation stays exact). Runs after
+    /// `compact_arena`, so every unfoldable body is already in hot RAM.
     fn finalize_fast_const_hints(&mut self) {
         if self.deferred_fast_defs.is_empty() {
             return;
         }
-        const PRELUDE_IE: usize = 524_288;
-        const EVICT_STEP: usize = 2_097_152;
+        let evict_start = self.arena.evict_start_ie();
         let defs = std::mem::take(&mut self.deferred_fast_defs);
-        let mut evicted_to = PRELUDE_IE;
-        for (i, name) in defs.into_iter().enumerate() {
-            self.sync_fast_const(name);
-            if i & 4095 == 4095
-                && let Some(fc) = self.local_fast.get(name.raw() as usize)
-                && let Some(val) = fc.value
-            {
-                let cur_ie = (val.raw() as usize).saturating_sub(1);
-                let target = cur_ie.saturating_sub(524_288) & !524_287;
-                if target >= evicted_to + EVICT_STEP {
-                    self.arena.evict_nodes_range(evicted_to, target);
-                    evicted_to = target;
+        for name in defs {
+            let idx = name.raw() as usize;
+            let Some(val) = self.local_fast.get(idx).and_then(|fc| fc.value) else {
+                continue;
+            };
+            if evict_start != 0 && (val.raw() as usize) > evict_start {
+                continue;
+            }
+            let mut body = val;
+            let mut lam_count = 0usize;
+            while let Node::Lam(_, inner) = self.arena.get(body) {
+                body = inner;
+                lam_count += 1;
+            }
+            if lam_count == 0 || lam_count > 255 {
+                continue;
+            }
+            let mut proj_arg = 0u8;
+            let mut branch_arg = 0u8;
+            let mut branch_arity = 0u8;
+            match self.arena.get(body) {
+                Node::Proj(struct_name, _, inner) if self.arena.get(inner) == Node::Bvar(0) => {
+                    if self.structures.contains_key(&struct_name) {
+                        proj_arg = lam_count as u8;
+                    }
                 }
+                Node::App(..) => {
+                    let mut cur = body;
+                    let mut matched_bvar = None;
+                    for hop in 0..4 {
+                        let mut args_rev = [cur; 16];
+                        let mut argc = 0usize;
+                        let mut head = cur;
+                        while let Node::App(fun, arg) = self.arena.get(head) {
+                            if argc < args_rev.len() {
+                                args_rev[argc] = arg;
+                            }
+                            argc += 1;
+                            head = fun;
+                        }
+                        if argc > args_rev.len() {
+                            break;
+                        }
+                        let Node::Const(head_name, _) = self.arena.get(head) else {
+                            break;
+                        };
+                        let scrut_idx = if let Some(rec) = self.recursors.get(&head_name)
+                            && !rec.is_recursive
+                            && rec.rules.len() >= 2
+                        {
+                            let major_at = rec.num_params
+                                + rec.num_motives
+                                + rec.num_minors
+                                + rec.num_indices;
+                            (argc > major_at).then_some(major_at)
+                        } else if let Some(hfc) = self.local_fast.get(head_name.raw() as usize)
+                            && hfc.branch_arg != 0
+                            && argc >= hfc.branch_arity as usize
+                        {
+                            Some((hfc.branch_arg - 1) as usize)
+                        } else if hop > 0
+                            && let Some(hfc) = self.local_fast.get(head_name.raw() as usize)
+                            && hfc.proj_arg != 0
+                            && argc >= hfc.proj_arg as usize
+                        {
+                            Some((hfc.proj_arg - 1) as usize)
+                        } else {
+                            None
+                        };
+                        let Some(si) = scrut_idx else {
+                            break;
+                        };
+                        cur = args_rev[argc - 1 - si];
+                        if let Node::Bvar(b) = self.arena.get(cur)
+                            && b < lam_count
+                        {
+                            matched_bvar = Some(b);
+                            break;
+                        }
+                    }
+                    if let Some(b) = matched_bvar {
+                        branch_arg = (lam_count - b) as u8;
+                        branch_arity = lam_count as u8;
+                    }
+                }
+                _ => {}
+            }
+            if proj_arg != 0 || branch_arg != 0 {
+                let fc = &mut self.local_fast[idx];
+                fc.proj_arg = proj_arg;
+                fc.branch_arg = branch_arg;
+                fc.branch_arity = branch_arity;
             }
         }
-        self.arena.evict_nodes_range(evicted_to, self.arena.checkpoint());
     }
 
     pub(crate) fn add_declaration(
@@ -1421,6 +1505,124 @@ impl Kernel {
         Ok(())
     }
 
+    /// Fast, sound, zero-reduction proof-field bitmask for a constructor.
+    /// Bit `i` (`i < 64`) is set only when field `i` is guaranteed to live in
+    /// `Prop` (`Sort 0`): from precomputed `proof_fields` / `local_proof_fields`
+    /// when available, otherwise syntactically from the constructor's telescope
+    /// without unfolding definitions.
+    pub(super) fn fast_proof_mask(&self, ctor: Name, params_n: usize, fields_n: usize) -> u64 {
+        if let Some(fields) = self
+            .proof_fields
+            .get(&ctor)
+            .or_else(|| self.local_proof_fields.get(&ctor))
+        {
+            let mut mask = 0u64;
+            for (i, &is_proof) in fields.iter().enumerate() {
+                if is_proof && i < 64 {
+                    mask |= 1u64 << i;
+                }
+            }
+            return mask;
+        }
+        let Some(constant) = self.visible_constant(&ctor) else {
+            return 0;
+        };
+        let total = params_n + fields_n;
+        let mut ctx = Vec::with_capacity(total);
+        let mut cur = constant.ty;
+        for _ in 0..total {
+            match self.arena.get(cur) {
+                Node::Pi(dom, body) => {
+                    ctx.push(dom);
+                    cur = body;
+                }
+                _ => return 0,
+            }
+        }
+        let mut mask = 0u64;
+        for i in 0..fields_n.min(64) {
+            if self.syntactic_is_prop(ctx[params_n + i], &ctx[..params_n + i]) {
+                mask |= 1u64 << i;
+            }
+        }
+        mask
+    }
+
+    /// Sound, reduction-free check that `expr` has type `Prop` (`Sort 0`) in
+    /// local binder context `ctx` (where `BVar(0)` refers to `ctx.last()`).
+    fn syntactic_is_prop(&self, mut expr: ExprId, ctx: &[ExprId]) -> bool {
+        use crate::arena::level::Univ;
+        // `Π (_ : A), B` lives in `Prop` iff `B` lives in `Prop` (`imax u 0 = 0`).
+        let mut extra_ctx: Vec<ExprId> = Vec::new();
+        while let Node::Pi(dom, body) = self.arena.get(expr) {
+            if extra_ctx.len() >= 32 {
+                return false;
+            }
+            extra_ctx.push(dom);
+            expr = body;
+        }
+        let mut n_args = 0usize;
+        let mut head = expr;
+        while let Node::App(f, _) = self.arena.get(head) {
+            n_args += 1;
+            head = f;
+        }
+        match self.arena.get(head) {
+            Node::Const(name, ls) => {
+                let Some(constant) = self.visible_constant(&name) else {
+                    return false;
+                };
+                if constant.params.len() != ls.len() {
+                    return false;
+                }
+                let mut ty = constant.ty;
+                for _ in 0..n_args {
+                    match self.arena.get(ty) {
+                        Node::Pi(_, body) => ty = body,
+                        _ => return false,
+                    }
+                }
+                let Node::Sort(u) = self.arena.get(ty) else {
+                    return false;
+                };
+                let u = if !constant.params.is_empty() && u.has_param() {
+                    let params = &constant.params;
+                    let vals = ls.as_slice();
+                    u.substitute(&|p| {
+                        params
+                            .iter()
+                            .position(|&q| q == p)
+                            .map_or(Univ::param(p), |i| vals[i])
+                    })
+                } else {
+                    u
+                };
+                u.is_zero()
+            }
+            Node::Bvar(idx) => {
+                let idx = idx as usize;
+                let total_ctx = ctx.len() + extra_ctx.len();
+                if idx >= total_ctx {
+                    return false;
+                }
+                let pos = total_ctx - 1 - idx;
+                let mut ty = if pos < ctx.len() {
+                    ctx[pos]
+                } else {
+                    extra_ctx[pos - ctx.len()]
+                };
+                for _ in 0..n_args {
+                    match self.arena.get(ty) {
+                        Node::Pi(_, body) => ty = body,
+                        _ => return false,
+                    }
+                }
+                matches!(self.arena.get(ty), Node::Sort(u) if u.is_zero())
+            }
+            _ => false,
+        }
+    }
+
     /// Ensure `proof_fields` is available for constructor `ctor` (computing it
     /// lazily on demand when the inductive was deferred during loading).
     pub(super) fn ensure_proof_fields(&mut self, ctor: Name) -> Option<&[bool]> {
@@ -1527,7 +1729,7 @@ impl Kernel {
     /// before freezing the seed for parallel checking.
     pub(crate) fn compact_arena(&mut self, tasks: &mut [Task]) {
         if !self.arena.is_unindexed_base()
-            || self.arena.checkpoint() < 1_000_000
+            || self.arena.checkpoint() < crate::arena::interner::compact_min_nodes()
             || self.susz_ctx.is_some()
             || self.ndjson_ctx.is_some()
             || std::env::var("AITP_COMPACT_ARENA").is_ok_and(|v| v == "0")
@@ -1537,12 +1739,11 @@ impl Kernel {
             return;
         }
         let t0 = std::time::Instant::now();
-        self.finalize_fast_const_hints();
         // Drop redundant loader maps before allocating the remap table to keep
         // peak RSS during compaction below the check budget.
         self.env_len = self.env.len();
-        self.env = Arc::default();
-        self.heights = Arc::default();
+        let old_env = std::mem::take(&mut self.env);
+        let old_heights = std::mem::take(&mut self.heights);
         let ref_bits = self.referenced_names.take();
         let is_ref = |raw: usize| -> bool {
             match &ref_bits {
@@ -1641,62 +1842,79 @@ impl Kernel {
         drop(ref_bits);
         let pre_long_edges = self.long_edge_bits.take();
         let old_n = self.arena.checkpoint();
-        let Some((remap, p, p_aligned)) =
+        let t_compact = std::time::Instant::now();
+        let compact_res = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                drop(old_env);
+                drop(old_heights);
+            });
             self.arena.compact_persistent(&roots, pre_long_edges)
-        else {
+        });
+        let Some((remap, p, p_aligned, old_garbage)) = compact_res else {
             return;
         };
+        let dt_compact = t_compact.elapsed().as_secs_f64();
+        let t_tables = std::time::Instant::now();
         drop(roots);
-        let map = |e: ExprId| -> ExprId {
-            let idx = (e.raw() as usize) - 1;
-            ExprId::from_raw(remap[idx]).expect("remapped ExprId")
-        };
-        for fc in &mut self.local_fast {
-            if let Some(ty) = fc.ty.as_mut() {
-                *ty = map(*ty);
-            }
-            if let Some(val) = fc.value.as_mut() {
-                *val = map(*val);
-            }
-        }
-        for rec in Arc::make_mut(&mut self.recursors).values_mut() {
-            for (_, rhs, _) in &mut rec.rules {
-                *rhs = map(*rhs);
-            }
-            if let Some(ks) = &mut rec.k_indices {
-                for k in ks.iter_mut() {
-                    *k = map(*k);
-                }
-            }
-        }
-        for task in tasks.iter_mut() {
-            match &mut task.kind {
-                TaskKind::Constant { ty, value, .. } => {
+        let (dt_tables, dt_metas) = std::thread::scope(|scope| {
+            // `old_garbage` has already been evicted via `MADV_DONTNEED`, so
+            // unmapping + closing its `O_TMPFILE` concurrently adds ~0 RSS and
+            // hides the kernel teardown behind table remap and metadata fill.
+            scope.spawn(move || drop(old_garbage));
+            let map = |e: ExprId| -> ExprId {
+                let idx = (e.raw() as usize) - 1;
+                ExprId::from_raw(remap[idx]).expect("remapped ExprId")
+            };
+            for fc in &mut self.local_fast {
+                if let Some(ty) = fc.ty.as_mut() {
                     *ty = map(*ty);
-                    if let Some(v) = value.as_mut() {
-                        *v = map(*v);
+                }
+                if let Some(val) = fc.value.as_mut() {
+                    *val = map(*val);
+                }
+            }
+            for rec in Arc::make_mut(&mut self.recursors).values_mut() {
+                for (_, rhs, _) in &mut rec.rules {
+                    *rhs = map(*rhs);
+                }
+                if let Some(ks) = &mut rec.k_indices {
+                    for k in ks.iter_mut() {
+                        *k = map(*k);
                     }
                 }
-                TaskKind::LazyTheorem(b) => {
-                    b.1 = map(b.1);
-                }
-                TaskKind::SimpleInductive(s) => {
-                    s.ty = map(s.ty);
-                    for (_, cty, _) in &mut s.constructors {
-                        *cty = map(*cty);
+            }
+            for task in tasks.iter_mut() {
+                match &mut task.kind {
+                    TaskKind::Constant { ty, value, .. } => {
+                        *ty = map(*ty);
+                        if let Some(v) = value.as_mut() {
+                            *v = map(*v);
+                        }
                     }
-                    for r in &mut s.recursors {
-                        r.ty = map(r.ty);
-                        for (_, rhs, _) in &mut r.rules {
-                            *rhs = map(*rhs);
+                    TaskKind::LazyTheorem(b) => {
+                        b.1 = map(b.1);
+                    }
+                    TaskKind::SimpleInductive(s) => {
+                        s.ty = map(s.ty);
+                        for (_, cty, _) in &mut s.constructors {
+                            *cty = map(*cty);
+                        }
+                        for r in &mut s.recursors {
+                            r.ty = map(r.ty);
+                            for (_, rhs, _) in &mut r.rules {
+                                *rhs = map(*rhs);
+                            }
                         }
                     }
                 }
             }
-        }
-        Arc::make_mut(&mut self.theorem_values).remap_all(map);
-        drop(remap);
-        self.arena.fill_base_metas_range(0, p);
+            Arc::make_mut(&mut self.theorem_values).remap_all(map);
+            drop(remap);
+            let dt_tables = t_tables.elapsed().as_secs_f64();
+            let t_metas = std::time::Instant::now();
+            self.arena.fill_base_metas_parallel(0, p);
+            (dt_tables, t_metas.elapsed().as_secs_f64())
+        });
         if std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1") {
             let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
             let vm = |k: &str| {
@@ -1708,8 +1926,11 @@ impl Kernel {
                     .to_string()
             };
             eprintln!(
-                "[aitp compact] {:.3}s kept_consts={}/{} persistent={}/{} ({:.1}%) p_aligned={} | {} | {} | {} | {}",
+                "[aitp compact] {:.3}s (cp={:.3}s tbl={:.3}s meta={:.3}s) kept_consts={}/{} persistent={}/{} ({:.1}%) p_aligned={} | {} | {} | {} | {}",
                 t0.elapsed().as_secs_f64(),
+                dt_compact,
+                dt_tables,
+                dt_metas,
                 kept_consts,
                 total_consts,
                 p,
@@ -1727,14 +1948,16 @@ impl Kernel {
     /// Freeze everything read so far for checking deferred declarations on
     /// other threads: the arena and the name and level tables become shared
     /// bases (this kernel continues on layers over them).
-    pub fn seed(&mut self) -> Seed {
+    pub fn seed(&mut self, threads: usize) -> Seed {
         self.finalize_fast_const_hints();
         self.classify_fast_consts();
         let mut arena = std::mem::take(&mut self.arena);
         if arena.checkpoint() > 1 << 22 {
             arena.drop_index();
         }
-        arena.evict_nodes_range(arena.evict_start_ie().max(524_288), arena.checkpoint());
+        if arena.evict_start_ie() == 0 {
+            arena.evict_nodes_range(524_288, arena.checkpoint());
+        }
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
         let fast_consts: Arc<[FastConst]> = std::mem::take(&mut self.local_fast).into();
@@ -1773,7 +1996,7 @@ impl Kernel {
                 vm("RssFile:"),
             );
         }
-        let heap_limit = hc::heap_limit_for(arena.checkpoint()) as u32;
+        let heap_limit = hc::heap_limit_for(arena.checkpoint(), threads) as u32;
         if self.susz_ctx.is_none() && self.ndjson_ctx.is_none() && arena.checkpoint() >= 1_000_000 {
             let mut keep_names: Vec<Name> = Vec::with_capacity(
                 self.recursors.len() + self.inductives.len() + self.structures.len() + 64,
@@ -2057,7 +2280,18 @@ impl Kernel {
     /// may name them. The hash-consed heap, which did not run on them, stays.
     fn drop_session_nodes(&mut self, checkpoint: usize) {
         self.clear_working_state();
-        if self.arena.checkpoint() <= checkpoint {
+        let now = self.arena.checkpoint();
+        if now <= checkpoint {
+            return;
+        }
+        // `SimpleInductive` checks add only ~200-500 safe nodes to the worker
+        // overlay and invoke `hc` on them; keep small overlay additions rather
+        // than truncating and wiping the entire hash-consed heap on every
+        // inductive declaration.
+        if self.hc_high > checkpoint
+            && now - checkpoint < 4096
+            && now.saturating_sub(self.session_start) < 65_536
+        {
             return;
         }
         reset(&mut self.refuted_closed);
