@@ -2742,6 +2742,8 @@ impl Heap {
         &mut self,
         arg_stack: &mut [H],
         frames: &mut [Frame],
+        clo_memo_keys: &mut [(CloMemoKey, IrId)],
+        rec_memo_keys: &mut [RecMemoKey],
         cur_env: &mut [H],
         env_save: &mut [H],
         cafs: &mut [Option<H>],
@@ -2782,12 +2784,6 @@ impl Heap {
                 Frame::UpdateThunk(h) => *h = self.copy_handle(*h),
                 Frame::QuotMajor { fn_arg, .. } => *fn_arg = self.copy_handle(*fn_arg),
                 Frame::NativeFirst { second, .. } => *second = self.copy_handle(*second),
-                Frame::CloMemoFinish { key, .. } => key.clo = self.copy_handle(key.clo),
-                Frame::RecMemoFinish { key } => {
-                    key.major = self.copy_handle(key.major);
-                    key.nil_key.copy_handles(self);
-                    key.step_key.copy_handles(self);
-                }
                 Frame::Apply { .. }
                 | Frame::Proj { .. }
                 | Frame::RecMajor { .. }
@@ -2796,9 +2792,19 @@ impl Heap {
                 | Frame::IfBool { .. }
                 | Frame::CaseNat { .. }
                 | Frame::CaseList { .. }
-                | Frame::MemoFinish { .. }
+                | Frame::MemoFinish
+                | Frame::CloMemoFinish
+                | Frame::RecMemoFinish
                 | Frame::Stop => {}
             }
+        }
+        for (key, _) in clo_memo_keys.iter_mut() {
+            key.clo = self.copy_handle(key.clo);
+        }
+        for key in rec_memo_keys.iter_mut() {
+            key.major = self.copy_handle(key.major);
+            key.nil_key.copy_handles(self);
+            key.step_key.copy_handles(self);
         }
 
         // Cheney BFS scan of `to_nodes`.
@@ -3166,19 +3172,14 @@ enum Frame {
         on_cons: IrId,
         env_base: usize,
     },
-    MemoFinish {
-        key: MemoKey,
-    },
+    MemoFinish,
     /// The bottom of a nested `run_whnf` (`Machine::run_nested`).
     Stop,
-    CloMemoFinish {
-        key: CloMemoKey,
-        body: IrId,
-    },
-    RecMemoFinish {
-        key: RecMemoKey,
-    },
+    CloMemoFinish,
+    RecMemoFinish,
 }
+
+const _: () = assert!(std::mem::size_of::<Frame>() <= 40);
 
 struct Stuck;
 type R<T> = Result<T, Stuck>;
@@ -3195,6 +3196,9 @@ pub(super) struct FastEvalState {
     clo_memo_bodies: Vec<IrId>,
     rec_memo: HashMap<RecMemoKey, H>,
     frames: Vec<Frame>,
+    memo_keys: Vec<MemoKey>,
+    clo_memo_keys: Vec<(CloMemoKey, IrId)>,
+    rec_memo_keys: Vec<RecMemoKey>,
     arg_stack: Vec<H>,
     cur_env: Vec<H>,
     env_save: Vec<H>,
@@ -3221,6 +3225,9 @@ impl FastEvalState {
             clo_memo_bodies: Vec::with_capacity(8),
             rec_memo: HashMap::default(),
             frames: Vec::with_capacity(256),
+            memo_keys: Vec::new(),
+            clo_memo_keys: Vec::new(),
+            rec_memo_keys: Vec::new(),
             arg_stack: Vec::with_capacity(512),
             cur_env: Vec::with_capacity(64),
             env_save: Vec::with_capacity(256),
@@ -3289,7 +3296,14 @@ impl FastEvalState {
             self.heap.to_nodes.clear();
             self.heap.to_args.clear();
         }
-        self.frames.clear();
+        if self.frames.capacity() > 65_536 {
+            self.frames = Vec::with_capacity(256);
+        } else {
+            self.frames.clear();
+        }
+        self.memo_keys.clear();
+        self.clo_memo_keys.clear();
+        self.rec_memo_keys.clear();
         self.arg_stack.clear();
         self.cur_env.clear();
         self.env_save.clear();
@@ -3324,6 +3338,9 @@ struct Machine<'a> {
     clo_memo_bodies: Vec<IrId>,
     rec_memo: HashMap<RecMemoKey, H>,
     frames: Vec<Frame>,
+    memo_keys: Vec<MemoKey>,
+    clo_memo_keys: Vec<(CloMemoKey, IrId)>,
+    rec_memo_keys: Vec<RecMemoKey>,
     arg_stack: Vec<H>,
     cur_env: Vec<H>,
     env_save: Vec<H>,
@@ -3363,6 +3380,9 @@ impl<'a> Machine<'a> {
             clo_memo_bodies: st.clo_memo_bodies,
             rec_memo: st.rec_memo,
             frames: st.frames,
+            memo_keys: st.memo_keys,
+            clo_memo_keys: st.clo_memo_keys,
+            rec_memo_keys: st.rec_memo_keys,
             arg_stack: st.arg_stack,
             cur_env: st.cur_env,
             env_save: st.env_save,
@@ -3390,6 +3410,9 @@ impl<'a> Machine<'a> {
             clo_memo_bodies: self.clo_memo_bodies,
             rec_memo: self.rec_memo,
             frames: self.frames,
+            memo_keys: self.memo_keys,
+            clo_memo_keys: self.clo_memo_keys,
+            rec_memo_keys: self.rec_memo_keys,
             arg_stack: self.arg_stack,
             cur_env: self.cur_env,
             env_save: self.env_save,
@@ -3470,6 +3493,8 @@ impl<'a> Machine<'a> {
             self.heap.collect(
                 &mut self.arg_stack,
                 &mut self.frames,
+                &mut self.clo_memo_keys,
+                &mut self.rec_memo_keys,
                 &mut self.cur_env,
                 &mut self.env_save,
                 &mut self.cafs,
@@ -4904,13 +4929,15 @@ impl<'a> Machine<'a> {
                             mode = EvalMode::Return(target);
                         }
                         Frame::Stop => return Ok(val),
-                        Frame::MemoFinish { key } => {
+                        Frame::MemoFinish => {
+                            let key = self.memo_keys.pop().expect("memo key stack");
                             if let Some(small) = self.extract_small(val) {
                                 self.memo.insert(key, small);
                             }
                             mode = EvalMode::Return(val);
                         }
-                        Frame::CloMemoFinish { key, body } => {
+                        Frame::CloMemoFinish => {
+                            let (key, body) = self.clo_memo_keys.pop().expect("clo memo key stack");
                             if let Some(pos) =
                                 self.clo_memo_bodies.iter().rposition(|&b| b == body)
                             {
@@ -4923,7 +4950,8 @@ impl<'a> Machine<'a> {
                             }
                             mode = EvalMode::Return(val);
                         }
-                        Frame::RecMemoFinish { key } => {
+                        Frame::RecMemoFinish => {
+                            let key = self.rec_memo_keys.pop().expect("rec memo key stack");
                             let target = self.heap.deref(val);
                             if self.rec_memo.len() < MAX_REC_MEMO {
                                 self.rec_memo.insert(key, target);
@@ -5401,7 +5429,8 @@ impl<'a> Machine<'a> {
                                     arg_base,
                                     arg_count: rem,
                                 });
-                                self.frames.push(Frame::MemoFinish { key });
+                                self.memo_keys.push(key);
+                                self.frames.push(Frame::MemoFinish);
                                 return Ok(EvalMode::Eval(body));
                             }
                             self.cur_env.clear();
@@ -5409,7 +5438,8 @@ impl<'a> Machine<'a> {
                                 &self.arg_stack[arg_base..arg_base + arity_usize],
                             );
                             self.arg_stack.truncate(arg_base);
-                            self.frames.push(Frame::MemoFinish { key });
+                            self.memo_keys.push(key);
+                            self.frames.push(Frame::MemoFinish);
                             return Ok(EvalMode::Eval(body));
                         }
                     }
@@ -5603,7 +5633,8 @@ impl<'a> Machine<'a> {
                                     self.arg_stack.truncate(arg_base);
                                 }
                                 self.clo_memo_bodies.push(body);
-                                self.frames.push(Frame::CloMemoFinish { key, body });
+                                self.clo_memo_keys.push((key, body));
+                                self.frames.push(Frame::CloMemoFinish);
                                 return Ok(EvalMode::Eval(body));
                             }
                         }
@@ -5844,7 +5875,8 @@ impl<'a> Machine<'a> {
                         self.arg_stack.truncate(arg_base);
                     }
                     if let Some(key) = record_memo {
-                        self.frames.push(Frame::RecMemoFinish { key });
+                        self.rec_memo_keys.push(key);
+                        self.frames.push(Frame::RecMemoFinish);
                     }
                     return Ok(EvalMode::Force(nil_val));
                 }
@@ -5868,7 +5900,8 @@ impl<'a> Machine<'a> {
                         } else {
                             self.arg_stack.truncate(arg_base);
                         }
-                        self.frames.push(Frame::RecMemoFinish { key });
+                        self.rec_memo_keys.push(key);
+                        self.frames.push(Frame::RecMemoFinish);
                         let call_base = self.arg_stack.len();
                         self.arg_stack.push(hd);
                         self.arg_stack.push(tl);
@@ -6033,6 +6066,9 @@ impl Machine<'_> {
     /// so callers keep theirs on `arg_stack`.
     fn run_nested(&mut self, h: H) -> R<H> {
         let frames = self.frames.len();
+        let mk = self.memo_keys.len();
+        let cmk = self.clo_memo_keys.len();
+        let rmk = self.rec_memo_keys.len();
         let env_mark = self.env_save.len();
         let env_len = self.cur_env.len();
         self.env_save.extend_from_slice(&self.cur_env);
@@ -6040,6 +6076,9 @@ impl Machine<'_> {
         self.cur_env.clear();
         let result = self.run_whnf(h);
         self.frames.truncate(frames);
+        self.memo_keys.truncate(mk);
+        self.clo_memo_keys.truncate(cmk);
+        self.rec_memo_keys.truncate(rmk);
         self.cur_env.clear();
         self.cur_env
             .extend_from_slice(&self.env_save[env_mark..env_mark + env_len]);

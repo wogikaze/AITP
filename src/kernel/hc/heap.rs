@@ -41,7 +41,6 @@ pub(super) const HARD_ROWS0: u32 = TIER1_ROW - (1 << 18);
 pub(super) const HARD_ROWS1: u32 = MAX_ROWS - (1 << 18);
 
 const SUB_CACHE_BITS: u32 = 10; // 1,024 entries × 16 B = 16 KiB
-const SUB_CACHE_LEN: usize = 1 << SUB_CACHE_BITS;
 
 /// A fixed-capacity virtual table of zero-initialised entries. Memory beyond
 /// the entries written is reserved, not resident.
@@ -181,7 +180,7 @@ impl SideMap {
     pub(super) fn insert(&mut self, key: u32, word: u32) -> bool {
         debug_assert!(key != 0);
         if (self.len + 1) * 8 >= self.entries.len() * 5 {
-            let size = (self.entries.len() * 2).max(1024);
+            let size = (self.entries.len() * 2).max(256);
             let old = std::mem::replace(&mut self.entries, super::zeroed_table(size));
             self.len = 0;
             for e in old {
@@ -241,7 +240,7 @@ impl FlatIndex {
         Self {
             entries: Vec::new(),
             shift: 0,
-            init_slots: init_slots.next_power_of_two().max(16384),
+            init_slots: init_slots.next_power_of_two().max(512),
         }
     }
 
@@ -278,7 +277,7 @@ impl FlatIndex {
     #[cold]
     fn grow(&mut self, rehash: impl Fn(u32) -> u32) {
         let n = if self.entries.is_empty() {
-            16384
+            self.init_slots
         } else {
             self.entries.len() * 2
         };
@@ -351,7 +350,7 @@ impl FlatRowIndex {
             entries: Vec::new(),
             len: 0,
             shift: 0,
-            init_slots: init_slots.next_power_of_two().max(16384),
+            init_slots: init_slots.next_power_of_two().max(512),
         }
     }
 
@@ -469,6 +468,7 @@ pub(super) struct Heap {
     sub_list: Vec<(Params, Levels)>,
     sub_map: HashMap<(Params, Levels), u32>,
     sub_cache: Box<[(u64, Env)]>,
+    sub_cache_shift: u32,
     roots: Vec<Env>,
     pub(super) vals0: u32,
     pub(super) vals1: u32,
@@ -483,13 +483,20 @@ pub(super) struct Heap {
 
 impl Heap {
     pub(super) fn new(soft: u32) -> Self {
-        let soft0 = soft.max(4096);
+        let soft0 = soft.max(1024);
         let soft1_cap = if soft0 >= 480_000 { 96_000 } else { 76_000 };
-        let soft1 = (soft0 / 4).clamp(16_384, soft1_cap);
-        let init_val0 = ((soft0 as usize) * 8 / 5 + 1).next_power_of_two().max(16384);
-        let init_row0 = ((soft0 as usize) + 1).next_power_of_two().max(16384);
-        let init_val1 = ((soft1 as usize) * 8 / 5 + 1).next_power_of_two().max(16384);
-        let init_row1 = ((soft1 as usize) * 4 / 3 + 1).next_power_of_two().max(16384);
+        let soft1 = (soft0 / 4).clamp(1024, soft1_cap);
+        let (init_val0, init_row0, init_val1, init_row1, sub_cache_bits) = if soft0 <= 32_768 {
+            (512, 512, 512, 512, 7u32)
+        } else {
+            (
+                ((soft0 as usize) * 8 / 5 + 1).next_power_of_two().max(16384),
+                ((soft0 as usize) + 1).next_power_of_two().max(16384),
+                ((soft1 as usize) * 8 / 5 + 1).next_power_of_two().max(16384),
+                ((soft1 as usize) * 4 / 3 + 1).next_power_of_two().max(16384),
+                SUB_CACHE_BITS,
+            )
+        };
         Self {
             generation: 0,
             soft0,
@@ -509,6 +516,7 @@ impl Heap {
             sub_list: Vec::new(),
             sub_map: HashMap::default(),
             sub_cache: Box::new([]),
+            sub_cache_shift: 64 - sub_cache_bits,
             roots: Vec::new(),
             vals0: 0,
             vals1: TIER1_VAL,
@@ -553,9 +561,6 @@ impl Heap {
         self.ids1.ensure_table();
         self.eids0.ensure_table();
         self.eids1.ensure_table();
-        if self.sub_cache.is_empty() {
-            self.sub_cache = vec![(0u64, 0u32); SUB_CACHE_LEN].into_boxed_slice();
-        }
         let pos = self.ids0.find_or_slot(hash, |_| false).unwrap_err();
         self.ids0.insert_at(pos, 1, super::PLACEHOLDER, hash, |_| hash);
         self.sub_list.push((Params::EMPTY, Levels::EMPTY));
@@ -822,17 +827,23 @@ impl Heap {
         if key == 0 {
             return 0;
         }
-        let slot = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SUB_CACHE_BITS)) as usize;
-        // SAFETY: `init_base` allocates `sub_cache` with length `SUB_CACHE_LEN`.
-        let &(k, env) = unsafe { self.sub_cache.get_unchecked(slot) };
-        if k == key {
-            return env;
+        let slot = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.sub_cache_shift) as usize;
+        if !self.sub_cache.is_empty() {
+            // SAFETY: `sub_cache` is allocated with length `1 << (64 - sub_cache_shift)`.
+            let &(k, env) = unsafe { self.sub_cache.get_unchecked(slot) };
+            if k == key {
+                return env;
+            }
         }
         self.root_for_slow(params, levels, key, slot)
     }
 
     #[inline(never)]
     fn root_for_slow(&mut self, params: Params, levels: Levels, key: u64, slot: usize) -> Env {
+        if self.sub_cache.is_empty() {
+            let len = 1usize << (64 - self.sub_cache_shift);
+            self.sub_cache = vec![(0u64, 0u32); len].into_boxed_slice();
+        }
         let sub = self.bind(params, levels);
         let env = if sub == 0 { 0 } else { self.root(sub) };
         unsafe {

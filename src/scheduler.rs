@@ -68,7 +68,7 @@ fn default_threads(size: usize, skip: bool) -> usize {
         all.min(8)
     } else if size >= (16 << 20) {
         all.min(4)
-    } else if size >= (1 << 20) {
+    } else if size >= (2 << 20) {
         2
     } else {
         1
@@ -180,12 +180,8 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
                 .unwrap_or_else(|| default_threads(file_len as usize, load_only()))
                 .max(1);
             let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
-            let use_unindexed = match unindexed_override.as_deref() {
-                Some("1") => true,
-                Some("0") => false,
-                _ => unindexed_by_default(threads, true, load_only()),
-            };
-            if fast_scan_enabled() && threads > 1 && use_unindexed {
+            let allow_unindexed = unindexed_override.as_deref() != Some("0");
+            if fast_scan_enabled() && allow_unindexed {
                 let mut kernel = Kernel::default();
                 kernel.disable_arena_index();
                 kernel.defer_checks();
@@ -212,7 +208,8 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
                 }
             }
         }
-        check_inner(&mut BufReader::with_capacity(64 * 1024, file))
+        let buf_cap = usize::try_from(file_len).unwrap_or(64 * 1024).clamp(4096, 64 * 1024);
+        check_inner(&mut BufReader::with_capacity(buf_cap, file))
     })();
     crate::profiler::finish();
     crate::sampler::finish();

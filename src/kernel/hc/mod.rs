@@ -391,23 +391,23 @@ fn row_hash(slot: V, parent: Env) -> u32 {
     (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32
 }
 
-/// Fixed-size direct-mapped cache for `(raw_id, sub) -> raw_id` (128 KiB max,
-/// allocated lazily on first write). Keeps universe-substitution memos bounded
-/// instead of growing multi-MB hash tables per worker.
+/// Fixed-size direct-mapped cache for `(raw_id, sub) -> raw_id` (up to 128 KiB,
+/// sized to the heap and allocated lazily on first write). Keeps
+/// universe-substitution memos bounded instead of growing multi-MB hash tables
+/// per worker.
 struct SubCache {
     slots: Box<[(u64, u32)]>,
+    shift: u32,
     writes: usize,
     #[cfg(feature = "attribution")]
     used: usize,
 }
 
 impl SubCache {
-    const BITS: u32 = 13; // 8,192 slots × 16 B = 128 KiB
-    const SHIFT: u32 = 64 - Self::BITS;
-
-    fn new() -> Self {
+    fn new(bits: u32) -> Self {
         Self {
             slots: Box::new([]),
+            shift: 64 - bits,
             writes: 0,
             #[cfg(feature = "attribution")]
             used: 0,
@@ -426,8 +426,8 @@ impl SubCache {
             return None;
         }
         let key = Self::pack_key(a, sub);
-        let p = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> Self::SHIFT) as usize;
-        // SAFETY: `p < 1 << BITS == self.slots.len()`.
+        let p = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize;
+        // SAFETY: `p < 1 << (64 - shift) == self.slots.len()`.
         let &(k, v) = unsafe { self.slots.get_unchecked(p) };
         (k == key).then_some(v)
     }
@@ -435,16 +435,17 @@ impl SubCache {
     #[inline]
     fn put(&mut self, a: u32, sub: u32, v: u32) {
         if self.slots.is_empty() {
-            self.slots = zeroed_table(1 << Self::BITS).into_boxed_slice();
+            let cap = 1usize << (64 - self.shift);
+            self.slots = zeroed_table(cap).into_boxed_slice();
         }
         let key = Self::pack_key(a, sub);
-        let p = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> Self::SHIFT) as usize;
+        let p = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize;
         self.writes += 1;
         #[cfg(feature = "attribution")]
         {
             self.used += usize::from(self.slots[p].0 == 0);
         }
-        // SAFETY: `p < 1 << BITS == self.slots.len()`.
+        // SAFETY: `p < 1 << (64 - shift) == self.slots.len()`.
         unsafe { *self.slots.get_unchecked_mut(p) = (key, v) };
     }
 
@@ -460,7 +461,7 @@ impl SubCache {
     }
 
     fn len(&self) -> usize {
-        self.writes.min(1 << Self::BITS)
+        self.writes.min(self.slots.len())
     }
 }
 
@@ -477,7 +478,7 @@ struct ValueCache {
 impl ValueCache {
     /// Slots: between `1 << MIN_BITS` and `1 << MAX_BITS`, scaled to the input
     /// so small/medium exports stay lean in per-worker RSS.
-    const MIN_BITS: u32 = 10;
+    const MIN_BITS: u32 = 8;
     const MAX_BITS: u32 = 17;
 
     fn max_bits() -> u32 {
@@ -501,23 +502,37 @@ impl ValueCache {
         }
     }
 
-    /// Allocate the table for an input of `exprs` expressions and a heap of
-    /// `soft` values: `hc_check` does it before any lookup.
+    /// Allocate or grow the table for an input of `exprs` expressions and a
+    /// heap of `soft` values: `hc_check` calls it before any lookup. Sequential
+    /// small/medium inputs grow `exprs` declaration by declaration, so allowing
+    /// growth prevents locking `eval` to `MIN_BITS` slots from declaration #1.
     fn ready(&mut self, exprs: usize, soft: usize) {
-        if self.slots.is_empty() {
-            let cap = exprs.min(soft.saturating_mul(4));
-            let max_bits = if soft < 260_000 {
-                Self::max_bits().min(16)
-            } else {
-                Self::max_bits()
-            };
-            let bits = (cap / 4)
-                .max(1)
-                .next_power_of_two()
-                .trailing_zeros()
-                .clamp(Self::MIN_BITS, max_bits);
-            self.slots = zeroed_table(1 << bits).into_boxed_slice();
-            self.shift = 64 - bits;
+        let cap = exprs.min(soft.saturating_mul(4));
+        let max_bits = if soft < 260_000 {
+            Self::max_bits().min(16)
+        } else {
+            Self::max_bits()
+        };
+        let bits = (cap / 4)
+            .max(1)
+            .next_power_of_two()
+            .trailing_zeros()
+            .clamp(Self::MIN_BITS, max_bits);
+        let want = 1usize << bits;
+        if self.slots.len() < want {
+            let mut next: Box<[(u64, V)]> = zeroed_table(want).into_boxed_slice();
+            let shift = 64 - bits;
+            if self.writes != 0 {
+                for &(k, v) in self.slots.iter() {
+                    if v != 0 {
+                        let p = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize;
+                        // SAFETY: `p < want == next.len()`.
+                        unsafe { *next.get_unchecked_mut(p) = (k, v) };
+                    }
+                }
+            }
+            self.slots = next;
+            self.shift = shift;
         }
     }
 
@@ -624,7 +639,7 @@ impl EqualMap {
 
     #[cold]
     fn grow(&mut self) {
-        let cap = (self.entries.len() * 2).max(4096);
+        let cap = (self.entries.len() * 2).max(256);
         let shift = 64 - cap.trailing_zeros();
         let mask = cap - 1;
         let mut next = zeroed_table(cap);
@@ -688,29 +703,29 @@ impl EqualMap {
 struct FreeCache {
     keys: Vec<[u32; 2]>,
     vals: Vec<[u64; 2]>,
+    shift: u32,
     wide_keys: Vec<[u32; 2]>,
     wide_vals: Vec<[u128; 2]>,
 }
 
 impl FreeCache {
-    const SETS_BITS: u32 = 15; // 32,768 sets × 2 ways = 65,536 entries (768 KiB)
-    const SHIFT: u32 = 32 - Self::SETS_BITS;
     const WIDE_BITS: u32 = 12; // 4,096 sets × 2 ways = 8,192 entries (160 KiB, lazy)
     const WIDE_SHIFT: u32 = 32 - Self::WIDE_BITS;
     const SENTINEL_BIT: u64 = 1u64 << 63;
 
-    fn new() -> Self {
+    fn new(sets_bits: u32) -> Self {
         Self {
             keys: Vec::new(),
             vals: Vec::new(),
+            shift: 32 - sets_bits,
             wide_keys: Vec::new(),
             wide_vals: Vec::new(),
         }
     }
 
     #[inline(always)]
-    fn idx(raw: u32) -> usize {
-        (raw.wrapping_mul(0x9e37_79b1) >> Self::SHIFT) as usize
+    fn idx(&self, raw: u32) -> usize {
+        (raw.wrapping_mul(0x9e37_79b1) >> self.shift) as usize
     }
 
     #[inline(always)]
@@ -730,8 +745,8 @@ impl FreeCache {
     #[inline(always)]
     fn get(&self, raw: u32) -> Option<u128> {
         if !self.keys.is_empty() {
-            let i = Self::idx(raw);
-            // SAFETY: `i < 1 << SETS_BITS == keys.len() == vals.len()`.
+            let i = self.idx(raw);
+            // SAFETY: `i < 1 << (32 - shift) == keys.len() == vals.len()`.
             let ks = unsafe { *self.keys.get_unchecked(i) };
             if ks[0] == raw {
                 return Some(Self::decode_small(unsafe { self.vals.get_unchecked(i)[0] }));
@@ -763,11 +778,12 @@ impl FreeCache {
                 mask as u64
             };
             if self.keys.is_empty() {
-                self.keys = zeroed_table(1 << Self::SETS_BITS);
-                self.vals = zeroed_table(1 << Self::SETS_BITS);
+                let sets = 1usize << (32 - self.shift);
+                self.keys = zeroed_table(sets);
+                self.vals = zeroed_table(sets);
             }
-            let i = Self::idx(raw);
-            // SAFETY: `i < 1 << SETS_BITS == keys.len() == vals.len()`.
+            let i = self.idx(raw);
+            // SAFETY: `i < 1 << (32 - shift) == keys.len() == vals.len()`.
             unsafe {
                 let ks = self.keys.get_unchecked_mut(i);
                 let vs = self.vals.get_unchecked_mut(i);
@@ -801,6 +817,15 @@ impl FreeCache {
             };
             ks[w] = raw;
             vs[w] = mask;
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.keys.is_empty() {
+            self.keys.fill([0; 2]);
+        }
+        if !self.wide_keys.is_empty() {
+            self.wide_keys.fill([0; 2]);
         }
     }
 }
@@ -848,13 +873,16 @@ fn step_report() -> u64 {
 /// the zeros first faults each page in once, without either.
 fn zeroed_table<T: Copy + Default>(n: usize) -> Vec<T> {
     let mut v = vec![T::default(); n];
-    // One volatile write per page: the allocator may hand out untouched
-    // zeroed pages, and the compiler may not drop writes it cannot see read.
-    let stride = (4096 / std::mem::size_of::<T>().max(1)).max(1);
-    let p = v.as_mut_ptr();
-    for i in (0..n).step_by(stride) {
-        // SAFETY: `i < n`, inside the allocation.
-        unsafe { std::ptr::write_volatile(p.add(i), T::default()) };
+    // Small tables (<= 64 KiB) stay lazily faulted so tiny inputs do not pay
+    // page faults and RSS for untouched slots; large multi-worker tables are
+    // pre-faulted once per page to avoid cross-core TLB shootdowns on CoW.
+    if n * std::mem::size_of::<T>() > 64 * 1024 {
+        let stride = (4096 / std::mem::size_of::<T>().max(1)).max(1);
+        let p = v.as_mut_ptr();
+        for i in (0..n).step_by(stride) {
+            // SAFETY: `i < n`, inside the allocation.
+            unsafe { std::ptr::write_volatile(p.add(i), T::default()) };
+        }
     }
     v
 }
@@ -874,7 +902,11 @@ fn heap_limit_override() -> Option<usize> {
 /// `AITP_HC_HEAP` overrides it.
 pub(super) fn heap_limit_for(arena_nodes: usize) -> usize {
     heap_limit_override().unwrap_or_else(|| {
-        if arena_nodes < 1_000_000 {
+        if arena_nodes < 100_000 {
+            24_000
+        } else if arena_nodes < 500_000 {
+            64_000
+        } else if arena_nodes < 1_000_000 {
             160_000
         } else if arena_nodes < 8_000_000 {
             202_000
@@ -921,8 +953,10 @@ pub(super) struct Hc {
     args: *mut V,
     env: *mut Binding,
     env_top1: *mut u32,
-    /// Free bound-variable masks by immutable base expression (2-way persistent).
+    /// Free bound-variable masks by expression (2-way cache, cleared on arena truncation).
     free: FreeCache,
+    /// Highest 1-based `ExprId::raw()` cached in `free`.
+    free_high: usize,
     free_budget: u32,
     eval: ValueCache,
     replaced: HashMap<(V, V, V), V>,
@@ -934,6 +968,9 @@ pub(super) struct Hc {
     univ_eq: HashMap<(Univ, Univ), bool>,
     /// Canonical universe parameters for a declaration's own.
     canon: Vec<Univ>,
+    /// Shared path buffer for `h_compare` so deep recursive comparisons do not
+    /// put a 256-byte array on every stack frame.
+    compare_path: Vec<(V, V)>,
     ctors: HashMap<Name, Option<Ctor>>,
     names: Option<Names>,
     steps: u64,
@@ -962,7 +999,10 @@ struct Names {
     nat: Name,
     zero: Name,
     succ: Name,
+    hadd: Name,
+    add: Name,
     string: Name,
+    bool_ty: Name,
     yes: Name,
     no: Name,
     quot_mk: Name,
@@ -986,13 +1026,29 @@ fn clear_or_shrink<K, V>(m: &mut HashMap<K, V>, max_cap: usize) {
 
 impl Hc {
     pub(super) fn new() -> Self {
-        // Default kernels (e.g. main-thread inductive registration) only run
-        // small checks; workers use `Hc::with_limit(seed.heap_limit)`.
-        Self::with_limit(16_384)
+        // Default kernels (sequential small/medium files and main-thread
+        // inductive registration): `Heap::new` starts index tables at 512
+        // slots (2 KiB) so tiny files stay lean while medium files keep a
+        // 32k/8k soft ceiling without Tier 1 thrashing.
+        Self::with_limit(32_768)
     }
 
     pub(super) fn with_limit(limit: u32) -> Self {
         let heap = Heap::new(limit);
+        let free_bits = if limit <= 32_768 {
+            9
+        } else if limit <= 64_000 {
+            12
+        } else {
+            15
+        };
+        let sub_bits = if limit <= 32_768 {
+            8
+        } else if limit <= 64_000 {
+            10
+        } else {
+            13
+        };
         Self {
             val: heap.val.ptr(),
             memo: heap.memo.ptr(),
@@ -1001,17 +1057,19 @@ impl Hc {
             env: heap.env.ptr(),
             env_top1: heap.env_top1.ptr(),
             heap,
-            free: FreeCache::new(),
+            free: FreeCache::new(free_bits),
+            free_high: 0,
             free_budget: 0,
             eval: ValueCache::new(),
             replaced: HashMap::default(),
             equal0: EqualMap::new(),
             equal1: EqualMap::new(),
             checked_binders: HashMap::default(),
-            univ_done: SubCache::new(),
-            levels_done: SubCache::new(),
+            univ_done: SubCache::new(sub_bits),
+            levels_done: SubCache::new(sub_bits),
             univ_eq: HashMap::default(),
             canon: Vec::new(),
+            compare_path: Vec::new(),
             ctors: HashMap::default(),
             names: None,
             steps: 0,
@@ -1086,6 +1144,15 @@ impl Hc {
             self.equal0.len(), self.equal1.len(), self.replaced.len(),
             self.checked_binders.len(), self.univ_done.len(), self.levels_done.len()
         );
+    }
+
+    /// Clear `free` if an arena truncation invalidated any cached `ExprId`.
+    #[inline]
+    pub(super) fn clear_free_above(&mut self, floor: usize) {
+        if self.free_high > floor {
+            self.free.clear();
+            self.free_high = 0;
+        }
     }
 
     /// Reset the heap in place. Needed whenever the arena is truncated under
@@ -1274,6 +1341,7 @@ impl Kernel {
         }
         self.hc.budget = STEP_LIMIT;
         self.hc.speculating = false;
+        self.hc.compare_path.clear();
     }
 
     /// Prepare the heap for a check under the current visibility limit.
@@ -1324,7 +1392,10 @@ impl Kernel {
                 nat: Name::new(super::literal::NAT),
                 zero: Name::new(super::literal::NAT_ZERO),
                 succ: Name::new(super::literal::NAT_SUCC),
+                hadd: Name::new("s4:HAdds4:hAdd"),
+                add: Name::new("s3:Adds3:add"),
                 string: Name::new(super::literal::STRING),
+                bool_ty: Name::new("s4:Bool"),
                 yes: Name::new("s4:Bools4:true"),
                 no: Name::new("s4:Bools5:false"),
                 quot_mk: Name::new("s4:Quots2:mk"),
@@ -2368,7 +2439,7 @@ impl Kernel {
     /// non-overflow, `IS_BVAR_BIT`, `bv == BVAR_SAT`, and `bv == BVAR_MASK_BITS + 1`.
     fn h_free_mask(&mut self, e: ExprId, depth: u16) -> u128 {
         let raw = e.raw();
-        let cacheable = (raw as usize) <= self.arena.base_len();
+        let cacheable = raw != 0;
         if cacheable {
             if let Some(m) = self.hc.free.get(raw) {
                 hc_count!(Counter::FreeHit);
@@ -2437,6 +2508,7 @@ impl Kernel {
         };
         if cacheable {
             self.hc.free.put(raw, mask);
+            self.hc.free_high = self.hc.free_high.max(raw as usize);
         }
         mask
     }

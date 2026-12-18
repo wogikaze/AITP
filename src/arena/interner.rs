@@ -2337,7 +2337,6 @@ impl Arena {
         self.meta_of_cold(id)
     }
 
-    #[cold]
     #[inline(never)]
     fn meta_of_cold(&self, id: ExprId) -> u32 {
         let index = id.index();
@@ -2564,7 +2563,6 @@ impl Arena {
         }
     }
 
-    #[cold]
     #[inline(never)]
     fn word_cold(&self, id: ExprId) -> u64 {
         let index = id.index();

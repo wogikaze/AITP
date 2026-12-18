@@ -439,19 +439,6 @@ impl Kernel {
         })
     }
 
-    /// Whether `v` is a natural number operation applied to its operands.
-    pub(super) fn h_numeric(&self, v: V) -> bool {
-        let App(f, _, n) = self.h_node(v) else {
-            return false;
-        };
-        let Const(k, ls) = self.h_node(f) else {
-            return false;
-        };
-        ls.is_empty()
-            && ((n == 1 && k == self.hc_names().succ)
-                || (n == 2 && self.fast_const(k).is_some_and(|fc| fc.native_op.is_some())))
-    }
-
     pub(super) fn h_reduce_nat(&mut self, v: V) -> R<Option<V>> {
         hc_count!(Counter::Nat);
         let App(f, _, len) = self.h_node(v) else {

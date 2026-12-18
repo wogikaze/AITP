@@ -1259,7 +1259,8 @@ impl Kernel {
         if let Node::Const(head_name, _) = arena.get(head_e)
             && let Some(hfc) = table.get(head_name.raw() as usize)
             && hfc.ty.is_some()
-            && hfc.order < order
+            && (hfc.order < order
+                || (hfc.order == order && (hfc.flags & FLAG_INDUCTIVE) != 0))
             && (hfc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) == 0
             && hfc.prop_arity != 0
             && m + 1 == usize::from(hfc.prop_arity)
@@ -2036,7 +2037,15 @@ impl Kernel {
         // Keyed by `ExprId`s, which a truncation below may reuse.
         reset(&mut self.refuted_closed);
         let floor = checkpoint.max(self.pinned_nodes);
-        if self.arena.checkpoint() > floor {
+        let now = self.arena.checkpoint();
+        if now > floor {
+            // On small sequential inputs, an inductive/quot declaration often
+            // adds only a handful of temporary nodes during registration. Keep
+            // those few nodes rather than truncating and wiping the entire
+            // hash-consed heap after every inductive.
+            if self.hc_high > floor && now - floor < 4096 && now < 262_144 {
+                return;
+            }
             self.arena.truncate(floor);
             reset(&mut self.local_theorem_values);
             self.clear_hc_above(floor);
@@ -2071,6 +2080,7 @@ impl Kernel {
     /// Forget the hash-consed heap if its values may refer to nodes at or
     /// above `floor`, which a truncation to `floor` frees for reuse.
     fn clear_hc_above(&mut self, floor: usize) {
+        self.hc.clear_free_above(floor);
         if self.hc_high > floor {
             if std::env::var_os("AITP_HC_CLEARS").is_some() {
                 eprintln!("HCCLR line {} high {} floor {}", self.line, self.hc_high, floor);

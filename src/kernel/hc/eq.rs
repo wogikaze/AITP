@@ -3,8 +3,16 @@
 use super::*;
 use crate::kernel::natural::NatOp;
 
-/// Steps a speculative comparison may take before it is abandoned.
+/// Steps a speculative congruence comparison may take before it is abandoned.
 const SPECULATION: u64 = 3072;
+/// Steps a speculative projection-struct or projection-wrapper comparison may
+/// take before falling back to projecting the field (`perf/proj-lazy-struct`).
+const PROJ_SPECULATION: u64 = 128;
+/// Steps a bounded number check may take before handing off to `fast_eval`.
+const BOUNDED_EVAL: u64 = 3072;
+/// Steps a bounded WHNF check in `h_observe_bool` may take before handing off
+/// to `fast_eval`, so medium reflection goals keep `hc` memo sharing.
+const OBSERVE_WHNF_BUDGET: u64 = 12_288;
 
 impl Kernel {
     /// Alpha equivalence, without unfolding or proof irrelevance.
@@ -133,7 +141,14 @@ impl Kernel {
         }
         #[cfg(any(feature = "profile", feature = "attribution"))]
         let depth = self.hc.depth;
-        self.hc.budget = (self.hc.steps + SPECULATION).min(STEP_LIMIT);
+        let is_proj_wrapper = congr
+            && matches!(self.h_node(self.h_head(a)), Const(n, _) if self.fast_const(n).is_some_and(|fc| fc.proj_arg != 0));
+        let step_cap = if congr && !is_proj_wrapper {
+            SPECULATION
+        } else {
+            PROJ_SPECULATION
+        };
+        self.hc.budget = (self.hc.steps + step_cap).min(STEP_LIMIT);
         self.hc.speculating = true;
         let r = if congr {
             self.h_eq_args(a, b)
@@ -241,6 +256,71 @@ impl Kernel {
         self.h_prop(ty)
     }
 
+    /// Cheap O(1) structural refutation for two non-proof values: returns
+    /// `true` only when `x` and `y` are provably unequal without any reduction
+    /// (distinct literals, or distinct constructors of the same inductive).
+    #[inline(always)]
+    fn h_obvious_clash(&mut self, x: V, y: V) -> bool {
+        let (nx, ny) = (self.h_node(x), self.h_node(y));
+        match (nx, ny) {
+            (Nat(i), Nat(j)) => !nat_eq(i, j),
+            (Str(i), Str(j)) => i.as_str() != j.as_str(),
+            (Const(c1, _), Const(c2, _)) if c1 != c2 => self.h_same_induct_ctors(c1, c2),
+            (Const(c1, _), App(g, ..)) => {
+                matches!(self.h_node(g), Const(c2, _) if c1 != c2 && self.h_same_induct_ctors(c1, c2))
+            }
+            (App(f, ..), Const(c2, _)) => {
+                matches!(self.h_node(f), Const(c1, _) if c1 != c2 && self.h_same_induct_ctors(c1, c2))
+            }
+            (App(f, ..), App(g, ..)) if f != g => {
+                matches!((self.h_node(f), self.h_node(g)), (Const(c1, _), Const(c2, _)) if c1 != c2 && self.h_same_induct_ctors(c1, c2))
+            }
+            _ => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn h_same_induct_ctors(&mut self, c1: Name, c2: Name) -> bool {
+        let Some(k1) = self.h_ctor(c1) else {
+            return false;
+        };
+        let Some(k2) = self.h_ctor(c2) else {
+            return false;
+        };
+        k1.induct == k2.induct
+    }
+
+    /// Classify `v` for numeric offset cancellation & native `Nat` reduction:
+    /// - `2`: native `Nat` op (`Nat.succ` or `fc.native_op.is_some()`)
+    /// - `1`: `HAdd.hAdd`/`Add.add` applied to `Nat`
+    /// - `0`: neither
+    #[inline(always)]
+    fn h_numeric_kind(&self, v: V) -> u8 {
+        let App(f, s, len) = self.h_node(v) else {
+            return 0;
+        };
+        let Const(k, ls) = self.h_node(f) else {
+            return 0;
+        };
+        let names = self.hc_names();
+        if ls.is_empty() {
+            if (len == 1 && k == names.succ)
+                || (len == 2 && self.fast_const(k).is_some_and(|fc| fc.native_op.is_some()))
+            {
+                return 2;
+            }
+        }
+        if (k == names.hadd && len == 6) || (k == names.add && len == 4) {
+            // SAFETY: `len >= 4`, index 0 is valid.
+            let ty_arg = unsafe { *self.hc.args.add(s as usize) };
+            if matches!(self.h_node(ty_arg), Const(c, c_ls) if c_ls.is_empty() && c == names.nat) {
+                return 1;
+            }
+        }
+        0
+    }
+
     fn h_eq_args(&mut self, a: V, b: V) -> R<bool> {
         let (f, sa, n) = match self.h_node(a) {
             App(f, s, n) => (f, s as usize, n as usize),
@@ -261,6 +341,7 @@ impl Kernel {
             }
         }
         let args = self.hc.args;
+        let mut lookahead_done = false;
         for i in 0..n {
             // SAFETY: arguments of valid applications `a` and `b`.
             let x = unsafe { *args.add(sa + i) };
@@ -284,6 +365,24 @@ impl Kernel {
             if pc.is_none() && self.h_proof_argument_slow(x)? {
                 continue;
             }
+            // Before recursing into an uncached non-proof argument when later
+            // arguments remain, scan them once for an immediate literal or
+            // distinct-constructor clash (`perf/refute-cheap-last`).
+            if !lookahead_done && i + 1 < n {
+                lookahead_done = true;
+                for j in (i + 1)..n {
+                    let lx = unsafe { *args.add(sa + j) };
+                    let ly = unsafe { *args.add(sb + j) };
+                    if lx != ly && self.h_obvious_clash(lx, ly) {
+                        let lpc = self.h_proof_class(lx).or_else(|| self.h_proof_class(ly));
+                        if lpc == Some(false)
+                            || (lpc.is_none() && !self.h_proof_argument_slow(lx)?)
+                        {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
             if !self.h_eq_after_miss(x, y, lo, hi)? {
                 return Ok(false);
             }
@@ -291,21 +390,35 @@ impl Kernel {
         Ok(true)
     }
 
-    fn h_compare(&mut self, mut a: V, mut b: V) -> R<bool> {
+    fn h_compare(&mut self, a: V, b: V) -> R<bool> {
+        let path_base = self.hc.compare_path.len();
+        let res = self.h_compare_loop(a, b, path_base);
+        if self.hc.compare_path.len() > path_base {
+            self.hc.compare_path.truncate(path_base);
+        }
+        res
+    }
+
+    #[inline(always)]
+    fn h_compare_loop(&mut self, mut a: V, mut b: V, path_base: usize) -> R<bool> {
         let mut proof_tested = false;
         let mut observed = false;
-        let mut path: [std::mem::MaybeUninit<(V, V)>; 32] =
-            [const { std::mem::MaybeUninit::uninit() }; 32];
-        let mut path_len = 0;
+        let mut disproved_checked = false;
+        let start_steps = self.hc.steps;
+        let mut orig_a = a;
+        let mut orig_b = b;
+        let mut path_len = 0usize;
         loop {
             if a == b {
                 return Ok(true);
             }
             // `x + k` against `y + l`: compare offsets before comparing
             // arguments or evaluating, so that equal bases need neither.
-            let na = self.h_numeric(a);
-            let nb = self.h_numeric(b);
-            if na && nb {
+            let ka = self.h_numeric_kind(a);
+            let kb = self.h_numeric_kind(b);
+            let na = ka == 2;
+            let nb = kb == 2;
+            if ka != 0 && kb != 0 {
                 match self.h_cancel_offsets(a, b)? {
                     Offsets::Decided(r) => return Ok(r),
                     Offsets::Bases(x, y) => {
@@ -313,6 +426,9 @@ impl Kernel {
                         // of each side no longer stand for the new sides.
                         a = x;
                         b = y;
+                        orig_a = x;
+                        orig_b = y;
+                        self.hc.compare_path.truncate(path_base);
                         path_len = 0;
                         continue;
                     }
@@ -346,7 +462,11 @@ impl Kernel {
                     }
                 }
                 (Proj(n, i, x), Proj(m, j, y))
-                    if n == m && i == j && self.h_speculate(x, y, false)? == Some(true) =>
+                    if n == m
+                        && i == j
+                        && !matches!(self.h_node(self.h_head(x)), Const(k, _) if self.h_ctor(k).is_some())
+                        && !matches!(self.h_node(self.h_head(y)), Const(k, _) if self.h_ctor(k).is_some())
+                        && self.h_speculate(x, y, false)? == Some(true) =>
                 {
                     return Ok(true);
                 }
@@ -357,8 +477,7 @@ impl Kernel {
             // side's earlier forms.
             if !self.hc.speculating {
                 for k in (0..path_len).rev() {
-                    // SAFETY: entries `0..path_len` were written before being read.
-                    let (l, r) = unsafe { path[k].assume_init() };
+                    let (l, r) = self.hc.compare_path[path_base + k];
                     if l == b || r == a {
                         return Ok(true);
                     }
@@ -377,8 +496,8 @@ impl Kernel {
                         return Ok(true);
                     }
                 }
-                if path_len < path.len() {
-                    path[path_len].write((a, b));
+                if path_len < 32 {
+                    self.hc.compare_path.push((a, b));
                     path_len += 1;
                 }
             }
@@ -404,6 +523,59 @@ impl Kernel {
                         a = v;
                         continue;
                     }
+                }
+                // A closed Boolean computation against an open/stuck term that
+                // has already burned steps: evaluate the closed side outside
+                // the heap (`fast_eval`) instead of growing a huge heap.
+                if self.hc.steps - start_steps >= 2048 {
+                    let ta = self.h_top(a);
+                    let tb = self.h_top(b);
+                    if ta == 0
+                        && tb != 0
+                        && matches!(self.h_node(a), App(..) | Const(..) | Let(..) | Proj(..))
+                    {
+                        let ty = self.h_known_type(a)?;
+                        if matches!(self.h_node(ty), Const(k, ls) if ls.is_empty() && k == self.hc_names().bool_ty) {
+                            observed = true;
+                            if let Some(v) = self.h_compute_bool(a)? {
+                                a = v;
+                                continue;
+                            }
+                        }
+                    } else if tb == 0
+                        && ta != 0
+                        && matches!(self.h_node(b), App(..) | Const(..) | Let(..) | Proj(..))
+                    {
+                        let ty = self.h_known_type(b)?;
+                        if matches!(self.h_node(ty), Const(k, ls) if ls.is_empty() && k == self.hc_names().bool_ty) {
+                            observed = true;
+                            if let Some(v) = self.h_compute_bool(b)? {
+                                b = v;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            // Two closed non-proof computations that have already spent many
+            // steps: ask `fast_eval_disprove_closed` on the initial un-unfolded
+            // terms so unequal closed data structures (e.g. Arrays/Lists) fail
+            // in the copying-GC VM instead of allocating millions of heap vals.
+            if !disproved_checked
+                && !self.hc.speculating
+                && proof_tested
+                && self.hc.steps - start_steps >= 32_768
+                && self.h_top(orig_a) == 0
+                && self.h_top(orig_b) == 0
+                && (self.h_head(orig_a) != self.h_head(orig_b)
+                    || self.hc.steps - start_steps >= 131_072)
+            {
+                disproved_checked = true;
+                if let Some(ea) = self.h_quote(orig_a)?
+                    && let Some(eb) = self.h_quote(orig_b)?
+                    && self.fast_eval_disprove_closed(ea, eb)
+                {
+                    return Ok(false);
                 }
             }
             #[cfg(feature = "profile")]
@@ -494,8 +666,36 @@ impl Kernel {
                 b = v;
                 continue;
             }
-            if !congr_failed && ha.is_none() && hb.is_none() && self.h_eq_args(a, b)? {
-                return Ok(true);
+            if !congr_failed && ha.is_none() && hb.is_none() {
+                // Tail-loop deep unary local chains (`s (s (s ... z))` as in
+                // Church numerals) so comparing them stays O(1) stack and avoids
+                // filling `equal1` with 30k one-shot intermediate pairs.
+                if let (App(f, sa, 1), App(g, sb, 1)) = (self.h_node(a), self.h_node(b))
+                    && f == g
+                    && matches!(self.h_node(f), Local(..))
+                {
+                    let x = unsafe { *self.hc.args.add(sa as usize) };
+                    let y = unsafe { *self.hc.args.add(sb as usize) };
+                    let ty = self.h_known_type(a)?;
+                    if matches!(self.h_node(ty), Local(..))
+                        && (self.h_proof_class(x) == Some(false)
+                            || !self.h_proof_argument_slow(x)?)
+                    {
+                        a = x;
+                        b = y;
+                        orig_a = x;
+                        orig_b = y;
+                        proof_tested = false;
+                        observed = false;
+                        disproved_checked = false;
+                        self.hc.compare_path.truncate(path_base);
+                        path_len = 0;
+                        continue;
+                    }
+                }
+                if self.h_eq_args(a, b)? {
+                    return Ok(true);
+                }
             }
             if ha.is_some() || hb.is_some() {
                 observe!(self.decision(a, Some(b),
@@ -608,6 +808,14 @@ impl Kernel {
         if args.as_slice().len() != (c.params + c.fields) as usize {
             return Ok(false);
         }
+        // When both sides are already applications of the same structure
+        // constructor, `h_eq_args` has already checked (and refuted) their
+        // fields; repeating via `Proj(owner, i, x)` is strictly redundant.
+        if self.h_head(v) == self.h_head(x)
+            && self.h_slice(x).len() == (c.params + c.fields) as usize
+        {
+            return Ok(false);
+        }
         let t = self.h_known_type(v)?;
         let s = self.h_known_type(x)?;
         if !self.h_eq(t, s)? {
@@ -698,7 +906,7 @@ impl Kernel {
         let (budget, speculating) = (self.hc.budget, self.hc.speculating);
         #[cfg(any(feature = "profile", feature = "attribution"))]
         let depth = self.hc.depth;
-        let limit = (self.hc.steps + SPECULATION).min(budget);
+        let limit = (self.hc.steps + BOUNDED_EVAL).min(budget);
         self.hc.budget = limit;
         self.hc.speculating = true;
         let r = self.h_number(x);
@@ -724,7 +932,7 @@ impl Kernel {
         let (budget, speculating) = (self.hc.budget, self.hc.speculating);
         #[cfg(any(feature = "profile", feature = "attribution"))]
         let depth = self.hc.depth;
-        let limit = (self.hc.steps + SPECULATION).min(budget);
+        let limit = (self.hc.steps + OBSERVE_WHNF_BUDGET).min(budget);
         self.hc.budget = limit;
         self.hc.speculating = true;
         let r = self.h_whnf(x);
