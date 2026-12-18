@@ -239,6 +239,11 @@ const _: () = assert!(!std::mem::needs_drop::<Params>());
 impl Params {
     pub const EMPTY: Self = Self(0);
 
+    #[inline(always)]
+    pub(crate) const fn raw(self) -> u32 {
+        self.0
+    }
+
     #[inline]
     pub fn from_names(names: &[Name]) -> Self {
         if names.is_empty() {

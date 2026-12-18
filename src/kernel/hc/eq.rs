@@ -76,8 +76,10 @@ impl Kernel {
             observe!(self.decision(a, Some(b), "", "identical", "eq"););
             return Ok(true);
         }
-        let key = (a.min(b), a.max(b));
-        if let Some(&v) = lookup!("equal", EqualHit, EqualMiss, self.hc.equal, &key) {
+        let (lo, hi) = (a.min(b), a.max(b));
+        let hit = self.hc.equal.get(lo, hi);
+        hc_count!(if hit.is_some() { Counter::EqualHit } else { Counter::EqualMiss });
+        if let Some(v) = hit {
             observe!(self.decision(a, Some(b), "", "equal.hit", if v { "eq" } else { "neq" }););
             return Ok(v);
         }
@@ -88,7 +90,7 @@ impl Kernel {
         }););
         let yes = compared?;
         self.h_finish();
-        self.hc.equal.insert(key, yes);
+        self.hc.equal.insert(lo, hi, yes);
         Ok(yes)
     }
 
@@ -163,10 +165,19 @@ impl Kernel {
     }
 
     fn h_eq_args(&mut self, a: V, b: V) -> R<bool> {
-        let f = self.h_head(a);
-        let g = self.h_head(b);
-        let n = self.h_slice(a).len();
-        if n != self.h_slice(b).len() {
+        let pa = self.h_raw(a);
+        let pb = self.h_raw(b);
+        let (f, sa, n) = if (pa.0 >> VAL_TAG_SHIFT) == TAG_APP {
+            (pa.0 & VAL_ID_MASK, pa.1 as usize, pa.2 as usize)
+        } else {
+            (a, 0, 0)
+        };
+        let (g, sb, m) = if (pb.0 >> VAL_TAG_SHIFT) == TAG_APP {
+            (pb.0 & VAL_ID_MASK, pb.1 as usize, pb.2 as usize)
+        } else {
+            (b, 0, 0)
+        };
+        if n != m {
             return Ok(false);
         }
         if f != g {
@@ -176,9 +187,39 @@ impl Kernel {
                 _ => return Ok(false),
             }
         }
+        let args = self.hc.args;
+        // Cheap refutation pass: unequal Nat/Str literals in any argument
+        // position immediately refute congruence without expensive recursion on
+        // earlier arguments (literals are never proofs).
+        if n >= 2 {
+            for i in 0..n {
+                // SAFETY: arguments of published applications `a` and `b`.
+                let x = unsafe { *args.add(sa + i) };
+                let y = unsafe { *args.add(sb + i) };
+                if x != y {
+                    let px = self.h_raw(x);
+                    let py = self.h_raw(y);
+                    let tx = px.0 >> VAL_TAG_SHIFT;
+                    if tx == (py.0 >> VAL_TAG_SHIFT) {
+                        if tx == TAG_NAT {
+                            let lx = NatLit::from_raw(u64::from(px.1) | (u64::from(px.2) << 32));
+                            let ly = NatLit::from_raw(u64::from(py.1) | (u64::from(py.2) << 32));
+                            if !nat_eq(lx, ly) {
+                                return Ok(false);
+                            }
+                        } else if tx == TAG_STR
+                            && StrLit::from_raw(px.1).as_str() != StrLit::from_raw(py.1).as_str()
+                        {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
         for i in 0..n {
-            let x = self.h_slice(a)[i];
-            let y = self.h_slice(b)[i];
+            // SAFETY: arguments of published applications `a` and `b`.
+            let x = unsafe { *args.add(sa + i) };
+            let y = unsafe { *args.add(sb + i) };
             if x == y || self.h_proof_argument(x)? {
                 continue;
             }
@@ -189,9 +230,53 @@ impl Kernel {
         Ok(true)
     }
 
-    #[inline]
+    #[inline(always)]
     fn h_is_literal(&self, v: V) -> bool {
-        matches!(self.h_node(v), Sort(_) | Pi(..) | Nat(_) | Str(_))
+        const LIT_MASK: u32 =
+            (1 << TAG_SORT) | (1 << TAG_PI) | (1 << TAG_NAT) | (1 << TAG_STR);
+        (LIT_MASK & (1u32 << (self.h_raw(v).0 >> VAL_TAG_SHIFT))) != 0
+    }
+
+    /// Whether `v` is an applied typeclass/structure projection wrapper
+    /// (`proj_arg != 0`) whose projected scrutinee is already cheap to reduce
+    /// (cached WHNF, constructor, local, or low-height instance). Unfolding
+    /// such wrappers before high-height definitions (e.g. `Real.add`,
+    /// `Fin.add`, `Pi.add`) exposes matching heads without exploding the
+    /// underlying definition first.
+    #[inline]
+    fn h_cheap_proj_wrapper(&self, v: V) -> bool {
+        let pv = self.h_raw(v);
+        if (pv.0 >> VAL_TAG_SHIFT) != TAG_APP {
+            return false;
+        }
+        let f = pv.0 & VAL_ID_MASK;
+        let Const(n, _) = self.h_node(f) else {
+            return false;
+        };
+        let Some(fc) = self.fast_const(n) else {
+            return false;
+        };
+        if fc.proj_arg == 0 || pv.2 < u32::from(fc.proj_arg) {
+            return false;
+        }
+        // SAFETY: `fc.proj_arg - 1 < pv.2`, inside `v`'s argument slice.
+        let s = unsafe { *self.hc.args.add(pv.1 as usize + usize::from(fc.proj_arg - 1)) };
+        if self.h_memo_wh(s) != 0 {
+            return true;
+        }
+        let sh = self.h_head(s);
+        let psh = self.h_raw(sh);
+        match psh.0 >> VAL_TAG_SHIFT {
+            TAG_LOCAL => true,
+            TAG_CONST => {
+                let cn = Name::from_raw(psh.1);
+                match self.fast_const(cn) {
+                    Some(sfc) => (sfc.flags & FLAG_HAS_VALUE) == 0 || sfc.height <= 4,
+                    None => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     fn h_compare(&mut self, mut a: V, mut b: V) -> R<bool> {
@@ -385,6 +470,20 @@ impl Kernel {
                 return Ok(true);
             }
             if ha.is_some() || hb.is_some() {
+                if ha.is_some() && hb.is_some() {
+                    let pa = self.h_cheap_proj_wrapper(a);
+                    let pb = self.h_cheap_proj_wrapper(b);
+                    if pa && !pb {
+                        observe!(self.decision(a, Some(b), "left", "proj_wrapper", "continue"););
+                        a = self.h_delta(a, "left")?;
+                        continue;
+                    }
+                    if pb && !pa {
+                        observe!(self.decision(a, Some(b), "right", "proj_wrapper", "continue"););
+                        b = self.h_delta(b, "right")?;
+                        continue;
+                    }
+                }
                 observe!(self.decision(a, Some(b),
                     if ha == hb { "both" } else if ha > hb { "left" } else { "right" },
                     "height", "continue"););

@@ -2,7 +2,7 @@ use super::expr::{Expr, ExprId, Node};
 use super::packed::{WideStore, pack, unpack};
 use std::{
     cell::RefCell,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU16, Ordering},
 };
 
 #[cfg(target_os = "linux")]
@@ -503,21 +503,21 @@ impl ArenaSeqCursor {
 
 /// Zero-initialized chunked `AtomicU32` table for per-node metadata.
 ///
-/// Chunks are allocated via `vec![0u32; CHUNK]` (which uses `alloc_zeroed` /
+/// Chunks are allocated via `vec![0u16; CHUNK]` (which uses `alloc_zeroed` /
 /// OS demand-zeroed pages on large slabs), so unindexed export loading never
 /// even faults in metadata pages; worker threads compute and memoize entries
 /// lazily on first read via lock-free relaxed atomics.
 struct ChunkedMeta {
-    chunks: Vec<Vec<u32>>,
+    chunks: Vec<Vec<u16>>,
     bulk_slabs: Vec<BulkSlab>,
     bulk_chunks: usize,
-    /// Flat L1-friendly base pointers to each chunk's `AtomicU32` array.
-    ptrs: Vec<*const AtomicU32>,
+    /// Flat L1-friendly base pointers to each chunk's `AtomicU16` array.
+    ptrs: Vec<*const AtomicU16>,
     len: usize,
 }
 
 // SAFETY: `ptrs` holds pointers into `chunks`/`bulk_slabs` whose buffers never
-// reallocate, and `AtomicU32` has the exact same size and alignment as `u32`.
+// reallocate, and `AtomicU16` has the exact same size and alignment as `u16`.
 unsafe impl Send for ChunkedMeta {}
 unsafe impl Sync for ChunkedMeta {}
 
@@ -536,14 +536,14 @@ impl Default for ChunkedMeta {
 impl ChunkedMeta {
     #[cold]
     fn alloc_chunk(&mut self) {
-        let chunk = vec![0u32; CHUNK];
-        let ptr = chunk.as_ptr() as *const AtomicU32;
+        let chunk = vec![0u16; CHUNK];
+        let ptr = chunk.as_ptr() as *const AtomicU16;
         self.chunks.push(chunk);
         self.ptrs.push(ptr);
     }
 
     #[inline(always)]
-    fn slot(&self, index: usize) -> &AtomicU32 {
+    fn slot(&self, index: usize) -> &AtomicU16 {
         debug_assert!(index < self.len);
         unsafe {
             let chunk = *self.ptrs.get_unchecked(index >> CHUNK_BITS);
@@ -562,7 +562,7 @@ impl ChunkedMeta {
     }
 
     #[inline(always)]
-    fn push_ready(&mut self, value: u32) {
+    fn push_ready(&mut self, value: u16) {
         let off = self.len & (CHUNK - 1);
         let chunk_idx = self.len >> CHUNK_BITS;
         if off == 0 && chunk_idx == self.ptrs.len() {
@@ -629,9 +629,9 @@ impl ChunkedMeta {
             let add_chunks = needed_chunks - self.ptrs.len();
             if self.chunks.is_empty() && add_chunks >= 4 {
                 // Anonymous `mmap` pages are kernel-zeroed on demand (0 faults during load!).
-                let total_bytes = add_chunks * CHUNK * std::mem::size_of::<u32>();
+                let total_bytes = add_chunks * CHUNK * std::mem::size_of::<u16>();
                 if let Some(slab) = BulkSlab::alloc(total_bytes) {
-                    let base = slab.ptr as *const AtomicU32;
+                    let base = slab.ptr as *const AtomicU16;
                     self.ptrs.reserve(add_chunks);
                     for c in 0..add_chunks {
                         self.ptrs.push(unsafe { base.add(c * CHUNK) });
@@ -663,8 +663,8 @@ fn contiguous_prefix<T>(ptrs: &[*const T], len: usize) -> usize {
     (chunks * CHUNK).min(len)
 }
 
-/// Hash-consed expression nodes with per-node metadata (SoA: 16B `Node` array +
-/// 4B `AtomicU32` metadata array, computed lazily on unindexed base arenas).
+/// Hash-consed expression nodes with per-node metadata (SoA: 8B packed word +
+/// 2B `AtomicU16` metadata array, computed lazily on unindexed base arenas).
 pub struct Arena {
     /// A frozen arena shared with other threads, holding the IDs below
     /// `base_len`; this one only holds newer nodes. Interning looks in the
@@ -675,23 +675,23 @@ pub struct Arena {
     /// The base's nodes too large for a word.
     base_wide: *const WideStore,
     /// Cached pointer to `base.metas.ptrs.as_ptr()` for 1-load base meta lookups.
-    base_meta_ptrs: *const *const AtomicU32,
+    base_meta_ptrs: *const *const AtomicU16,
     base_len: usize,
     /// The base's first `base_flat_len` nodes and metadata words, when they
     /// lie contiguously (one bulk slab): read with one add, no chunk table.
     base_flat: *const u64,
-    base_meta_flat: *const AtomicU32,
+    base_meta_flat: *const AtomicU16,
     base_flat_len: usize,
-    /// Expression nodes (16 bytes each) for base arenas (`base.is_none()`).
+    /// Expression nodes (8 bytes each, packed) for base arenas (`base.is_none()`).
     nodes: Chunked<u64>,
     /// Nodes of `nodes` too large for a word ([`super::packed`]).
     wide: Box<WideStore>,
-    /// Packed per-node metadata (4 bytes each, bit 30 = `META_READY_BIT`).
+    /// Packed per-node metadata (2 bytes each, bit 15 = `META_READY_BIT`).
     metas: ChunkedMeta,
     /// Compact grow-on-demand local node/meta storage for worker overlays
     /// (`base.is_some()`), avoiding 6 MiB chunk allocation on first push.
     overlay_nodes: Vec<Node>,
-    overlay_metas: Vec<u32>,
+    overlay_metas: Vec<u16>,
     /// Open-addressing table (linear probing) of node IDs by hash, each with
     /// 32 bits of its hash so that most mismatches need not load the node
     /// (`slot`; 0 is empty). Nodes are only removed newest first, which
@@ -738,23 +738,29 @@ impl Default for Arena {
     }
 }
 
-/// Packed per-node metadata in 4 bytes (`AtomicU32`):
-/// - bits `0..21`: exact loose-bvar bitmask for indices `0..21`
-/// - bit `21`: overflow flag (any loose bvar `>= 21`)
-/// - bits `22..29`: `min(highest_bvar + 1, BVAR_SAT)` (0 if closed; exact up to 125)
-/// - bit `29`: `HAS_LOCAL_BIT` (1 if any `Node::Local` occurs)
-/// - bit `30`: `META_READY_BIT` (1 once computed; 0 = uncomputed on lazy base)
-/// - bit `31`: `UNIV_PARAM_BIT` (1 if any `Level::Param` occurs)
-pub(crate) const BVAR_MASK_BITS: usize = 21;
-const BVAR_MASK_ALL: u32 = (1u32 << (BVAR_MASK_BITS + 1)) - 1;
+/// Packed per-node metadata in 2 bytes (`AtomicU16`):
+/// - bits `0..12`:
+///   - if bit `12` (`META_OVERFLOW_BIT`) is 0: exact loose-bvar bitmask for indices `0..12`
+///   - if bit `12` (`META_OVERFLOW_BIT`) is 1:
+///     - bits `0..5`: conservative lower bound on minimum loose bvar (`0..=31`)
+///     - bits `5..12`: `min(highest_bvar + 1, BVAR_SAT)` (exact up to 125)
+/// - bit `12`: `META_OVERFLOW_BIT` (1 if any loose bvar `>= 12` was introduced before closing)
+/// - bit `13`: `HAS_LOCAL_BIT` (1 if any `Node::Local` occurs)
+/// - bit `14`: `UNIV_PARAM_BIT` (1 if any `Level::Param` occurs)
+/// - bit `15`: `META_READY_BIT` (1 once computed; 0 = uncomputed on lazy base)
+pub(crate) const BVAR_MASK_BITS: usize = 12;
+const PAYLOAD_MASK: u16 = (1u16 << BVAR_MASK_BITS) - 1;
+pub(crate) const META_OVERFLOW_BIT: u16 = 1u16 << BVAR_MASK_BITS;
+const BVAR_MASK_ALL: u16 = (1u16 << (BVAR_MASK_BITS + 1)) - 1;
 pub(crate) const BVAR_MASK_OVERFLOW: u32 = 1u32 << BVAR_MASK_BITS;
-const BVAR_SHIFT: u32 = 22;
-const BVAR_FIELD_MASK: u32 = 0x7F;
-const BVAR_SAT: u32 = BVAR_FIELD_MASK;
-const HAS_LOCAL_BIT: u32 = 1u32 << 29;
-const META_READY_BIT: u32 = 1u32 << 30;
-pub(crate) const UNIV_PARAM_BIT: u32 = 1u32 << 31;
-pub(crate) const BVAR_MASK_ALL_BITS: u32 = (1u32 << (BVAR_MASK_BITS + 1)) - 1;
+pub(crate) const META_OVERFLOW_MIN_MASK: u16 = 0x1F;
+const OVERFLOW_BV_SHIFT: u32 = 5;
+const OVERFLOW_BV_MASK: u16 = 0x7F;
+const BVAR_SAT: u16 = OVERFLOW_BV_MASK;
+const HAS_LOCAL_BIT: u16 = 1u16 << 13;
+pub(crate) const UNIV_PARAM_BIT: u16 = 1u16 << 14;
+const META_READY_BIT: u16 = 1u16 << 15;
+pub(crate) const BVAR_MASK_ALL_BITS: u16 = BVAR_MASK_ALL;
 
 thread_local! {
     /// Reusable DFS stack for iterative lazy metadata computation (no recursion).
@@ -1135,42 +1141,75 @@ impl Arena {
     }
 
     #[inline(always)]
-    fn combine_meta(a: u32, b: u32) -> u32 {
-        let mask = (a | b) & BVAR_MASK_ALL;
-        let bv = ((a >> BVAR_SHIFT) & BVAR_FIELD_MASK).max((b >> BVAR_SHIFT) & BVAR_FIELD_MASK);
-        let flags = (a | b) & (HAS_LOCAL_BIT | UNIV_PARAM_BIT);
-        mask | (bv << BVAR_SHIFT) | flags | META_READY_BIT
+    fn bv_and_min(m: u16) -> (u16, u16) {
+        if (m & META_OVERFLOW_BIT) != 0 {
+            (
+                (m >> OVERFLOW_BV_SHIFT) & OVERFLOW_BV_MASK,
+                m & META_OVERFLOW_MIN_MASK,
+            )
+        } else {
+            let mask = m & PAYLOAD_MASK;
+            if mask == 0 {
+                (0, META_OVERFLOW_MIN_MASK)
+            } else {
+                (
+                    (16 - mask.leading_zeros()) as u16,
+                    mask.trailing_zeros() as u16,
+                )
+            }
+        }
     }
 
     #[inline(always)]
-    fn under_binder_meta(m: u32) -> u32 {
-        let bv_in = (m >> BVAR_SHIFT) & BVAR_FIELD_MASK;
-        let bv = if bv_in == BVAR_SAT {
-            BVAR_SAT
-        } else {
-            bv_in.saturating_sub(1)
-        };
-        let mask = if bv == 0 {
-            0
-        } else {
-            let mask_in = m & BVAR_MASK_ALL;
-            (mask_in >> 1) | (mask_in & BVAR_MASK_OVERFLOW)
-        };
-        mask | (bv << BVAR_SHIFT) | (m & (HAS_LOCAL_BIT | UNIV_PARAM_BIT)) | META_READY_BIT
+    fn combine_meta(a: u16, b: u16) -> u16 {
+        let ab = a | b;
+        if (ab & META_OVERFLOW_BIT) == 0 {
+            return ab | META_READY_BIT;
+        }
+        let (bva, mina) = Self::bv_and_min(a);
+        let (bvb, minb) = Self::bv_and_min(b);
+        let bv = bva.max(bvb);
+        let min_bv = mina.min(minb);
+        META_OVERFLOW_BIT
+            | (bv << OVERFLOW_BV_SHIFT)
+            | min_bv
+            | (ab & (HAS_LOCAL_BIT | UNIV_PARAM_BIT))
+            | META_READY_BIT
     }
 
     #[inline(always)]
-    fn leaf_meta(node: &Node) -> Option<u32> {
+    fn under_binder_meta(m: u16) -> u16 {
+        let flags = (m & (HAS_LOCAL_BIT | UNIV_PARAM_BIT)) | META_READY_BIT;
+        if (m & META_OVERFLOW_BIT) == 0 {
+            ((m & PAYLOAD_MASK) >> 1) | flags
+        } else {
+            let bv_in = (m >> OVERFLOW_BV_SHIFT) & OVERFLOW_BV_MASK;
+            let bv = if bv_in == BVAR_SAT {
+                BVAR_SAT
+            } else {
+                bv_in.saturating_sub(1)
+            };
+            if bv == 0 {
+                flags
+            } else {
+                let min_bv = (m & META_OVERFLOW_MIN_MASK).saturating_sub(1);
+                META_OVERFLOW_BIT | (bv << OVERFLOW_BV_SHIFT) | min_bv | flags
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn leaf_meta(node: &Node) -> Option<u16> {
         let m = match node {
             Node::Bvar(index) => {
                 let idx = *index;
-                let mask = if idx < BVAR_MASK_BITS {
-                    1u32 << idx
+                if idx < BVAR_MASK_BITS {
+                    1u16 << idx
                 } else {
-                    BVAR_MASK_OVERFLOW
-                };
-                let bv = ((idx as u32).saturating_add(1)).min(BVAR_SAT);
-                mask | (bv << BVAR_SHIFT)
+                    let bv = idx.saturating_add(1).min(BVAR_SAT as usize) as u16;
+                    let min_bv = idx.min(META_OVERFLOW_MIN_MASK as usize) as u16;
+                    META_OVERFLOW_BIT | (bv << OVERFLOW_BV_SHIFT) | min_bv
+                }
             }
             Node::Local(_) => HAS_LOCAL_BIT,
             Node::Sort(u) => {
@@ -1194,7 +1233,7 @@ impl Arena {
     }
 
     #[inline]
-    fn compute_meta(&self, node: &Node) -> u32 {
+    fn compute_meta(&self, node: &Node) -> u16 {
         if let Some(m) = Self::leaf_meta(node) {
             return m;
         }
@@ -1215,7 +1254,7 @@ impl Arena {
     /// A node's metadata from its children's, if they are all computed
     /// (always for leaves); `None` otherwise.
     #[inline(always)]
-    fn ready_meta(&self, node: &Node) -> Option<u32> {
+    fn ready_meta(&self, node: &Node) -> Option<u16> {
         if let Some(m) = Self::leaf_meta(node) {
             return Some(m);
         }
@@ -1246,7 +1285,7 @@ impl Arena {
 
     /// [`Self::ready_meta`] of the node with packed word `word` in `nodes`.
     #[inline(always)]
-    fn ready_meta_word(&self, word: u64) -> Option<u32> {
+    fn ready_meta_word(&self, word: u64) -> Option<u16> {
         let meta = |id: ExprId| self.metas.slot(id.index()).load(Ordering::Relaxed);
         if let Some((a, b)) = super::packed::as_app(word) {
             let (ma, mb) = (meta(a), meta(b));
@@ -1257,11 +1296,11 @@ impl Arena {
 
     /// Lazily compute and memoize metadata for `root` inside a base arena
     /// (`self.base.is_none()`). Thread-safe under concurrent readers: every
-    /// thread computes the exact same deterministic `u32` and stores it with
+    /// thread computes the exact same deterministic `u16` and stores it with
     /// `Relaxed` ordering.
     #[cold]
     #[inline(never)]
-    fn ensure_base_meta(&self, root: ExprId) -> u32 {
+    fn ensure_base_meta(&self, root: ExprId) -> u16 {
         debug_assert!(self.base.is_none());
         let root_idx = root.index();
         // Fast path when immediate children are already computed (no stack push).
@@ -1389,7 +1428,7 @@ impl Arena {
     }
 
     #[inline(always)]
-    fn meta_of(&self, id: ExprId) -> u32 {
+    fn meta_of(&self, id: ExprId) -> u16 {
         let index = id.index();
         if index < self.base_len {
             let m = unsafe {
@@ -1624,9 +1663,15 @@ impl Arena {
         super::packed::as_app(self.word(id))
     }
 
+    /// A lambda's domain and body, if `id` is one.
+    #[inline(always)]
+    pub(crate) fn lam(&self, id: ExprId) -> Option<(ExprId, ExprId)> {
+        super::packed::as_lam(self.word(id))
+    }
+
     /// The node's packed word, as [`Self::word`], and its metadata.
     #[inline(always)]
-    pub(crate) fn word_meta(&self, id: ExprId) -> (u64, u32) {
+    pub(crate) fn word_meta(&self, id: ExprId) -> (u64, u16) {
         let index = id.index();
         if index < self.base_flat_len {
             // SAFETY: as in `get` and `meta_of`.
@@ -1644,7 +1689,12 @@ impl Arena {
     /// `BVAR_MASK_OVERFLOW` set if any loose bvar `>= BVAR_MASK_BITS` may occur.
     #[inline]
     pub(crate) fn bvar_mask(&self, id: ExprId) -> u32 {
-        self.meta_of(id) & BVAR_MASK_ALL
+        let m = self.meta_of(id);
+        if (m & META_OVERFLOW_BIT) != 0 {
+            u32::from(BVAR_MASK_ALL)
+        } else {
+            u32::from(m & PAYLOAD_MASK)
+        }
     }
 
     /// Whether `id` contains any universe parameter (`Level::Param`).
@@ -1665,13 +1715,21 @@ impl Arena {
 
     #[inline]
     pub fn highest_bvar(&self, id: ExprId) -> Option<usize> {
-        let b = (self.meta_of(id) >> BVAR_SHIFT) & BVAR_FIELD_MASK;
-        if b == 0 {
-            None
-        } else if b == BVAR_SAT {
-            Some(usize::MAX)
+        let m = self.meta_of(id);
+        if (m & META_OVERFLOW_BIT) != 0 {
+            let bv = (m >> OVERFLOW_BV_SHIFT) & OVERFLOW_BV_MASK;
+            if bv == BVAR_SAT {
+                Some(usize::MAX)
+            } else {
+                Some((bv - 1) as usize)
+            }
         } else {
-            Some((b - 1) as usize)
+            let mask = m & PAYLOAD_MASK;
+            if mask == 0 {
+                None
+            } else {
+                Some((15 - mask.leading_zeros()) as usize)
+            }
         }
     }
 
@@ -1778,11 +1836,11 @@ impl Arena {
             "index":crate::attribution::vector(&self.slots),
             "base_wide_bytes":base.wide.payload_bytes(),
             "base_node_bytes":base.nodes.ptrs.len() * CHUNK * size_of::<u64>(),
-            "base_meta_bytes":base.metas.ptrs.len() * CHUNK * size_of::<AtomicU32>(),
+            "base_meta_bytes":base.metas.ptrs.len() * CHUNK * size_of::<AtomicU16>(),
             "base_index_bytes":base.slots.capacity() * size_of::<u64>(),
             "local_index_bytes":if self.base.is_some() { self.slots.capacity() * 8 } else { 0 },
             "overlay_bytes":self.overlay_nodes.capacity() * size_of::<Node>()
-                + self.overlay_metas.capacity() * size_of::<u32>(),
+                + self.overlay_metas.capacity() * size_of::<u16>(),
         })
     }
 }

@@ -91,7 +91,7 @@ mod heap {
     }
 
     // Some short exports expand into large heaps. Check only on allocations
-    // at least as large as an NbE chunk, never on the ordinary small path.
+    // at least as large as a heap slab, never on the ordinary small path.
     #[inline]
     fn check_growth(size: usize) {
         if size >= 256 * 1024 && ARMED.load(Ordering::Relaxed) {

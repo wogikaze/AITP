@@ -44,7 +44,7 @@ impl Kernel {
         if &type_name != name || args.len() != structure.num_params {
             return Err(Error::new("projection source type mismatch".into()));
         }
-        let ctor = &self.env[&structure.ctor];
+        let ctor = self.raw_constant(&structure.ctor).expect("constant not found in environment");
         let (ctor_ty, params) = (ctor.ty, ctor.params.clone());
         let mut field_type = self.instantiate_levels(ctor_ty, &params, &levels, depth + 1)?;
         for arg in args.into_iter().rev() {

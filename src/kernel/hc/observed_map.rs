@@ -74,6 +74,7 @@ impl<K, V> Default for Map<K, V> {
 impl<K, V> Map<K, V> {
     pub(super) fn len(&self) -> usize { self.inner.len() }
     pub(super) fn capacity(&self) -> usize { self.inner.capacity() }
+    #[allow(dead_code)]
     pub(super) fn clear(&mut self) {
         self.inner.clear();
         self.buckets.occupied.fill(false);

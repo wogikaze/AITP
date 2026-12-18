@@ -2854,6 +2854,14 @@ fn load_parallel_file_with(
         }));
     }
     drop(chunk_us_maps);
+    // Free per-chunk patching buffers before Phase 4 allocates declaration
+    // tables and tasks, lowering the loading RSS peak.
+    for c in &mut all_chunks {
+        c.patches = Vec::new();
+        c.us_pool = Vec::new();
+        c.str_bytes = Vec::new();
+        c.levels = Vec::new();
+    }
     let kept_levels = if temp.is_some() {
         Some((resolved_levels, single_levels))
     } else {

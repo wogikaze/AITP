@@ -98,11 +98,14 @@ impl Kernel {
             return Ok(());
         }
         if !matches!(known, 1..ABS) {
-            if matches!(self.h_node(v), Lam(..) | Let(..))
-                && let Some(&prev) = lookup!("checked_binders", CheckedBindersHit, CheckedBindersMiss, self.hc.checked_binders, &v)
-                && self.h_eq(prev, t)?
-            {
-                return Ok(());
+            if matches!(self.h_node(v), Lam(..) | Let(..)) {
+                let hit = self.hc.checked_binders.get(v);
+                hc_count!(if hit.is_some() { Counter::CheckedBindersHit } else { Counter::CheckedBindersMiss });
+                if let Some(prev) = hit
+                    && self.h_eq(prev, t)?
+                {
+                    return Ok(());
+                }
             }
             match self.h_node(v) {
                 Lam(d, s) => {
@@ -160,7 +163,10 @@ impl Kernel {
 
     pub(super) fn h_const_type(&mut self, n: Name, us: Levels) -> R<V> {
         let Some(fc) = self.fast_const(n) else { stop!() };
-        if fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) != 0 || fc.params.len() != us.len() {
+        if ((fc.flags & FLAG_UNSAFE) != 0 && !self.allow_unsafe)
+            || ((fc.flags & FLAG_PARTIAL) != 0 && !self.allow_partial)
+            || fc.params.len() != us.len()
+        {
             stop!();
         }
         let (params, Some(ty)) = (fc.params, fc.ty) else { stop!() };
@@ -257,7 +263,9 @@ impl Kernel {
             return Ok(ty);
         }
         let ty = self.h_infer_here(v)?;
-        if let Some(shared) = &shared
+        if !self.allow_unsafe
+            && !self.allow_partial
+            && let Some(shared) = &shared
             && let Some(limit) = self.order_limit
             && !matches!(self.h_node(v), Const(..) | Sort(_) | Local(..) | Nat(_) | Str(_))
         {

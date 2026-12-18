@@ -629,7 +629,7 @@ impl Kernel {
             .collect::<Vec<_>>();
         args.reverse();
         let instantiate = |kernel: &mut Self, constant: Name| -> Result<ExprId> {
-            let decl = &kernel.env[&constant];
+            let decl = kernel.raw_constant(&constant).expect("constant not found in environment");
             let (ty, params) = (decl.ty, decl.params.clone());
             let mut ty = kernel.instantiate_levels(ty, &params, &levels, 0)?;
             for &arg in &args {

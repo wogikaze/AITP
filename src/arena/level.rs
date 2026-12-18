@@ -10,7 +10,7 @@ const LIST_LEN_SHIFT: u32 = 28;
 const LIST_INDEX_MASK: u32 = (1u32 << LIST_LEN_SHIFT) - 1;
 
 /// Deserializable universe level syntax (used only for the custom NDJSON format).
-/// All kernel, NbE, and export hot paths use the 4-byte `Copy` handle [`Univ`].
+/// All kernel, hash-consed checker, and export hot paths use the 4-byte `Copy` handle [`Univ`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {

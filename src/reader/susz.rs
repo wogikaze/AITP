@@ -19,8 +19,8 @@
 //!    into `Arena::nodes` (2 MiB THP `BulkSlab` #2)**:
 //!    - All `ThmBlock` proof blocks are assigned disjoint Arena slices and
 //!      decoded in parallel across all workers via `susz::read::decode_block`,
-//!      eliminating worker overlay hash-table churn and `nbe.invalidate()`
-//!      session resets during checking.
+//!      eliminating worker overlay hash-table churn and session resets
+//!      during checking.
 //!    - Rare `us_len >= 2` / `Str` / `BigNat` patches are resolved on the main
 //!      thread, and the mapped file is immediately unmapped before checking.
 //! 4. **Parallel `SimpleInductive` precheck + file-order declaration

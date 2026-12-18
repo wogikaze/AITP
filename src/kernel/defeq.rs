@@ -108,9 +108,8 @@ impl Kernel {
                 return Ok(equal);
             }
             // Closed terms the fast evaluator has already shown to reduce to
-            // different data (in this declaration's NbE attempt, or in an
-            // earlier comparison): every step of this loop is a reduction,
-            // so the original sides differ too.
+            // different data in an earlier comparison: every step of this loop
+            // is a reduction, so the original sides differ too.
             if self.known_refuted_closed(a, b) {
                 return Ok(false);
             }
@@ -328,7 +327,7 @@ impl Kernel {
                         {
                             u32::MAX
                         }
-                        Node::Const(name, _) => self.heights.get(name).unwrap_or(0),
+                        Node::Const(name, _) => self.fast_const(*name).map_or(0, |fc| fc.height),
                         _ => 0,
                     };
                     let l = height(f);

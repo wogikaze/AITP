@@ -91,6 +91,12 @@ pub(crate) fn as_app(word: u64) -> Option<(ExprId, ExprId)> {
     (word >> 62 == 0).then(|| (id(word >> ID_BITS & ID_MASK), id(word & ID_MASK)))
 }
 
+/// A lambda's domain and body, if `word` is one.
+#[inline(always)]
+pub(crate) fn as_lam(word: u64) -> Option<(ExprId, ExprId)> {
+    (word >> 62 == 1).then(|| (id(word >> ID_BITS & ID_MASK), id(word & ID_MASK)))
+}
+
 /// A bound variable's index, if `word` is one.
 #[inline(always)]
 pub(crate) fn as_bvar(word: u64) -> Option<u64> {

@@ -60,14 +60,16 @@ const fn load_only() -> bool {
 }
 
 /// Default worker count for an input of `size` bytes. Each worker carries
-/// several MB of private NbE/kernel caches, so on small inputs extra
-/// workers buy almost no wall time (loading dominates) but multiply peak
-/// RSS; only large inputs earn the full thread count. Unknown size (0,
-/// e.g. stdin) keeps every core.
+/// several MB of private caches, so on small/medium inputs extra workers
+/// multiply peak RSS and shared-heap turnover faster than they save wall time.
 fn default_threads(size: usize, skip: bool) -> usize {
     let all = std::thread::available_parallelism().map_or(1, |n| n.get().min(24));
-    if skip || size >= (16 << 20) || size == 0 {
-        all
+    if skip || size == 0 {
+        all.min(8)
+    } else if size >= (256 << 20) {
+        all.min(8)
+    } else if size >= (16 << 20) {
+        all.min(4)
     } else if size >= (1 << 20) {
         2
     } else {
@@ -698,11 +700,8 @@ pub(crate) fn check_parallel(kernel: &mut Kernel, tasks: Vec<Task>, threads: usi
                     params,
                     ty,
                     value: Some(value),
-                    lazy: None,
-                    theorem,
-                    allow_unsafe,
-                    allow_partial,
-                } => !seen.insert((params, ty, value, theorem, allow_unsafe, allow_partial)),
+                    flags,
+                } => !seen.insert((params, ty, value, flags)),
                 _ => false,
             })
             .collect()

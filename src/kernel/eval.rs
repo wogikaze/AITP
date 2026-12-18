@@ -404,7 +404,7 @@ impl Kernel {
     }
 
     fn classify_constructor(&self, ctor: &Name) -> Option<(usize, usize, bool)> {
-        let mut ty = self.env.get(ctor)?.ty;
+        let mut ty = self.raw_constant(ctor)?.ty;
         while let Node::Pi(_, body) = &self.arena.get(ty) {
             ty = *body;
         }
@@ -416,7 +416,7 @@ impl Kernel {
             .recursors
             .get(&Name::from(format!("{}s3:rec", inductive.as_str())))?;
         let &(_, _, fields) = recursor.rules.iter().find(|(name, _, _)| name == ctor)?;
-        let mut sort = self.env.get(inductive)?.ty;
+        let mut sort = self.raw_constant(inductive)?.ty;
         while let Node::Pi(_, body) = &self.arena.get(sort) {
             sort = *body;
         }
@@ -495,7 +495,7 @@ impl Kernel {
         if let Some(op) = self.native_operation(name) {
             return Kind::Head(HeadKind::Native(op));
         }
-        if let Some(value) = self.env.get(name).and_then(|decl| decl.value) {
+        if let Some(value) = self.raw_constant(name).and_then(|decl| decl.value) {
             return Kind::Unfold(value);
         }
         match self.resolve_theorem_value(name) {
@@ -703,7 +703,7 @@ impl Kernel {
                     return Ok(Step::Done(value));
                 }
                 // As in the kernel, fall back to the definition.
-                let Some(value) = self.env.get(name).and_then(|decl| decl.value) else {
+                let Some(value) = self.raw_constant(name).and_then(|decl| decl.value) else {
                     return stuck();
                 };
                 let mut stack = args;
@@ -921,7 +921,7 @@ impl Kernel {
             return result;
         }
         let result = (|| {
-            let decl = self.env.get(name)?;
+            let decl = self.raw_constant(name)?;
             if decl.params.is_empty() {
                 return Some(true);
             }

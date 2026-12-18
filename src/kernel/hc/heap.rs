@@ -14,7 +14,7 @@
 //! when the last declaration using it ends. A declaration that fills even
 //! the reserved space stops and starts over on a heap of its own.
 
-use super::{ANC, Binding, Env, Memo, V, Val};
+use super::{ANC, Binding, Env, Memo, PackedVal, V, Val};
 use crate::arena::level::Levels;
 use crate::arena::name::Params;
 use crate::hash::HashMap;
@@ -276,13 +276,19 @@ impl SideMap {
     }
 }
 
+/// 24-bit entry ID + 8-bit hash fingerprint packed into 4 bytes (half the
+/// memory and cache footprint of 8-byte chains; supports up to 16.7M entries).
+const CHAIN_ID_BITS: u32 = 24;
+const CHAIN_ID_MASK: u32 = (1 << CHAIN_ID_BITS) - 1;
+const CHAIN_TAG_SHIFT: u32 = CHAIN_ID_BITS;
+
 /// Hash chains over the entries of a table: each bucket holds the first
 /// entry with its hash, each entry the next with its hash, so a walk reads
-/// an entry only when its hash matches.
+/// an entry only when its 8-bit tag matches.
 struct Chains {
-    buckets: Slab<AtomicU64>,
-    /// By entry: `hash << 32 | next` of the entry after it.
-    links: Slab<u64>,
+    buckets: Slab<AtomicU32>,
+    /// By entry: `(hash << 24) | next` of the entry after it.
+    links: Slab<u32>,
     shift: u32,
 }
 
@@ -303,10 +309,11 @@ impl Chains {
         // SAFETY: as in `find_or_add`.
         let bucket = unsafe { self.buckets.slice().get_unchecked((hash >> self.shift) as usize) };
         let links = self.links.ptr();
+        let tag = hash << CHAIN_TAG_SHIFT;
         let mut at = bucket.load(Acquire);
-        while at as u32 != 0 {
-            let id = at as u32;
-            if (at >> 32) as u32 == hash && same(id) {
+        while at != 0 {
+            let id = at & CHAIN_ID_MASK;
+            if (at & !CHAIN_ID_MASK) == tag && same(id) {
                 return id;
             }
             // SAFETY: a published entry's link, written before it was.
@@ -327,16 +334,17 @@ impl Chains {
         // SAFETY: the shift leaves fewer bits than the bucket count's.
         let bucket = unsafe { self.buckets.slice().get_unchecked((hash >> self.shift) as usize) };
         let links = self.links.ptr();
+        let tag = hash << CHAIN_TAG_SHIFT;
         let mut head = bucket.load(Acquire);
-        let mut seen = 0u64;
+        let mut seen = 0u32;
         let mut make = Some(make);
         let mut mine = 0u32;
         loop {
             // Entries pushed since `seen`, the head last checked.
             let mut at = head;
-            while at != seen && at as u32 != 0 {
-                let id = at as u32;
-                if (at >> 32) as u32 == hash && same(id) {
+            while at != seen && at != 0 {
+                let id = at & CHAIN_ID_MASK;
+                if (at & !CHAIN_ID_MASK) == tag && same(id) {
                     return Ok(id);
                 }
                 // SAFETY: a published entry's link, written before it was.
@@ -345,9 +353,10 @@ impl Chains {
             if mine == 0 {
                 mine = (make.take().expect("made once"))()?;
             }
+            debug_assert!(mine <= CHAIN_ID_MASK);
             // SAFETY: an unpublished entry's link.
             unsafe { *links.add(mine as usize) = head };
-            let entry = u64::from(hash) << 32 | u64::from(mine);
+            let entry = tag | mine;
             match bucket.compare_exchange(head, entry, Release, Acquire) {
                 Ok(_) => return Ok(mine),
                 Err(now) => {
@@ -369,7 +378,7 @@ struct Subs {
 /// is freed: writing them again is cheaper than faulting fresh pages in.
 pub(super) struct Tables {
     soft: u32,
-    pub(super) val: Slab<Val>,
+    pub(super) val: Slab<PackedVal>,
     pub(super) memo: Slab<Memo>,
     pub(super) args: Slab<V>,
     pub(super) env: Slab<Binding>,
@@ -397,8 +406,8 @@ impl Tables {
     /// Tables for a heap of `soft` values whose indexes have `buckets`
     /// buckets.
     fn new(soft: u32, buckets: usize) -> Self {
-        let val_cap = soft.saturating_mul(ROOM).min(super::ABS - 1) as usize;
-        let row_cap = val_cap.saturating_mul(2).min(u32::MAX as usize / 2);
+        let val_cap = soft.saturating_mul(ROOM).min(CHAIN_ID_MASK) as usize;
+        let row_cap = val_cap.saturating_mul(2).min(CHAIN_ID_MASK as usize);
         let args_cap = val_cap.saturating_mul(4).min(u32::MAX as usize / 2);
         let sub_cap = (soft as usize / 8).max(4096);
         Self {
@@ -565,19 +574,43 @@ impl Heap {
         h
     }
 
+    /// Reset a uniquely owned heap in place without allocating a second
+    /// generation (used by private per-worker heaps).
+    pub(super) fn reset_in_place(&mut self) {
+        self.t.used = (
+            self.values().min(self.val_cap),
+            self.row_count().min(self.row_cap),
+            self.subs().min(self.sub_cap),
+        );
+        self.t.args_used = self.args_count().min(self.args_cap);
+        self.t.reset();
+        self.vals.0.store(0, Relaxed);
+        self.rows.0.store(0, Relaxed);
+        self.args_len.0.store(0, Relaxed);
+        self.unique.store(0, Relaxed);
+        self.limit.store(0, Relaxed);
+        {
+            let subs = self.subs.get_mut().unwrap_or_else(|e| e.into_inner());
+            subs.map.clear();
+            subs.len = 0;
+        }
+        self.init();
+    }
+
     fn init(&self) {
         // Value 0 marks an absent memo; value 1 is the interned `Sort 0`,
         // also the placeholder of unread environment slots. Row 0 is the
         // empty environment, substitution 0 the empty one.
         let sort = Val::Sort(crate::arena::level::Univ::ZERO);
+        let psort = sort.pack();
         // SAFETY: not yet published.
-        unsafe { self.val.ptr().write(sort) };
+        unsafe { self.val.ptr().write(psort) };
         self.vals.0.store(2, Relaxed);
         let mut cur = Cursor { val: (1, 2), ..Cursor::default() };
         let one = self
             .intern(&mut cur, || 0, super::fingerprint(sort), |_| false, |id, _| {
                 // SAFETY: a reserved, unpublished slot.
-                unsafe { self.val.ptr().add(id as usize).write(sort) };
+                unsafe { self.val.ptr().add(id as usize).write(psort) };
                 Ok(())
             })
             .ok();
@@ -828,7 +861,7 @@ pub(in crate::kernel) static HEAPS: AtomicU64 = AtomicU64::new(0);
 
 /// Where the workers of a parallel check find the current heap.
 pub(in crate::kernel) struct HeapSlot {
-    current: Mutex<Arc<Heap>>,
+    current: Mutex<Option<Arc<Heap>>>,
     generation: AtomicU64,
     max: u32,
     /// The size of the first heap.
@@ -837,24 +870,46 @@ pub(in crate::kernel) struct HeapSlot {
     /// Whether the heaps' indexes have a bucket for every value they can
     /// hold.
     dense: bool,
+    /// True when a single worker exclusively owns the heap (so `current` does
+    /// not hold a second `Arc` reference and `reset_in_place` always succeeds).
+    private: bool,
 }
 
 impl HeapSlot {
     pub(in crate::kernel) fn new(max: u32) -> Self {
-        Self::make(max, 1 << 16, false)
+        Self::make(max, 1 << 16, false, false)
+    }
+
+    /// A private slot owned by one worker; its heaps reset in place once they
+    /// reach `max`, avoiding a second resident generation.
+    pub(in crate::kernel) fn private(max: u32) -> Self {
+        Self::make(max, 1 << 16, false, true)
     }
 
     /// A slot whose heaps all have `size` values.
     pub(super) fn fixed(size: u32) -> Self {
-        Self::make(size, size, true)
+        Self::make(size, size, true, false)
     }
 
-    fn make(max: u32, start: u32, dense: bool) -> Self {
+    fn make(max: u32, start: u32, dense: bool, private: bool) -> Self {
         let pool = Arc::new(Pool::default());
         let size = start.min(max);
         let first = Arc::new(Heap::new(0, size, Self::buckets(size, dense), pool.clone()));
         *pool.current.lock().unwrap() = Arc::downgrade(&first);
-        Self { current: Mutex::new(first), generation: AtomicU64::new(0), max, start, pool, dense }
+        Self {
+            current: Mutex::new(Some(first)),
+            generation: AtomicU64::new(0),
+            max,
+            start,
+            pool,
+            dense,
+            private,
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::kernel) fn max(&self) -> u32 {
+        self.max
     }
 
     /// The index buckets of a heap of `size` values: one per value it can
@@ -877,7 +932,12 @@ impl HeapSlot {
     }
 
     pub(super) fn current(&self) -> Arc<Heap> {
-        self.current.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if self.private {
+            guard.take().expect("private heap already taken")
+        } else {
+            guard.as_ref().expect("shared heap").clone()
+        }
     }
 
     /// Retire `old` if it is still the current heap; the current heap.
@@ -888,17 +948,27 @@ impl HeapSlot {
 
     fn replace(&self, old: &Heap, size: impl FnOnce(u64) -> u32) -> Arc<Heap> {
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if current.generation == old.generation {
+        if self.private {
+            HEAPS.fetch_add(1, Relaxed);
+            let next = old.generation + 1;
+            let size = size(next);
+            let fresh = Arc::new(Heap::new(next, size, Self::buckets(size, self.dense), self.pool.clone()));
+            *self.pool.current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&fresh);
+            self.generation.store(next, Release);
+            return fresh;
+        }
+        let cur = current.as_mut().expect("shared heap");
+        if cur.generation == old.generation {
             HEAPS.fetch_add(1, Relaxed);
             if std::env::var_os("AITP_HC_HEAPS").is_some() {
                 eprintln!("HEAP gen {} values {} rows {} args {} subs {}", old.generation, old.values(), old.row_count(), old.args_count(), old.subs());
             }
             let next = old.generation + 1;
             let size = size(next);
-            *current = Arc::new(Heap::new(next, size, Self::buckets(size, self.dense), self.pool.clone()));
-            *self.pool.current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&current);
+            *cur = Arc::new(Heap::new(next, size, Self::buckets(size, self.dense), self.pool.clone()));
+            *self.pool.current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(cur);
             self.generation.store(next, Release);
         }
-        current.clone()
+        cur.clone()
     }
 }

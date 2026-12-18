@@ -1,4 +1,4 @@
-//! Natural numbers for the NbE checker, kept once each.
+//! Natural numbers for the fast evaluator, kept once each.
 //!
 //! Numbers below 2^31 live in the identifier itself. Larger ones are entries:
 //! a machine word, a literal of the input (read from its expression node, not

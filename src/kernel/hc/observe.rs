@@ -46,15 +46,19 @@ impl Hc {
         };
         let mut tables = json!({
             "generation":h.generation, "shared":self.shared,
-            "val":raw(n, size_of::<Val>(), self.val as usize),
+            "val":raw(n, size_of::<PackedVal>(), self.val as usize),
             "memo":raw(n, size_of::<Memo>(), self.memo as usize),
             "args":raw(h.args_count() as usize, 4, self.args as usize),
             "env":raw(rows, size_of::<Binding>(), self.env as usize),
             "eval":table::<(u64,V,u32)>(self.eval.used, &self.eval.slots),
-            "free":vec_table(&self.free), "replaced":map(&self.replaced),
-            "equal":map(&self.equal), "checked_binders":map(&self.checked_binders),
-            "univ":map(&self.univ_done), "levels":map(&self.levels_done),
-            "univ_eq":map(&self.univ_eq), "subs":map(&self.subs),
+            "free":vec_table(&self.free),
+            "replaced":table::<ReplaceSlot>(self.replaced.used, &self.replaced.slots),
+            "equal":table::<EqSet>(self.equal.used, &self.equal.sets),
+            "checked_binders":table::<(V,V,u32)>(self.checked_binders.used, &self.checked_binders.slots),
+            "univ":table::<(u64,u32,u32)>(self.univ_done.used, &self.univ_done.slots),
+            "levels":table::<(u64,u32,u32)>(self.levels_done.used, &self.levels_done.slots),
+            "univ_eq":table::<(u64,u32,u32)>(self.univ_eq.used, &self.univ_eq.slots),
+            "subs":table::<(u64,u32,u32)>(self.subs.used, &self.subs.slots),
             "ctors":map(&self.ctors), "canon":vec_table(&self.canon)
         });
         if attr::detailed() && crate::residency::sampling() {

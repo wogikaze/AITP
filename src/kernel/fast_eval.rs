@@ -2,8 +2,8 @@
 //! unboxed small-`Nat`/`Bool`/`Erased` handles, exact 2-space copying nursery
 //! GC, sound proof/parameter erasure, and pure small-data function memoization.
 //!
-//! Invoked for closed `Bool` reflection goals (`decide ... = true/false`) from
-//! both the NbE checker and the fallback kernel. It applies only Lean 4's
+//! Invoked for closed `Bool` reflection goals (`decide ... = true/false`) and
+//! closed `Nat` computations from both `hc` and the substitution kernel. It applies only Lean 4's
 //! kernel reduction rules (β, δ on definitions, ι on constructors/literals, ζ,
 //! structure projections, quotient reduction, and native `Nat` operations),
 //! never unfolds theorems, and bails (`None`) on any stuck term, erased value
@@ -3237,7 +3237,7 @@ impl FastEvalState {
     }
 
     fn prepare_for(&mut self, kernel: &Kernel) {
-        let env_len = kernel.env.len();
+        let env_len = kernel.env_count();
         let order_limit = kernel.order_limit;
         let has_nat = kernel.has_nat();
         let has_bool = kernel.is_canonical_bool();

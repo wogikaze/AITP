@@ -9,7 +9,7 @@ impl Kernel {
     fn h_apply_source(&mut self, mut e: ExprId, mut env: Env, args: &[V]) -> R<V> {
         let mut i = 0;
         while i < args.len() {
-            let Node::Lam(_, body) = self.arena.get(e) else {
+            let Some((_, body)) = self.arena.lam(e) else {
                 break;
             };
             hc_count!(Counter::Beta);
@@ -33,7 +33,7 @@ impl Kernel {
         let mut env = root;
         let mut rhs = rhs;
         for &arg in prefix.iter().chain(fields) {
-            let Node::Lam(_, body) = self.arena.get(rhs) else {
+            let Some((_, body)) = self.arena.lam(rhs) else {
                 stop!()
             };
             hc_count!(Counter::Beta);
@@ -219,7 +219,7 @@ impl Kernel {
             }
         }
         // A major premise that is not a constructor: K-like recursors and
-        // structures, as the NbE checker's `v_iota_without_constructor`.
+        // structures.
         let rec = &self.recursors[&name];
         if let Some(k_indices) = rec.k_indices.clone() {
             let [(_, rhs, 0)] = rec.rules[..] else {

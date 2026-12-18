@@ -202,10 +202,9 @@ pub struct Seed {
     heap: Arc<hc::SharedHeap>,
     arena: Arc<Arena>,
     tables: crate::arena::SharedTables,
-    env: Arc<Environment>,
+    env_len: usize,
     fast_consts: Arc<[FastConst]>,
     shared_meta: Arc<SharedMeta>,
-    heights: Arc<DenseHeightMap>,
     theorem_values: Arc<DenseExprMap>,
     structures: Arc<HashMap<Name, projection::Structure>>,
     ctor_structures: Arc<HashMap<Name, (Name, usize, usize)>>,
@@ -252,17 +251,19 @@ pub(crate) enum LazyBlock {
     Ndjson(crate::reader::ndjson_blocks::NdjsonBlock),
 }
 
+pub(crate) const TASK_THEOREM: u8 = 1 << 0;
+pub(crate) const TASK_UNSAFE: u8 = 1 << 1;
+pub(crate) const TASK_PARTIAL: u8 = 1 << 2;
+
 /// Payload of a deferred declaration check.
 pub(crate) enum TaskKind {
     Constant {
         params: Params,
         ty: ExprId,
         value: Option<ExprId>,
-        lazy: Option<LazyBlock>,
-        theorem: bool,
-        allow_unsafe: bool,
-        allow_partial: bool,
+        flags: u8,
     },
+    LazyTheorem(Box<(Params, ExprId, LazyBlock)>),
     SimpleInductive(Box<inductive::SimpleInductive>),
 }
 
@@ -273,6 +274,8 @@ pub struct Task {
     pub line: usize,
     pub(crate) kind: TaskKind,
 }
+
+const _: () = assert!(std::mem::size_of::<Task>() == 32);
 
 impl Task {
     /// Prefix covering up to the first two encoded namespace components
@@ -322,6 +325,7 @@ pub struct Kernel {
     allow_partial: bool,
     arena: Arena,
     env: Arc<Environment>,
+    env_len: usize,
     fast_consts: Option<Arc<[FastConst]>>,
     shared_meta: Option<Arc<SharedMeta>>,
     local_fast: Vec<FastConst>,
@@ -373,10 +377,9 @@ pub struct Kernel {
     /// temporary nodes until the session grows too large.
     session: bool,
     session_caches: SessionCaches,
-    /// The current declaration's universe parameters, as an index into
-    /// `param_lists` (checked types depend on them).
+    /// The current declaration's universe parameter set identifier
+    /// (checked types in session caches depend on it).
     params_id: u32,
-    param_lists: HashMap<Vec<Name>, u32>,
     /// The attempt before that, on hash-consed values (`hc`).
     hc: hc::Hc,
     /// A heap of this worker's own for checks that name its own
@@ -428,10 +431,8 @@ pub struct Kernel {
     /// Evaluated `Decidable.decide` applications in the current declaration.
     decisions: HashMap<ExprId, Option<ExprId>>,
     /// Pairs of closed terms (smaller id first) that the fast evaluator has
-    /// shown to reduce to different data in the current declaration. Kept
-    /// from the NbE attempt into the kernel's fallback of the same
-    /// declaration, so that a refutation found by either is not computed
-    /// again; cleared when the next declaration starts.
+    /// shown to reduce to different data in the current declaration; cleared
+    /// when the next declaration starts.
     refuted_closed: HashSet<(ExprId, ExprId)>,
     /// For each constructor, which fields are proofs (their type is a `Prop`).
     proof_fields: Arc<HashMap<Name, Vec<bool>>>,
@@ -644,10 +645,7 @@ impl Kernel {
                 params,
                 ty,
                 value: Some(val),
-                lazy: None,
-                theorem: true,
-                allow_unsafe: false,
-                allow_partial: false,
+                flags: TASK_THEOREM,
             },
         });
         Ok(())
@@ -760,10 +758,8 @@ impl Kernel {
                 params,
                 ty,
                 value: Some(val),
-                lazy: None,
-                theorem: false,
-                allow_unsafe,
-                allow_partial,
+                flags: (if allow_unsafe { TASK_UNSAFE } else { 0 })
+                    | (if allow_partial { TASK_PARTIAL } else { 0 }),
             },
         });
         Ok(())
@@ -805,10 +801,7 @@ impl Kernel {
                 params,
                 ty,
                 value,
-                lazy: None,
-                theorem,
-                allow_unsafe: false,
-                allow_partial: false,
+                flags: if theorem { TASK_THEOREM } else { 0 },
             },
         });
         Ok(())
@@ -842,15 +835,7 @@ impl Kernel {
             name,
             order,
             line: self.line,
-            kind: TaskKind::Constant {
-                params,
-                ty,
-                value: None,
-                lazy: Some(block),
-                theorem: true,
-                allow_unsafe: false,
-                allow_partial: false,
-            },
+            kind: TaskKind::LazyTheorem(Box::new((params, ty, block))),
         });
         Ok(())
     }
@@ -1013,67 +998,71 @@ impl Kernel {
         self.params.extend(params.iter().copied());
         self.refuel();
         reset(&mut self.refuted_closed);
-        if !self.allow_unsafe && !self.allow_partial {
-            // The hash-consed checker alone decides safe declarations.
-            let accepted = self.hc_check(name, params, ty, value, theorem);
-            #[cfg(feature = "profile")]
-            if let Some(start) = decl_start {
-                crate::profiler::record_decl_ns(start.elapsed().as_nanos() as u64);
-            }
-            return if accepted {
-                Ok(())
-            } else {
-                Err(Error::kinded(
-                    ErrKind::TypeMismatch,
-                    format!("type mismatch in {}", name.as_str()),
-                ))
-            };
-        }
-        // Unsafe and partial declarations: the substitution kernel.
-        #[cfg(feature = "attribution")]
-        crate::attribution::update(|s| s.path = "fallback");
-        if self.session {
-            let mut sorted = params.to_vec();
-            sorted.sort_unstable_by_key(|name| name.as_str());
-            let next = u32::try_from(self.param_lists.len()).expect("parameter list limit");
-            self.params_id = *self.param_lists.entry(sorted).or_insert(next);
-        }
-        self.clear_working_state();
-        self.eval_fuel = self.fuel;
-        let result = (|| {
-            let sort = self.sort_of(ty, &mut Vec::new(), 0)?;
-            if theorem && !self.level_eq(sort, crate::arena::level::Univ::ZERO)? {
-                return Err(Error::kinded(
-                    ErrKind::TheoremNotProp,
-                    "theorem type must be a proposition",
-                ));
-            }
-            if let Some(value) = value {
-                let _frame = crate::diag::enter(crate::diag::Phase::Check, value.raw(), ty.raw());
-                let mut ctx = Vec::new();
-                let inferred = self.infer(value, &mut ctx, 0)?;
-                if !self.defeq(inferred, ty, &mut ctx, 0, true)? {
-                    return Err(Error::kinded(
-                        ErrKind::TypeMismatch,
-                        format!("type mismatch in {}", name.as_str()),
-                    ));
-                }
-            }
-            Ok(())
-        })();
+        // The hash-consed checker decides all constant declarations
+        // (safe, unsafe, and partial) without fallback.
+        let accepted = self.hc_check(name, params, ty, value, theorem);
         #[cfg(feature = "profile")]
         if let Some(start) = decl_start {
             crate::profiler::record_decl_ns(start.elapsed().as_nanos() as u64);
         }
-        result
+        if accepted {
+            Ok(())
+        } else {
+            Err(Error::kinded(
+                ErrKind::TypeMismatch,
+                format!("type mismatch in {}", name.as_str()),
+            ))
+        }
+    }
+
+    /// Total number of registered declarations in the environment.
+    #[inline(always)]
+    pub(super) fn env_count(&self) -> usize {
+        if self.fast_consts.is_some() {
+            self.env_len
+        } else {
+            self.env.len()
+        }
+    }
+
+    /// Look up a constant ignoring `order_limit` (reads `fast_consts` on worker threads).
+    #[inline(always)]
+    pub(super) fn raw_constant(&self, name: &Name) -> Option<Constant> {
+        if let Some(table) = self.fast_consts.as_deref() {
+            let fc = table.get(name.raw() as usize)?;
+            let ty = fc.ty?;
+            Some(Constant {
+                params: fc.params,
+                ty,
+                value: fc.value,
+                order: fc.order,
+            })
+        } else {
+            self.env.get(name).copied()
+        }
     }
 
     /// A constant visible to the declaration being checked: when declarations
     /// are checked out of order, only those declared before it.
-    pub(super) fn visible_constant(&self, name: &Name) -> Option<&Constant> {
-        self.env
-            .get(name)
-            .filter(|constant| self.order_limit.is_none_or(|limit| constant.order < limit))
+    #[inline(always)]
+    pub(super) fn visible_constant(&self, name: &Name) -> Option<Constant> {
+        if let Some(table) = self.fast_consts.as_deref() {
+            let fc = table.get(name.raw() as usize)?;
+            let ty = fc.ty?;
+            self.order_limit
+                .is_none_or(|limit| fc.order < limit)
+                .then_some(Constant {
+                    params: fc.params,
+                    ty,
+                    value: fc.value,
+                    order: fc.order,
+                })
+        } else {
+            self.env
+                .get(name)
+                .copied()
+                .filter(|constant| self.order_limit.is_none_or(|limit| constant.order < limit))
+        }
     }
 
     /// Update the dense `local_fast` entry for `name` to match current metadata.
@@ -1253,10 +1242,7 @@ impl Kernel {
                     params,
                     ty,
                     value,
-                    lazy: None,
-                    theorem: false,
-                    allow_unsafe: unsafe_definition,
-                    allow_partial: true,
+                    flags: (if unsafe_definition { TASK_UNSAFE } else { 0 }) | TASK_PARTIAL,
                 },
             });
             return Ok(());
@@ -1285,8 +1271,6 @@ impl Kernel {
 
     /// Ensure `proof_fields` is available for constructor `ctor` (computing it
     /// lazily on demand when the inductive was deferred during loading).
-    /// NOTE: Must NEVER touch `self.nbe`, because `fast_eval` calls this from
-    /// inside an active `nbe_check` with live `VPtr` handles on the stack.
     pub(super) fn ensure_proof_fields(&mut self, ctor: Name) -> Option<&[bool]> {
         if self.proof_fields.contains_key(&ctor) {
             return self.proof_fields.get(&ctor).map(Vec::as_slice);
@@ -1328,18 +1312,7 @@ impl Kernel {
     ) -> Result<()> {
         self.add_lowered(*name, params, ty, None, false, false)?;
         if let Some(value) = value {
-            let result = (|| {
-                let mut ctx = Vec::new();
-                let inferred = self.infer(value, &mut ctx, 0)?;
-                if self.defeq(inferred, ty, &mut ctx, 0, true)? {
-                    Ok(())
-                } else {
-                    Err(Error::kinded(
-                        ErrKind::TypeMismatch,
-                        format!("type mismatch in {}", name.as_str()),
-                    ))
-                }
-            })();
+            let result = self.check_constant(*name, &params, ty, Some(value), false);
             if result.is_err() {
                 Arc::make_mut(&mut self.env).remove(name);
                 self.sync_fast_const(*name);
@@ -1363,7 +1336,9 @@ impl Kernel {
     }
 
     pub fn take_tasks(&mut self) -> Vec<Task> {
-        std::mem::take(&mut self.tasks)
+        let mut tasks = std::mem::take(&mut self.tasks);
+        tasks.shrink_to_fit();
+        tasks
     }
 
     /// Prepare for loading about `nodes` expression nodes.
@@ -1398,6 +1373,13 @@ impl Kernel {
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
         let fast_consts: Arc<[FastConst]> = std::mem::take(&mut self.local_fast).into();
+        let env_len = self.env.len();
+        self.env_len = env_len;
+        // `fast_consts` is a complete superset of `env` and `heights` for
+        // read-only worker checks; drop the redundant tables before spawning
+        // workers to cut peak RSS.
+        self.env = Arc::default();
+        self.heights = Arc::default();
         let shared_meta =
             Arc::new(SharedMeta::new(arena.checkpoint()));
         self.fast_consts = Some(fast_consts.clone());
@@ -1416,7 +1398,7 @@ impl Kernel {
                 "[aitp seed_mem] arena_nodes={} fast_consts={} env_len={} structs={} recs={} | {} | {} | {} | {}",
                 arena.checkpoint(),
                 fast_consts.len(),
-                self.env.len(),
+                env_len,
                 self.structures.len(),
                 self.recursors.len(),
                 vm("VmRSS:"),
@@ -1425,16 +1407,15 @@ impl Kernel {
                 vm("RssFile:"),
             );
         }
-        let heap = Arc::new(hc::SharedHeap::new(hc::heap_limit() as u32));
+        let heap = Arc::new(hc::SharedHeap::new(hc::heap_limit_for(arena.checkpoint()) as u32));
         self.hc.join(heap.clone());
         Seed {
             heap,
             arena,
             tables: crate::arena::SharedTables::freeze(),
-            env: self.env.clone(),
+            env_len,
             fast_consts,
             shared_meta,
-            heights: self.heights.clone(),
             theorem_values: self.theorem_values.clone(),
             structures: self.structures.clone(),
             ctor_structures: self.ctor_structures.clone(),
@@ -1487,10 +1468,9 @@ impl Kernel {
             session: session_nodes() > 0,
             session_start,
             arena: Arena::overlay(seed.arena.clone()),
-            env: seed.env.clone(),
+            env_len: seed.env_len,
             fast_consts: Some(seed.fast_consts.clone()),
             shared_meta: Some(seed.shared_meta.clone()),
-            heights: seed.heights.clone(),
             theorem_values: seed.theorem_values.clone(),
             structures: seed.structures.clone(),
             ctor_structures: seed.ctor_structures.clone(),
@@ -1505,7 +1485,11 @@ impl Kernel {
             susz_ctx: seed.susz_ctx.clone(),
             ndjson_ctx: seed.ndjson_ctx.clone(),
             recursion_limit,
-            hc: hc::Hc::on_shared(seed.heap.clone()),
+            hc: if hc::Hc::use_shared_heap() {
+                hc::Hc::on_shared(seed.heap.clone())
+            } else {
+                hc::Hc::on_private((seed.heap.max() / 2).clamp(131_072, 393_216))
+            },
             ..Self::default()
         }
     }
@@ -1531,10 +1515,14 @@ impl Kernel {
     pub(crate) fn task_span(&self, task: &Task) -> Option<crate::attribution::Span> {
         let (kind, path) = match &task.kind {
             TaskKind::SimpleInductive(_) => ("inductive", "inductive"),
-            TaskKind::Constant { theorem, value, allow_partial, allow_unsafe, .. } => {
-                let kind = if *theorem { "thm" } else if *allow_unsafe { "unsafe" }
-                    else if *allow_partial { "partial" } else if value.is_none() { "axiom" }
-                    else if self.env.get(&task.name).is_some_and(|c| c.value.is_some()) { "def" }
+            TaskKind::LazyTheorem(_) => ("thm", "decode"),
+            TaskKind::Constant { value, flags, .. } => {
+                let theorem = (flags & TASK_THEOREM) != 0;
+                let allow_unsafe = (flags & TASK_UNSAFE) != 0;
+                let allow_partial = (flags & TASK_PARTIAL) != 0;
+                let kind = if theorem { "thm" } else if allow_unsafe { "unsafe" }
+                    else if allow_partial { "partial" } else if value.is_none() { "axiom" }
+                    else if self.raw_constant(&task.name).is_some_and(|c| c.value.is_some()) { "def" }
                     else { "opaque" };
                 (kind, "decode")
             }
@@ -1560,21 +1548,44 @@ impl Kernel {
                 self.discard_temporary(checkpoint);
                 return result;
             }
+            TaskKind::LazyTheorem(boxed) => {
+                let (params, ty, block) = &**boxed;
+                self.order_limit = Some(task.order);
+                if self.session {
+                    let value = Some(self.decode_lazy(*block)?);
+                    let result = self.check_constant(task.name, params, *ty, value, true);
+                    if self.checkpoint() - self.session_start > session_nodes() {
+                        self.end_session();
+                    }
+                    return result;
+                }
+                let checkpoint = self.checkpoint();
+                let value = match self.decode_lazy(*block) {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        self.discard_temporary(checkpoint);
+                        return Err(err);
+                    }
+                };
+                let result = self.check_constant(task.name, params, *ty, value, true);
+                self.discard_temporary(checkpoint);
+                result
+            }
             TaskKind::Constant {
                 params,
                 ty,
                 value,
-                lazy,
-                theorem,
-                allow_unsafe,
-                allow_partial,
+                flags,
             } => {
-                if *allow_unsafe || *allow_partial {
+                let theorem = (flags & TASK_THEOREM) != 0;
+                let allow_unsafe = (flags & TASK_UNSAFE) != 0;
+                let allow_partial = (flags & TASK_PARTIAL) != 0;
+                if allow_unsafe || allow_partial {
                     let saved_session = self.session;
                     let checkpoint = self.checkpoint();
                     self.session = false;
-                    self.allow_unsafe = *allow_unsafe;
-                    self.allow_partial = *allow_partial;
+                    self.allow_unsafe = allow_unsafe;
+                    self.allow_partial = allow_partial;
                     // Type is checked before `name` is visible; value may reference
                     // `name` itself (for `partial` self-recursion).
                     self.order_limit = Some(task.order);
@@ -1583,23 +1594,7 @@ impl Kernel {
                         && let Some(val) = *value
                     {
                         self.order_limit = Some(task.order + 1);
-                        self.params.clear();
-                        self.params.extend(params.iter().copied());
-                        self.refuel();
-                        self.clear_working_state();
-                        self.eval_fuel = self.fuel;
-                        let mut ctx = Vec::new();
-                        result = (|| {
-                            let inferred = self.infer(val, &mut ctx, 0)?;
-                            if self.defeq(inferred, *ty, &mut ctx, 0, true)? {
-                                Ok(())
-                            } else {
-                                Err(Error::kinded(
-                                    ErrKind::TypeMismatch,
-                                    format!("type mismatch in {}", task.name.as_str()),
-                                ))
-                            }
-                        })();
+                        result = self.check_constant(task.name, params, *ty, Some(val), false);
                     }
                     self.allow_unsafe = false;
                     self.allow_partial = false;
@@ -1613,31 +1608,15 @@ impl Kernel {
                 }
                 self.order_limit = Some(task.order);
                 if self.session {
-                    let value = match *lazy {
-                        Some(block) => Some(self.decode_lazy(block)?),
-                        None => *value,
-                    };
                     let result =
-                        self.check_constant(task.name, params, *ty, value, *theorem);
+                        self.check_constant(task.name, params, *ty, *value, theorem);
                     if self.checkpoint() - self.session_start > session_nodes() {
                         self.end_session();
                     }
                     return result;
                 }
                 let checkpoint = self.checkpoint();
-                let value = match *lazy {
-                    Some(block) => {
-                        match self.decode_lazy(block) {
-                            Ok(v) => Some(v),
-                            Err(err) => {
-                                self.discard_temporary(checkpoint);
-                                return Err(err);
-                            }
-                        }
-                    }
-                    None => *value,
-                };
-                let result = self.check_constant(task.name, params, *ty, value, *theorem);
+                let result = self.check_constant(task.name, params, *ty, *value, theorem);
                 self.discard_temporary(checkpoint);
                 result
             }

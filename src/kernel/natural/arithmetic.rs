@@ -1,5 +1,5 @@
 //! Lean's native `Nat` operations on numbers, apart from any term or value
-//! representation: the kernel, the evaluator and the NbE checker all call
+//! representation: the kernel, `hc`, and the fast evaluator all call
 //! these and keep the results in their own forms.
 
 use num_bigint::BigUint;

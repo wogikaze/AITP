@@ -319,7 +319,7 @@ impl Kernel {
                 name.as_str(),
                 "s3:Nats3:add" | "s3:Nats3:sub" | "s3:Nats3:mul" | "s3:Nats3:pow"
             )
-            || !self.env.get(name).is_some_and(|decl| decl.value.is_some())
+            || !self.raw_constant(name).is_some_and(|decl| decl.value.is_some())
             || matches!(&self.arena.get(left), Node::Nat(_))
         {
             return Ok(None);

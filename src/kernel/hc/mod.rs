@@ -130,6 +130,88 @@ enum Val {
 }
 use Val::*;
 
+const VAL_TAG_SHIFT: u32 = 28;
+const VAL_ID_MASK: u32 = (1 << VAL_TAG_SHIFT) - 1;
+
+const TAG_SORT: u32 = 0;
+const TAG_LOCAL: u32 = 1;
+const TAG_CONST: u32 = 2;
+const TAG_APP: u32 = 3;
+const TAG_PI: u32 = 4;
+const TAG_LAM: u32 = 5;
+const TAG_LET: u32 = 6;
+const TAG_PROJ: u32 = 7;
+const TAG_NAT: u32 = 8;
+const TAG_STR: u32 = 9;
+
+/// Compact 12-byte representation of [`Val`] stored in `Heap::val`.
+/// All-zero bytes decode to `Val::Sort(Univ::ZERO)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackedVal(u32, u32, u32);
+
+const _: () = assert!(std::mem::size_of::<PackedVal>() == 12);
+
+impl Val {
+    #[inline(always)]
+    fn pack(self) -> PackedVal {
+        match self {
+            Sort(u) => PackedVal(TAG_SORT << VAL_TAG_SHIFT, u.raw(), 0),
+            Local(i, ty) => {
+                debug_assert!(ty <= VAL_ID_MASK);
+                PackedVal((TAG_LOCAL << VAL_TAG_SHIFT) | ty, i, 0)
+            }
+            Const(n, ls) => PackedVal(TAG_CONST << VAL_TAG_SHIFT, n.raw(), ls.raw()),
+            App(f, start, len) => {
+                debug_assert!(f <= VAL_ID_MASK);
+                PackedVal((TAG_APP << VAL_TAG_SHIFT) | f, start, len)
+            }
+            Pi(d, Scope(a, b)) => {
+                debug_assert!(d <= VAL_ID_MASK);
+                PackedVal((TAG_PI << VAL_TAG_SHIFT) | d, a, b)
+            }
+            Lam(d, Scope(a, b)) => {
+                debug_assert!(d <= VAL_ID_MASK);
+                PackedVal((TAG_LAM << VAL_TAG_SHIFT) | d, a, b)
+            }
+            Let(d, x, b) => {
+                debug_assert!(d <= VAL_ID_MASK);
+                PackedVal((TAG_LET << VAL_TAG_SHIFT) | d, x, b)
+            }
+            Proj(n, i, x) => {
+                debug_assert!(x <= VAL_ID_MASK);
+                PackedVal((TAG_PROJ << VAL_TAG_SHIFT) | x, n.raw(), i)
+            }
+            Nat(n) => {
+                let raw = n.raw();
+                PackedVal(TAG_NAT << VAL_TAG_SHIFT, raw as u32, (raw >> 32) as u32)
+            }
+            Str(s) => PackedVal(TAG_STR << VAL_TAG_SHIFT, s.raw(), 0),
+        }
+    }
+}
+
+impl PackedVal {
+    #[inline(always)]
+    fn unpack(self) -> Val {
+        let tag = self.0 >> VAL_TAG_SHIFT;
+        let v = self.0 & VAL_ID_MASK;
+        match tag {
+            TAG_SORT => Sort(Univ::from_raw(self.1)),
+            TAG_LOCAL => Local(self.1, v),
+            TAG_CONST => Const(Name::from_raw(self.1), Levels::from_raw(self.2)),
+            TAG_APP => App(v, self.1, self.2),
+            TAG_PI => Pi(v, Scope(self.1, self.2)),
+            TAG_LAM => Lam(v, Scope(self.1, self.2)),
+            TAG_LET => Let(v, self.1, self.2),
+            TAG_PROJ => Proj(Name::from_raw(self.1), self.2, v),
+            TAG_NAT => Nat(NatLit::from_raw(u64::from(self.1) | (u64::from(self.2) << 32))),
+            TAG_STR => Str(StrLit::from_raw(self.1)),
+            _ => unreachable!(),
+        }
+    }
+}
+
 /// What the heap remembers of a value. Workers share the heap: each
 /// field is written atomically, and any two results for a value agree.
 #[derive(Default)]
@@ -156,17 +238,19 @@ const SIDE: u32 = ABS;
 struct Binding {
     slot: V,
     sub: u32,
-    /// `anc[k]` is the row's `k + 1`th ancestor. A root links to itself at
-    /// every distance.
+    /// `anc[0]` is the immediate parent; `anc[1]` is the `ANC_STRIDE`-th ancestor.
+    /// A root links to itself at both distances.
     anc: [Env; ANC],
     top: u32,
     /// The highest value number in the row and its ancestors.
     vmax: V,
 }
 
-/// Ancestors an environment row keeps.
-const ANC: usize = 4;
-const _: () = assert!(std::mem::size_of::<Binding>() == 16 + 4 * ANC);
+/// Ancestors an environment row keeps (`[parent, stride-th ancestor]`).
+const ANC: usize = 2;
+/// Jump distance of `anc[1]`.
+const ANC_STRIDE: u32 = 4;
+const _: () = assert!(std::mem::size_of::<Binding>() == 24);
 
 /// Arguments kept on the stack when there are few.
 struct Args {
@@ -317,10 +401,10 @@ struct ValueCache {
 }
 
 impl ValueCache {
-    /// Slots: between `1 << MIN_BITS` and `1 << MAX_BITS`, about one per
-    /// four expressions of the input, so that small inputs stay small.
+    /// Slots: between `1 << MIN_BITS` and `1 << MAX_BITS`, scaled to the input
+    /// so small/medium exports stay lean in per-worker RSS.
     const MIN_BITS: u32 = 10;
-    const MAX_BITS: u32 = 18;
+    const MAX_BITS: u32 = 17;
 
     fn new() -> Self {
         Self {
@@ -384,6 +468,311 @@ impl ValueCache {
     }
 }
 
+/// 2-way set-associative epoch-cleared lossy cache for `(V, V) -> bool`
+/// definitional equality memos. Bounded memory (192 KiB max per worker),
+/// O(1) clear, and zero hashbrown/rehash overhead.
+#[derive(Clone, Copy, Default)]
+struct EqSet {
+    k0: u64,
+    k1: u64,
+    t0: u32,
+    t1: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<EqSet>() == 24);
+
+struct EqualCache {
+    sets: Box<[EqSet]>,
+    epoch: u32,
+    used: usize,
+}
+
+impl EqualCache {
+    const BITS: u32 = 13; // 8,192 sets × 2 ways = 16,384 entries (192 KiB)
+    const SHIFT: u32 = 64 - Self::BITS;
+
+    fn new() -> Self {
+        Self {
+            sets: Box::new([]),
+            epoch: 1,
+            used: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn idx(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> Self::SHIFT) as usize
+    }
+
+    #[inline(always)]
+    fn get(&self, a: V, b: V) -> Option<bool> {
+        if self.sets.is_empty() {
+            return None;
+        }
+        let key = (u64::from(a) << 32) | u64::from(b);
+        // SAFETY: `idx < 1 << BITS == self.sets.len()`.
+        let s = unsafe { self.sets.get_unchecked(Self::idx(key)) };
+        let ep = self.epoch;
+        if s.k0 == key && (s.t0 >> 1) == ep {
+            return Some((s.t0 & 1) != 0);
+        }
+        if s.k1 == key && (s.t1 >> 1) == ep {
+            return Some((s.t1 & 1) != 0);
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, a: V, b: V, val: bool) {
+        if self.sets.is_empty() {
+            self.sets = vec![EqSet::default(); 1 << Self::BITS].into_boxed_slice();
+        }
+        let key = (u64::from(a) << 32) | u64::from(b);
+        let ep = self.epoch;
+        let tag = (ep << 1) | u32::from(val);
+        // SAFETY: `idx < 1 << BITS == self.sets.len()`.
+        let s = unsafe { self.sets.get_unchecked_mut(Self::idx(key)) };
+        if s.k0 == key || (s.t0 >> 1) != ep {
+            if (s.t0 >> 1) != ep {
+                self.used += 1;
+            }
+            s.k0 = key;
+            s.t0 = tag;
+        } else if s.k1 == key || (s.t1 >> 1) != ep {
+            if (s.t1 >> 1) != ep {
+                self.used += 1;
+            }
+            s.k1 = key;
+            s.t1 = tag;
+        } else {
+            s.k1 = s.k0;
+            s.t1 = s.t0;
+            s.k0 = key;
+            s.t0 = tag;
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.used != 0 {
+            self.used = 0;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 || self.epoch >= (1 << 31) {
+                self.sets.fill(EqSet::default());
+                self.epoch = 1;
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.used
+    }
+}
+
+/// Direct-mapped epoch-cleared lossy cache for `(u32, u32) -> u32` memos
+/// (`subs`, `univ_done`, `levels_done`, `univ_eq`).
+struct PairCache<const BITS: u32> {
+    slots: Box<[(u64, u32, u32)]>,
+    epoch: u32,
+    used: usize,
+}
+
+impl<const BITS: u32> PairCache<BITS> {
+    const SHIFT: u32 = 64 - BITS;
+
+    fn new() -> Self {
+        Self {
+            slots: Box::new([]),
+            epoch: 1,
+            used: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn idx(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> Self::SHIFT) as usize
+    }
+
+    #[inline(always)]
+    fn get(&self, a: u32, b: u32) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let key = (u64::from(a) << 32) | u64::from(b);
+        // SAFETY: `idx < 1 << BITS == self.slots.len()`.
+        let &(k, v, e) = unsafe { self.slots.get_unchecked(Self::idx(key)) };
+        if k == key && e == self.epoch { Some(v) } else { None }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, a: u32, b: u32, val: u32) {
+        if self.slots.is_empty() {
+            self.slots = vec![(0, 0, 0); 1 << BITS].into_boxed_slice();
+        }
+        let key = (u64::from(a) << 32) | u64::from(b);
+        // SAFETY: `idx < 1 << BITS == self.slots.len()`.
+        let slot = unsafe { self.slots.get_unchecked_mut(Self::idx(key)) };
+        if slot.2 != self.epoch {
+            self.used += 1;
+        }
+        *slot = (key, val, self.epoch);
+    }
+
+    fn clear(&mut self) {
+        if self.used != 0 {
+            self.used = 0;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.slots.fill((0, 0, 0));
+                self.epoch = 1;
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.used
+    }
+}
+
+/// Direct-mapped epoch-cleared lossy cache for `V -> V` checked binders
+/// (cleared after every declaration in O(1)).
+struct BinderCache {
+    slots: Box<[(V, V, u32)]>,
+    epoch: u32,
+    used: usize,
+}
+
+impl BinderCache {
+    const BITS: u32 = 12; // 4,096 slots × 12 B = 48 KiB
+    const SHIFT: u32 = 64 - Self::BITS;
+
+    fn new() -> Self {
+        Self {
+            slots: Box::new([]),
+            epoch: 1,
+            used: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn idx(v: V) -> usize {
+        (u64::from(v).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> Self::SHIFT) as usize
+    }
+
+    #[inline(always)]
+    fn get(&self, v: V) -> Option<V> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        // SAFETY: `idx < 1 << BITS == self.slots.len()`.
+        let &(k, t, e) = unsafe { self.slots.get_unchecked(Self::idx(v)) };
+        if k == v && e == self.epoch { Some(t) } else { None }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, v: V, t: V) {
+        if self.slots.is_empty() {
+            self.slots = vec![(0, 0, 0); 1 << Self::BITS].into_boxed_slice();
+        }
+        // SAFETY: `idx < 1 << BITS == self.slots.len()`.
+        let slot = unsafe { self.slots.get_unchecked_mut(Self::idx(v)) };
+        if slot.2 != self.epoch {
+            self.used += 1;
+        }
+        *slot = (v, t, self.epoch);
+    }
+
+    fn clear(&mut self) {
+        if self.used != 0 {
+            self.used = 0;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.slots.fill((0, 0, 0));
+                self.epoch = 1;
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.used
+    }
+}
+
+/// Direct-mapped epoch-cleared lossy cache for `(V, V, V) -> V` local replacement.
+#[derive(Clone, Copy, Default)]
+struct ReplaceSlot {
+    v: V,
+    local: V,
+    arg: V,
+    res: V,
+    epoch: u32,
+}
+
+struct ReplaceCache {
+    slots: Box<[ReplaceSlot]>,
+    epoch: u32,
+    used: usize,
+}
+
+impl ReplaceCache {
+    const BITS: u32 = 12; // 4,096 slots × 20 B = 80 KiB
+    const SHIFT: u32 = 32 - Self::BITS;
+
+    fn new() -> Self {
+        Self {
+            slots: Box::new([]),
+            epoch: 1,
+            used: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn idx(v: V, local: V, arg: V) -> usize {
+        (mix(fold(v, local), arg) >> Self::SHIFT) as usize
+    }
+
+    #[inline(always)]
+    fn get(&self, v: V, local: V, arg: V) -> Option<V> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        // SAFETY: `idx < 1 << BITS == self.slots.len()`.
+        let s = unsafe { self.slots.get_unchecked(Self::idx(v, local, arg)) };
+        if s.v == v && s.local == local && s.arg == arg && s.epoch == self.epoch {
+            Some(s.res)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, v: V, local: V, arg: V, res: V) {
+        if self.slots.is_empty() {
+            self.slots = vec![ReplaceSlot::default(); 1 << Self::BITS].into_boxed_slice();
+        }
+        // SAFETY: `idx < 1 << BITS == self.slots.len()`.
+        let s = unsafe { self.slots.get_unchecked_mut(Self::idx(v, local, arg)) };
+        if s.epoch != self.epoch {
+            self.used += 1;
+        }
+        *s = ReplaceSlot { v, local, arg, res, epoch: self.epoch };
+    }
+
+    fn clear(&mut self) {
+        if self.used != 0 {
+            self.used = 0;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.slots.fill(ReplaceSlot::default());
+                self.epoch = 1;
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.used
+    }
+}
+
 /// What a constructor is: its inductive type and its numbers of parameters
 /// and fields.
 #[derive(Clone, Copy)]
@@ -438,18 +827,29 @@ fn zeroed_table<T: Copy + Default>(n: usize) -> Vec<T> {
     v
 }
 
-/// Values after which the heap is cleared between declarations
-/// (`AITP_HC_HEAP`). A larger heap serves more later declarations (a
-/// million values save 6 to 14% of the instructions of 350 thousand on
-/// init, navier-stokes-euler and mathlib) for more memory.
-pub(super) fn heap_limit() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// Explicit `AITP_HC_HEAP` override, if set.
+fn heap_limit_override() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("AITP_HC_HEAP")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1_000_000)
+            .filter(|&n| n > 0)
     })
+}
+
+/// Values after which the heap is cleared between declarations
+/// (`AITP_HC_HEAP`). A larger heap serves more later declarations for more
+/// memory.
+pub(super) fn heap_limit() -> usize {
+    heap_limit_override().unwrap_or(1_000_000)
+}
+
+/// Scale the shared heap's soft value limit with the input's expression count
+/// unless `AITP_HC_HEAP` overrides it, so medium inputs (`init`, `cedar`) do
+/// not allocate a 200+ MB heap for a 144–207 MB RSS budget.
+pub(super) fn heap_limit_for(arena_nodes: usize) -> usize {
+    heap_limit_override().unwrap_or_else(|| (arena_nodes / 24).clamp(262_144, 1_000_000))
 }
 
 /// Report peak RSS growth after each declaration (`AITP_RSS_TRACE`).
@@ -469,7 +869,7 @@ pub(super) struct Hc {
     slot: Arc<HeapSlot>,
     heap: Arc<Heap>,
     // The heap's tables, cached from `heap`, which keeps them alive.
-    val: *const Val,
+    val: *const PackedVal,
     memo: *const Memo,
     args: *mut V,
     env: *mut Binding,
@@ -485,14 +885,14 @@ pub(super) struct Hc {
     free: Vec<(u32, u128)>,
     free_budget: u32,
     eval: ValueCache,
-    replaced: HashMap<(V, V, V), V>,
-    equal: HashMap<(V, V), bool>,
-    checked_binders: HashMap<V, V>,
+    replaced: ReplaceCache,
+    equal: EqualCache,
+    checked_binders: BinderCache,
     /// The heap's substitutions this worker has looked up.
-    subs: HashMap<(Params, Levels), u32>,
-    univ_done: HashMap<(Univ, u32), Univ>,
-    levels_done: HashMap<(Levels, u32), Levels>,
-    univ_eq: HashMap<(Univ, Univ), bool>,
+    subs: PairCache<10>,
+    univ_done: PairCache<11>,
+    levels_done: PairCache<11>,
+    univ_eq: PairCache<11>,
     /// Canonical universe parameters for a declaration's own.
     canon: Vec<Univ>,
     ctors: HashMap<Name, Option<Ctor>>,
@@ -541,6 +941,18 @@ impl Hc {
         Self::on(Arc::new(HeapSlot::new(heap_limit() as u32)))
     }
 
+    /// Whether workers share one heap (`AITP_HC_SHARED=1`) or keep compact
+    /// per-worker heaps reset in place (`AITP_HC_SHARED=0`).
+    pub(in crate::kernel) fn use_shared_heap() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("AITP_HC_SHARED").map_or(true, |v| v != "0"))
+    }
+
+    /// A worker's state on a private heap that resets in place (no 2nd gen).
+    pub(super) fn on_private(max: u32) -> Self {
+        Self::on(Arc::new(HeapSlot::private(max)))
+    }
+
     /// A worker's state over the heaps of `slot`, which other workers share.
     pub(super) fn on_shared(slot: Arc<HeapSlot>) -> Self {
         let mut h = Self::on(slot);
@@ -565,13 +977,13 @@ impl Hc {
             free: Vec::new(),
             free_budget: 0,
             eval: ValueCache::new(),
-            replaced: HashMap::default(),
-            equal: HashMap::default(),
-            checked_binders: HashMap::default(),
-            subs: HashMap::default(),
-            univ_done: HashMap::default(),
-            levels_done: HashMap::default(),
-            univ_eq: HashMap::default(),
+            replaced: ReplaceCache::new(),
+            equal: EqualCache::new(),
+            checked_binders: BinderCache::new(),
+            subs: PairCache::new(),
+            univ_done: PairCache::new(),
+            levels_done: PairCache::new(),
+            univ_eq: PairCache::new(),
             canon: Vec::new(),
             ctors: HashMap::default(),
             names: None,
@@ -659,6 +1071,15 @@ impl Hc {
             return;
         }
         CLEARS.fetch_add(1, Relaxed);
+        if !self.shared
+            && self.heap.soft >= self.slot.max()
+            && let Some(heap) = Arc::get_mut(&mut self.heap)
+        {
+            heap.reset_in_place();
+            self.cursor = heap::Cursor::default();
+            self.forget();
+            return;
+        }
         let next = self.slot.retire(&self.heap);
         self.adopt(next);
     }
@@ -666,13 +1087,22 @@ impl Hc {
     /// Move to the slot's current heap if the heap retired or should;
     /// whether it moved.
     fn renew(&mut self) -> bool {
-        if self.heap.generation != self.slot.generation() {
+        if self.shared && self.heap.generation != self.slot.generation() {
             let next = self.slot.current();
             self.adopt(next);
             return true;
         }
         if self.heap.retiring() {
             CLEARS.fetch_add(1, Relaxed);
+            if !self.shared
+                && self.heap.soft >= self.slot.max()
+                && let Some(heap) = Arc::get_mut(&mut self.heap)
+            {
+                heap.reset_in_place();
+                self.cursor = heap::Cursor::default();
+                self.forget();
+                return true;
+            }
             let next = self.slot.retire(&self.heap);
             self.adopt(next);
             return true;
@@ -685,13 +1115,13 @@ impl Hc {
     }
 
     fn too_large(&self) -> bool {
-        self.eval.writes > 2 * heap_limit()
+        self.eval.writes > 2 * self.heap.soft as usize
     }
 }
 
 impl Kernel {
-    /// Check a definition or theorem on hash-consed values; `false` leaves
-    /// it to the NbE checker.
+    /// Check a definition, theorem, axiom, or untrusted declaration on
+    /// hash-consed values.
     pub(super) fn hc_check(
         &mut self,
         name: Name,
@@ -702,6 +1132,17 @@ impl Kernel {
     ) -> bool {
         crate::profile_span!("hc_check");
         observe!(attr::update(|s| if matches!(s.path, "inline" | "decode") { s.path = "hc"; }););
+        // Untrusted (`unsafe` / `partial`) declarations run on an isolated
+        // heap that is cleared afterward so their memos never leak to safe
+        // declarations.
+        if self.allow_unsafe || self.allow_partial {
+            return self.with_own_heap(|k| {
+                k.hc.clear("untrusted");
+                let ok = k.hc_check_here(name, params, ty, value, theorem);
+                k.hc.clear("untrusted");
+                ok
+            });
+        }
         let inputs = [Some(ty), value];
         if self.hc.is_shared() && self.h_overlay(inputs.iter().flatten().copied()) {
             return self.with_own_heap(|k| k.hc_check_here(name, params, ty, value, theorem));
@@ -985,7 +1426,7 @@ impl Kernel {
         debug_assert!(v < self.hc.heap.values());
         // SAFETY: values are only made by `h_v` and `h_reg`, which publish
         // them written.
-        unsafe { *self.hc.val.add(v as usize) }
+        unsafe { (*self.hc.val.add(v as usize)).unpack() }
     }
 
     /// What the heap remembers of `v`.
@@ -1004,17 +1445,19 @@ impl Kernel {
 
     #[inline]
     fn h_v(&mut self, t: Val) -> R<V> {
+        let hash = fingerprint(t);
+        let pv = t.pack();
         let val = self.hc.val;
         // SAFETY: indices from the index are published values.
-        let found = self.hc.heap.find(fingerprint(t), |j| unsafe { *val.add(j as usize) } == t);
+        let found = self.hc.heap.find(hash, |j| unsafe { *val.add(j as usize) } == pv);
         if found != 0 {
             return Ok(found);
         }
-        self.h_v_new(t)
+        self.h_v_new(t, pv, hash)
     }
 
     #[inline(never)]
-    fn h_v_new(&mut self, t: Val) -> R<V> {
+    fn h_v_new(&mut self, t: Val, pv: PackedVal, hash: u32) -> R<V> {
         let heap = &*self.hc.heap;
         let (val, memo) = (self.hc.val, self.hc.memo);
         let top = |v: V| {
@@ -1040,9 +1483,9 @@ impl Kernel {
         let result = heap.intern(
             &mut self.hc.cursor,
             need,
-            fingerprint(t),
+            hash,
             // SAFETY: indices from the index are published values.
-            |j| unsafe { *val.add(j as usize) } == t,
+            |j| unsafe { *val.add(j as usize) } == pv,
             |id, _| {
                 let top = match t {
                     Local(i, ty) => merge(top(ty), mark(i)),
@@ -1060,7 +1503,7 @@ impl Kernel {
                 // SAFETY: a reserved, unpublished slot.
                 unsafe {
                     (*memo.add(id as usize)).top.store(top, Relaxed);
-                    (val as *mut Val).add(id as usize).write(t);
+                    (val as *mut PackedVal).add(id as usize).write(pv);
                 }
                 Ok(())
             },
@@ -1101,42 +1544,51 @@ impl Kernel {
             hash = fold(hash, x);
         }
         let n = xs.len() as u32;
+        let hash = mix(hash, n);
+        let head_w0 = (TAG_APP << VAL_TAG_SHIFT) | f;
         let (val, args) = (self.hc.val, self.hc.args);
         // SAFETY: indices from the index are published values, whose
         // arguments were written before them.
-        let found = self.hc.heap.find(mix(hash, n), |j| {
-            matches!(unsafe { *val.add(j as usize) }, App(g, start, k)
-                if f == g && n == k && same_args(xs, unsafe {
-                    std::slice::from_raw_parts(args.add(start as usize), k as usize)
-                }))
+        let found = self.hc.heap.find(hash, |j| {
+            let pv = unsafe { *val.add(j as usize) };
+            pv.0 == head_w0
+                && pv.2 == n
+                && same_args(xs, unsafe {
+                    std::slice::from_raw_parts(args.add(pv.1 as usize), n as usize)
+                })
         });
         if found != 0 {
             return Ok(found);
         }
-        self.h_reg_new(f, xs)
+        self.h_reg_new(f, xs, hash)
     }
 
     #[inline(never)]
-    fn h_reg_new(&mut self, f: V, xs: &[V]) -> R<V> {
-        let mut hash = f;
-        let mut need = f;
-        for &x in xs {
-            hash = fold(hash, x);
-            need = need.max(x);
-        }
+    fn h_reg_new(&mut self, f: V, xs: &[V], hash: u32) -> R<V> {
         let n = u32::try_from(xs.len()).expect("application arity");
+        let head_w0 = (TAG_APP << VAL_TAG_SHIFT) | f;
         let heap = &*self.hc.heap;
         let (val, memo, args) = (self.hc.val, self.hc.memo, self.hc.args);
         let result = heap.intern(
             &mut self.hc.cursor,
-            || need,
-            mix(hash, n),
+            || {
+                let mut need = f;
+                for &x in xs {
+                    need = need.max(x);
+                }
+                need
+            },
+            hash,
             // SAFETY: indices from the index are published values, whose
             // arguments were written before them.
-            |j| matches!(unsafe { *val.add(j as usize) }, App(g, start, k)
-                if f == g && n == k && same_args(xs, unsafe {
-                    std::slice::from_raw_parts(args.add(start as usize), k as usize)
-                })),
+            |j| {
+                let pv = unsafe { *val.add(j as usize) };
+                pv.0 == head_w0
+                    && pv.2 == n
+                    && same_args(xs, unsafe {
+                        std::slice::from_raw_parts(args.add(pv.1 as usize), n as usize)
+                    })
+            },
             |id, cur| {
                 let top = |v: V| unsafe { (*memo.add(v as usize)).top.load(Relaxed) };
                 let mut t = top(f);
@@ -1148,7 +1600,9 @@ impl Kernel {
                 unsafe {
                     std::ptr::copy_nonoverlapping(xs.as_ptr(), args.add(start as usize), xs.len());
                     (*memo.add(id as usize)).top.store(t, Relaxed);
-                    (val as *mut Val).add(id as usize).write(App(f, start, n));
+                    (val as *mut PackedVal)
+                        .add(id as usize)
+                        .write(PackedVal(head_w0, start, n));
                 }
                 Ok(())
             },
@@ -1289,18 +1743,34 @@ impl Kernel {
 
     #[inline(always)]
     fn h_head(&self, v: V) -> V {
-        if let App(f, ..) = self.h_node(v) { f } else { v }
+        debug_assert!(v < self.hc.heap.values());
+        // SAFETY: `v` is a published value in `heap`.
+        let w0 = unsafe { (*self.hc.val.add(v as usize)).0 };
+        if (w0 >> VAL_TAG_SHIFT) == TAG_APP {
+            w0 & VAL_ID_MASK
+        } else {
+            v
+        }
     }
 
     #[inline(always)]
     fn h_slice(&self, v: V) -> &[V] {
-        if let App(_, start, n) = self.h_node(v) {
-            // SAFETY: a published application's arguments were written
-            // before it.
-            unsafe { std::slice::from_raw_parts(self.hc.args.add(start as usize), n as usize) }
+        debug_assert!(v < self.hc.heap.values());
+        // SAFETY: `v` is a published value in `heap`, whose arguments were
+        // written before it.
+        let pv = unsafe { *self.hc.val.add(v as usize) };
+        if (pv.0 >> VAL_TAG_SHIFT) == TAG_APP {
+            unsafe { std::slice::from_raw_parts(self.hc.args.add(pv.1 as usize), pv.2 as usize) }
         } else {
             &[]
         }
+    }
+
+    #[inline(always)]
+    fn h_raw(&self, v: V) -> PackedVal {
+        debug_assert!(v < self.hc.heap.values());
+        // SAFETY: `v` is a published value in `heap`.
+        unsafe { *self.hc.val.add(v as usize) }
     }
 
     #[inline]
@@ -1336,14 +1806,16 @@ impl Kernel {
         if params.is_empty() && levels.is_empty() {
             return Ok(0);
         }
-        if let Some(&s) = lookup!("subs_map", SubsMapHit, SubsMapMiss, self.hc.subs, &(params, levels)) {
+        let hit = self.hc.subs.get(params.raw(), levels.raw());
+        hc_count!(if hit.is_some() { Counter::SubsMapHit } else { Counter::SubsMapMiss });
+        if let Some(s) = hit {
             return Ok(s);
         }
         let s = match self.hc.heap.bind(params, levels) {
             Ok(s) => s,
             Err(full) => return Err(self.h_full(full)),
         };
-        self.hc.subs.insert((params, levels), s);
+        self.hc.subs.insert(params.raw(), levels.raw(), s);
         Ok(s)
     }
 
@@ -1351,14 +1823,16 @@ impl Kernel {
         if !u.has_param() {
             return Ok(u);
         }
-        if let Some(&r) = lookup!("univ_done", UnivDoneHit, UnivDoneMiss, self.hc.univ_done, &(u, sub)) {
-            return Ok(r);
+        let hit = self.hc.univ_done.get(u.raw(), sub);
+        hc_count!(if hit.is_some() { Counter::UnivDoneHit } else { Counter::UnivDoneMiss });
+        if let Some(r) = hit {
+            return Ok(Univ::from_raw(r));
         }
         let (params, levels) = self.hc.heap.sub(sub);
         let Some(r) = subst_univ(u, params.as_slice(), levels.as_slice()) else {
             stop!();
         };
-        self.hc.univ_done.insert((u, sub), r);
+        self.hc.univ_done.insert(u.raw(), sub, r.raw());
         Ok(r)
     }
 
@@ -1366,15 +1840,26 @@ impl Kernel {
         if !ls.has_param() {
             return Ok(ls);
         }
-        if let Some(&r) = lookup!("levels_done", LevelsDoneHit, LevelsDoneMiss, self.hc.levels_done, &(ls, sub)) {
-            return Ok(r);
+        let hit = self.hc.levels_done.get(ls.raw(), sub);
+        hc_count!(if hit.is_some() { Counter::LevelsDoneHit } else { Counter::LevelsDoneMiss });
+        if let Some(r) = hit {
+            return Ok(Levels::from_raw(r));
         }
-        let mut out = Vec::with_capacity(ls.len());
-        for &u in ls.as_slice() {
-            out.push(self.h_univ(u, sub)?);
-        }
-        let r = Levels::from_univs(&out);
-        self.hc.levels_done.insert((ls, sub), r);
+        let slice = ls.as_slice();
+        let r = if slice.len() <= 8 {
+            let mut buf = [Univ::ZERO; 8];
+            for (i, &u) in slice.iter().enumerate() {
+                buf[i] = self.h_univ(u, sub)?;
+            }
+            Levels::from_univs(&buf[..slice.len()])
+        } else {
+            let mut out = Vec::with_capacity(slice.len());
+            for &u in slice {
+                out.push(self.h_univ(u, sub)?);
+            }
+            Levels::from_univs(&out)
+        };
+        self.hc.levels_done.insert(ls.raw(), sub, r.raw());
         Ok(r)
     }
 
@@ -1382,12 +1867,14 @@ impl Kernel {
         if a == b {
             return Ok(true);
         }
-        let key = if a.raw() < b.raw() { (a, b) } else { (b, a) };
-        if let Some(&r) = lookup!("univ_eq", UnivEqHit, UnivEqMiss, self.hc.univ_eq, &key) {
-            return Ok(r);
+        let (x, y) = if a.raw() < b.raw() { (a.raw(), b.raw()) } else { (b.raw(), a.raw()) };
+        let hit = self.hc.univ_eq.get(x, y);
+        hc_count!(if hit.is_some() { Counter::UnivEqHit } else { Counter::UnivEqMiss });
+        if let Some(r) = hit {
+            return Ok(r != 0);
         }
         let r = self.level_eq(a, b).map_err(|_| Stop(line!()))?;
-        self.hc.univ_eq.insert(key, r);
+        self.hc.univ_eq.insert(x, y, u32::from(r));
         Ok(r)
     }
 
@@ -1472,12 +1959,14 @@ impl Kernel {
             // `id` is a reserved, unpublished row.
             unsafe {
                 let parent = &*rows.add(env as usize);
-                let mut anc = [env; ANC];
-                anc[1..].copy_from_slice(&parent.anc[..ANC - 1]);
+                // `anc[1]` is the `ANC_STRIDE`-th (4th) ancestor: parent -> p2 -> p3 -> p4.
+                let p2 = parent.anc[0];
+                let p3 = (*rows.add(p2 as usize)).anc[0];
+                let p4 = (*rows.add(p3 as usize)).anc[0];
                 let b = Binding {
                     slot: x,
                     sub: parent.sub,
-                    anc,
+                    anc: [env, p4],
                     top: merge(parent.top, (*memo.add(x as usize)).top.load(Relaxed)),
                     vmax: parent.vmax.max(x),
                 };
@@ -1537,15 +2026,15 @@ impl Kernel {
     #[inline(always)]
     fn h_outer(&self, mut env: Env, i: u32) -> Env {
         let mut n = i;
-        while n >= ANC as u32 {
-            env = (*self.h_row(env)).anc[ANC - 1];
-            n -= ANC as u32;
+        while n >= ANC_STRIDE {
+            env = (*self.h_row(env)).anc[1];
+            n -= ANC_STRIDE;
         }
-        if n == 0 {
-            env
-        } else {
-            (*self.h_row(env)).anc[(n - 1) as usize]
+        while n != 0 {
+            env = (*self.h_row(env)).anc[0];
+            n -= 1;
         }
+        env
     }
 
     #[inline(always)]
@@ -1555,16 +2044,17 @@ impl Kernel {
         // past the outermost binder reaches a root (slot 0), which links to
         // itself; stopping there bounds the walk by the depth.
         let mut n = i;
-        while n >= ANC as u32 {
+        while n >= ANC_STRIDE {
             let row = self.h_row(env);
             if row.slot == 0 {
                 stop!();
             }
-            env = row.anc[ANC - 1];
-            n -= ANC as u32;
+            env = row.anc[1];
+            n -= ANC_STRIDE;
         }
-        if n != 0 {
-            env = (*self.h_row(env)).anc[(n - 1) as usize];
+        while n != 0 {
+            env = (*self.h_row(env)).anc[0];
+            n -= 1;
         }
         let v = (*self.h_row(env)).slot;
         if v == 0 {
@@ -1585,9 +2075,9 @@ impl Kernel {
         }
         self.hc.free_budget -= 1;
         if self.hc.free.is_empty() {
-            self.hc.free = zeroed_table(1 << 15);
+            self.hc.free = zeroed_table(1 << 11);
         }
-        let bucket = (e.raw() & 32767) as usize;
+        let bucket = (e.raw() & 2047) as usize;
         let (prior, m) = self.hc.free[bucket];
         hc_count!(if prior == e.raw() { Counter::FreeHit } else { Counter::FreeMiss });
         if prior == e.raw() {
@@ -1650,7 +2140,8 @@ impl Kernel {
     fn h_capture_mask(&mut self, e: ExprId, env: Env, root: Env, mut fields: u128) -> R<Scope> {
         let mut scope = root;
         let mut old = env;
-        let mut xs = [0u32; 128];
+        // Written below `len` before being read: not zeroed first.
+        let mut xs = [std::mem::MaybeUninit::<u32>::uninit(); 128];
         let mut len = 0;
         let mut last = 0;
         while fields != 0 {
@@ -1659,7 +2150,7 @@ impl Kernel {
                 stop!();
             }
             let slot = if fields & 1 == 0 { PLACEHOLDER } else { row.slot };
-            xs[len] = slot;
+            xs[len].write(slot);
             len += 1;
             if slot != row.slot {
                 last = len;
@@ -1674,8 +2165,9 @@ impl Kernel {
         } else if last == 0 {
             return Ok(Scope(e.raw(), env));
         }
-        for &x in xs[..last].iter().rev() {
-            scope = self.h_push(scope, x)?;
+        for x in xs[..last].iter().rev() {
+            // SAFETY: the first `len` (>= `last`) entries were written.
+            scope = self.h_push(scope, unsafe { x.assume_init() })?;
         }
         Ok(Scope(e.raw(), scope))
     }
@@ -1691,7 +2183,14 @@ impl Kernel {
         }
         let mask = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
         let key = if mask != 0 {
-            if mask & 1 != 0 {
+            if mask & crate::arena::interner::META_OVERFLOW_BIT != 0 {
+                let min_bv = u32::from(mask & crate::arena::interner::META_OVERFLOW_MIN_MASK);
+                if min_bv == 0 {
+                    env
+                } else {
+                    self.h_outer(env, min_bv)
+                }
+            } else if mask & 1 != 0 {
                 env
             } else {
                 self.h_outer(env, mask.trailing_zeros())
@@ -1885,7 +2384,9 @@ impl Kernel {
         {
             return Ok(v);
         }
-        if let Some(&r) = lookup!("replaced", ReplacedHit, ReplacedMiss, self.hc.replaced, &(v, local, arg)) {
+        let hit = self.hc.replaced.get(v, local, arg);
+        hc_count!(if hit.is_some() { Counter::ReplacedHit } else { Counter::ReplacedMiss });
+        if let Some(r) = hit {
             return Ok(r);
         }
         self.h_start()?;
@@ -1898,7 +2399,7 @@ impl Kernel {
                 }
                 let r = self.h_apps(g, xs.as_slice())?;
                 self.h_finish();
-                self.hc.replaced.insert((v, local, arg), r);
+                self.hc.replaced.insert(v, local, arg, r);
                 return Ok(r);
             }
             Proj(n, i, x) => Proj(n, i, self.h_replace(x, local, arg)?),
@@ -1921,7 +2422,7 @@ impl Kernel {
         };
         self.h_finish();
         let r = self.h_v(t)?;
-        self.hc.replaced.insert((v, local, arg), r);
+        self.hc.replaced.insert(v, local, arg, r);
         Ok(r)
     }
 

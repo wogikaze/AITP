@@ -228,7 +228,7 @@ impl Kernel {
                     let Some(value) = self.unfold_value(&name) else {
                         return Ok(id);
                     };
-                    let params = self.env[&name].params.clone();
+                    let params = self.raw_constant(&name).expect("constant not found in environment").params;
                     crate::diag::count(crate::diag::Counter::Delta);
                     id = self.instantiate_levels(value, &params, &levels, depth + 1)?;
                 }
@@ -279,7 +279,7 @@ impl Kernel {
                         let Some(value) = self.unfold_value(&name) else {
                             return Ok(id);
                         };
-                        let params = self.env[&name].params.clone();
+                        let params = self.raw_constant(&name).expect("constant not found in environment").params;
                         crate::diag::count(crate::diag::Counter::Delta);
                         let fun = self.instantiate_levels(value, &params, &levels, depth + 1)?;
                         let (_, mut args) = self.spine(id, depth + 1)?;
@@ -425,7 +425,7 @@ impl Kernel {
     /// environment, while theorem values are kept separately so that checking
     /// them does not expose them as ordinary definitions.
     pub(super) fn unfold_value(&self, name: &crate::arena::name::Name) -> Option<ExprId> {
-        self.env.get(name).and_then(|decl| decl.value)
+        self.raw_constant(name).and_then(|decl| decl.value)
     }
 
     /// Reduce a recursor's major premise, unfolding theorem values as Lean's
@@ -442,7 +442,7 @@ impl Kernel {
             let Some(value) = self.resolve_theorem_value(&name)? else {
                 break;
             };
-            let params = self.env[&name].params.clone();
+            let params = self.raw_constant(&name).expect("constant not found in environment").params;
             crate::diag::count(crate::diag::Counter::Delta);
             let fun = self.instantiate_levels(value, &params, &levels, depth + 1)?;
             let (_, mut args) = self.spine(current, depth + 1)?;
@@ -511,7 +511,7 @@ impl Kernel {
             }
             Node::Const(name, levels) => {
                 if let Some(value) = self.unfold_value(&name) {
-                    let params = self.env[&name].params.clone();
+                    let params = self.raw_constant(&name).expect("constant not found in environment").params;
                     crate::diag::count(crate::diag::Counter::Delta);
                     self.instantiate_levels(value, &params, &levels, depth + 1)?
                 } else if let Some(rec) = self.recursors.get(&name)
