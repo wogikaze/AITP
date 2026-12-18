@@ -1019,7 +1019,7 @@ impl Kernel {
                 unsafe { (*env.add(s.1 as usize)).vmax }
             }
         };
-        let need = match t {
+        let need = || match t {
             Local(_, ty) => ty,
             Proj(_, _, x) => x,
             Pi(d, s) | Lam(d, s) => d.max(row_max(s)),
@@ -1095,7 +1095,7 @@ impl Kernel {
         let (val, memo, args) = (self.hc.val, self.hc.memo, self.hc.args);
         let result = heap.intern(
             &mut self.hc.cursor,
-            need,
+            || need,
             mix(hash, n),
             // SAFETY: indices from the index are published values, whose
             // arguments were written before them.
@@ -1420,20 +1420,25 @@ impl Kernel {
                 return Ok(v);
             }
         }
-        let parent = *self.h_row(env);
-        let mut anc = [env; ANC];
-        anc[1..].copy_from_slice(&parent.anc[..ANC - 1]);
-        let b = Binding {
-            slot: x,
-            sub: parent.sub,
-            anc,
-            top: merge(parent.top, self.h_top(x)),
-            vmax: parent.vmax.max(x),
-        };
         let rows = self.hc.env;
-        let write = |id: Env| {
-            // SAFETY: a reserved, unpublished row.
-            unsafe { rows.add(id as usize).write(b) };
+        let memo = self.hc.memo;
+        // Only a new row reads its parent: most pushes find theirs.
+        let write = move |id: Env| {
+            // SAFETY: `env` is a published row and `x` a published value;
+            // `id` is a reserved, unpublished row.
+            unsafe {
+                let parent = &*rows.add(env as usize);
+                let mut anc = [env; ANC];
+                anc[1..].copy_from_slice(&parent.anc[..ANC - 1]);
+                let b = Binding {
+                    slot: x,
+                    sub: parent.sub,
+                    anc,
+                    top: merge(parent.top, (*memo.add(x as usize)).top.load(Relaxed)),
+                    vmax: parent.vmax.max(x),
+                };
+                rows.add(id as usize).write(b);
+            }
             Ok(())
         };
         let made = if x == PLACEHOLDER {

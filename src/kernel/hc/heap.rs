@@ -557,7 +557,7 @@ impl Heap {
         self.vals.0.store(2, Relaxed);
         let mut cur = Cursor { val: (1, 2), ..Cursor::default() };
         let one = self
-            .intern(&mut cur, 0, super::fingerprint(sort), |_| false, |id, _| {
+            .intern(&mut cur, || 0, super::fingerprint(sort), |_| false, |id, _| {
                 // SAFETY: a reserved, unpublished slot.
                 unsafe { self.val.ptr().add(id as usize).write(sort) };
                 Ok(())
@@ -620,21 +620,21 @@ impl Heap {
 
     /// The value equal to the one `write` makes, which `same` recognises
     /// by its index, hashed `hash`: an existing one, or a new one `write`
-    /// fills in, given its index. A new value is numbered above `need`, the
-    /// highest number it contains, so that a value never contains one
+    /// fills in, given its index. A new value is numbered above `need()`,
+    /// the highest number it contains, so that a value never contains one
     /// numbered above it: then a value numbered below a fresh local cannot
-    /// contain it.
+    /// contain it. `need` runs only for a new value.
     #[inline]
     pub(super) fn intern(
         &self,
         cur: &mut Cursor,
-        need: u32,
+        need: impl FnOnce() -> u32,
         hash: u32,
         same: impl Fn(u32) -> bool,
         write: impl FnOnce(u32, &mut Cursor) -> Result<(), Full>,
     ) -> Result<V, Full> {
         self.ids.find_or_add(hash, same, || {
-            let id = self.reserve_value(cur, need)?;
+            let id = self.reserve_value(cur, need())?;
             write(id, cur)?;
             Ok(id)
         })
