@@ -152,8 +152,8 @@ const SIDE: u32 = ABS;
 
 /// Compact 20-byte environment row with 1-, 2-, and 4-step ancestor jumps
 /// (`top` is always 0 for Tier 0 and stored in `Heap::env_top1` for Tier 1):
-/// - `slot_sub`: `slot (24 bits) | sub_lo (8 bits)`
-/// - `parent_sub`: `parent (23 bits) | sub_hi (9 bits)`
+/// - `slot_sub`: `slot (26 bits) | sub_lo (6 bits)`
+/// - `parent_sub`: `parent (25 bits) | sub_hi (7 bits)`
 /// - `anc1`: 2nd ancestor (`parent.parent()`)
 /// - `anc3`: 4th ancestor (`anc1.anc1`)
 /// - `pad`: child row whose slot is `PLACEHOLDER` (0 if none yet)
@@ -169,9 +169,9 @@ struct Binding {
 const _: () = assert!(std::mem::size_of::<Binding>() == 20);
 
 impl Binding {
-    const SLOT_MASK: u32 = (1 << 24) - 1;
-    const PARENT_MASK: u32 = (1 << 23) - 1;
-    pub(super) const MAX_SUBS: u32 = (1 << 17) - 1;
+    const SLOT_MASK: u32 = (1 << 26) - 1;
+    const PARENT_MASK: u32 = (1 << 25) - 1;
+    pub(super) const MAX_SUBS: u32 = (1 << 13) - 1;
 
     #[inline(always)]
     fn new(slot: V, parent: Env, anc1: Env, anc3: Env, sub: u32) -> Self {
@@ -179,8 +179,8 @@ impl Binding {
         debug_assert!(parent <= Self::PARENT_MASK);
         debug_assert!(sub <= Self::MAX_SUBS);
         Self {
-            slot_sub: slot | ((sub & 0xFF) << 24),
-            parent_sub: parent | ((sub >> 8) << 23),
+            slot_sub: slot | ((sub & 0x3F) << 26),
+            parent_sub: parent | ((sub >> 6) << 25),
             anc1,
             anc3,
             pad: 0,
@@ -199,14 +199,14 @@ impl Binding {
 
     #[inline(always)]
     fn sub(self) -> u32 {
-        (self.slot_sub >> 24) | ((self.parent_sub >> 23) << 8)
+        (self.slot_sub >> 26) | ((self.parent_sub >> 25) << 6)
     }
 
     #[inline(always)]
     fn matches(self, slot: V, parent: Env) -> bool {
         let pair = u64::from(self.slot_sub) | (u64::from(self.parent_sub) << 32);
         let want = u64::from(slot) | (u64::from(parent) << 32);
-        (pair & 0x007F_FFFF_00FF_FFFF) == want
+        (pair & 0x01FF_FFFF_03FF_FFFF) == want
     }
 }
 
@@ -1183,6 +1183,7 @@ impl Hc {
             && self.heap.rows0 <= 1
             && self.heap.rows1 == heap::TIER1_ROW
         {
+            self.eval.clear();
             return;
         }
         CLEARS.fetch_add(1, Relaxed);

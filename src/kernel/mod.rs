@@ -2088,6 +2088,9 @@ impl Kernel {
     /// The hash-consed checker's memory, to hand to the kernel that
     /// replaces this one on the same thread.
     pub(crate) fn take_hc_storage(&mut self) -> HcStorage {
+        // The replacement kernel starts with a fresh overlay at `session_start`,
+        // so invalidate any cached values/masks referencing overlay `ExprId`s.
+        self.clear_hc_above(self.session_start);
         HcStorage(std::mem::take(&mut self.hc))
     }
 

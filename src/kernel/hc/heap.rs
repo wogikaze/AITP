@@ -15,30 +15,35 @@ use std::alloc::Layout;
 use std::alloc::{alloc_zeroed, dealloc};
 use std::sync::atomic::AtomicU64;
 
-/// 24-bit entry ID + 8-bit hash fingerprint packed into 4 bytes.
-const ID_BITS: u32 = 24;
-const ID_MASK: u32 = (1 << ID_BITS) - 1;
-const TAG_SHIFT: u32 = ID_BITS;
+/// 26-bit value ID + 6-bit hash fingerprint packed into 4 bytes (`FlatIndex`).
+const VAL_ID_BITS: u32 = 26;
+const VAL_ID_MASK: u32 = (1 << VAL_ID_BITS) - 1;
+const VAL_TAG_SHIFT: u32 = VAL_ID_BITS;
+
+/// 25-bit row ID + 7-bit hash fingerprint packed into 4 bytes (`FlatRowIndex`).
+const ROW_ID_BITS: u32 = 25;
+const ROW_ID_MASK: u32 = (1 << ROW_ID_BITS) - 1;
+const ROW_TAG_SHIFT: u32 = ROW_ID_BITS;
 
 /// Virtual capacities (zero physical RAM until touched) and safety ceilings
 /// split into two non-overlapping tiers within the same virtual slabs:
-/// - Tier 0 (closed values, `top == 0`, bit 23 = 0): survives Tier 1 resets
-/// - Tier 1 (open values, `top != 0`, bit 23 = 1): small scratch buffer reset
+/// - Tier 0 (closed values, `top == 0`, bit 25 = 0): survives Tier 1 resets
+/// - Tier 1 (open values, `top != 0`, bit 25 = 1): scratch buffer reset
 ///   frequently without disturbing Tier 0 memos, types, or equalities.
-const MAX_VALS: u32 = 1 << ID_BITS; // 16,777,216
-pub(super) const TIER1_VAL: u32 = 1 << (ID_BITS - 1); // 8,388,608
+const MAX_VALS: u32 = 1 << VAL_ID_BITS; // 67,108,864
+pub(super) const TIER1_VAL: u32 = 1 << (VAL_ID_BITS - 1); // 33,554,432
 pub(super) const HARD_VALS0: u32 = TIER1_VAL - (1 << 19);
 pub(super) const HARD_VALS1: u32 = MAX_VALS - (1 << 19);
 
-const MAX_ARGS: u32 = 1 << 26; // 67,108,864
-const TIER1_ARGS: u32 = 1 << 25; // 33,554,432
+const MAX_ARGS: u32 = 1 << 28; // 268,435,456 (virtual only via MAP_NORESERVE)
+const TIER1_ARGS: u32 = 1 << 27; // 134,217,728
 pub(super) const HARD_ARGS0: u32 = TIER1_ARGS - (1 << 21);
 pub(super) const HARD_ARGS1: u32 = MAX_ARGS - (1 << 21);
 
-const MAX_ROWS: u32 = 1 << 23; // 8,388,608
-pub(super) const TIER1_ROW: u32 = 1 << 22; // 4,194,304
-pub(super) const HARD_ROWS0: u32 = TIER1_ROW - (1 << 18);
-pub(super) const HARD_ROWS1: u32 = MAX_ROWS - (1 << 18);
+const MAX_ROWS: u32 = 1 << ROW_ID_BITS; // 33,554,432
+pub(super) const TIER1_ROW: u32 = 1 << (ROW_ID_BITS - 1); // 16,777,216
+pub(super) const HARD_ROWS0: u32 = TIER1_ROW - (1 << 19);
+pub(super) const HARD_ROWS1: u32 = MAX_ROWS - (1 << 19);
 
 const SUB_CACHE_BITS: u32 = 10; // 1,024 entries × 16 B = 16 KiB
 
@@ -258,7 +263,7 @@ impl FlatIndex {
         let len = self.entries.len();
         debug_assert!(len > 0);
         let mask = len - 1;
-        let tag = hash << TAG_SHIFT;
+        let tag = hash << VAL_TAG_SHIFT;
         let mut pos = (hash >> self.shift) as usize;
         loop {
             // SAFETY: `pos` is masked to `self.entries.len()`.
@@ -267,7 +272,7 @@ impl FlatIndex {
                 return Err(pos);
             }
             let diff = slot ^ tag;
-            if diff <= ID_MASK && same(diff) {
+            if diff <= VAL_ID_MASK && same(diff) {
                 return Ok(diff);
             }
             pos = (pos + 1) & mask;
@@ -288,13 +293,13 @@ impl FlatIndex {
             if slot == 0 {
                 continue;
             }
-            let id = slot & ID_MASK;
+            let id = slot & VAL_ID_MASK;
             let h = rehash(id);
             let mut j = (h >> shift) as usize;
             while unsafe { *dest.get_unchecked(j) } != 0 {
                 j = (j + 1) & mask;
             }
-            unsafe { *dest.get_unchecked_mut(j) = (h << TAG_SHIFT) | id };
+            unsafe { *dest.get_unchecked_mut(j) = (h << VAL_TAG_SHIFT) | id };
         }
         self.entries = dest;
         self.shift = shift;
@@ -309,10 +314,10 @@ impl FlatIndex {
         hash: u32,
         rehash: impl Fn(u32) -> u32,
     ) {
-        debug_assert!(id != 0 && id <= ID_MASK);
+        debug_assert!(id != 0 && id <= VAL_ID_MASK);
         if (count as usize) * 8 < self.entries.len() * 5 {
             // SAFETY: `pos` came from `find_or_slot` on the unchanged table.
-            unsafe { *self.entries.get_unchecked_mut(pos) = (hash << TAG_SHIFT) | id };
+            unsafe { *self.entries.get_unchecked_mut(pos) = (hash << VAL_TAG_SHIFT) | id };
             return;
         }
         self.grow(rehash);
@@ -321,7 +326,7 @@ impl FlatIndex {
         while unsafe { *self.entries.get_unchecked(p) } != 0 {
             p = (p + 1) & mask;
         }
-        unsafe { *self.entries.get_unchecked_mut(p) = (hash << TAG_SHIFT) | id };
+        unsafe { *self.entries.get_unchecked_mut(p) = (hash << VAL_TAG_SHIFT) | id };
     }
 
     fn clear(&mut self) {
@@ -369,7 +374,7 @@ impl FlatRowIndex {
         let len = self.entries.len();
         debug_assert!(len > 0);
         let mask = len - 1;
-        let tag = hash << TAG_SHIFT;
+        let tag = hash << ROW_TAG_SHIFT;
         let mut pos = (hash >> self.shift) as usize;
         loop {
             // SAFETY: `pos` is masked to `self.entries.len()`.
@@ -378,7 +383,7 @@ impl FlatRowIndex {
                 return Err(pos);
             }
             let diff = slot ^ tag;
-            if diff <= ID_MASK && same(diff) {
+            if diff <= ROW_ID_MASK && same(diff) {
                 return Ok(diff);
             }
             pos = (pos + 1) & mask;
@@ -399,7 +404,7 @@ impl FlatRowIndex {
             if slot == 0 {
                 continue;
             }
-            let row = slot & ID_MASK;
+            let row = slot & ROW_ID_MASK;
             // SAFETY: every published row in the index is initialized in `env`.
             let b = unsafe { *env.add(row as usize) };
             let h = super::row_hash(b.slot(), b.parent());
@@ -407,7 +412,7 @@ impl FlatRowIndex {
             while unsafe { *dest.get_unchecked(j) } != 0 {
                 j = (j + 1) & mask;
             }
-            unsafe { *dest.get_unchecked_mut(j) = (h << TAG_SHIFT) | row };
+            unsafe { *dest.get_unchecked_mut(j) = (h << ROW_TAG_SHIFT) | row };
         }
         self.entries = dest;
         self.shift = shift;
@@ -415,9 +420,9 @@ impl FlatRowIndex {
 
     #[inline]
     pub(super) fn insert_at(&mut self, pos: usize, row: Env, hash: u32, env: *const Binding) {
-        debug_assert!(row != 0 && row <= ID_MASK);
+        debug_assert!(row != 0 && row <= ROW_ID_MASK);
         self.len += 1;
-        let tagged = (hash << TAG_SHIFT) | row;
+        let tagged = (hash << ROW_TAG_SHIFT) | row;
         if (self.len as usize) * 4 < self.entries.len() * 3 {
             // SAFETY: `pos` came from `find_or_slot` on the unchanged table.
             unsafe { *self.entries.get_unchecked_mut(pos) = tagged };
@@ -604,7 +609,9 @@ impl Heap {
 
     #[inline(always)]
     pub(super) fn over_soft0(&self) -> bool {
-        self.vals0 > self.soft0 || self.rows0 > self.soft0 + (self.soft0 >> 2)
+        self.vals0 > self.soft0
+            || self.rows0 > self.soft0 + (self.soft0 >> 2)
+            || self.sub_list.len() > (super::Binding::MAX_SUBS as usize / 2)
     }
 
     #[inline(always)]

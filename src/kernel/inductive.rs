@@ -294,7 +294,7 @@ impl Kernel {
         self.refuel();
         let p = decl.num_params;
         let n = decl.num_indices;
-        if p > 32 || n > 32 {
+        if p > 1024 || n > 1024 {
             return Ok(Some(decl));
         }
         if decl.recursors.len() != 1
@@ -806,7 +806,7 @@ impl Kernel {
     fn add_simple_inductive_inline(&mut self, decl: SimpleInductive) -> Result<()> {
         let p = decl.num_params;
         let n = decl.num_indices;
-        if p > 32 || n > 32 {
+        if p > 1024 || n > 1024 {
             return Err(Error::new("unsupported: inductive telescope limit".into()));
         }
         let rec_name = Name::from(format!("{}s3:rec", decl.name.as_str()));

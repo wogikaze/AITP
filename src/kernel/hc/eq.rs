@@ -10,6 +10,10 @@ const SPECULATION: u64 = 3072;
 const PROJ_SPECULATION: u64 = 128;
 /// Steps a bounded number check may take before handing off to `fast_eval`.
 const BOUNDED_EVAL: u64 = 3072;
+/// Steps `h_cheap_number` (in `h_offset`) may spend checking whether a closed
+/// summand is a small literal wrapper (e.g. `OfNat.ofNat Nat k _`). Kept tiny
+/// so offset peeling never drains an enclosing `h_speculate` budget.
+const CHEAP_OFFSET_EVAL: u64 = 64;
 /// Steps a bounded WHNF check in `h_observe_bool` may take before handing off
 /// to `fast_eval`, so medium reflection goals keep `hc` memo sharing.
 const OBSERVE_WHNF_BUDGET: u64 = 12_288;
@@ -141,8 +145,20 @@ impl Kernel {
         }
         #[cfg(any(feature = "profile", feature = "attribution"))]
         let depth = self.hc.depth;
+        // Only pure structure field projections (`S.fst s`, where `len ==
+        // proj_arg`) use the tight `PROJ_SPECULATION` budget; applied typeclass
+        // methods (`HAdd.hAdd ... x y`, `HSMul.hSMul ... c x`, where
+        // `len > proj_arg`) must keep the full `SPECULATION` budget so comparing
+        // their operands does not prematurely unfold `Real`/`zsmulRec`/etc.
         let is_proj_wrapper = congr
-            && matches!(self.h_node(self.h_head(a)), Const(n, _) if self.fast_const(n).is_some_and(|fc| fc.proj_arg != 0));
+            && matches!(
+                self.h_node(a),
+                App(f, _, len)
+                    if matches!(
+                        self.h_node(f),
+                        Const(n, _) if self.fast_const(n).is_some_and(|fc| fc.proj_arg != 0 && len == u32::from(fc.proj_arg))
+                    )
+            );
         let step_cap = if congr && !is_proj_wrapper {
             SPECULATION
         } else {
@@ -940,21 +956,28 @@ impl Kernel {
         }
     }
 
-    /// `x` as a literal, if its reduction takes few steps.
+    /// `x` as a literal, if it is closed and reduces in very few steps.
     fn h_cheap_number(&mut self, x: V) -> R<Option<NatLit>> {
         if let Nat(n) = self.h_node(x) {
             return Ok(Some(n));
         }
-        self.h_bounded_number(x)
+        if self.h_top(x) != 0 {
+            return Ok(None);
+        }
+        self.h_bounded_number_within(x, CHEAP_OFFSET_EVAL)
     }
 
     /// `x` reduced to a literal within a speculation budget: `None` when it
     /// is not a literal or the budget runs out.
     pub(super) fn h_bounded_number(&mut self, x: V) -> R<Option<NatLit>> {
+        self.h_bounded_number_within(x, BOUNDED_EVAL)
+    }
+
+    fn h_bounded_number_within(&mut self, x: V, cap: u64) -> R<Option<NatLit>> {
         let (budget, speculating) = (self.hc.budget, self.hc.speculating);
         #[cfg(any(feature = "profile", feature = "attribution"))]
         let depth = self.hc.depth;
-        let limit = (self.hc.steps + BOUNDED_EVAL).min(budget);
+        let limit = (self.hc.steps + cap).min(budget);
         self.hc.budget = limit;
         self.hc.speculating = true;
         let r = self.h_number(x);

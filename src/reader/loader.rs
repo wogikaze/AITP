@@ -743,7 +743,7 @@ pub(crate) fn precheck_simple_inductive_ro(
 ) -> Option<(Univ, bool, bool)> {
     let p = raw.num_params;
     let n = raw.num_indices;
-    if p > 32 || n > 32 {
+    if p > 1024 || n > 1024 {
         return None;
     }
     let m = raw.constructors.len();
