@@ -8,8 +8,6 @@ default = []
 profile = []
 attribution = []
 unsafe-skip-checks = []
-# Interchangeable conversion strategies, AITP_CONV / AITP_CONV_CHECK (issue #10)
-conv = []
 
 [profile.release]
 lto = "fat"

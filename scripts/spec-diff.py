@@ -117,8 +117,6 @@ def main():
     ap.add_argument("--toolchain", default="v4.36.0")
     ap.add_argument("--only", default="", help="regex on case names")
     ap.add_argument("--no-refs", action="store_true", help="run AITP only")
-    ap.add_argument("--aitp-env", action="append", default=[], metavar="KEY=VAL",
-                    help="extra environment for every AITP mode (e.g. AITP_CONV=ext)")
     ap.add_argument("--save", action="store_true", help="copy exports to <cases>/fixtures")
     ap.add_argument("--max-fixture", type=int, default=64 * 1024, help="largest export to save")
     ap.add_argument("--timeout", type=float, default=60.0)
@@ -169,8 +167,7 @@ def main():
             raise RuntimeError(f"export of {module}.{name} failed: {r.stderr}")
         return path
 
-    extra = dict(kv.split("=", 1) for kv in args.aitp_env)
-    checkers = {m: ([str(args.binary)], {**e, **extra}) for m, e in AITP_MODES.items()}
+    checkers = {m: ([str(args.binary)], e) for m, e in AITP_MODES.items()}
     checkers.update({n: (c, {}) for n, c in refs.items()})
 
     def run(case):

@@ -2496,12 +2496,6 @@ const fn skip_checks() -> bool {
     false
 }
 
-/// The interchangeable conversion parts' counts (`conv` feature).
-#[cfg(feature = "conv")]
-pub(crate) fn conv_statistics() -> String {
-    hc::conv_statistics()
-}
-
 /// The hash-consed checker's counts, for the diagnostics.
 pub(crate) fn hc_statistics() -> String {
     use std::sync::atomic::Ordering::Relaxed;

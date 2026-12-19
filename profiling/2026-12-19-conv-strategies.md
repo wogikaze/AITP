@@ -1,19 +1,20 @@
-# Interchangeable conversion parts (2026-12-19, issue #10)
+# Interchangeable conversion parts (2026-12-19, issue #10; not adopted)
 
 The hc conversion check (`src/kernel/hc/eq.rs`) is Lean's: lazy delta
 reduction by definitional height, with β/δ/ι/ζ, function and structure
 eta, unit-like structures, proof irrelevance and universe comparison.
-Issue #10 asks to try other algorithms beside it. They are built with
-`--features conv` and chosen at run time; the default build compiles them
-out (0.99999× the instructions of the build before, below).
+Issue #10 asks to try other algorithms beside it. They were tried as a
+`conv` cargo feature chosen at run time, and removed again because none
+is faster (below). The code is in commit `0c0e388`
+(`src/kernel/hc/conv.rs`, `tests/conv.rs`); to rerun it:
 
 ```sh
-cargo build --release --features conv
+git checkout 0c0e388 && cargo build --release --features conv
 AITP_CONV=ext,trans AITP_CONV_CHECK=1 aitp input.ndjson   # any subset
 AITP_DIAG=basic ...                                        # hit counts
 ```
 
-| part | what it does | after |
+| part | what it does | in `0c0e388` |
 |---|---|---|
 | `ext` = `eta,unit` | extensionality before computation (Bauer, Haselwarter, Petković, *An extensible equality checking algorithm for dependent type theories*, LMCS 2022): once per comparison, before any unfolding, the type decides. `unit`: values of a unit-like type are equal, where unit-like is a structure whose fields are all proofs or unit-like, or a function type into one. `eta`: a structure constructor against any other value compares fields with the other side's projections instead of unfolding it | `src/kernel/hc/conv.rs` `h_ext_first` |
 | `trans` | every equality found joins a union-find (per heap tier, cleared with the equality memo), and a pair already in one class is equal without comparison | `trans_same` / `trans_union` |
@@ -23,7 +24,7 @@ AITP_DIAG=basic ...                                        # hit counts
 
 Every mode keeps all verdicts of `run-arena.py target/arena --no-large`
 (97 rejects, 140 accepts) and of the spec-diff fixtures (`cargo test
---features conv --test conv`). On the arena's 30 `outcome: either` corner
+--features conv --test conv` at `0c0e388`). On the arena's 30 `outcome: either` corner
 cases (not in the archive; exported here from their Lean sources with
 v4.36.0) only `ext` moves, and only on unit-like eta:
 
@@ -81,7 +82,7 @@ Per test, against `conv` with no part on:
 - The typed check costs at most 2.3% (`ite-taken-branch`), because the
   types it compares are mostly already in the type memo.
 
-None is adopted as the default: `ext` decides more than Lean's kernel
+None is kept: `ext` decides more than Lean's kernel
 (unit-like eta is `outcome: either`) and is not faster overall, and
 `trans` costs without a win. The `eta` ordering is the one candidate
 for a speed-up, if restricted to cases like `folded-constant` where the
