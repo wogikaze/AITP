@@ -301,6 +301,12 @@ enum DefKind {
         /// For a K-like recursor (`Eq.rec`): its constructor's indices,
         /// compiled over the parameters (`Bvar(0)` is the last parameter).
         k_indices: Option<Rc<[IrId]>>,
+        /// For a non-`Prop` 1-constructor structure recursor (`PSigma.rec`,
+        /// `Prod.rec`, `Subtype.rec`, etc.) where structure-eta applies
+        /// unconditionally: pre-compiled `Proj(ctor, i, Bvar(0))` IRs so a
+        /// non-constructor major (e.g. an opaque theorem returning `PSigma`)
+        /// still reduces lazily without forcing unused fields.
+        struct_eta_projs: Option<Rc<[IrId]>>,
         /// Bit `i` (0..64) set iff argument `i` (0..=major_at) is referenced by
         /// any rule or is the major premise.
         used_mask: u64,
@@ -1493,14 +1499,8 @@ impl Compiler {
                     self.push_ir(Ir::Stuck)
                 }
             }
-            Node::String(value) => {
-                if kernel.format_v32 {
-                    self.push_ir(Ir::Stuck)
-                } else {
-                    self.compile_string(kernel, value.as_str())
-                }
-            }
-            Node::ByteArray(_) => self.push_ir(Ir::Stuck),
+            Node::String(value) => self.compile_string(kernel, value.as_str()),
+            Node::ByteArray(value) => self.compile_byte_array(kernel, value.as_bytes()),
             Node::Local(id) => {
                 if id < H_LOCAL_MAX as usize {
                     self.push_ir(Ir::Local(id as u32))
@@ -1525,7 +1525,52 @@ impl Compiler {
         id
     }
 
+    fn compile_byte_array(&mut self, kernel: &Kernel, bytes: &[u8]) -> IrId {
+        const NAMES: [&str; 6] = [
+            "s9:ByteArrays2:mk",
+            "s5:Arrays2:mk",
+            "s5:UInt8",
+            "s5:UInt8s5:ofNat",
+            "s4:Lists3:nil",
+            "s4:Lists4:cons",
+        ];
+        if NAMES
+            .iter()
+            .any(|name| kernel.visible_constant(&Name::new(name)).is_none())
+        {
+            return self.push_ir(Ir::Stuck);
+        }
+        let [ba_mk, arr_mk, u8_ty, of_nat, nil, cons] = NAMES.map(|name| {
+            let def = self.intern_def(Name::new(name));
+            self.push_ir(Ir::Const(def))
+        });
+        let mut list = self.push_app(nil, &[u8_ty]);
+        for &b in bytes.iter().rev() {
+            let code = self.push_ir(Ir::SmallNat(u32::from(b)));
+            let elem = self.push_app(of_nat, &[code]);
+            list = self.push_app(cons, &[u8_ty, elem, list]);
+        }
+        let arr = self.push_app(arr_mk, &[u8_ty, list]);
+        self.push_app(ba_mk, &[arr])
+    }
+
     fn compile_string_uncached(&mut self, kernel: &Kernel, value: &str) -> IrId {
+        if kernel.format_v32 {
+            let Some(info) = kernel.structures.get(&Name::new(super::literal::STRING)) else {
+                return self.push_ir(Ir::Stuck);
+            };
+            if info.num_params != 0 || info.fields != 2 {
+                return self.push_ir(Ir::Stuck);
+            }
+            let ba = self.compile_byte_array(kernel, value.as_bytes());
+            if matches!(self.ir[ba.0 as usize], Ir::Stuck) {
+                return self.push_ir(Ir::Stuck);
+            }
+            let ctor_def = self.intern_def(info.ctor);
+            let head = self.push_ir(Ir::Const(ctor_def));
+            let proof = self.push_ir(Ir::Erased);
+            return self.push_app(head, &[ba, proof]);
+        }
         const NAMES: [&str; 5] = [
             "s6:Strings6:ofList",
             "s4:Char",
@@ -2644,6 +2689,28 @@ impl Compiler {
                 && ctor_params == 1
                 && rules.len() == 2
                 && k_indices.is_none();
+            let struct_eta_projs = if rec.structure.is_some()
+                && !rec.major_sort_check
+                && rec.structure_sort.is_none()
+                && rules.len() == 1
+            {
+                let (ctor_def, field_arity, _) = rules[0];
+                let bvar0 = self.push_ir(Ir::Bvar(0));
+                let projs: Rc<[IrId]> = (0..field_arity)
+                    .map(|field_idx| {
+                        self.push_ir(Ir::Proj {
+                            ctor_def,
+                            num_params: ctor_params,
+                            num_fields: field_arity,
+                            field_idx,
+                            target: bvar0,
+                        })
+                    })
+                    .collect();
+                Some(projs)
+            } else {
+                None
+            };
             self.resolving_depth -= 1;
             self.defs[def_id as usize] = DefKind::Rec {
                 before,
@@ -2654,6 +2721,7 @@ impl Compiler {
                 is_list_rec,
                 is_decidable_rec,
                 k_indices,
+                struct_eta_projs,
                 used_mask,
                 rules,
             };
@@ -3453,7 +3521,7 @@ impl FastEvalState {
             (Some(_), None) => false,
             (None, None) => false,
         };
-        let need_full_reset = self.env_len != env_len
+        let need_full_reset = env_len < self.env_len
             || self.has_nat != has_nat
             || self.has_bool != has_bool
             || order_regressed
@@ -3472,9 +3540,9 @@ impl FastEvalState {
             // Always clear transient ExprId -> IrId cache so overlay arena
             // truncations can never alias a stale ExprId.
             self.compiler.expr_cache.clear();
-            if self.order_limit != order_limit {
-                // `order_limit` grew monotonically: constants that were
-                // previously invisible (`DefKind::Stuck`) may now be visible.
+            if self.order_limit != order_limit || self.env_len != env_len {
+                // `order_limit` / `env_len` grew monotonically: constants that
+                // were previously invisible (`DefKind::Stuck`) may now be visible.
                 for (i, kind) in self.compiler.defs.iter_mut().enumerate() {
                     if matches!(kind, DefKind::Stuck) {
                         *kind = DefKind::Unresolved(self.compiler.def_names[i]);
@@ -6638,73 +6706,98 @@ impl<'a> Machine<'a> {
             }
         }
 
-        // General constructor match (including unboxed `Bool` and `Nat`).
+        // General constructor match (including unboxed `Bool` and `Nat`),
+        // falling back to structure-eta for unconditional 1-constructor
+        // structures (e.g. `PSigma.casesOn` on an opaque theorem).
         let mut single_field = H::ERASED;
-        let (ctor_def, fields_start, fields_len, use_single) =
-            if let Some(b) = major.as_bool() {
-                let c = if b {
-                    self.compiler.bool_true_def
-                } else {
-                    self.compiler.bool_false_def
-                };
-                (c, 0, 0, false)
-            } else if let Some(n) = major.as_small_nat() {
-                if !is_nat_rec {
-                    return Err(Stuck);
-                }
-                if n == 0 {
-                    (self.compiler.nat_zero_def, 0, 0, false)
-                } else {
-                    single_field = H::small_nat(n - 1);
-                    (self.compiler.nat_succ_def, 0, 1, true)
-                }
-            } else if major.is_imm() {
-                return Err(Stuck);
+        let matched = if let Some(b) = major.as_bool() {
+            let c = if b {
+                self.compiler.bool_true_def
             } else {
-                match self.heap.nodes[major.0 as usize] {
-                    Obj::App {
-                        def_id,
-                        args_start,
-                        args_len,
-                    } => {
-                        if (args_len as usize) < ctor_params {
-                            return Err(Stuck);
-                        }
-                        (
-                            def_id,
-                            args_start as usize + ctor_params,
-                            args_len as usize - ctor_params,
-                            false,
-                        )
-                    }
-                    Obj::Nat(id) if is_nat_rec => {
-                        if self.nats.is_zero(id) {
-                            (self.compiler.nat_zero_def, 0, 0, false)
-                        } else {
-                            let pred =
-                                self.nats.pred(id, &self.kernel.arena).map_err(|_| Stuck)?;
-                            single_field = if let Some(s) = self.nats.as_small(pred)
-                                && s < SMALL_NAT_LIMIT as u64
-                            {
-                                H::small_nat(s as u32)
-                            } else {
-                                self.heap.alloc(Obj::Nat(pred))
-                            };
-                            (self.compiler.nat_succ_def, 0, 1, true)
-                        }
-                    }
-                    _ => return Err(Stuck),
-                }
+                self.compiler.bool_false_def
             };
-
-        let rule_ir = match &self.compiler.defs[rec_def as usize] {
-            DefKind::Rec { rules, .. } => rules
-                .iter()
-                .find(|&&(c, arity, _)| c == ctor_def && arity as usize == fields_len)
-                .map(|&(_, _, ir)| ir),
-            _ => None,
+            Some((c, 0, 0, false))
+        } else if let Some(n) = major.as_small_nat() {
+            if !is_nat_rec {
+                return Err(Stuck);
+            }
+            if n == 0 {
+                Some((self.compiler.nat_zero_def, 0, 0, false))
+            } else {
+                single_field = H::small_nat(n - 1);
+                Some((self.compiler.nat_succ_def, 0, 1, true))
+            }
+        } else if major.is_imm() {
+            None
+        } else {
+            match self.heap.nodes[major.0 as usize] {
+                Obj::App {
+                    def_id,
+                    args_start,
+                    args_len,
+                } if (args_len as usize) >= ctor_params => Some((
+                    def_id,
+                    args_start as usize + ctor_params,
+                    args_len as usize - ctor_params,
+                    false,
+                )),
+                Obj::Nat(id) if is_nat_rec => {
+                    if self.nats.is_zero(id) {
+                        Some((self.compiler.nat_zero_def, 0, 0, false))
+                    } else {
+                        let pred = self.nats.pred(id, &self.kernel.arena).map_err(|_| Stuck)?;
+                        single_field = if let Some(s) = self.nats.as_small(pred)
+                            && s < SMALL_NAT_LIMIT as u64
+                        {
+                            H::small_nat(s as u32)
+                        } else {
+                            self.heap.alloc(Obj::Nat(pred))
+                        };
+                        Some((self.compiler.nat_succ_def, 0, 1, true))
+                    }
+                }
+                _ => None,
+            }
         };
-        let Some(rule_ir) = rule_ir else {
+
+        let (rule_ir, fields_start, fields_len, use_single) = if let Some((
+            ctor_def,
+            fs,
+            fl,
+            us,
+        )) = matched
+            && let DefKind::Rec { rules, .. } = &self.compiler.defs[rec_def as usize]
+            && let Some(ir) = rules
+                .iter()
+                .find(|&&(c, arity, _)| c == ctor_def && arity as usize == fl)
+                .map(|&(_, _, ir)| ir)
+        {
+            (ir, fs, fl, us)
+        } else if major != H::ERASED
+            && major != H::STUCK
+            && !(self.allow_locals && major.is_local_neutral())
+            && let DefKind::Rec {
+                struct_eta_projs: Some(projs),
+                rules,
+                ..
+            } = &self.compiler.defs[rec_def as usize]
+        {
+            let projs = projs.clone();
+            let rule_ir = rules[0].2;
+            let (env_start, env_len) = self.heap.push_args(&[major]);
+            let fs = self.heap.args.len();
+            let fl = projs.len();
+            self.heap.args.reserve(fl);
+            for &proj_ir in projs.iter() {
+                let th = self.heap.alloc(Obj::Thunk {
+                    ir: proj_ir,
+                    env_start,
+                    env_len,
+                });
+                self.heap.args.push(th);
+            }
+            (rule_ir, fs, fl, false)
+        } else {
             return Err(Stuck);
         };
 

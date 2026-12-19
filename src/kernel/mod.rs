@@ -2366,6 +2366,8 @@ impl Kernel {
     pub(crate) fn release_hc(&mut self) {
         self.hc = hc::Hc::with_limit(4096);
         self.hc_high = 0;
+        self.fast_eval = None;
+        self.fast_eval_open = None;
     }
 
     /// Forget the hash-consed heap if its values may refer to nodes at or

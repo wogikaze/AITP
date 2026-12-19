@@ -256,11 +256,17 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
 
     let mut kernel = Kernel::default();
     let size = SIZE_HINT.load(std::sync::atomic::Ordering::Relaxed);
-    let threads = std::env::var("AITP_THREADS")
+    let threads_env = std::env::var("AITP_THREADS")
         .ok()
-        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|value| value.parse::<usize>().ok());
+    let threads = threads_env
         .unwrap_or_else(|| default_threads(size as usize, load_only()))
         .max(1);
+    let adaptive_threads = if threads_env.is_none() && threads == 1 && size >= (256 << 10) {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    } else {
+        1
+    };
     let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
     let use_unindexed = match unindexed_override.as_deref() {
         Some("1") => true,
@@ -272,7 +278,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
     } else if size >= 4096 && std::env::var("AITP_PRESIZE").map_or(true, |value| value != "0") {
         kernel.reserve_nodes(usize::try_from(size / BYTES_PER_NODE).unwrap_or(usize::MAX));
     }
-    if threads > 1 || use_unindexed {
+    if threads > 1 || adaptive_threads > 1 || use_unindexed {
         kernel.defer_checks();
     }
     let mut count = 0;
@@ -320,7 +326,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                         Ok(added) => added,
                         Err(err) => {
                             let tasks = kernel.take_tasks();
-                            if let Some(failure) = check_parallel(kernel, tasks, threads) {
+                            if let Some(failure) = check_tasks(kernel, tasks, threads, adaptive_threads) {
                                 return Err(failure);
                             }
                             return Err(err.with_prefix(&format!("line {number}: ")));
@@ -354,7 +360,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                     // A deferred declaration before this line may fail too,
                     // and its failure comes first.
                     let tasks = kernel.take_tasks();
-                    if let Some(failure) = check_parallel(kernel, tasks, threads) {
+                    if let Some(failure) = check_tasks(kernel, tasks, threads, adaptive_threads) {
                         return Err(failure);
                     }
                     return Err(err.with_prefix(&format!("line {number}: ")));
@@ -545,7 +551,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                             Ok(added) => added,
                             Err(err) => {
                                 let tasks = kernel.take_tasks();
-                                if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
+                                if let Some(failure) = check_tasks(&mut kernel, tasks, threads, adaptive_threads) {
                                     return Err(failure);
                                 }
                                 return Err(err.with_prefix(&format!("line {}: ", *number)));
@@ -610,7 +616,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
             return Ok(count);
         }
         let tasks = kernel.take_tasks();
-        if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
+        if let Some(failure) = check_tasks(&mut kernel, tasks, threads, adaptive_threads) {
             return Err(failure);
         }
     } else {
@@ -627,12 +633,50 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
     Ok(count)
 }
 
+/// Check deferred declarations, staying single-threaded on fast small inputs
+/// (zero worker overhead / RSS) and upgrading to `adaptive_threads` workers
+/// only if checking runs long with enough independent work remaining.
+fn check_tasks(
+    kernel: &mut Kernel,
+    mut tasks: Vec<Task>,
+    threads: usize,
+    adaptive_threads: usize,
+) -> Option<Error> {
+    if tasks.is_empty() {
+        return None;
+    }
+    if threads > 1 || adaptive_threads <= 1 {
+        return check_parallel(kernel, tasks, threads);
+    }
+    let started = std::time::Instant::now();
+    let total = tasks.len();
+    for idx in 0..total {
+        if let Err(err) = kernel.check_task(&tasks[idx]) {
+            return Some(err.with_prefix(&format!("line {}: ", tasks[idx].line)));
+        }
+        if total - (idx + 1) >= 4 && started.elapsed().as_millis() >= 20 {
+            let remaining = tasks.split_off(idx + 1);
+            return check_parallel_inner(kernel, remaining, adaptive_threads, true);
+        }
+    }
+    None
+}
+
 /// Check deferred declarations on `threads` threads; the failure of the
 /// earliest failing one, as checking them in order would report.
 pub(crate) fn check_parallel(
     kernel: &mut Kernel,
+    tasks: Vec<Task>,
+    threads: usize,
+) -> Option<Error> {
+    check_parallel_inner(kernel, tasks, threads, false)
+}
+
+fn check_parallel_inner(
+    kernel: &mut Kernel,
     mut tasks: Vec<Task>,
     threads: usize,
+    force_count: bool,
 ) -> Option<Error> {
     crate::profile_span!("parallel_check");
     use std::sync::{
@@ -727,7 +771,7 @@ pub(crate) fn check_parallel(
             *failure = Some((index, err.with_prefix(&format!("line {line}: "))));
         }
     };
-    let force = force_workers();
+    let force = force_count || force_workers();
     let worker_count = if force {
         threads.min(tasks.len().max(1))
     } else {

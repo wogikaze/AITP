@@ -15,7 +15,8 @@
 //! identifiers first, then hashes, then digits.
 
 use super::{
-    arithmetic::{self, NatOp, NatRef, NatValue, TooLarge},
+    arithmetic::{NatOp, TooLarge},
+    bignat::{self, Computed, return_buf, take_buf},
     recipe::Recipe,
 };
 use crate::{
@@ -61,7 +62,7 @@ enum Lit {
     /// (`fast_eval`'s), and a truncated overlay reuses or drops their ids.
     Input(NatLit),
     Computed {
-        value: Box<BigUint>,
+        limbs: Vec<u64>,
         recipe: Recipe,
         touched: u64,
     },
@@ -177,6 +178,7 @@ pub struct NatStore {
     normal: PoolState,
     pow: PoolState,
     config: Config,
+    free_bufs: Vec<Vec<u64>>,
     pub stats: Stats,
 }
 
@@ -202,8 +204,12 @@ fn hash_small(value: u64) -> u64 {
     hash_digits((value != 0).then_some(value).into_iter())
 }
 
-fn size_of(value: &BigUint) -> usize {
-    value.bits().div_ceil(8) as usize + std::mem::size_of::<BigUint>()
+fn hash_limbs(limbs: &[u64]) -> u64 {
+    hash_digits(limbs.iter().copied())
+}
+
+fn size_of_limbs(limbs: &[u64]) -> usize {
+    limbs.len() * std::mem::size_of::<u64>() + std::mem::size_of::<Vec<u64>>()
 }
 
 impl NatStore {
@@ -216,6 +222,7 @@ impl NatStore {
             normal: PoolState::default(),
             pow: PoolState::default(),
             config,
+            free_bufs: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -247,13 +254,20 @@ impl NatStore {
         } else {
             self.pow.resident.clear();
         }
+        self.free_bufs.clear();
     }
 
     /// Bytes held by computed numbers and the tables, roughly.
     pub fn bytes(&self) -> usize {
+        let recycled: usize = self
+            .free_bufs
+            .iter()
+            .map(|b| b.capacity() * std::mem::size_of::<u64>())
+            .sum();
         self.kept_bytes
             + self.normal.bytes
             + self.pow.bytes
+            + recycled
             + self.entries.capacity() * std::mem::size_of::<Entry>()
             + self.by_hash.capacity() * 16
     }
@@ -286,7 +300,7 @@ impl NatStore {
         }
         let big = value.as_big();
         let hash = hash_big(big);
-        if let Some(id) = self.find(hash, NatRef::Big(big)) {
+        if let Some(id) = self.find_big(hash, big) {
             return id;
         }
         self.push(Lit::Input(value), hash, Pool::Kept)
@@ -298,22 +312,41 @@ impl NatStore {
             return id;
         }
         let hash = hash_small(value);
-        if let Some(id) = self.find(hash, NatRef::Small(value)) {
+        if let Some(id) = self.find_small(hash, value) {
             return id;
         }
         self.push(Lit::Small(value), hash, Pool::Kept)
     }
 
-    /// The entry with this hash and value, if it holds its digits.
-    fn find(&mut self, hash: u64, value: NatRef) -> Option<NatId> {
+    fn find_small(&mut self, hash: u64, value: u64) -> Option<NatId> {
         let &index = self.by_hash.get(&hash)?;
-        let entry = &self.entries[index as usize];
-        let same = match (&entry.lit, value) {
-            (Lit::Small(x), NatRef::Small(y)) => *x == y,
-            (Lit::Small(_), NatRef::Big(_)) | (_, NatRef::Small(_)) => false,
-            (Lit::Input(x), NatRef::Big(y)) => x.eq_big(y),
-            (Lit::Computed { value, .. }, NatRef::Big(y)) => **value == *y,
-            (Lit::Evicted(_), _) => false,
+        if !matches!(self.entries[index as usize].lit, Lit::Small(x) if x == value) {
+            return None;
+        }
+        self.touch(index);
+        Some(NatId(index))
+    }
+
+    fn find_big(&mut self, hash: u64, value: &BigUint) -> Option<NatId> {
+        let &index = self.by_hash.get(&hash)?;
+        let same = match &self.entries[index as usize].lit {
+            Lit::Input(x) => x.eq_big(value),
+            Lit::Computed { limbs, .. } => bignat::eq_biguint(limbs, value),
+            _ => false,
+        };
+        if !same {
+            return None;
+        }
+        self.touch(index);
+        Some(NatId(index))
+    }
+
+    fn find_limbs(&mut self, hash: u64, value: &[u64]) -> Option<NatId> {
+        let &index = self.by_hash.get(&hash)?;
+        let same = match &self.entries[index as usize].lit {
+            Lit::Computed { limbs, .. } => limbs.as_slice() == value,
+            Lit::Input(x) => bignat::eq_biguint(value, x.as_big()),
+            _ => false,
         };
         if !same {
             return None;
@@ -350,28 +383,29 @@ impl NatStore {
     }
 
     /// A computed number, with its recipe.
-    fn computed(&mut self, value: NatValue, recipe: Recipe) -> NatId {
-        let value = match value {
-            NatValue::Small(small) => return self.small(small),
-            NatValue::Big(value) => value,
-            NatValue::Bool(_) => unreachable!("a predicate's result is not a number"),
+    fn computed(&mut self, value: Computed, recipe: Recipe) -> NatId {
+        let limbs = match value {
+            Computed::Small(small) => return self.small(small),
+            Computed::Big(limbs) => limbs,
+            Computed::Bool(_) => unreachable!("a predicate's result is not a number"),
         };
-        let pool = self.pool_for(&value, recipe.op);
+        let pool = self.pool_for(&limbs, recipe.op);
         // Large computed intermediates are rarely duplicated or compared directly;
         // skipping full-limb hashing avoids scanning tens of KB per operation.
         let hash = if pool == Pool::Kept {
-            let h = hash_big(&value);
-            if let Some(id) = self.find(h, NatRef::Big(&value)) {
+            let h = hash_limbs(&limbs);
+            if let Some(id) = self.find_limbs(h, &limbs) {
+                return_buf(&mut self.free_bufs, limbs);
                 return id;
             }
             h
         } else {
             0
         };
-        let bytes = size_of(&value);
+        let bytes = size_of_limbs(&limbs);
         self.clock += 1;
         let lit = Lit::Computed {
-            value: Box::new(value),
+            limbs,
             recipe,
             touched: self.clock,
         };
@@ -386,14 +420,82 @@ impl NatStore {
         id
     }
 
-    fn pool_for(&self, value: &BigUint, op: NatOp) -> Pool {
-        if value.bits() <= self.config.large_bits {
+    fn pool_for(&self, limbs: &[u64], op: NatOp) -> Pool {
+        if bignat::bits(limbs) <= self.config.large_bits {
             Pool::Kept
         } else if op == NatOp::Pow {
             Pool::Pow
         } else {
             Pool::Normal
         }
+    }
+
+    fn compute_ids(&mut self, op: NatOp, left: NatId, right: NatId) -> Result<Computed, TooLarge> {
+        let mut a_small = [0u64; 1];
+        let mut b_small = [0u64; 1];
+        let mut a_tmp: Option<Vec<u64>> = None;
+        let mut b_tmp: Option<Vec<u64>> = None;
+
+        let a_slice: &[u64] = if let Some(v) = left.inline_value() {
+            if v == 0 {
+                &[]
+            } else {
+                a_small[0] = v;
+                &a_small
+            }
+        } else {
+            match &self.entries[left.0 as usize].lit {
+                Lit::Small(0) => &[],
+                Lit::Small(v) => {
+                    a_small[0] = *v;
+                    &a_small
+                }
+                Lit::Computed { limbs, .. } => limbs.as_slice(),
+                Lit::Input(nat) => {
+                    let big = nat.as_big();
+                    let mut buf = take_buf(&mut self.free_bufs, big.bits().div_ceil(64) as usize);
+                    bignat::from_biguint_into(big, &mut buf);
+                    a_tmp = Some(buf);
+                    a_tmp.as_deref().unwrap()
+                }
+                Lit::Evicted(_) => panic!("an evicted number was read without `ensure`"),
+            }
+        };
+
+        let b_slice: &[u64] = if let Some(v) = right.inline_value() {
+            if v == 0 {
+                &[]
+            } else {
+                b_small[0] = v;
+                &b_small
+            }
+        } else {
+            match &self.entries[right.0 as usize].lit {
+                Lit::Small(0) => &[],
+                Lit::Small(v) => {
+                    b_small[0] = *v;
+                    &b_small
+                }
+                Lit::Computed { limbs, .. } => limbs.as_slice(),
+                Lit::Input(nat) => {
+                    let big = nat.as_big();
+                    let mut buf = take_buf(&mut self.free_bufs, big.bits().div_ceil(64) as usize);
+                    bignat::from_biguint_into(big, &mut buf);
+                    b_tmp = Some(buf);
+                    b_tmp.as_deref().unwrap()
+                }
+                Lit::Evicted(_) => panic!("an evicted number was read without `ensure`"),
+            }
+        };
+
+        let result = bignat::compute_slices(op, a_slice, b_slice, &mut self.free_bufs);
+        if let Some(buf) = a_tmp {
+            return_buf(&mut self.free_bufs, buf);
+        }
+        if let Some(buf) = b_tmp {
+            return_buf(&mut self.free_bufs, buf);
+        }
+        result
     }
 
     /// Make a number's digits available, computing it again if it was
@@ -415,21 +517,21 @@ impl NatStore {
         }
         self.ensure_at(recipe.left, depth + 1)?;
         self.ensure_at(recipe.right, depth + 1)?;
-        let value = arithmetic::compute_ref(recipe.op, self.peek(recipe.left), self.peek(recipe.right))?;
+        let value = self.compute_ids(recipe.op, recipe.left, recipe.right)?;
         match value {
-            NatValue::Small(small) => {
+            Computed::Small(small) => {
                 self.entries[index].lit = Lit::Small(small);
                 self.entries[index].pool = Pool::Kept;
                 return Ok(());
             }
-            NatValue::Bool(_) => unreachable!("an evicted number is not a bool"),
-            NatValue::Big(value) => {
+            Computed::Bool(_) => unreachable!("an evicted number is not a bool"),
+            Computed::Big(limbs) => {
                 self.stats.replays += 1;
-                let bytes = size_of(&value);
+                let bytes = size_of_limbs(&limbs);
                 self.clock += 1;
                 let pool = self.entries[index].pool;
                 self.entries[index].lit = Lit::Computed {
-                    value: Box::new(value),
+                    limbs,
                     recipe,
                     touched: self.clock,
                 };
@@ -442,23 +544,18 @@ impl NatStore {
         Ok(())
     }
 
-    /// A number's digits, which must be available (`ensure`).
-    pub fn peek(&self, id: NatId) -> NatRef<'_> {
-        if let Some(value) = id.inline_value() {
-            return NatRef::Small(value);
-        }
-        match &self.entries[id.0 as usize].lit {
-            Lit::Small(value) => NatRef::Small(*value),
-            Lit::Input(value) => NatRef::Big(value.as_big()),
-            Lit::Computed { value, .. } => NatRef::Big(value),
-            Lit::Evicted(_) => panic!("an evicted number was read without `ensure`"),
-        }
-    }
-
     /// A number as a `BigUint`.
     pub fn value(&mut self, id: NatId, arena: &Arena) -> Result<BigUint, NatError> {
         self.ensure(id, arena)?;
-        Ok(self.peek(id).to_biguint())
+        if let Some(small) = id.inline_value() {
+            return Ok(small.into());
+        }
+        Ok(match &self.entries[id.0 as usize].lit {
+            Lit::Small(v) => (*v).into(),
+            Lit::Input(v) => v.to_biguint(),
+            Lit::Computed { limbs, .. } => bignat::to_biguint(limbs),
+            Lit::Evicted(_) => panic!("an evicted number was read without `ensure`"),
+        })
     }
 
     pub fn is_zero(&self, id: NatId) -> bool {
@@ -476,9 +573,9 @@ impl NatStore {
     ) -> Result<NatOutcome, NatError> {
         self.ensure(left, arena)?;
         self.ensure(right, arena)?;
-        let value = arithmetic::compute_ref(op, self.peek(left), self.peek(right))?;
+        let value = self.compute_ids(op, left, right)?;
         let outcome = match value {
-            NatValue::Bool(value) => NatOutcome::Bool(value),
+            Computed::Bool(value) => NatOutcome::Bool(value),
             value => NatOutcome::Nat(self.computed(value, Recipe { op, left, right })),
         };
         let keep = match outcome {
@@ -542,9 +639,12 @@ impl NatStore {
         }
         self.ensure(a, arena)?;
         self.ensure(b, arena)?;
-        let same = match (self.peek(a), self.peek(b)) {
-            (NatRef::Small(x), NatRef::Small(y)) => x == y,
-            (NatRef::Big(x), NatRef::Big(y)) => x.bits() == y.bits() && x == y,
+        let same = match (&self.entries[x].lit, &self.entries[y].lit) {
+            (Lit::Small(a), Lit::Small(b)) => a == b,
+            (Lit::Computed { limbs: a, .. }, Lit::Computed { limbs: b, .. }) => a == b,
+            (Lit::Input(a), Lit::Input(b)) => a == b || a.as_big() == b.as_big(),
+            (Lit::Computed { limbs, .. }, Lit::Input(b))
+            | (Lit::Input(b), Lit::Computed { limbs, .. }) => bignat::eq_biguint(limbs, b.as_big()),
             _ => false,
         };
         self.trim(None);
@@ -582,11 +682,15 @@ impl NatStore {
                     break;
                 };
                 let entry = &mut self.entries[index as usize];
-                let Lit::Computed { value, recipe, .. } = &entry.lit else {
+                let Lit::Computed { recipe, .. } = entry.lit else {
                     unreachable!("a resident number has its digits");
                 };
-                let bytes = size_of(value);
-                entry.lit = Lit::Evicted(*recipe);
+                let old = std::mem::replace(&mut entry.lit, Lit::Evicted(recipe));
+                let Lit::Computed { limbs, .. } = old else {
+                    unreachable!();
+                };
+                let bytes = size_of_limbs(&limbs);
+                return_buf(&mut self.free_bufs, limbs);
                 let state = self.pool(pool).unwrap();
                 state.resident.swap_remove(position);
                 state.bytes -= bytes;

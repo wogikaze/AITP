@@ -3,8 +3,12 @@
 use super::*;
 use crate::kernel::natural::NatOp;
 
-/// Steps a speculative congruence comparison may take before it is abandoned.
-const SPECULATION: u64 = 3072;
+/// Initial / minimum budget for adaptive congruence speculation.
+const SPECULATION_MIN: u64 = 512;
+/// Maximum budget for adaptive congruence speculation (handles deep trees like
+/// `perf/args-before-unfold-tree` in Θ(n) while dovetailing bounds wasted work
+/// on chains like `perf/discarded-argument-chain` to O(unfold_work)).
+const SPECULATION_MAX: u64 = 1 << 24;
 /// Steps a speculative projection-struct or projection-wrapper comparison may
 /// take before falling back to projecting the field (`perf/proj-lazy-struct`).
 const PROJ_SPECULATION: u64 = 128;
@@ -194,12 +198,28 @@ impl Kernel {
         #[cfg(any(feature = "profile", feature = "attribution"))]
         let depth = self.hc.depth;
         // Only pure structure field projections (`S.fst s`, where `len ==
-        // proj_arg`) use the tight `PROJ_SPECULATION` budget; applied typeclass
-        // methods (`HAdd.hAdd ... x y`, `HSMul.hSMul ... c x`, where
-        // `len > proj_arg`) must keep the full `SPECULATION` budget so comparing
-        // their operands does not prematurely unfold `Real`/`zsmulRec`/etc.
-        let step_cap = if congr && !is_proj_wrapper {
-            SPECULATION
+        // proj_arg`) use the tight `PROJ_SPECULATION` budget; general
+        // congruence comparisons use competitive dovetailing (exponentially
+        // backing off the threshold on expiry and recharging 2 tokens per
+        // non-speculative step so wasted work is bounded by O(unfold work)
+        // on chains while trees reach Θ(n) and succeed once).
+        let use_dovetail = congr && !is_proj_wrapper;
+        let step_cap = if use_dovetail {
+            let earned = self
+                .hc
+                .steps
+                .saturating_sub(self.hc.spec_last_step)
+                .saturating_mul(2);
+            self.hc.spec_last_step = self.hc.steps;
+            self.hc.spec_tokens = self
+                .hc
+                .spec_tokens
+                .saturating_add(earned)
+                .min(SPECULATION_MAX);
+            if self.hc.spec_tokens < self.hc.spec_threshold {
+                return Ok(None);
+            }
+            self.hc.spec_threshold
         } else {
             PROJ_SPECULATION
         };
@@ -217,6 +237,17 @@ impl Kernel {
         #[cfg(any(feature = "profile", feature = "attribution"))]
         {
             self.hc.depth = depth;
+        }
+        if use_dovetail {
+            self.hc.spec_last_step = self.hc.steps;
+            if expired {
+                self.hc.spec_tokens = 0;
+                self.hc.spec_threshold =
+                    self.hc.spec_threshold.saturating_mul(2).min(SPECULATION_MAX);
+            } else {
+                self.hc.spec_threshold = (self.hc.spec_threshold / 2).max(SPECULATION_MIN);
+                self.hc.spec_tokens = self.hc.spec_tokens.max(self.hc.spec_threshold);
+            }
         }
         if expired {
             if self.hc.steps >= STEP_LIMIT {
@@ -738,8 +769,21 @@ impl Kernel {
             {
                 return Ok(true);
             }
-            let left = self.h_core(a)?;
-            let right = self.h_core(b)?;
+            let (left, right) = if !disproved_checked
+                && !self.hc.speculating
+                && proof_tested
+                && self.h_head(a) != self.h_head(b)
+            {
+                let Some(l) = self.h_bounded_core(a)? else {
+                    continue;
+                };
+                let Some(r) = self.h_bounded_core(b)? else {
+                    continue;
+                };
+                (l, r)
+            } else {
+                (self.h_core(a)?, self.h_core(b)?)
+            };
             if left != a || right != b {
                 a = left;
                 b = right;
@@ -985,6 +1029,10 @@ impl Kernel {
     /// structure with `hasEta` whose fields are all propositions or unit-like
     /// types (Lean PR #15372 / #16896).
     fn h_is_unit_like(&mut self, mut t: V) -> R<bool> {
+        let orig = t;
+        if let Some(&cached) = self.hc.unit_like.get(&orig) {
+            return Ok(cached);
+        }
         self.h_start()?;
         let res = (|| -> R<bool> {
             t = self.h_whnf(t)?;
@@ -993,6 +1041,11 @@ impl Kernel {
                     return Ok(false);
                 };
                 return Ok(matches!(self.h_structure(i_name), Some((_, 0))));
+            }
+            if t != orig
+                && let Some(&cached) = self.hc.unit_like.get(&t)
+            {
+                return Ok(cached);
             }
             while let Pi(d, s) = self.h_node(t) {
                 let x = self.h_eigen(d, self.h_top(t));
@@ -1028,6 +1081,9 @@ impl Kernel {
             Ok(true)
         })();
         self.h_finish();
+        if let Ok(yes) = res {
+            self.hc.unit_like.insert(orig, yes);
+        }
         res
     }
 
@@ -1190,6 +1246,33 @@ impl Kernel {
             return Ok(None);
         }
         r
+    }
+
+    /// One `h_core` reduction bounded to 32,768 steps so a single expensive
+    /// recursor major premise cannot burn millions of HC steps before
+    /// `fast_eval_disprove_{closed,open}` gets a chance to run.
+    fn h_bounded_core(&mut self, x: V) -> R<Option<V>> {
+        let (budget, speculating) = (self.hc.budget, self.hc.speculating);
+        #[cfg(any(feature = "profile", feature = "attribution"))]
+        let depth = self.hc.depth;
+        let limit = (self.hc.steps + 32_768).min(budget);
+        self.hc.budget = limit;
+        self.hc.speculating = true;
+        let r = self.h_core(x);
+        let expired = self.hc.steps >= limit;
+        self.hc.budget = budget;
+        self.hc.speculating = speculating;
+        #[cfg(any(feature = "profile", feature = "attribution"))]
+        {
+            self.hc.depth = depth;
+        }
+        if expired {
+            if self.hc.steps >= budget {
+                stop!();
+            }
+            return Ok(None);
+        }
+        r.map(Some)
     }
 
     /// The weak head normal form of `x` within a speculation budget: `None`

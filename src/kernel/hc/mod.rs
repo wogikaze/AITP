@@ -1193,6 +1193,8 @@ pub(super) struct Hc {
     equal0: EqualMap,
     equal1: EqualMap,
     checked_binders: HashMap<V, V>,
+    /// Memoized `h_is_unit_like` results (cleared whenever Tier 1 resets).
+    unit_like: crate::hash::HashMap<V, bool>,
     univ_done: SubCache,
     levels_done: SubCache,
     univ_eq: HashMap<(Univ, Univ), bool>,
@@ -1208,6 +1210,11 @@ pub(super) struct Hc {
     /// limit, or a speculation's.
     budget: u64,
     speculating: bool,
+    /// Dovetailing token bucket & exponential-backoff threshold for congruence
+    /// speculation (`h_speculate`).
+    spec_tokens: u64,
+    spec_threshold: u64,
+    spec_last_step: u64,
     /// Closed numbers the fast evaluator may still compute in this
     /// declaration: it does not share work between calls, so many calls on
     /// related numbers redo what the heap would share.
@@ -1304,6 +1311,7 @@ impl Hc {
             equal0: EqualMap::new(),
             equal1: EqualMap::new(),
             checked_binders: HashMap::default(),
+            unit_like: crate::hash::HashMap::default(),
             univ_done: SubCache::new(sub_bits),
             levels_done: SubCache::new(sub_bits),
             univ_eq: HashMap::default(),
@@ -1314,6 +1322,9 @@ impl Hc {
             steps: 0,
             budget: STEP_LIMIT,
             speculating: false,
+            spec_tokens: 0,
+            spec_threshold: 512,
+            spec_last_step: 0,
             computations: 0,
             #[cfg(any(feature = "profile", feature = "attribution"))]
             depth: 0,
@@ -1360,6 +1371,11 @@ impl Hc {
         self.equal0.clear_or_shrink(65536);
         self.equal1.clear_or_shrink(32768);
         clear_or_shrink(&mut self.checked_binders, 16384);
+        if self.unit_like.capacity() > 4096 {
+            self.unit_like = crate::hash::HashMap::default();
+        } else {
+            self.unit_like.clear();
+        }
         self.univ_done.clear();
         self.levels_done.clear();
         if self.free_stack.capacity() > 4096 {
@@ -1376,6 +1392,11 @@ impl Hc {
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal1.clear_or_shrink(65536);
         clear_or_shrink(&mut self.checked_binders, 16384);
+        if self.unit_like.capacity() > 4096 {
+            self.unit_like = crate::hash::HashMap::default();
+        } else {
+            self.unit_like.clear();
+        }
     }
 
     /// Rewind Tier 1 back to `(v1_mark, a1_mark, r1_mark)`, preserving all
@@ -1387,6 +1408,11 @@ impl Hc {
         self.equal1.retain_below(v1_mark, 65536);
         clear_or_shrink(&mut self.replaced, 16384);
         clear_or_shrink(&mut self.checked_binders, 16384);
+        if self.unit_like.capacity() > 4096 {
+            self.unit_like = crate::hash::HashMap::default();
+        } else {
+            self.unit_like.clear();
+        }
         self.heap.rollback_tier1(v1_mark, a1_mark, r1_mark);
     }
 
@@ -1715,6 +1741,9 @@ impl Kernel {
         }
         self.hc.budget = STEP_LIMIT;
         self.hc.speculating = false;
+        self.hc.spec_threshold = 512;
+        self.hc.spec_tokens = 512;
+        self.hc.spec_last_step = 0;
         self.hc.computations = COMPUTATIONS;
     }
 

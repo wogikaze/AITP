@@ -691,8 +691,14 @@ impl Kernel {
         }
         if len == 1 && n == names.succ {
             let b = self.h_slice(v)[0];
-            let Some(y) = self.h_number(b)? else {
-                return Ok(None);
+            let y = match self.h_node(b) {
+                Nat(k) => k,
+                Const(k, _) if k == names.zero => NatLit::ZERO,
+                _ if self.h_top(b) != 0 => return Ok(None),
+                _ => match self.h_number(b)? {
+                    Some(k) => k,
+                    None => return Ok(None),
+                },
             };
             let r = match y.to_u64() {
                 Some(k) if k < u64::MAX => NatLit::from_u64(k + 1),
@@ -740,11 +746,34 @@ impl Kernel {
                 NatValue::Bool(b) => self.h_boolean(b)?,
             });
         }
+        if self.hc.speculating {
+            const SPEC_BIG_BITS: u64 = 4096;
+            let too_big = (!x.is_inline() && x.bits() > SPEC_BIG_BITS)
+                || (!y.is_inline() && y.bits() > SPEC_BIG_BITS)
+                || (op == NatOp::Shl
+                    && !x.is_zero()
+                    && y.to_u64()
+                        .is_none_or(|s| x.bits().saturating_add(s) > SPEC_BIG_BITS))
+                || (op == NatOp::Pow
+                    && x.bits() > 1
+                    && y.to_u64()
+                        .is_none_or(|e| e.saturating_mul(x.bits() - 1) > SPEC_BIG_BITS));
+            if too_big {
+                self.hc.steps = self.hc.budget;
+                stop!();
+            }
+        }
         let Ok(r) = arithmetic::compute(op, &x.to_biguint(), &y.to_biguint()) else {
             stop!()
         };
         Ok(match r {
-            NatResult::Nat(n) => self.h_v(Nat(NatLit::from_big(n))),
+            NatResult::Nat(n) => {
+                if self.hc.speculating && n.bits() > 4096 {
+                    self.hc.steps = self.hc.budget;
+                    stop!();
+                }
+                self.h_v(Nat(NatLit::from_big(n)))
+            }
             NatResult::Bool(b) => self.h_boolean(b)?,
         })
     }

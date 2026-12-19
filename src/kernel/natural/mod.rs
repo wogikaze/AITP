@@ -4,6 +4,7 @@
 //! recipe (`recipe`).
 
 pub mod arithmetic;
+mod bignat;
 pub mod recipe;
 pub mod store;
 #[cfg(test)]

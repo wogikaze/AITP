@@ -70,20 +70,16 @@ pub enum NatResult {
 pub struct TooLarge(pub NatOp);
 
 /// A number given either as a machine word or as a big number.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub enum NatRef<'a> {
     Small(u64),
+    #[allow(dead_code)]
     Big(&'a BigUint),
 }
 
+#[cfg(test)]
 impl NatRef<'_> {
-    pub fn to_biguint(self) -> BigUint {
-        match self {
-            Self::Small(n) => n.into(),
-            Self::Big(n) => n.clone(),
-        }
-    }
-
     pub fn as_small(self) -> Option<u64> {
         match self {
             Self::Small(n) => Some(n),
@@ -96,6 +92,7 @@ impl NatRef<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NatValue {
     Small(u64),
+    #[allow(dead_code)]
     Big(BigUint),
     Bool(bool),
 }
@@ -157,6 +154,7 @@ pub fn compute(op: NatOp, a: &BigUint, b: &BigUint) -> Result<NatResult, TooLarg
 /// Evaluate a native operation, on machine words when both operands and the
 /// result fit, with direct mixed `(Big, u64)` fast paths before falling back
 /// to full `BigUint` arithmetic.
+#[cfg(test)]
 pub fn compute_ref(op: NatOp, a: NatRef, b: NatRef) -> Result<NatValue, TooLarge> {
     if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
         if let Some(result) = compute_small(op, x, y) {
@@ -202,6 +200,7 @@ pub fn compute_ref(op: NatOp, a: NatRef, b: NatRef) -> Result<NatValue, TooLarge
     })
 }
 
+#[cfg(test)]
 #[inline]
 fn from_big(value: BigUint) -> NatValue {
     match value.to_u64() {
@@ -210,6 +209,7 @@ fn from_big(value: BigUint) -> NatValue {
     }
 }
 
+#[cfg(test)]
 fn compute_big_small(op: NatOp, a: &BigUint, b: u64) -> Result<NatValue, TooLarge> {
     Ok(match op {
         NatOp::Add => NatValue::Big(a + b),
@@ -264,6 +264,7 @@ fn compute_big_small(op: NatOp, a: &BigUint, b: u64) -> Result<NatValue, TooLarg
     })
 }
 
+#[cfg(test)]
 fn compute_small_big(op: NatOp, a: u64, b: &BigUint) -> Result<NatValue, TooLarge> {
     Ok(match op {
         NatOp::Add => NatValue::Big(b + a),
