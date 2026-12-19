@@ -4,7 +4,7 @@ use super::*;
 use crate::kernel::natural::NatOp;
 
 /// Initial / minimum budget for adaptive congruence speculation.
-const SPECULATION_MIN: u64 = 512;
+const SPECULATION_MIN: u64 = 2048;
 /// Maximum budget for adaptive congruence speculation (handles deep trees like
 /// `perf/args-before-unfold-tree` in Θ(n) while dovetailing bounds wasted work
 /// on chains like `perf/discarded-argument-chain` to O(unfold_work)).

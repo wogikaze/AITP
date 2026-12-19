@@ -393,12 +393,13 @@ impl Kernel {
         Ok(result)
     }
 
-    /// The native operation implemented by a constant, provided the
-    /// environment declares it with the canonical signature.
-    pub(super) fn native_operation(&self, name: &Name) -> Option<NatOp> {
+    /// The native operation whose name and type signature match `name`,
+    /// before checking whether its definition body has been verified.
+    pub(super) fn native_signature_ok(&self, name: &Name) -> Option<NatOp> {
         let op = NatOp::from_field(name.as_str().strip_prefix("s3:Nat")?)?;
         let decl = self.visible_constant(name)?;
-        if !decl.params.is_empty()
+        if decl.value.is_none()
+            || !decl.params.is_empty()
             || !self.has_nat()
             || self.visible_constant(&Name::new(NAT)).is_none()
             || self.unsafe_constants.contains(name)
@@ -441,6 +442,14 @@ impl Kernel {
             return None;
         }
         Some(op)
+    }
+
+    /// The native operation implemented by a constant, provided the
+    /// environment declares it with the canonical signature and its definition
+    /// has been verified against Lean's standard structural equations.
+    pub(super) fn native_operation(&self, name: &Name) -> Option<NatOp> {
+        let op = self.native_signature_ok(name)?;
+        ((self.verified_nat_ops & (1u16 << (op as u8))) != 0).then_some(op)
     }
 
     fn reduce_native_uncached(&mut self, term: ExprId, depth: usize) -> Result<Option<ExprId>> {
@@ -589,6 +598,7 @@ mod tests {
         let sort = k.intern(Node::Sort(Univ::ONE));
         k.register(Name::new(NAT), Params::EMPTY, sort, None, false, false);
         k.canonical_nat = true;
+        k.verified_nat_ops |= 1u16 << (NatOp::Add as u8);
         let nat = k.literal_type(NAT).unwrap();
         let unary = k.intern(Node::Pi(nat, nat));
         let binary = k.intern(Node::Pi(nat, unary));

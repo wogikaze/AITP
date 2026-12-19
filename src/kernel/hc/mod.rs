@@ -1323,7 +1323,7 @@ impl Hc {
             budget: STEP_LIMIT,
             speculating: false,
             spec_tokens: 0,
-            spec_threshold: 512,
+            spec_threshold: 2048,
             spec_last_step: 0,
             computations: 0,
             #[cfg(any(feature = "profile", feature = "attribution"))]
@@ -1526,6 +1526,244 @@ impl Kernel {
         self.hc_begin();
         let result = self.hc_declaration(params, ty, value, theorem);
         self.hc_end(name, result)
+    }
+
+    /// Verify that a `Nat.*` definition satisfies Lean's defining structural
+    /// equations before enabling native arithmetic for it (prevents unsound
+    /// native reduction on a hostile prelude such as `bad-prelude/nat-add-native`).
+    pub(super) fn hc_verify_nat_op(&mut self, name: Name, op: crate::kernel::natural::NatOp) -> bool {
+        use crate::kernel::natural::NatOp;
+        self.with_own_heap(|k| {
+            k.hc_begin();
+            k.hc.budget = k.hc.steps.saturating_add(16_384);
+            let saved_limit = k.order_limit.take();
+            let ok = (|| -> R<bool> {
+                let names = k.hc_names();
+                let nat_ty = k.h_v(Const(names.nat, Levels::EMPTY));
+                let f = k.h_v(Const(name, Levels::EMPTY));
+                let zero = k.h_v(Const(names.zero, Levels::EMPTY));
+                let succ_c = k.h_v(Const(names.succ, Levels::EMPTY));
+                let a = k.h_eigen(nat_ty, 0);
+                let b = k.h_eigen(nat_ty, k.h_top(a));
+                let succ_a = k.h_apps(succ_c, &[a]);
+                let succ_b = k.h_apps(succ_c, &[b]);
+                let lit = |k: &mut Self, n: u64| k.h_v(Nat(NatLit::from_u64(n)));
+                let app2 = |k: &mut Self, g: V, x: V, y: V| k.h_apps(g, &[x, y]);
+                let app1 = |k: &mut Self, g: V, x: V| k.h_apps(g, &[x]);
+                let has_op = |k: &Self, dep: NatOp| {
+                    (k.verified_nat_ops & (1u16 << (dep as u8))) != 0
+                };
+                match op {
+                    NatOp::Add => {
+                        let fa0 = app2(k, f, a, zero);
+                        let fasb = app2(k, f, a, succ_b);
+                        let fab = app2(k, f, a, b);
+                        let s_fab = app1(k, succ_c, fab);
+                        if k.h_eq(fa0, a)? && k.h_eq(fasb, s_fab)? {
+                            return Ok(true);
+                        }
+                        let f0b = app2(k, f, zero, b);
+                        let fsab = app2(k, f, succ_a, b);
+                        Ok(k.h_eq(f0b, b)? && k.h_eq(fsab, s_fab)?)
+                    }
+                    NatOp::Sub => {
+                        let fa0 = app2(k, f, a, zero);
+                        if !k.h_eq(fa0, a)? {
+                            return Ok(false);
+                        }
+                        let fasb = app2(k, f, a, succ_b);
+                        let fab = app2(k, f, a, b);
+                        let pred_name = Name::new("s3:Nats4:pred");
+                        if k.visible_constant(&pred_name).is_some() {
+                            let pred = k.h_v(Const(pred_name, Levels::EMPTY));
+                            let p0 = app1(k, pred, zero);
+                            let psa = app1(k, pred, succ_a);
+                            let pfab = app1(k, pred, fab);
+                            if k.h_eq(p0, zero)? && k.h_eq(psa, a)? && k.h_eq(fasb, pfab)? {
+                                return Ok(true);
+                            }
+                        }
+                        let f0sb = app2(k, f, zero, succ_b);
+                        let fsasb = app2(k, f, succ_a, succ_b);
+                        Ok(k.h_eq(f0sb, zero)? && k.h_eq(fsasb, fab)?)
+                    }
+                    NatOp::Mul => {
+                        if !has_op(k, NatOp::Add) {
+                            return Ok(false);
+                        }
+                        let add = k.h_v(Const(Name::new("s3:Nats3:add"), Levels::EMPTY));
+                        let fa0 = app2(k, f, a, zero);
+                        let fasb = app2(k, f, a, succ_b);
+                        let fab = app2(k, f, a, b);
+                        let rhs1 = app2(k, add, fab, a);
+                        let rhs2 = app2(k, add, a, fab);
+                        if k.h_eq(fa0, zero)? && (k.h_eq(fasb, rhs1)? || k.h_eq(fasb, rhs2)?) {
+                            return Ok(true);
+                        }
+                        let f0b = app2(k, f, zero, b);
+                        let fsab = app2(k, f, succ_a, b);
+                        let rhs3 = app2(k, add, fab, b);
+                        let rhs4 = app2(k, add, b, fab);
+                        Ok(k.h_eq(f0b, zero)? && (k.h_eq(fsab, rhs3)? || k.h_eq(fsab, rhs4)?))
+                    }
+                    NatOp::Pow => {
+                        if !has_op(k, NatOp::Mul) {
+                            return Ok(false);
+                        }
+                        let mul = k.h_v(Const(Name::new("s3:Nats3:mul"), Levels::EMPTY));
+                        let one = lit(k, 1);
+                        let fa0 = app2(k, f, a, zero);
+                        let fasb = app2(k, f, a, succ_b);
+                        let fab = app2(k, f, a, b);
+                        let rhs1 = app2(k, mul, fab, a);
+                        let rhs2 = app2(k, mul, a, fab);
+                        Ok(k.h_eq(fa0, one)? && (k.h_eq(fasb, rhs1)? || k.h_eq(fasb, rhs2)?))
+                    }
+                    NatOp::Beq => {
+                        let yes = k.h_boolean(true)?;
+                        let no = k.h_boolean(false)?;
+                        let f00 = app2(k, f, zero, zero);
+                        let f0sb = app2(k, f, zero, succ_b);
+                        let fsa0 = app2(k, f, succ_a, zero);
+                        let fsasb = app2(k, f, succ_a, succ_b);
+                        let fab = app2(k, f, a, b);
+                        Ok(k.h_eq(f00, yes)?
+                            && k.h_eq(f0sb, no)?
+                            && k.h_eq(fsa0, no)?
+                            && k.h_eq(fsasb, fab)?)
+                    }
+                    NatOp::Ble => {
+                        let yes = k.h_boolean(true)?;
+                        let no = k.h_boolean(false)?;
+                        let f0b = app2(k, f, zero, b);
+                        let fsa0 = app2(k, f, succ_a, zero);
+                        let fsasb = app2(k, f, succ_a, succ_b);
+                        let fab = app2(k, f, a, b);
+                        Ok(k.h_eq(f0b, yes)? && k.h_eq(fsa0, no)? && k.h_eq(fsasb, fab)?)
+                    }
+                    NatOp::Shl => {
+                        let fa0 = app2(k, f, a, zero);
+                        if !k.h_eq(fa0, a)? {
+                            return Ok(false);
+                        }
+                        let fasb = app2(k, f, a, succ_b);
+                        let fab = app2(k, f, a, b);
+                        if has_op(k, NatOp::Mul) {
+                            let mul = k.h_v(Const(Name::new("s3:Nats3:mul"), Levels::EMPTY));
+                            let two = lit(k, 2);
+                            let two_a = app2(k, mul, two, a);
+                            let a_two = app2(k, mul, a, two);
+                            let r1 = app2(k, f, two_a, b);
+                            let r2 = app2(k, f, a_two, b);
+                            let r3 = app2(k, mul, two, fab);
+                            let r4 = app2(k, mul, fab, two);
+                            if k.h_eq(fasb, r1)?
+                                || k.h_eq(fasb, r2)?
+                                || k.h_eq(fasb, r3)?
+                                || k.h_eq(fasb, r4)?
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        if has_op(k, NatOp::Add) {
+                            let add = k.h_v(Const(Name::new("s3:Nats3:add"), Levels::EMPTY));
+                            let aa = app2(k, add, a, a);
+                            let r1 = app2(k, f, aa, b);
+                            let r2 = app2(k, add, fab, fab);
+                            if k.h_eq(fasb, r1)? || k.h_eq(fasb, r2)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    NatOp::Shr => {
+                        let fa0 = app2(k, f, a, zero);
+                        if !k.h_eq(fa0, a)? {
+                            return Ok(false);
+                        }
+                        if has_op(k, NatOp::Div) {
+                            let div = k.h_v(Const(Name::new("s3:Nats3:div"), Levels::EMPTY));
+                            let two = lit(k, 2);
+                            let fasb = app2(k, f, a, succ_b);
+                            let fab = app2(k, f, a, b);
+                            let a_div_2 = app2(k, div, a, two);
+                            let r1 = app2(k, f, a_div_2, b);
+                            let r2 = app2(k, div, fab, two);
+                            if k.h_eq(fasb, r1)? || k.h_eq(fasb, r2)? {
+                                return Ok(true);
+                            }
+                        }
+                        let (l7, l1, l3) = (lit(k, 7), lit(k, 1), lit(k, 3));
+                        let f71 = app2(k, f, l7, l1);
+                        Ok(k.h_eq(f71, l3)?)
+                    }
+                    NatOp::Div => {
+                        let (l7, l2, l3, l0) = (lit(k, 7), lit(k, 2), lit(k, 3), zero);
+                        let fa0 = app2(k, f, a, l0);
+                        let f72 = app2(k, f, l7, l2);
+                        let f03 = app2(k, f, l0, l3);
+                        Ok(k.h_eq(fa0, l0)? && k.h_eq(f72, l3)? && k.h_eq(f03, l0)?)
+                    }
+                    NatOp::Mod => {
+                        let (l7, l2, l1, l6, l3) =
+                            (lit(k, 7), lit(k, 2), lit(k, 1), lit(k, 6), lit(k, 3));
+                        let f0b = app2(k, f, zero, b);
+                        let f70 = app2(k, f, l7, zero);
+                        let f72 = app2(k, f, l7, l2);
+                        let f63 = app2(k, f, l6, l3);
+                        Ok(k.h_eq(f0b, zero)?
+                            && k.h_eq(f70, l7)?
+                            && k.h_eq(f72, l1)?
+                            && k.h_eq(f63, zero)?)
+                    }
+                    NatOp::Gcd => {
+                        let (l12, l8, l4, l7, l5, l1) = (
+                            lit(k, 12),
+                            lit(k, 8),
+                            lit(k, 4),
+                            lit(k, 7),
+                            lit(k, 5),
+                            lit(k, 1),
+                        );
+                        let f05 = app2(k, f, zero, l5);
+                        let f12_8 = app2(k, f, l12, l8);
+                        let f7_5 = app2(k, f, l7, l5);
+                        Ok(k.h_eq(f05, l5)? && k.h_eq(f12_8, l4)? && k.h_eq(f7_5, l1)?)
+                    }
+                    NatOp::And => {
+                        let (l6, l3, l2, l5, l1) =
+                            (lit(k, 6), lit(k, 3), lit(k, 2), lit(k, 5), lit(k, 1));
+                        let f05 = app2(k, f, zero, l5);
+                        let f63 = app2(k, f, l6, l3);
+                        let f53 = app2(k, f, l5, l3);
+                        Ok(k.h_eq(f05, zero)? && k.h_eq(f63, l2)? && k.h_eq(f53, l1)?)
+                    }
+                    NatOp::Or => {
+                        let (l6, l3, l7, l4, l1, l5) = (
+                            lit(k, 6),
+                            lit(k, 3),
+                            lit(k, 7),
+                            lit(k, 4),
+                            lit(k, 1),
+                            lit(k, 5),
+                        );
+                        let f05 = app2(k, f, zero, l5);
+                        let f63 = app2(k, f, l6, l3);
+                        let f41 = app2(k, f, l4, l1);
+                        Ok(k.h_eq(f05, l5)? && k.h_eq(f63, l7)? && k.h_eq(f41, l5)?)
+                    }
+                    NatOp::Xor => {
+                        let (l6, l3, l5) = (lit(k, 6), lit(k, 3), lit(k, 5));
+                        let f05 = app2(k, f, zero, l5);
+                        let f63 = app2(k, f, l6, l3);
+                        let f55 = app2(k, f, l5, l5);
+                        Ok(k.h_eq(f05, l5)? && k.h_eq(f63, l5)? && k.h_eq(f55, zero)?)
+                    }
+                }
+            })();
+            k.order_limit = saved_limit;
+            ok.unwrap_or(false)
+        })
     }
 
     /// Run `f` on a fresh isolated heap dropped immediately after use so
@@ -1741,8 +1979,8 @@ impl Kernel {
         }
         self.hc.budget = STEP_LIMIT;
         self.hc.speculating = false;
-        self.hc.spec_threshold = 512;
-        self.hc.spec_tokens = 512;
+        self.hc.spec_threshold = 2048;
+        self.hc.spec_tokens = 2048;
         self.hc.spec_last_step = 0;
         self.hc.computations = COMPUTATIONS;
     }

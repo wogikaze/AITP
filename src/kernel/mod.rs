@@ -155,6 +155,7 @@ pub struct Seed {
     unsafe_constants: Arc<HashSet<Name>>,
     partial_constants: Arc<HashSet<Name>>,
     canonical_nat: bool,
+    verified_nat_ops: u16,
     format_v32: bool,
     fuel_limit: Option<usize>,
     susz_ctx: Option<Arc<crate::reader::susz::SuszProofContext>>,
@@ -311,6 +312,7 @@ pub struct Kernel {
     erased_whnf_cache: HashMap<ExprId, ExprId>,
     erased_cheap_cache: HashMap<ExprId, ExprId>,
     canonical_nat: bool,
+    verified_nat_ops: u16,
     native_cache: HashMap<ExprId, ExprId>,
     fuel_limit: Option<usize>,
     locals: Vec<(ExprId, Option<ExprId>)>,
@@ -743,6 +745,15 @@ impl Kernel {
             prop_arity: 0,
             proof_class: 0,
         };
+        if check_native
+            && native_op.is_none()
+            && let Some(op) = self.native_signature_ok(&name)
+            && self.hc_verify_nat_op(name, op)
+        {
+            self.verified_nat_ops |= 1u16 << (op as u8);
+            self.local_fast[idx].native_op = Some(op);
+            self.local_fast[idx].flags |= FLAG_NATIVE;
+        }
         if unfold {
             self.deferred_fast_defs.push(name);
         }
@@ -1296,6 +1307,14 @@ impl Kernel {
             prop_arity,
             proof_class,
         };
+        if native_op.is_none()
+            && let Some(op) = self.native_signature_ok(&name)
+            && self.hc_verify_nat_op(name, op)
+        {
+            self.verified_nat_ops |= 1u16 << (op as u8);
+            self.local_fast[idx].native_op = Some(op);
+            self.local_fast[idx].flags |= FLAG_NATIVE;
+        }
     }
 
     /// Classify a safe constant's return sort and proof-irrelevance class from
@@ -2111,6 +2130,7 @@ impl Kernel {
             unsafe_constants: self.unsafe_constants.clone(),
             partial_constants: self.partial_constants.clone(),
             canonical_nat: self.canonical_nat,
+            verified_nat_ops: self.verified_nat_ops,
             format_v32: self.format_v32,
             fuel_limit: self.fuel_limit,
             susz_ctx: self.susz_ctx.clone(),
@@ -2173,6 +2193,7 @@ impl Kernel {
             unsafe_constants: seed.unsafe_constants.clone(),
             partial_constants: seed.partial_constants.clone(),
             canonical_nat: seed.canonical_nat,
+            verified_nat_ops: seed.verified_nat_ops,
             format_v32: seed.format_v32,
             fuel_limit: seed.fuel_limit,
             susz_ctx: seed.susz_ctx.clone(),

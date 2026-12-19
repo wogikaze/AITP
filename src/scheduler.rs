@@ -66,8 +66,10 @@ fn default_threads(size: usize, skip: bool) -> usize {
     let all = std::thread::available_parallelism().map_or(1, |n| n.get().min(24));
     if skip || size == 0 {
         all.min(8)
-    } else if size >= (2 << 20) {
+    } else if size >= (512 << 20) {
         all.min(8)
+    } else if size >= (2 << 20) {
+        all.min(4)
     } else {
         1
     }
@@ -262,7 +264,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
     let threads = threads_env
         .unwrap_or_else(|| default_threads(size as usize, load_only()))
         .max(1);
-    let adaptive_threads = if threads_env.is_none() && threads == 1 && size >= (256 << 10) {
+    let adaptive_threads = if threads_env.is_none() && threads == 1 && size >= (512 << 10) {
         std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
     } else {
         1
