@@ -100,11 +100,28 @@ impl Kernel {
 
     #[inline(never)]
     fn h_eq_after_miss(&mut self, a: V, b: V, lo: V, hi: V) -> R<bool> {
+        let v1_mark = self.hc.heap.vals1;
+        let a1_mark = self.hc.heap.args1_len;
+        let r1_mark = self.hc.heap.rows1;
+        debug_assert!(lo < v1_mark && hi < v1_mark);
         self.h_start()?;
         let compared = self.h_compare(a, b);
         observe!(self.decision(a, Some(b), "", "compare", match &compared {
             Ok(true) => "eq", Ok(false) => "neq", Err(_) => "stop",
         }););
+        let cur_v1 = self.hc.heap.vals1 - heap::TIER1_VAL;
+        let cur_a1 = self.hc.heap.args1_len - heap::TIER1_ARGS;
+        let dv1 = self.hc.heap.vals1 - v1_mark;
+        let da1 = self.hc.heap.args1_len - a1_mark;
+        let keep_v1 = v1_mark - heap::TIER1_VAL;
+        let keep_a1 = a1_mark - heap::TIER1_ARGS;
+        // Reclaim giant transient Tier 1 spikes produced inside a single
+        // `h_eq` call (amortized: delta >= keep / 4 so rehash cost is O(total)).
+        if (cur_v1 >= 3_000_000 && dv1 >= 786_432 && dv1.saturating_mul(4) >= keep_v1)
+            || (cur_a1 >= 12_000_000 && da1 >= 3_145_728 && da1.saturating_mul(4) >= keep_a1)
+        {
+            self.hc.rollback_tier1(v1_mark, a1_mark, r1_mark);
+        }
         let yes = compared?;
         self.h_finish();
         self.hc.equal_insert(lo, hi, yes);

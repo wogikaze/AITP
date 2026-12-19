@@ -1235,6 +1235,13 @@ impl Arena {
         self.evict_start_ie
     }
 
+    /// Whether the base arena's expression nodes are backed by an evictable
+    /// `O_TMPFILE` slab.
+    #[inline]
+    pub(crate) fn is_file_backed(&self) -> bool {
+        self.nodes.bulk_slabs.last().is_some_and(|s| s.file_backed)
+    }
+
     #[inline]
     pub(crate) fn is_unindexed_base(&self) -> bool {
         self.base.is_none() && self.unindexed

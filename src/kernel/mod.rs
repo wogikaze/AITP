@@ -178,6 +178,10 @@ impl Seed {
         self.arena.evict_start_ie()
     }
 
+    pub(crate) fn arena_is_file_backed(&self) -> bool {
+        self.arena.is_file_backed()
+    }
+
     /// Evict completed expression nodes (when file-backed) and lazily-
     /// recomputable metadata pages in `[start_ie..end_ie)`.
     pub(crate) fn evict_arena_range(&self, start_ie: usize, end_ie: usize) {
@@ -1956,7 +1960,7 @@ impl Kernel {
             arena.drop_index();
         }
         if arena.evict_start_ie() == 0 {
-            arena.evict_nodes_range(524_288, arena.checkpoint());
+            arena.evict_checked_range(524_288, arena.checkpoint());
         }
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
@@ -1997,7 +2001,10 @@ impl Kernel {
             );
         }
         let heap_limit = hc::heap_limit_for(arena.checkpoint(), threads) as u32;
-        if self.susz_ctx.is_none() && self.ndjson_ctx.is_none() && arena.checkpoint() >= 1_000_000 {
+        if self.susz_ctx.as_ref().is_none_or(|c| !c.needs_name_interner())
+            && self.ndjson_ctx.is_none()
+            && arena.checkpoint() >= 1_000_000
+        {
             let mut keep_names: Vec<Name> = Vec::with_capacity(
                 self.recursors.len() + self.inductives.len() + self.structures.len() + 64,
             );

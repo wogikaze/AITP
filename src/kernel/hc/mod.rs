@@ -664,6 +664,47 @@ impl ValueCache {
             self.dirty = any_kept;
         }
     }
+
+    /// Drop cached evaluations referencing Tier 1 values `>= v1_mark` or
+    /// Tier 1 environment rows `>= r1_mark`, shrinking back to `base_bits` if
+    /// the surviving Tier 1 is below the growth threshold.
+    #[cold]
+    #[inline(never)]
+    fn clear_tier1_above(&mut self, v1_mark: V, r1_mark: Env) {
+        let base_want = 1usize << self.base_bits;
+        let shrink = (v1_mark - heap::TIER1_VAL) < (1 << 20) && self.slots.len() > base_want;
+        if shrink {
+            let mut next: Box<[(u64, V)]> = zeroed_table(base_want).into_boxed_slice();
+            let shift = 64 - self.base_bits;
+            let mut any_kept = false;
+            if self.dirty {
+                for &(k, v) in self.slots.iter() {
+                    if v != 0 && v < v1_mark && (k as u32) < r1_mark {
+                        let p = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize;
+                        unsafe { *next.get_unchecked_mut(p) = (k, v) };
+                        any_kept = true;
+                    }
+                }
+            }
+            self.slots = next;
+            self.shift = shift;
+            self.dirty = any_kept;
+            return;
+        }
+        if self.dirty {
+            let mut any_kept = false;
+            for slot in self.slots.iter_mut() {
+                if slot.1 != 0 {
+                    if slot.1 >= v1_mark || (slot.0 as u32) >= r1_mark {
+                        *slot = (0, 0);
+                    } else {
+                        any_kept = true;
+                    }
+                }
+            }
+            self.dirty = any_kept;
+        }
+    }
 }
 
 /// Exact open-addressing map from ordered value pairs `(lo, hi)` to `bool`,
@@ -771,6 +812,53 @@ impl EqualMap {
             self.entries.fill(0);
             self.len = 0;
         }
+    }
+
+    /// Keep only pairs `(lo, hi)` with both `lo < v1_mark` and `hi < v1_mark`
+    /// (since `lo <= hi`, `hi < v1_mark` suffices), shrinking oversized tables.
+    #[cold]
+    #[inline(never)]
+    fn retain_below(&mut self, v1_mark: V, max_idle_cap: usize) {
+        if self.len == 0 {
+            if self.entries.len() > max_idle_cap {
+                self.entries = Vec::new();
+                self.shift = 0;
+            }
+            return;
+        }
+        let mut kept = 0usize;
+        for &e in &self.entries {
+            if e != 0 {
+                let hi = (e as u32) >> 1;
+                if hi < v1_mark {
+                    kept += 1;
+                }
+            }
+        }
+        if kept == 0 {
+            self.clear_or_shrink(max_idle_cap);
+            return;
+        }
+        let cap = ((kept * 8 / 5) + 1).next_power_of_two().max(256);
+        let shift = 64 - cap.trailing_zeros();
+        let mask = cap - 1;
+        let mut next = zeroed_table(cap);
+        for &e in &self.entries {
+            if e != 0 {
+                let hi = (e as u32) >> 1;
+                if hi < v1_mark {
+                    let key = e & !1;
+                    let mut pos = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize;
+                    while unsafe { *next.get_unchecked(pos) } != 0 {
+                        pos = (pos + 1) & mask;
+                    }
+                    unsafe { *next.get_unchecked_mut(pos) = e };
+                }
+            }
+        }
+        self.entries = next;
+        self.len = kept;
+        self.shift = shift;
     }
 }
 
@@ -1066,6 +1154,12 @@ fn rss_trace() -> bool {
     *ON.get_or_init(|| std::env::var_os("AITP_RSS_TRACE").is_some())
 }
 
+/// Report declarations whose Tier 1 heap grows past 1M values (`AITP_BIG_TIER1`).
+fn big_tier1_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AITP_BIG_TIER1").is_some())
+}
+
 fn debug() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("AITP_HC_DEBUG").is_some())
@@ -1277,6 +1371,18 @@ impl Hc {
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal1.clear_or_shrink(65536);
         clear_or_shrink(&mut self.checked_binders, 16384);
+    }
+
+    /// Rewind Tier 1 back to `(v1_mark, a1_mark, r1_mark)`, preserving all
+    /// Tier 0 facts and all surviving `< v1_mark` Tier 1 facts.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rollback_tier1(&mut self, v1_mark: V, a1_mark: u32, r1_mark: Env) {
+        self.eval.clear_tier1_above(v1_mark, r1_mark);
+        self.equal1.retain_below(v1_mark, 65536);
+        clear_or_shrink(&mut self.replaced, 16384);
+        clear_or_shrink(&mut self.checked_binders, 16384);
+        self.heap.rollback_tier1(v1_mark, a1_mark, r1_mark);
     }
 
     fn report(&self) {
@@ -1630,6 +1736,19 @@ impl Kernel {
         }
         if steps >= step_report() {
             eprintln!("ST {steps} {} {name} @{}", self.hc.heap.values(), self.line);
+        }
+        let v1_used = self.hc.heap.vals1 - heap::TIER1_VAL;
+        if big_tier1_trace() && v1_used >= 1_000_000 {
+            let a1_used = self.hc.heap.args1_len - heap::TIER1_ARGS;
+            let r1_used = self.hc.heap.rows1 - heap::TIER1_ROW;
+            eprintln!(
+                "[BIG_T1] @{} v1={} a1={} r1={} steps={} {}",
+                self.line, v1_used, a1_used, r1_used, steps, name
+            );
+        }
+        if v1_used > self.hc.heap.soft1.saturating_mul(4) {
+            self.hc.forget_tier1();
+            self.hc.heap.reset_tier1();
         }
         match result {
             Ok(()) => {

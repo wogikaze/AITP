@@ -36,7 +36,7 @@ pub(super) const HARD_VALS0: u32 = TIER1_VAL - (1 << 19);
 pub(super) const HARD_VALS1: u32 = MAX_VALS - (1 << 19);
 
 const MAX_ARGS: u32 = 1 << 29; // 536,870,912 (virtual only via MAP_NORESERVE)
-const TIER1_ARGS: u32 = 1 << 28; // 268,435,456
+pub(super) const TIER1_ARGS: u32 = 1 << 28; // 268,435,456
 pub(super) const HARD_ARGS0: u32 = TIER1_ARGS - (1 << 21);
 pub(super) const HARD_ARGS1: u32 = MAX_ARGS - (1 << 21);
 
@@ -337,6 +337,26 @@ impl FlatIndex {
             self.entries.fill(0);
         }
     }
+
+    fn reset_to(&mut self, want_slots: usize) {
+        let n = want_slots.next_power_of_two().max(self.init_slots);
+        if self.entries.len() != n {
+            self.entries = super::zeroed_table(n);
+            self.shift = shift_for(n);
+        } else if !self.entries.is_empty() {
+            self.entries.fill(0);
+        }
+    }
+
+    #[inline(always)]
+    fn insert_unique(&mut self, id: u32, hash: u32) {
+        let mask = self.entries.len() - 1;
+        let mut p = (hash >> self.shift) as usize;
+        while unsafe { *self.entries.get_unchecked(p) } != 0 {
+            p = (p + 1) & mask;
+        }
+        unsafe { *self.entries.get_unchecked_mut(p) = (hash << VAL_TAG_SHIFT) | id };
+    }
 }
 
 /// Single-array linear-probing open-addressing index over environment rows
@@ -445,6 +465,28 @@ impl FlatRowIndex {
         } else if !self.entries.is_empty() {
             self.entries.fill(0);
         }
+    }
+
+    fn reset_to(&mut self, want_slots: usize) {
+        self.len = 0;
+        let n = want_slots.next_power_of_two().max(self.init_slots);
+        if self.entries.len() != n {
+            self.entries = super::zeroed_table(n);
+            self.shift = shift_for(n);
+        } else if !self.entries.is_empty() {
+            self.entries.fill(0);
+        }
+    }
+
+    #[inline(always)]
+    fn insert_unique(&mut self, row: Env, hash: u32) {
+        self.len += 1;
+        let mask = self.entries.len() - 1;
+        let mut p = (hash >> self.shift) as usize;
+        while unsafe { *self.entries.get_unchecked(p) } != 0 {
+            p = (p + 1) & mask;
+        }
+        unsafe { *self.entries.get_unchecked_mut(p) = (hash << ROW_TAG_SHIFT) | row };
     }
 }
 
@@ -658,6 +700,140 @@ impl Heap {
         self.args1_len = TIER1_ARGS;
         self.rows1 = TIER1_ROW;
         self.unique = 0;
+    }
+
+    /// Rewind Tier 1 back to an earlier watermark `(v1_mark, a1_mark, r1_mark)`,
+    /// sanitizing surviving Tier 1 memos/pads, shrinking `ids1`/`eids1`, and
+    /// releasing freed slab pages back to the OS via `MADV_DONTNEED`.
+    ///
+    /// SAFETY contract for caller: no live value `>= v1_mark` or row `>= r1_mark`
+    /// may be held on the Rust call stack or in external caches.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rollback_tier1(&mut self, v1_mark: V, a1_mark: u32, r1_mark: Env) {
+        debug_assert!(v1_mark >= TIER1_VAL && v1_mark <= self.vals1);
+        debug_assert!(a1_mark >= TIER1_ARGS && a1_mark <= self.args1_len);
+        debug_assert!(r1_mark >= TIER1_ROW && r1_mark <= self.rows1);
+        if v1_mark == TIER1_VAL && a1_mark == TIER1_ARGS && r1_mark == TIER1_ROW {
+            self.reset_tier1();
+            return;
+        }
+
+        // 1. Sanitize surviving Tier 1 memos (`TIER1_VAL .. v1_mark`) so none
+        //    reference rolled-back values `>= v1_mark`, and clear `SIDE` bits
+        //    since `wh1` is cleared below.
+        let memo_ptr = self.memo.ptr();
+        for id in TIER1_VAL..v1_mark {
+            // SAFETY: `id` is within the live Tier 1 memo range.
+            let m = unsafe { &mut *memo_ptr.add(id as usize) };
+            if (m.ty & !super::ABS) >= v1_mark {
+                m.ty = 0;
+            }
+            let core_v = m.core & !super::SIDE;
+            m.core = if core_v >= v1_mark { 0 } else { core_v };
+            let delta_v = m.delta & !super::SIDE;
+            if delta_v >= v1_mark {
+                m.delta = 0;
+            }
+        }
+
+        // 2. Zero tail memos in the partial page at `v1_mark` and release full
+        //    pages above the watermark back to the OS.
+        let old_v1 = self.vals1 as usize;
+        let old_a1 = self.args1_len as usize;
+        let old_r1 = self.rows1 as usize;
+        let old_v1_cnt = (self.vals1 - TIER1_VAL) as usize;
+        let old_r1_cnt = (self.rows1 - TIER1_ROW) as usize;
+        let keep_v1_cnt = (v1_mark - TIER1_VAL) as usize;
+        let keep_r1_cnt = (r1_mark - TIER1_ROW) as usize;
+        #[cfg(target_os = "linux")]
+        {
+            // Keep `soft1` warm to avoid unnecessary page-fault churn, while
+            // immediately releasing giant transient spikes above `max(mark, soft1)`.
+            let warm_v1 = (TIER1_VAL as usize) + (self.soft1 as usize).next_multiple_of(1024);
+            let warm_r1 = (TIER1_ROW as usize) + (self.soft1 as usize).next_multiple_of(1024);
+            let warm_a1 = (TIER1_ARGS as usize)
+                + (self.soft1 as usize * 2 + self.soft1 as usize / 2).next_multiple_of(4096);
+
+            // `Memo` is 12 B -> 1024 entries = 12 KiB (page-aligned).
+            let rel_m = (v1_mark as usize).next_multiple_of(1024).max(warm_v1);
+            let zero_end = old_v1.min(rel_m);
+            if zero_end > v1_mark as usize {
+                self.memo.zero_range(v1_mark as usize, zero_end - v1_mark as usize);
+            }
+            if old_v1 > rel_m {
+                self.memo.release_range(rel_m, old_v1 - rel_m);
+            }
+            // `Val` is 16 B -> 256 entries = 4 KiB.
+            let rel_v = (v1_mark as usize).next_multiple_of(256).max(warm_v1);
+            if old_v1 > rel_v {
+                self.val.release_range(rel_v, old_v1 - rel_v);
+            }
+            // `top1` is 4 B (0-based) -> 1024 entries = 4 KiB.
+            let rel_t1 = keep_v1_cnt
+                .next_multiple_of(1024)
+                .max((self.soft1 as usize).next_multiple_of(1024));
+            if old_v1_cnt > rel_t1 {
+                self.top1.release_range(rel_t1, old_v1_cnt - rel_t1);
+            }
+            // `Binding` is 20 B -> 1024 entries = 20 KiB (page-aligned).
+            let rel_r = (r1_mark as usize).next_multiple_of(1024).max(warm_r1);
+            if old_r1 > rel_r {
+                self.env.release_range(rel_r, old_r1 - rel_r);
+            }
+            // `env_top1` is 4 B (0-based) -> 1024 entries = 4 KiB.
+            let rel_rt1 = keep_r1_cnt
+                .next_multiple_of(1024)
+                .max((self.soft1 as usize).next_multiple_of(1024));
+            if old_r1_cnt > rel_rt1 {
+                self.env_top1.release_range(rel_rt1, old_r1_cnt - rel_rt1);
+            }
+            // `args` is 4 B -> 1024 entries = 4 KiB.
+            let rel_a = (a1_mark as usize).next_multiple_of(1024).max(warm_a1);
+            if old_a1 > rel_a {
+                self.args.release_range(rel_a, old_a1 - rel_a);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (old_a1, old_r1, old_v1_cnt, old_r1_cnt);
+            if old_v1 > v1_mark as usize {
+                self.memo.zero_range(v1_mark as usize, old_v1 - v1_mark as usize);
+            }
+        }
+
+        // 3. Rebuild `ids1` and `eids1` with only the surviving Tier 1 entries
+        //    (simultaneously shrinking oversized hash tables) and sanitize `pad`.
+        let target1 = self.ids1.init_slots;
+        self.wh1.clear(target1.max(65536));
+
+        let want_ids1 = (keep_v1_cnt * 8 / 5) + 1;
+        self.ids1.reset_to(want_ids1);
+        let val_ptr = self.val.ptr();
+        let args_ptr = self.args.ptr();
+        for id in TIER1_VAL..v1_mark {
+            let h = Self::value_hash(val_ptr, args_ptr, id);
+            self.ids1.insert_unique(id, h);
+        }
+
+        let want_eids1 = (keep_r1_cnt * 4 / 3) + 1;
+        self.eids1.reset_to(want_eids1);
+        let env_ptr = self.env.ptr();
+        for row in TIER1_ROW..r1_mark {
+            // SAFETY: `row` is within the live Tier 1 env range.
+            let b = unsafe { &mut *env_ptr.add(row as usize) };
+            if b.pad >= r1_mark {
+                b.pad = 0;
+            }
+            let slot = b.slot();
+            if slot != super::PLACEHOLDER {
+                self.eids1.insert_unique(row, super::row_hash(slot, b.parent()));
+            }
+        }
+
+        self.vals1 = v1_mark;
+        self.args1_len = a1_mark;
+        self.rows1 = r1_mark;
     }
 
     /// Reset both Tier 0 and Tier 1 in place, zeroing active memos and

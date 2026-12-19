@@ -681,7 +681,7 @@ pub(crate) fn check_parallel(
         (0..tasks.len()).collect()
     };
     let use_sliding = !namespace_order && !std::env::var("AITP_SLIDING").is_ok_and(|v| v == "0");
-    let eager_metas = seed.evict_start_ie() == 0
+    let eager_metas = (seed.evict_start_ie() == 0 && !seed.arena_is_file_backed())
         || seed.arena_nodes() < 2_000_000
         || std::env::var("AITP_EAGER_METAS").is_ok_and(|v| v == "1");
     let parts: Mutex<Vec<std::ops::Range<usize>>> = Mutex::new(Vec::new());
@@ -860,7 +860,11 @@ pub(crate) fn check_parallel(
                         };
                         let (ref mut evicted_floor, ref mut sweep_count) = *evicted_floor;
                         *sweep_count = sweep_count.wrapping_add(1);
-                        let full_sweep = (*sweep_count & 7) == 0;
+                        let full_sweep = if arena_total >= 100_000_000 {
+                            (*sweep_count & 3) == 0
+                        } else {
+                            (*sweep_count & 7) == 0
+                        };
                         let floor = if full_sweep { evict_start } else { *evicted_floor };
                         let safe_prefix = if n_busy > 0 {
                             busy[0].0.min(limit)

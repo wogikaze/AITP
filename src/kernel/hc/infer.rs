@@ -143,6 +143,33 @@ impl Kernel {
 
     #[inline(never)]
     fn h_check_miss(&mut self, v: V, t: V, known: V) -> R<()> {
+        const CHECK_ROLLBACK_CAP: u32 = 3_000_000;
+        const CHECK_ROLLBACK_MIN_DELTA: u32 = 786_432;
+        const CHECK_ROLLBACK_ARGS_CAP: u32 = 12_000_000;
+        const CHECK_ROLLBACK_ARGS_DELTA: u32 = 3_145_728;
+        let v1_mark = self.hc.heap.vals1;
+        let a1_mark = self.hc.heap.args1_len;
+        let r1_mark = self.hc.heap.rows1;
+        let res = self.h_check_miss_body(v, t, known);
+        let cur_v1 = self.hc.heap.vals1 - heap::TIER1_VAL;
+        let cur_a1 = self.hc.heap.args1_len - heap::TIER1_ARGS;
+        if cur_v1 >= CHECK_ROLLBACK_CAP || cur_a1 >= CHECK_ROLLBACK_ARGS_CAP {
+            let dv1 = self.hc.heap.vals1 - v1_mark;
+            let da1 = self.hc.heap.args1_len - a1_mark;
+            if (cur_v1 >= CHECK_ROLLBACK_CAP && dv1 >= CHECK_ROLLBACK_MIN_DELTA)
+                || (cur_a1 >= CHECK_ROLLBACK_ARGS_CAP && da1 >= CHECK_ROLLBACK_ARGS_DELTA)
+            {
+                self.hc.rollback_tier1(v1_mark, a1_mark, r1_mark);
+                if res.is_ok() && matches!(self.h_node(v), Lam(_, _) | Let(_, _, _)) {
+                    self.hc.checked_binders.insert(v, t);
+                }
+            }
+        }
+        res
+    }
+
+    #[inline(never)]
+    fn h_check_miss_body(&mut self, v: V, t: V, known: V) -> R<()> {
         hc_count!(if matches!(known, 1..ABS) { Counter::TyHit } else { Counter::TyMiss });
         let ty = if matches!(known, 1..ABS) {
             known
