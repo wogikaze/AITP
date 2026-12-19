@@ -3,6 +3,9 @@
 use super::*;
 use crate::kernel::natural::arithmetic::{self, NatOp, NatResult, NatValue};
 
+/// Theorems unfolded in a row to expose a recursor's major premise.
+const THEOREM_UNFOLD_LIMIT: u32 = 1 << 12;
+
 impl Kernel {
     /// Apply the source body `e` (under `env`) to arguments, passing over
     /// its leading binders without building closures or unused environment rows.
@@ -228,27 +231,8 @@ impl Kernel {
             self.h_whnf(major_arg)?
         };
         let major = self.h_expand_literal(major)?;
-        if let Const(k, _) = self.h_node(self.h_head(major)) {
-            let rec = &self.recursors[&name];
-            let found = rec
-                .rules
-                .iter()
-                .find(|(n, _, _)| *n == k)
-                .map(|&(_, rhs, arity)| (rhs, arity));
-            if let Some((rhs, arity)) = found {
-                let fields = self.h_args_of(major);
-                let fields = fields.as_slice();
-                if fields.len() != arity + constructor_params {
-                    return Ok(t);
-                }
-                return self.h_apply_rule(
-                    rhs,
-                    root,
-                    &xs[..before],
-                    &fields[constructor_params..],
-                    &xs[pos + 1..],
-                );
-            }
+        if let Some(r) = self.h_iota_ctor(t, name, major, root, xs, before, pos, constructor_params)? {
+            return Ok(r);
         }
         // A major premise that is not a constructor: K-like recursors and
         // structures.
@@ -271,6 +255,19 @@ impl Kernel {
             return self.h_apply_rule(rhs, root, &xs[..before], &[], &xs[pos + 1..]);
         }
         let Some(structure) = rec.structure else {
+            // A proof behind a theorem: Lean's `whnf` unfolds theorems as it
+            // does definitions, while hc keeps them folded, so unfold them
+            // here, where the major premise needs the proof's constructor
+            // (`Acc.rec` over a well-foundedness theorem). K-like recursors
+            // were handled above without looking at the major, as Lean's
+            // `toCtorWhenK` does; a structure's major is eta-expanded below,
+            // or its motive is a proposition and the result irrelevant.
+            if let Some(unfolded) = self.h_unfold_theorems(major)?
+                && let Some(r) =
+                    self.h_iota_ctor(t, name, unfolded, root, xs, before, pos, constructor_params)?
+            {
+                return Ok(r);
+            }
             return Ok(t);
         };
         let (major_sort_check, structure_sort) = (rec.major_sort_check, rec.structure_sort);
@@ -297,6 +294,79 @@ impl Kernel {
             fields.push(self.h_v(Proj(structure, i as u32, major)));
         }
         self.h_apply_rule(rhs, root, &xs[..before], fields.as_slice(), &xs[pos + 1..])
+    }
+
+    /// Iota reduction when `major` is a constructor application: the
+    /// reduct, `t` itself when the constructor is applied to the wrong
+    /// number of arguments, or `None` when `major` is not a constructor.
+    #[allow(clippy::too_many_arguments)]
+    fn h_iota_ctor(
+        &mut self,
+        t: V,
+        name: Name,
+        major: V,
+        root: Env,
+        xs: &[V],
+        before: usize,
+        pos: usize,
+        constructor_params: usize,
+    ) -> R<Option<V>> {
+        let Const(k, _) = self.h_node(self.h_head(major)) else {
+            return Ok(None);
+        };
+        let rec = &self.recursors[&name];
+        let Some((rhs, arity)) = rec
+            .rules
+            .iter()
+            .find(|(n, _, _)| *n == k)
+            .map(|&(_, rhs, arity)| (rhs, arity))
+        else {
+            return Ok(None);
+        };
+        let fields = self.h_args_of(major);
+        let fields = fields.as_slice();
+        if fields.len() != arity + constructor_params {
+            return Ok(Some(t));
+        }
+        self.h_apply_rule(rhs, root, &xs[..before], &fields[constructor_params..], &xs[pos + 1..])
+            .map(Some)
+    }
+
+    /// Unfold the theorem at the head of a weak head normal form, and the
+    /// theorems the result's weak head normal form starts with in turn, or
+    /// `None` when `v` does not start with a theorem. Theorem values may be
+    /// used before they are checked, so a forged cycle of theorems stops.
+    fn h_unfold_theorems(&mut self, mut v: V) -> R<Option<V>> {
+        let mut unfolded = 0;
+        loop {
+            let Const(n, us) = self.h_node(self.h_head(v)) else {
+                break;
+            };
+            let Some(fc) = self.fast_const(n) else {
+                break;
+            };
+            if fc.value.is_some() || fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) != 0 {
+                break;
+            }
+            let params = fc.params;
+            let Some(value) = self.resolve_theorem_value(&n).map_err(|_| Stop(line!()))? else {
+                break;
+            };
+            if params.len() != us.len() || unfolded == THEOREM_UNFOLD_LIMIT {
+                stop!();
+            }
+            let root = self.h_root(params, us);
+            let args = self.h_args_of(v);
+            hc_count!(Counter::Unfold);
+            let r = self.h_apply_source(value, root, args.as_slice())?;
+            let next = self.h_whnf(r)?;
+            if next == v {
+                stop!();
+            }
+            v = next;
+            unfolded += 1;
+        }
+        Ok((unfolded > 0).then_some(v))
     }
 
     pub(super) fn h_delta_height(&self, t: V) -> Option<u32> {

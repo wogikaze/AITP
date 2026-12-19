@@ -30,6 +30,12 @@ curl -fsSL https://arena.lean-lang.org/lean-arena-tests.tar.gz | tar -xz -C targ
 python3 scripts/run-arena.py target/arena
 ```
 
+仕様の境界事例（`tests/spec-diff/*.lean`）は Lean v4.36.0 で書き出し、公式カーネルと Lean4Lean と突き合わせる。`--save` で `cargo test` 用の fixture を更新する。
+
+```sh
+python3 scripts/spec-diff.py --binary target/x86_64-unknown-linux-musl/release/aitp
+```
+
 ## hc の計測
 
 Linux x86-64、Python 3.11 以上、GNU binutils を使う。Arena と同じ環境で次を実行する。
