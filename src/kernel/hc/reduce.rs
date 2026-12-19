@@ -716,7 +716,31 @@ impl Kernel {
         if matches!(self.h_node(a), Local(..)) || matches!(self.h_node(b), Local(..)) {
             return Ok(None);
         }
-        let (x, y) = if self.h_top(a) == 0 && self.h_top(b) != 0 {
+        // Short-circuit in O(1) if either argument already has a cached WHNF
+        // that is not a numeral (e.g. a stuck projection on a local variable).
+        let is_non_nat = |w: V| -> bool {
+            w != 0
+                && !matches!(self.h_node(w), Nat(_))
+                && !matches!(self.h_node(w), Const(k, _) if k == names.zero)
+        };
+        if is_non_nat(self.h_memo_wh(a)) || is_non_nat(self.h_memo_wh(b)) {
+            return Ok(None);
+        }
+        // Prefer reducing an open argument before a closed one (it is likely
+        // stuck). When both are open or both are closed, for operations that
+        // recurse structurally on the second argument (`Nat.add`/`sub`/`mul`/
+        // `pow`), check `b` first so unfolding `Nat.mul x 2^32` into
+        // `Nat.add (Nat.rec ... (2^32-1)) x` immediately sees `x` is stuck
+        // instead of recursing 2^32 levels deep into the left accumulator.
+        let b_first = if self.h_top(a) == 0 && self.h_top(b) != 0 {
+            true
+        } else if self.h_top(a) != 0 && self.h_top(b) == 0 {
+            false
+        } else {
+            !matches!(self.h_node(a), Nat(_))
+                && matches!(op, NatOp::Add | NatOp::Sub | NatOp::Mul | NatOp::Pow)
+        };
+        let (x, y) = if b_first {
             let Some(y) = self.h_number(b)? else {
                 return Ok(None);
             };

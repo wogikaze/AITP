@@ -1323,7 +1323,7 @@ impl Hc {
             budget: STEP_LIMIT,
             speculating: false,
             spec_tokens: 0,
-            spec_threshold: 2048,
+            spec_threshold: eq::SPECULATION_MIN,
             spec_last_step: 0,
             computations: 0,
             #[cfg(any(feature = "profile", feature = "attribution"))]
@@ -1979,8 +1979,8 @@ impl Kernel {
         }
         self.hc.budget = STEP_LIMIT;
         self.hc.speculating = false;
-        self.hc.spec_threshold = 2048;
-        self.hc.spec_tokens = 2048;
+        self.hc.spec_threshold = eq::SPECULATION_MIN;
+        self.hc.spec_tokens = eq::SPECULATION_MIN;
         self.hc.spec_last_step = 0;
         self.hc.computations = COMPUTATIONS;
     }
