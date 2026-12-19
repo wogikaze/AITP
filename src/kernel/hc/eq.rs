@@ -55,6 +55,7 @@ impl Kernel {
             }
             (Proj(n, i, x), Proj(m, j, y)) => n == m && i == j && self.h_same_syntax(x, y)?,
             (Str(m), Str(n)) => m.as_str() == n.as_str(),
+            (ByteArray(m), ByteArray(n)) => m == n || m.as_bytes() == n.as_bytes(),
             (Nat(m), Nat(n)) => nat_eq(m, n),
             _ => false,
         };
@@ -269,7 +270,7 @@ impl Kernel {
     /// unconditionally a proof, `Some(false)` if `x` is unconditionally NOT a
     /// proof, or `None` if type inference (`h_known_type` + `h_prop`) is needed.
     #[inline(always)]
-    fn h_proof_class(&self, x: V) -> Option<bool> {
+    pub(super) fn h_proof_class(&self, x: V) -> Option<bool> {
         let (head, len) = match self.h_node(x) {
             App(f, _, n) => (f, n),
             Local(_, ty) => return self.h_prop_fast(ty),
@@ -291,7 +292,7 @@ impl Kernel {
                     }
                 }
             }
-            Sort(_) | Nat(_) | Str(_) | Pi(..) => return Some(false),
+            Sort(_) | Nat(_) | Str(_) | ByteArray(_) | Pi(..) => return Some(false),
             _ => {}
         }
         let ty = self.h_memo_ty(x) & !ABS;
@@ -319,6 +320,7 @@ impl Kernel {
         match (nx, ny) {
             (Nat(i), Nat(j)) => !nat_eq(i, j),
             (Str(i), Str(j)) => i.as_str() != j.as_str(),
+            (ByteArray(i), ByteArray(j)) => i != j && i.as_bytes() != j.as_bytes(),
             (Const(c1, _), Const(c2, _)) if c1 != c2 => self.h_same_induct_ctors(c1, c2),
             (Const(c1, _), App(g, ..)) => {
                 matches!(self.h_node(g), Const(c2, _) if c1 != c2 && self.h_same_induct_ctors(c1, c2))
@@ -363,11 +365,16 @@ impl Kernel {
         let names = self.hc_names();
         if ls.is_empty() {
             if len == 1 {
-                return if k == names.succ { 2 } else { 0 };
+                return if k == names.succ || k == names.byte_array_size {
+                    2
+                } else {
+                    0
+                };
             }
             if len == 2 {
-                if ((names.nat_op_bloom >> (k.raw() & 63)) & 1) != 0
-                    && self.fast_const(k).is_some_and(|fc| fc.native_op.is_some())
+                if k == names.byte_array_get_as_nat
+                    || (((names.nat_op_bloom >> (k.raw() & 63)) & 1) != 0
+                        && self.fast_const(k).is_some_and(|fc| fc.native_op.is_some()))
                 {
                     return 2;
                 }
@@ -500,6 +507,7 @@ impl Kernel {
                 }
                 (Nat(i), Nat(j)) => return Ok(nat_eq(i, j)),
                 (Str(i), Str(j)) => return Ok(i.as_str() == j.as_str()),
+                (ByteArray(i), ByteArray(j)) => return Ok(i == j || i.as_bytes() == j.as_bytes()),
                 (App(..), App(..)) => {
                     // `x + k` against `y + l`: compare offsets before comparing
                     // arguments or evaluating, so that equal bases need neither.
@@ -752,21 +760,19 @@ impl Kernel {
             }
             let na = self.h_numeric_kind(a) == 2;
             let nb = self.h_numeric_kind(b) == 2;
-            if na && !nb && hb.is_some() {
+            // As in Lean's lazy delta loop, only prefer unfolding the other
+            // side or evaluating native literals when both sides are closed.
+            let closed = (na || nb) && self.h_top(a) == 0 && self.h_top(b) == 0;
+            if na && !nb && hb.is_some() && closed {
                 observe!(self.decision(a, Some(b), "right", "nat", "continue"););
                 b = self.h_delta(b, "right")?;
                 continue;
             }
-            if nb && !na && ha.is_some() {
+            if nb && !na && ha.is_some() && closed {
                 observe!(self.decision(a, Some(b), "left", "nat", "continue"););
                 a = self.h_delta(a, "left")?;
                 continue;
             }
-            // `x + k` against `y + l`: take the common offset off both sides
-            // first, so that equal bases need not be evaluated.
-            // As in Lean's lazy delta loop, evaluate literals only when both
-            // sides are closed.
-            let closed = (na || nb) && self.h_top(a) == 0 && self.h_top(b) == 0;
             if na
                 && closed
                 && let Some(v) = self.h_reduce_nat(a)?
@@ -827,30 +833,42 @@ impl Kernel {
                 continue;
             }
             match (self.h_node(a), self.h_node(b)) {
-                (Nat(_) | Str(_), _) => {
+                (Nat(_), _) => {
                     let x = self.h_expand_literal(a)?;
                     return if x == a { Ok(false) } else { self.h_eq_args(x, b) };
                 }
-                (_, Nat(_) | Str(_)) => {
+                (_, Nat(_)) => {
+                    let y = self.h_expand_literal(b)?;
+                    return if y == b { Ok(false) } else { self.h_eq_args(a, y) };
+                }
+                (Str(_), _) if !self.format_v32 => {
+                    let x = self.h_expand_literal(a)?;
+                    return if x == a { Ok(false) } else { self.h_eq_args(x, b) };
+                }
+                (_, Str(_)) if !self.format_v32 => {
                     let y = self.h_expand_literal(b)?;
                     return if y == b { Ok(false) } else { self.h_eq_args(a, y) };
                 }
                 _ => {}
+            }
+            if self.h_try_eta_rec(a, b)? || self.h_try_eta_rec(b, a)? {
+                hc_count!(Counter::Eta);
+                observe!(self.decision(a, Some(b), "", "eta_rec", "eq"););
+                return Ok(true);
             }
             if self.h_struct_eta(a, b)? || self.h_struct_eta(b, a)? {
                 hc_count!(Counter::StructEta);
                 observe!(self.decision(a, Some(b), "", "struct_eta", "eq"););
                 return Ok(true);
             }
-            // The values of a structure without fields are all equal.
+            // Any two values of a unit-like type (structure with `hasEta` whose
+            // fields are all unit-like or proofs, or a Pi into a unit-like type)
+            // are definitionally equal (Lean PR #15372 / #16896).
             if !matches!(self.h_node(a), Sort(_) | Pi(..)) {
                 let ty = self.h_known_type(a)?;
-                let w = self.h_whnf(ty)?;
-                if let Const(n, _) = self.h_node(self.h_head(w))
-                    && let Some((_, 0)) = self.h_structure(n)
-                {
+                if self.h_is_unit_like(ty)? {
                     let t = self.h_known_type(b)?;
-                    return self.h_eq(w, t);
+                    return self.h_eq(ty, t);
                 }
             }
             return Ok(false);
@@ -909,6 +927,110 @@ impl Kernel {
         self.h_same_syntax(t, s)
     }
 
+    /// Partial application of a recursor with rule K or an eta-expandable
+    /// structure major: eta-expand up to the major premise and iota-reduce
+    /// (Lean PR #15374).
+    fn h_try_eta_rec(&mut self, rec_term: V, other: V) -> R<bool> {
+        let Const(n, us) = self.h_node(self.h_head(rec_term)) else {
+            return Ok(false);
+        };
+        if !self
+            .fast_const(n)
+            .is_some_and(|fc| fc.flags & FLAG_RECURSOR != 0)
+        {
+            return Ok(false);
+        }
+        let Some(rec) = self.recursors.get(&n) else {
+            return Ok(false);
+        };
+        if rec.rules.is_empty() || (rec.k_indices.is_none() && rec.structure.is_none()) {
+            return Ok(false);
+        }
+        let major_idx = rec.num_params + rec.num_motives + rec.num_minors + rec.num_indices;
+        let cur_args = self.h_slice(rec_term).len();
+        if cur_args > major_idx {
+            return Ok(false);
+        }
+        let n_exps = major_idx + 1 - cur_args;
+        let mut s_ty = self.h_known_type(rec_term)?;
+        let mut o_ty = self.h_known_type(other)?;
+        let mut top = merge(self.h_top(rec_term), self.h_top(other));
+        let mut fvars = Args::new();
+        for _ in 0..n_exps {
+            let Ok((d1, sc1)) = self.h_pi(s_ty) else {
+                return Ok(false);
+            };
+            let Ok((d2, sc2)) = self.h_pi(o_ty) else {
+                return Ok(false);
+            };
+            if !self.h_eq(d1, d2)? {
+                return Ok(false);
+            }
+            let fv = self.h_eigen(d1, merge(top, merge(self.h_top(s_ty), self.h_top(o_ty))));
+            top = merge(top, self.h_top(fv));
+            fvars.push(fv);
+            s_ty = self.h_inst(sc1, fv)?;
+            o_ty = self.h_inst(sc2, fv)?;
+        }
+        let applied = self.h_apps(rec_term, fvars.as_slice());
+        let reduced = self.h_iota(applied, n, us)?;
+        if reduced == applied {
+            return Ok(false);
+        }
+        let other_applied = self.h_apps(other, fvars.as_slice());
+        self.h_eq(reduced, other_applied)
+    }
+
+    /// Whether `t` is unit-like: a Pi type whose codomain is unit-like, or a
+    /// structure with `hasEta` whose fields are all propositions or unit-like
+    /// types (Lean PR #15372 / #16896).
+    fn h_is_unit_like(&mut self, mut t: V) -> R<bool> {
+        self.h_start()?;
+        let res = (|| -> R<bool> {
+            t = self.h_whnf(t)?;
+            if !self.format_v32 {
+                let Const(i_name, _) = self.h_node(self.h_head(t)) else {
+                    return Ok(false);
+                };
+                return Ok(matches!(self.h_structure(i_name), Some((_, 0))));
+            }
+            while let Pi(d, s) = self.h_node(t) {
+                let x = self.h_eigen(d, self.h_top(t));
+                let b = self.h_inst(s, x)?;
+                t = self.h_whnf(b)?;
+            }
+            let Const(i_name, levels) = self.h_node(self.h_head(t)) else {
+                return Ok(false);
+            };
+            let Some((ctor, fields)) = self.h_structure(i_name) else {
+                return Ok(false);
+            };
+            if fields == 0 {
+                return Ok(true);
+            }
+            let args = self.h_args_of(t);
+            let mut ctor_ty = self.h_const_type(ctor, levels)?;
+            for &arg in args.as_slice() {
+                let (_, s) = self.h_pi(ctor_ty)?;
+                ctor_ty = self.h_inst(s, arg)?;
+            }
+            for _ in 0..fields {
+                let w = self.h_whnf(ctor_ty)?;
+                let Pi(hd, s) = self.h_node(w) else {
+                    return Ok(false);
+                };
+                if !self.h_prop(hd)? && !self.h_is_unit_like(hd)? {
+                    return Ok(false);
+                }
+                let x = self.h_eigen(hd, self.h_top(w));
+                ctor_ty = self.h_inst(s, x)?;
+            }
+            Ok(true)
+        })();
+        self.h_finish();
+        res
+    }
+
     fn h_struct_eta(&mut self, v: V, x: V) -> R<bool> {
         hc_count!(Counter::StructEtaAttempt);
         let Const(n, _) = self.h_node(self.h_head(v)) else {
@@ -921,25 +1043,45 @@ impl Kernel {
         if self.h_structure(owner).is_none() {
             return Ok(false);
         }
-        let args = self.h_args_of(v);
-        if args.as_slice().len() != (c.params + c.fields) as usize {
+        let total = (c.params + c.fields) as usize;
+        let cur_len = self.h_slice(v).len();
+        if cur_len > total {
             return Ok(false);
         }
         // When both sides are already applications of the same structure
-        // constructor, `h_eq_args` has already checked (and refuted) their
-        // fields; repeating via `Proj(owner, i, x)` is strictly redundant.
-        if self.h_head(v) == self.h_head(x)
-            && self.h_slice(x).len() == (c.params + c.fields) as usize
-        {
+        // constructor with the same arity, `h_eq_args` has already checked
+        // (and refuted) their fields; repeating via `Proj` is redundant.
+        if self.h_head(v) == self.h_head(x) && self.h_slice(x).len() == cur_len {
             return Ok(false);
         }
-        let t = self.h_known_type(v)?;
+        let mut t = self.h_known_type(v)?;
         let s = self.h_known_type(x)?;
         if !self.h_eq(t, s)? {
             return Ok(false);
         }
+        let (full_v, full_x) = if cur_len < total {
+            // Partial constructor application eta (Lean PR #15373).
+            let mut fvars = Args::new();
+            let mut top = merge(self.h_top(v), self.h_top(x));
+            for _ in cur_len..total {
+                let Ok((hd, scope)) = self.h_pi(t) else {
+                    return Ok(false);
+                };
+                let fv = self.h_eigen(hd, merge(top, self.h_top(t)));
+                top = merge(top, self.h_top(fv));
+                fvars.push(fv);
+                t = self.h_inst(scope, fv)?;
+            }
+            (
+                self.h_apps(v, fvars.as_slice()),
+                self.h_apps(x, fvars.as_slice()),
+            )
+        } else {
+            (v, x)
+        };
+        let args = self.h_args_of(full_v);
         for i in 0..c.fields {
-            let p = self.h_v(Proj(owner, i, x));
+            let p = self.h_v(Proj(owner, i, full_x));
             if !self.h_eq(args.as_slice()[(c.params + i) as usize], p)? {
                 return Ok(false);
             }

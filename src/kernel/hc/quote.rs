@@ -58,6 +58,7 @@ impl Kernel {
             Const(n, ls) => self.intern(Node::Const(n, ls)),
             Nat(n) => self.intern(Node::Nat(n)),
             Str(s) => self.intern(Node::String(s)),
+            ByteArray(b) => self.intern(Node::ByteArray(b)),
             Local(id, _) => {
                 // The innermost binder with this identifier: an inner
                 // binder reuses an identifier only when its body cannot

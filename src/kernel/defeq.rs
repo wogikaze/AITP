@@ -401,7 +401,7 @@ impl Kernel {
             match self.arena.get(e) {
                 Node::App(fun, _) => e = fun,
                 Node::Const(name, _) => return self.is_constructor(&name),
-                Node::Nat(_) | Node::String(_) => return true,
+                Node::Nat(_) | Node::String(_) | Node::ByteArray(_) => return true,
                 _ => return false,
             }
         }
@@ -536,6 +536,9 @@ impl Kernel {
         }
         match (self.arena.get(a), self.arena.get(b)) {
             (Node::String(x), Node::String(y)) => return Ok(x == y),
+            (Node::ByteArray(x), Node::ByteArray(y)) => {
+                return Ok(x == y || x.as_bytes() == y.as_bytes());
+            }
             (Node::Nat(x), Node::Nat(y)) => return Ok(x == y),
             // A literal against `Nat.succ x`: compare the predecessor with `x`.
             (Node::Nat(n), Node::App(f, x)) | (Node::App(f, x), Node::Nat(n))
@@ -549,11 +552,11 @@ impl Kernel {
                 let pred = self.intern(Node::Nat(n.pred()));
                 return self.defeq(pred, x, ctx, next, proofs);
             }
-            (Node::String(value), _) => {
+            (Node::String(value), _) if !self.format_v32 => {
                 let expanded = self.string_constructor(value.as_str())?;
                 return self.defeq(expanded, b, ctx, next, proofs);
             }
-            (_, Node::String(value)) => {
+            (_, Node::String(value)) if !self.format_v32 => {
                 let expanded = self.string_constructor(value.as_str())?;
                 return self.defeq(a, expanded, ctx, next, proofs);
             }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::{
     Kernel,
-    inductive::{SimpleInductive, SimpleRecursor},
+    inductive::{InductiveFlags, InductiveInfo, SimpleInductive, SimpleRecursor},
     projection::Structure,
     recursor::Recursor,
 };
@@ -115,6 +115,29 @@ impl Kernel {
         {
             return Err(Error::new("invalid inductive block parameters".into()));
         }
+        let block_flags: Option<InductiveFlags> = types[0].0.flags;
+        if let Some(bf) = block_flags {
+            for (ty, _) in &types {
+                let Some(f) = ty.flags else {
+                    return Err(Error::new("missing inductive block flags".into()));
+                };
+                if f.is_impredicative != bf.is_impredicative {
+                    return Err(Error::new(
+                        "mutually defined inductive types must agree on isImpredicative".into(),
+                    ));
+                }
+                if f.has_large_elim != bf.has_large_elim {
+                    return Err(Error::new(
+                        "mutually defined inductive types must agree on hasLargeElim".into(),
+                    ));
+                }
+                if f.is_k {
+                    return Err(Error::new(
+                        "mutual or nested inductive types cannot be K-like".into(),
+                    ));
+                }
+            }
+        }
         let universes = Levels::from_univs(
             &universe_params
                 .iter()
@@ -123,6 +146,17 @@ impl Kernel {
                 .collect::<Vec<_>>(),
         );
         let names = types.iter().map(|(ty, _)| ty.name).collect::<Vec<_>>();
+        // Inductive types in a mutual block must be well-typed before any
+        // member of the block is declared (inductive-inductive blocks are
+        // forbidden).
+        self.refuel();
+        for (decl, _) in &types {
+            if self.mentions_any(decl.ty, &names)? {
+                return Err(Error::new(
+                    "inductive block type cannot mention block member".into(),
+                ));
+            }
+        }
         for (decl, _) in &types {
             self.add_lowered(decl.name, decl.params.clone(), decl.ty, None, false, false)?;
         }
@@ -169,6 +203,22 @@ impl Kernel {
         }
         let level = level.expect("a non-empty block has a level");
         let is_prop = self.level_eq(level, Univ::ZERO)?;
+        if let Some(bf) = block_flags {
+            if bf.is_impredicative && !is_prop {
+                return Err(Error::new(
+                    "inductive block marked as impredicative must live in Prop".into(),
+                ));
+            }
+            if bf.has_large_elim && (bf.is_impredicative || !positive(level)) {
+                return Err(Error::new(
+                    "large elimination from a mutual/nested block that may be in Prop".into(),
+                ));
+            }
+        }
+        let allow_higher_field = match block_flags {
+            Some(bf) => bf.is_impredicative,
+            None => is_prop,
+        };
         for (family, (decl, _)) in types.iter().enumerate() {
             let template = families[family].template;
             let n = decl.num_indices;
@@ -191,7 +241,7 @@ impl Kernel {
                 for &field in &domains[p..] {
                     let field = self.erase_parameter_annotation(field)?;
                     let field_sort = self.sort_of(field, &mut ctx, 0)?;
-                    if !is_prop
+                    if !allow_higher_field
                         && !self.level_eq(Univ::max(level, field_sort), level)?
                     {
                         return Err(Error::new("invalid inductive constructor field universe".into()));
@@ -216,6 +266,7 @@ impl Kernel {
         // Classify the fields of every family, adding nested families as
         // their occurrences are found, in Lean's order.
         let root = types[0].0.name;
+        let outer_impredicative = block_flags.is_some_and(|bf| bf.is_impredicative);
         let mut family = 0;
         while family < families.len() {
             for ctor in 0..families[family].constructors.len() {
@@ -228,6 +279,7 @@ impl Kernel {
                         &mut families,
                         expected_families,
                         root,
+                        outer_impredicative,
                     )?
                     else {
                         continue;
@@ -241,6 +293,34 @@ impl Kernel {
         }
         if expected_families != families.len() {
             return Err(Error::new("invalid nested family count".into()));
+        }
+        if block_flags.is_some() {
+            let block_is_rec = nested > 0
+                || families
+                    .iter()
+                    .any(|fam| fam.constructors.iter().any(|c| !c.recursive.is_empty()));
+            for (fam, (decl, _)) in families.iter().zip(&types) {
+                let f = decl.flags.expect("checked above");
+                if f.has_projections {
+                    if fam.constructors.len() != 1
+                        || !fam.index_domains.is_empty()
+                        || f.is_impredicative
+                    {
+                        return Err(Error::new(
+                            "invalid hasProjections flag on inductive block member".into(),
+                        ));
+                    }
+                    if f.has_eta && block_is_rec {
+                        return Err(Error::new(
+                            "recursive inductive block member cannot have eta".into(),
+                        ));
+                    }
+                } else if f.has_eta {
+                    return Err(Error::new(
+                        "inductive block member cannot have eta without projections".into(),
+                    ));
+                }
+            }
         }
         let m = families.len();
         let minors = families
@@ -257,26 +337,47 @@ impl Kernel {
             ordered.push(recs.remove(index));
         }
         let rec_params = ordered[0].params.clone();
-        if ordered.iter().any(|rec| rec.params != rec_params || rec.k) {
+        if ordered.iter().any(|rec| {
+            rec.params != rec_params
+                || rec.k
+                || rec.num_minors.is_some_and(|nm| nm != minors)
+        }) {
             return Err(Error::new(
                 "invalid mutual/nested recursor universe parameters or K flag".into(),
             ));
         }
-        let motive_level = if rec_params == universe_params {
-            Univ::ZERO
-        } else if rec_params.get(1..) == Some(universe_params.as_slice())
-            && !universe_params.contains(&rec_params[0])
-        {
-            // A block of several types eliminates only into `Prop` when it
-            // may itself live in `Prop`.
-            if !positive(level) {
-                return Err(Error::new(
-                    "large elimination from a mutual/nested block that may be in Prop".into(),
-                ));
-            }
-            Univ::param(rec_params[0])
+        let (motive_level, expect_rules) = if let Some(bf) = block_flags {
+            let motive_level = if !bf.has_large_elim {
+                if rec_params != universe_params {
+                    return Err(Error::new("invalid recursor universe parameters".into()));
+                }
+                Univ::ZERO
+            } else if rec_params.get(1..) == Some(universe_params.as_slice())
+                && !universe_params.contains(&rec_params[0])
+            {
+                Univ::param(rec_params[0])
+            } else {
+                return Err(Error::new("invalid recursor universe parameters".into()));
+            };
+            (motive_level, bf.has_large_elim)
         } else {
-            return Err(Error::new("invalid recursor universe parameters".into()));
+            let motive_level = if rec_params == universe_params {
+                Univ::ZERO
+            } else if rec_params.get(1..) == Some(universe_params.as_slice())
+                && !universe_params.contains(&rec_params[0])
+            {
+                // A block of several types eliminates only into `Prop` when it
+                // may itself live in `Prop`.
+                if !positive(level) {
+                    return Err(Error::new(
+                        "large elimination from a mutual/nested block that may be in Prop".into(),
+                    ));
+                }
+                Univ::param(rec_params[0])
+            } else {
+                return Err(Error::new("invalid recursor universe parameters".into()));
+            };
+            (motive_level, true)
         };
         let sort = self.intern(Node::Sort(motive_level));
 
@@ -351,7 +452,12 @@ impl Kernel {
             let result = self.apply(motive, args);
             let body = self.bind(&tail, result, false);
             let ty = self.bind(&prefix, body, false);
-            if !self.arena.expr_eq(ty, rec.ty) || rec.rules.len() != fam.constructors.len() {
+            let expected_rule_count = if expect_rules {
+                fam.constructors.len()
+            } else {
+                0
+            };
+            if !self.arena.expr_eq(ty, rec.ty) || rec.rules.len() != expected_rule_count {
                 return Err(Error::new(
                     "invalid generated mutual/nested recursor type or rules".into(),
                 ));
@@ -414,7 +520,7 @@ impl Kernel {
                 Recursor {
                     structure,
                     structure_sort: None,
-                    major_sort_check: structure.is_some(),
+                    major_sort_check: structure.is_some() && !self.format_v32,
                     rules,
                     params: rec_params.clone(),
                     num_params: p,
@@ -436,19 +542,54 @@ impl Kernel {
         for &ind_name in &names {
             self.sync_fast_const(ind_name);
         }
-        for (fam, name) in families.iter().zip(&names) {
-            if let [ctor] = fam.constructors.as_slice()
+        for (fam, (decl, _)) in families.iter().zip(&types) {
+            let name = decl.name;
+            Arc::make_mut(&mut self.inductive_infos).insert(
+                name,
+                InductiveInfo {
+                    num_params: p,
+                    ctors: fam
+                        .constructors
+                        .iter()
+                        .map(|c| (c.name, c.fields.len()))
+                        .collect(),
+                    all: names.clone(),
+                    flags: decl.flags,
+                },
+            );
+            if let Some(f) = decl.flags {
+                if f.has_projections && let [ctor] = fam.constructors.as_slice() {
+                    Arc::make_mut(&mut self.structures).insert(
+                        name,
+                        Structure {
+                            ctor: ctor.name,
+                            num_params: p,
+                            fields: ctor.fields.len(),
+                            eta: f.has_eta,
+                        },
+                    );
+                    if f.has_eta {
+                        Arc::make_mut(&mut self.ctor_structures)
+                            .insert(ctor.name, (name, p, ctor.fields.len()));
+                    }
+                }
+            } else if let [ctor] = fam.constructors.as_slice()
                 && fam.index_domains.is_empty()
             {
+                let eta = ctor.recursive.is_empty();
                 Arc::make_mut(&mut self.structures).insert(
-                    *name,
+                    name,
                     Structure {
                         ctor: ctor.name,
                         num_params: p,
                         fields: ctor.fields.len(),
-                        eta: ctor.recursive.is_empty(),
+                        eta,
                     },
                 );
+                if eta {
+                    Arc::make_mut(&mut self.ctor_structures)
+                        .insert(ctor.name, (name, p, ctor.fields.len()));
+                }
             }
         }
         Ok(())
@@ -513,6 +654,7 @@ impl Kernel {
         families: &mut Vec<Family>,
         expected_families: usize,
         root: Name,
+        outer_impredicative: bool,
     ) -> Result<Option<RecursiveField>> {
         let mut reduced = self.whnf(domain, 0)?;
         let mut binders = Vec::new();
@@ -550,7 +692,7 @@ impl Kernel {
             }
         }
         let (head, args) = self.spine(reduced, 0)?;
-        let Node::Const(container, _) = self.arena.get(head) else {
+        let Node::Const(container, container_levels) = self.arena.get(head) else {
             return Err(Error::new(
                 "unsupported: nested recursive field is not a container application".into(),
             ));
@@ -585,22 +727,49 @@ impl Kernel {
             }
         }
         // The container's parameters may mention only the block parameters.
-        let instance = self.apply(head, forward.iter().copied());
-        if self.has_loose_below(instance, scope)? {
-            return Err(Error::new(
-                "unsupported: nested occurrence depends on constructor fields".into(),
-            ));
+        let mut lowered_params = Vec::with_capacity(forward.len());
+        for &param in &forward {
+            if self.has_loose_below(param, scope)? {
+                return Err(Error::new(
+                    "unsupported: nested occurrence depends on constructor fields".into(),
+                ));
+            }
+            lowered_params.push(self.lower_loose(param, scope, 0)?);
         }
-        let template = self.lower_loose(instance, scope, 0)?;
-        if families.len() == expected_families {
+        // Lean adds one auxiliary type for every member `J` of the container's
+        // mutual block, in block order.
+        let mutual_members = self
+            .inductive_infos
+            .get(&container)
+            .map(|info| info.all.clone())
+            .unwrap_or_else(|| vec![container]);
+        if families.len() + mutual_members.len() > expected_families {
             return Err(Error::new("inductive block omits a nested family".into()));
         }
-        let name = format!("rec_{}", families.len() + 1 - names.len());
-        let recursor = Name::from(format!("{}s{}:{name}", root.as_str(), name.len()));
-        families.push(self.specialize_container(template, recursor)?);
+        let mut target_family = None;
+        for j_name in mutual_members {
+            let j_head = self.intern(Node::Const(j_name, container_levels));
+            let j_template = self.apply(j_head, lowered_params.iter().copied());
+            let rec_suffix = format!("rec_{}", families.len() + 1 - names.len());
+            let recursor =
+                Name::from(format!("{}s{}:{rec_suffix}", root.as_str(), rec_suffix.len()));
+            let fam_idx = families.len();
+            families.push(self.specialize_container(
+                j_template,
+                recursor,
+                names,
+                outer_impredicative,
+            )?);
+            if j_name == container {
+                target_family = Some(fam_idx);
+            }
+        }
+        let family = target_family.ok_or_else(|| {
+            Error::new("container missing from its own mutual inductive block".into())
+        })?;
         Ok(Some(RecursiveField {
             index,
-            family: families.len() - 1,
+            family,
             domains: binders,
             indices,
         }))
@@ -608,7 +777,13 @@ impl Kernel {
 
     /// The family of a nested occurrence: the container's constructors with
     /// the container's parameters instantiated to the occurrence's arguments.
-    fn specialize_container(&mut self, template: ExprId, recursor: Name) -> Result<Family> {
+    fn specialize_container(
+        &mut self,
+        template: ExprId,
+        recursor: Name,
+        block_names: &[Name],
+        outer_impredicative: bool,
+    ) -> Result<Family> {
         let (head, mut args) = self.spine(template, 0)?;
         let Node::Const(name, levels) = self.arena.get(head) else {
             return Err(Error::new(
@@ -622,11 +797,27 @@ impl Kernel {
                 Error::new("invalid recursive occurrence outside a checked inductive container".into())
             })?;
         let n = container.num_indices;
-        let layout = container
-            .rules
-            .iter()
-            .map(|(name, _, fields)| (*name, *fields))
-            .collect::<Vec<_>>();
+        let layout = if let Some(info) = self.inductive_infos.get(&name) {
+            if let Some(jf) = info.flags {
+                if jf.is_k {
+                    return Err(Error::new(
+                        "K-like container cannot be used for nested inductive".into(),
+                    ));
+                }
+                if jf.has_projections && outer_impredicative {
+                    return Err(Error::new(
+                        "impredicative inductive cannot be nested through container with projections".into(),
+                    ));
+                }
+            }
+            info.ctors.clone()
+        } else {
+            container
+                .rules
+                .iter()
+                .map(|(name, _, fields)| (*name, *fields))
+                .collect::<Vec<_>>()
+        };
         args.reverse();
         let instantiate = |kernel: &mut Self, constant: Name| -> Result<ExprId> {
             let decl = kernel.raw_constant(&constant).expect("constant not found in environment");
@@ -640,6 +831,13 @@ impl Kernel {
         };
         let ty = instantiate(self, name)?;
         let (index_domains, _) = self.telescope(ty, n)?;
+        for &dom in &index_domains {
+            if self.mentions_any(dom, block_names)? {
+                return Err(Error::new(
+                    "nested container index domain cannot mention inductive block".into(),
+                ));
+            }
+        }
         let mut constructors = Vec::new();
         for (ctor, arity) in layout {
             let ty = instantiate(self, ctor)?;

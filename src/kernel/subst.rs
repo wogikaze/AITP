@@ -58,7 +58,7 @@ impl Kernel {
             self.rewrite_cached(id, binders, depth + 1, var, level, change_levels, cache)
         };
         let result = match original {
-            Node::Nat(_) | Node::String(_) | Node::Local(_) | Node::ErasedProof => id,
+            Node::Nat(_) | Node::String(_) | Node::ByteArray(_) | Node::Local(_) | Node::ErasedProof => id,
             Node::Bvar(i) => {
                 let next = var(self, i, binders, depth)?;
                 if matches!(next, Node::Bvar(j) if j == i) {

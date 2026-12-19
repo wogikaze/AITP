@@ -1,6 +1,6 @@
 use super::{
     level::{Level, Levels, Univ},
-    lit::{NatLit, StrLit},
+    lit::{ByteArrayLit, NatLit, StrLit},
     name::Name,
 };
 use serde::Deserialize;
@@ -46,6 +46,7 @@ pub enum Node {
     ErasedProof,
     Nat(NatLit),
     String(StrLit),
+    ByteArray(ByteArrayLit),
     Sort(Univ),
     Const(Name, Levels),
     App(ExprId, ExprId),

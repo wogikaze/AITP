@@ -90,21 +90,57 @@ impl Kernel {
         self.h_start()?;
         let v = match self.h_node(t) {
             Let(_, _, b) => self.h_core(b)?,
-            Proj(_, i, x) => {
+            Proj(n, i, x) => {
                 let a = self.h_whnf(x)?;
-                let a = self.h_expand_literal(a)?;
-                match self.h_node(self.h_head(a)) {
-                    Const(k, _) => match self.h_ctor(k) {
-                        Some(c) => {
-                            let Some(&field) = self.h_slice(a).get((c.params + i) as usize) else {
-                                stop!()
-                            };
-                            hc_count!(Counter::Proj);
-                            self.h_core(field)?
+                if self.format_v32 {
+                    let names = self.hc_names();
+                    match self.h_node(a) {
+                        Str(s) => {
+                            if n == names.string && i == 0 {
+                                hc_count!(Counter::Proj);
+                                self.h_v(ByteArray(ByteArrayLit::new(s.as_str().as_bytes())))
+                            } else {
+                                t
+                            }
                         }
-                        None => t,
-                    },
-                    _ => t,
+                        ByteArray(ba) => {
+                            if n == names.byte_array && i == 0 {
+                                hc_count!(Counter::Proj);
+                                let data = self.h_byte_array_data(ba)?;
+                                self.h_core(data)?
+                            } else {
+                                t
+                            }
+                        }
+                        _ => match self.h_node(self.h_head(a)) {
+                            Const(k, _) => match self.h_ctor(k) {
+                                Some(c) => {
+                                    let Some(&field) = self.h_slice(a).get((c.params + i) as usize) else {
+                                        stop!()
+                                    };
+                                    hc_count!(Counter::Proj);
+                                    self.h_core(field)?
+                                }
+                                None => t,
+                            },
+                            _ => t,
+                        },
+                    }
+                } else {
+                    let a = self.h_expand_literal(a)?;
+                    match self.h_node(self.h_head(a)) {
+                        Const(k, _) => match self.h_ctor(k) {
+                            Some(c) => {
+                                let Some(&field) = self.h_slice(a).get((c.params + i) as usize) else {
+                                    stop!()
+                                };
+                                hc_count!(Counter::Proj);
+                                self.h_core(field)?
+                            }
+                            None => t,
+                        },
+                        _ => t,
+                    }
                 }
             }
             App(..) => self.h_reduce_app(t)?,
@@ -201,7 +237,7 @@ impl Kernel {
         Ok(t)
     }
 
-    fn h_iota(&mut self, t: V, name: Name, us: Levels) -> R<V> {
+    pub(super) fn h_iota(&mut self, t: V, name: Name, us: Levels) -> R<V> {
         let Some(rec) = self.recursors.get(&name) else {
             return Ok(t);
         };
@@ -209,6 +245,7 @@ impl Kernel {
         let pos = before + rec.num_indices;
         let constructor_params = rec.constructor_params;
         let multi_non_k = rec.rules.len() >= 2 && rec.k_indices.is_none();
+        let has_structure = rec.structure.is_some();
         let xs = self.h_args_of(t);
         let xs = xs.as_slice();
         if pos >= xs.len() || rec.rules.is_empty() {
@@ -222,38 +259,73 @@ impl Kernel {
         }
         let root = self.h_root(fc.params, us);
         let major_arg = xs[pos];
-        let major = if multi_non_k && self.has_nat() && self.h_top(major_arg) != 0 {
-            let Some(m) = self.h_whnf_major(major_arg)? else {
-                return Ok(t);
-            };
-            m
-        } else {
-            self.h_whnf(major_arg)?
-        };
-        let major = self.h_expand_literal(major)?;
-        if let Some(r) = self.h_iota_ctor(t, name, major, root, xs, before, pos, constructor_params)? {
-            return Ok(r);
-        }
-        // A major premise that is not a constructor: K-like recursors and
-        // structures.
-        let rec = &self.recursors[&name];
-        if let Some(k_indices) = rec.k_indices.clone() {
-            let [(_, rhs, 0)] = rec.rules[..] else {
-                return Ok(t);
-            };
-            let (np, ni) = (rec.num_params, rec.num_indices);
-            let mut env = root;
-            for &p in &xs[..np] {
-                env = self.h_push(env, p);
-            }
-            for (offset, &index) in k_indices.iter().take(ni).enumerate() {
-                let expected = self.h_eval(index, env)?;
-                if !self.h_eq(expected, xs[before + offset])? {
-                    return Ok(t);
+
+        // 1. K-like reduction runs before reducing the major premise, so a
+        // non-normalizing proof as major premise reduces immediately.
+        if let Some(k_indices) = self.recursors[&name].k_indices.clone() {
+            let rec = &self.recursors[&name];
+            if let [(_, rhs, 0)] = rec.rules[..] {
+                let (np, ni) = (rec.num_params, rec.num_indices);
+                let mut env = root;
+                for &p in &xs[..np] {
+                    env = self.h_push(env, p);
+                }
+                let mut all_eq = true;
+                for (offset, &index) in k_indices.iter().take(ni).enumerate() {
+                    let expected = self.h_eval(index, env)?;
+                    if !self.h_eq(expected, xs[before + offset])? {
+                        all_eq = false;
+                        break;
+                    }
+                }
+                if all_eq {
+                    return self.h_apply_rule(rhs, root, &xs[..before], &[], &xs[pos + 1..]);
                 }
             }
-            return self.h_apply_rule(rhs, root, &xs[..before], &[], &xs[pos + 1..]);
         }
+
+        // 2. For an eta-expandable structure, avoid WHNF on a proof major
+        // premise (Lean PR #15371: proofs need not normalize, e.g. Coquand's
+        // paradox, so eta-expand before reducing).
+        let skip_major_whnf = if has_structure {
+            if let Some(r) =
+                self.h_iota_ctor(t, name, major_arg, root, xs, before, pos, constructor_params)?
+            {
+                return Ok(r);
+            }
+            match self.h_proof_class(major_arg) {
+                Some(is_proof) => is_proof,
+                None => {
+                    let ty = self.h_known_type(major_arg)?;
+                    !matches!(self.h_node(ty), Sort(_)) && self.h_prop(ty)?
+                }
+            }
+        } else {
+            false
+        };
+
+        let major = if skip_major_whnf {
+            major_arg
+        } else {
+            let m = if multi_non_k && self.has_nat() && self.h_top(major_arg) != 0 {
+                let Some(m) = self.h_whnf_major(major_arg)? else {
+                    return Ok(t);
+                };
+                m
+            } else {
+                self.h_whnf(major_arg)?
+            };
+            let m = self.h_expand_literal(m)?;
+            if let Some(r) = self.h_iota_ctor(t, name, m, root, xs, before, pos, constructor_params)?
+            {
+                return Ok(r);
+            }
+            m
+        };
+
+        // 3. A major premise that is not a constructor: structure eta or
+        // theorem unfolding for non-structure recursors.
+        let rec = &self.recursors[&name];
         let Some(structure) = rec.structure else {
             // A proof behind a theorem: Lean's `whnf` unfolds theorems as it
             // does definitions, while hc keeps them folded, so unfold them
@@ -594,6 +666,29 @@ impl Kernel {
             return Ok(None);
         }
         let names = self.hc_names();
+        if len == 1 && n == names.byte_array_size {
+            let b = self.h_whnf(self.h_slice(v)[0])?;
+            if let ByteArray(ba) = self.h_node(b) {
+                return Ok(Some(self.h_v(Nat(NatLit::from_u64(ba.as_bytes().len() as u64)))));
+            }
+            return Ok(None);
+        }
+        if len == 2 && n == names.byte_array_get_as_nat {
+            let (a, b) = (self.h_slice(v)[0], self.h_slice(v)[1]);
+            let a = self.h_whnf(a)?;
+            let ByteArray(ba) = self.h_node(a) else {
+                return Ok(None);
+            };
+            let Some(idx) = self.h_number(b)? else {
+                return Ok(None);
+            };
+            let bytes = ba.as_bytes();
+            let byte = idx
+                .to_u64()
+                .and_then(|i| bytes.get(i as usize).copied())
+                .unwrap_or(0);
+            return Ok(Some(self.h_v(Nat(NatLit::from_u64(u64::from(byte))))));
+        }
         if len == 1 && n == names.succ {
             let b = self.h_slice(v)[0];
             let Some(y) = self.h_number(b)? else {
@@ -666,7 +761,7 @@ impl Kernel {
     /// A literal as a constructor application.
     pub(super) fn h_expand_literal(&mut self, v: V) -> R<V> {
         let Nat(n) = self.h_node(v) else {
-            if let Str(s) = self.h_node(v) {
+            if !self.format_v32 && let Str(s) = self.h_node(v) {
                 return self.h_expand_string(s);
             }
             return Ok(v);
@@ -705,5 +800,33 @@ impl Kernel {
         }
         let s = self.h_app(of_list, tail);
         self.h_whnf(s)
+    }
+
+    /// `Array.mk.{0} UInt8 [UInt8.ofNat b_0, ...]` for a byte array literal:
+    /// the reduct of `proj ByteArray 0 ba`.
+    fn h_byte_array_data(&mut self, ba: ByteArrayLit) -> R<V> {
+        let uint8_name = Name::new("s5:UInt8");
+        let of_nat_name = Name::new("s5:UInt8s5:ofNat");
+        let array_mk_name = Name::new("s5:Arrays2:mk");
+        let nil_name = Name::new("s4:Lists3:nil");
+        let cons_name = Name::new("s4:Lists4:cons");
+        if self.fast_const(array_mk_name).is_none() || self.fast_const(uint8_name).is_none() {
+            stop!();
+        }
+        let u0 = Levels::from_univs(&[Univ::ZERO]);
+        let uint8 = self.h_v(Const(uint8_name, Levels::EMPTY));
+        let of_nat = self.h_v(Const(of_nat_name, Levels::EMPTY));
+        let array_mk = self.h_v(Const(array_mk_name, u0));
+        let nil = self.h_v(Const(nil_name, u0));
+        let cons = self.h_v(Const(cons_name, u0));
+        let mut tail = self.h_app(nil, uint8);
+        for &b in ba.as_bytes().iter().rev() {
+            self.h_start()?;
+            self.h_finish();
+            let code = self.h_v(Nat(NatLit::from_u64(u64::from(b))));
+            let elem = self.h_app(of_nat, code);
+            tail = self.h_apps(cons, &[uint8, elem, tail]);
+        }
+        Ok(self.h_apps(array_mk, &[uint8, tail]))
     }
 }

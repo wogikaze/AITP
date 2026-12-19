@@ -199,6 +199,7 @@ impl Kernel {
             Node::ErasedProof => "erased_proof",
             Node::Nat(_) => "nat",
             Node::String(_) => "string",
+            Node::ByteArray(_) => "byte_array",
             Node::Sort(_) => "sort",
             Node::Const(..) => "const",
             Node::App(..) => "app",
@@ -246,6 +247,7 @@ impl Kernel {
             Node::ErasedProof => "⟨proof⟩".into(),
             Node::Nat(n) => n.to_string(),
             Node::String(s) => format!("{:?}", s.chars().take(20).collect::<String>()),
+            Node::ByteArray(b) => format!("b\"[{} bytes]\"", b.as_bytes().len()),
             Node::Sort(_) => "Sort".into(),
             Node::Const(name, _) => diag::demangle(name.as_str()),
             Node::App(..) => {

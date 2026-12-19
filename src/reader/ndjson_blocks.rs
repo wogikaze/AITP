@@ -29,7 +29,7 @@ use crate::{
         expr::{ExprId, Node},
         interner::{ArenaNodeWriter, TempNodeSlab},
         level::{Levels, Univ},
-        lit::{NatLit, StrLit},
+        lit::{ByteArrayLit, NatLit, StrLit},
         name::Name,
     },
     error::{Error, Result},
@@ -586,6 +586,14 @@ impl NdjsonProofContext {
                                 .map_err(|_| invalid("invalid UTF-8 in string literal"))?;
                             Node::String(StrLit::new(s))
                         }
+                        ScannedExpr::ByteArray(off, slen) => {
+                            let bytes = &line[off as usize..(off + slen) as usize];
+                            let s = std::str::from_utf8(bytes)
+                                .map_err(|_| invalid("invalid UTF-8 in byte array literal"))?;
+                            let lit = ByteArrayLit::from_hex(s)
+                                .ok_or_else(|| invalid("invalid byte array hex literal"))?;
+                            Node::ByteArray(lit)
+                        }
                     }
                 }
                 Some(_) => return Err(invalid("expected an expression record")),
@@ -594,11 +602,18 @@ impl NdjsonProofContext {
                         .map_err(|e| invalid(format!("invalid record: {e}")))?;
                     let obj = val.as_object().ok_or_else(|| invalid("invalid record"))?;
                     let eid = obj.get("ie").and_then(Value::as_u64);
-                    match (eid, obj.get("strVal").and_then(Value::as_str)) {
-                        (Some(eid), Some(s)) if obj.len() == 2 && eid == u64::from(id) => {
+                    if obj.len() == 2 && eid == Some(u64::from(id)) {
+                        if let Some(s) = obj.get("strVal").and_then(Value::as_str) {
                             Node::String(StrLit::new(s))
+                        } else if let Some(s) = obj.get("byteArrayVal").and_then(Value::as_str) {
+                            let lit = ByteArrayLit::from_hex(s)
+                                .ok_or_else(|| invalid("invalid byte array hex literal"))?;
+                            Node::ByteArray(lit)
+                        } else {
+                            return Err(invalid("invalid expression record"));
                         }
-                        _ => return Err(invalid("invalid expression record")),
+                    } else {
+                        return Err(invalid("invalid expression record"));
                     }
                 }
             };

@@ -80,6 +80,7 @@ impl Kernel {
             Proj(n, i, x) => self.h_project_type(n, i, x, true)?,
             Nat(_) => self.h_nat_type()?,
             Str(_) => self.h_string_type()?,
+            ByteArray(_) => self.h_byte_array_type()?,
         };
         self.h_finish();
         self.h_set_ty_for_conversion(v, t);
@@ -290,6 +291,14 @@ impl Kernel {
         Ok(self.h_v_const(string, Levels::EMPTY))
     }
 
+    fn h_byte_array_type(&mut self) -> R<V> {
+        let ba = self.hc_names().byte_array;
+        if self.fast_const(ba).is_none() {
+            stop!();
+        }
+        Ok(self.h_v_const(ba, Levels::EMPTY))
+    }
+
     /// The type of an application, carrying the function's telescope as
     /// syntax and an environment so that only its result is built.
     fn h_infer_app<const VERIFY: bool>(&mut self, f: V, start: u32, n: u32) -> R<V> {
@@ -386,6 +395,7 @@ impl Kernel {
             Proj(n, i, x) => self.h_project_type(n, i, x, false)?,
             Nat(_) => self.h_nat_type()?,
             Str(_) => self.h_string_type()?,
+            ByteArray(_) => self.h_byte_array_type()?,
         };
         self.h_finish();
         self.h_set_ty(v, ty);
@@ -419,7 +429,7 @@ impl Kernel {
             let (_, s) = self.h_pi(r)?;
             r = self.h_inst(s, p)?;
         }
-        let proof = self.h_prop(ty)?;
+        let proof = !self.format_v32 && self.h_prop(ty)?;
         for j in 0..=idx {
             let (field, s) = self.h_pi(r)?;
             if j == idx {

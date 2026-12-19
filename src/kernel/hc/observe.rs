@@ -6,7 +6,7 @@ fn tag(v: Val) -> &'static str {
     match v {
         Sort(_) => "sort", Local(..) => "local", Const(..) => "const",
         App(..) => "app", Pi(..) => "pi", Lam(..) => "lam",
-        Let(..) => "let", Proj(..) => "proj", Nat(_) => "nat", Str(_) => "str",
+        Let(..) => "let", Proj(..) => "proj", Nat(_) => "nat", Str(_) => "str", ByteArray(_) => "byte_array",
     }
 }
 

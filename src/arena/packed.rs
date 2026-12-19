@@ -16,7 +16,7 @@
 use super::{
     expr::{ExprId, Node},
     level::{Levels, Univ},
-    lit::{NatLit, StrLit},
+    lit::{ByteArrayLit, NatLit, StrLit},
     name::Name,
 };
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -37,6 +37,7 @@ const STRING: u64 = 4;
 const SORT: u64 = 5;
 const CONST: u64 = 6;
 const WIDE: u64 = 7;
+const BYTE_ARRAY: u64 = 8;
 
 #[inline(always)]
 fn pair(tag: u64, a: ExprId, b: ExprId) -> Option<u64> {
@@ -71,6 +72,7 @@ pub(crate) fn pack(node: Node) -> Option<u64> {
         Node::ErasedProof => Some(other(ERASED, 0)),
         Node::Nat(n) if n.raw() <= PAYLOAD => Some(other(NAT, n.raw())),
         Node::String(s) => Some(other(STRING, u64::from(s.raw()))),
+        Node::ByteArray(b) => Some(other(BYTE_ARRAY, u64::from(b.raw()))),
         Node::Sort(u) => Some(other(SORT, u64::from(u.raw()))),
         _ => None,
     }
@@ -159,6 +161,7 @@ fn unpack_other(word: u64, wide: &WideStore) -> Node {
         ERASED => Node::ErasedProof,
         NAT => Node::Nat(NatLit::from_raw(payload)),
         STRING => Node::String(StrLit::from_raw(payload as u32)),
+        BYTE_ARRAY => Node::ByteArray(ByteArrayLit::from_raw(payload as u32)),
         SORT => Node::Sort(Univ::from_raw(payload as u32)),
         _ => wide.get(payload as usize),
     }

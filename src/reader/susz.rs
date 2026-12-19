@@ -856,6 +856,7 @@ impl SuszFastVisit {
             rec_ty: rec.head.ty,
             rec_k: rec.k,
             rec_rules,
+            flags: None,
             prechecked: None,
         }))
     }
@@ -1288,6 +1289,7 @@ fn register_owned_simple_inductive(
             params: rec_params,
             ty: rec_ty,
             k: rec.k,
+            num_minors: None,
             rules,
         });
     }
@@ -1299,6 +1301,7 @@ fn register_owned_simple_inductive(
         ty: type_expr,
         constructors,
         recursors,
+        flags: None,
     })
 }
 
@@ -1359,6 +1362,7 @@ fn register_owned_grouped_inductive(
                 num_indices: to_usize(ty.num_indices)?,
                 constructors,
                 recursors: Vec::new(),
+                flags: None,
             },
             to_usize(ty.num_nested)?,
         ));
@@ -1391,6 +1395,7 @@ fn register_owned_grouped_inductive(
             params: rec_params,
             ty: rec_ty,
             k: rec.k,
+            num_minors: None,
             rules,
         });
     }
@@ -2762,6 +2767,7 @@ fn try_simple_from_owned(ind: &OwnedInductive) -> Option<Box<RawSimpleInductive>
         rec_ty: rec.head.ty,
         rec_k: rec.k,
         rec_rules,
+        flags: None,
         prechecked: None,
     }))
 }
@@ -5036,6 +5042,7 @@ impl SuszVisit<'_> {
                 params: rec_params,
                 ty: rec_ty,
                 k: rec.k,
+                num_minors: None,
                 rules,
             });
         }
@@ -5047,6 +5054,7 @@ impl SuszVisit<'_> {
             ty: type_expr,
             constructors,
             recursors,
+            flags: None,
         })
     }
 
@@ -5099,6 +5107,7 @@ impl SuszVisit<'_> {
                     num_indices: to_usize(ty.num_indices)?,
                     constructors,
                     recursors: Vec::new(),
+                    flags: None,
                 },
                 to_usize(ty.num_nested)?,
             ));
@@ -5129,6 +5138,7 @@ impl SuszVisit<'_> {
                 params: rec_params,
                 ty: rec_ty,
                 k: rec.k,
+                num_minors: None,
                 rules,
             });
         }

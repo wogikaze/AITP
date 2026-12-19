@@ -113,7 +113,14 @@ impl Kernel {
             Levels::from_univs(&[u]),
         ));
         let expected = match kind {
-            "type" => self.bind(&[sort, relation], sort, false),
+            "type" => {
+                let result_sort = if self.format_v32 {
+                    self.intern(Node::Sort(Univ::max(Univ::ONE, u)))
+                } else {
+                    sort
+                };
+                self.bind(&[sort, relation], result_sort, false)
+            }
             "ctor" => {
                 let result = self.apply_vars(quot, &[2, 1]);
                 self.bind(&[sort, relation, alpha1], result, false)

@@ -1493,7 +1493,14 @@ impl Compiler {
                     self.push_ir(Ir::Stuck)
                 }
             }
-            Node::String(value) => self.compile_string(kernel, value.as_str()),
+            Node::String(value) => {
+                if kernel.format_v32 {
+                    self.push_ir(Ir::Stuck)
+                } else {
+                    self.compile_string(kernel, value.as_str())
+                }
+            }
+            Node::ByteArray(_) => self.push_ir(Ir::Stuck),
             Node::Local(id) => {
                 if id < H_LOCAL_MAX as usize {
                     self.push_ir(Ir::Local(id as u32))

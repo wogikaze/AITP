@@ -87,6 +87,9 @@ impl Kernel {
         delta: bool,
         depth: usize,
     ) -> Result<ExprId> {
+        if self.format_v32 {
+            return Ok(term);
+        }
         let Node::String(value) = self.arena.get(term) else {
             return Ok(term);
         };
@@ -104,6 +107,7 @@ impl Kernel {
             Node::Bvar(_)
                 | Node::Nat(_)
                 | Node::String(_)
+                | Node::ByteArray(_)
                 | Node::Sort(_)
                 | Node::Lam(..)
                 | Node::Pi(..)

@@ -15,6 +15,9 @@ pub(super) const NAT_ZERO: &str = "s3:Nats4:zero";
 pub(super) const NAT_SUCC: &str = "s3:Nats4:succ";
 pub(super) const NAT_REC: &str = "s3:Nats3:rec";
 pub(super) const STRING: &str = "s6:String";
+pub(super) const BYTE_ARRAY: &str = "s9:ByteArray";
+pub(super) const BYTE_ARRAY_SIZE: &str = "s9:ByteArrays4:size";
+pub(super) const BYTE_ARRAY_GET_AS_NAT: &str = "s9:ByteArrays9:getAsNat!";
 
 impl Kernel {
     pub(crate) fn lower_nat_literal(&mut self, decimal: &str) -> Result<ExprId> {
@@ -94,6 +97,7 @@ impl Kernel {
     pub(super) fn literal_type(&mut self, name: &str) -> Result<ExprId> {
         if (name == NAT && (!self.has_nat() || self.visible_constant(&Name::new(NAT)).is_none()))
             || (name == STRING && self.visible_constant(&Name::new(STRING)).is_none())
+            || (name == BYTE_ARRAY && self.visible_constant(&Name::new(BYTE_ARRAY)).is_none())
         {
             return Err(Error::new(format!("missing canonical literal type {name}")));
         }
@@ -152,6 +156,28 @@ impl Kernel {
         Ok(self.apply(of_list, [chars]))
     }
 
+    pub(super) fn byte_array_data(&mut self, bytes: &[u8]) -> Result<ExprId> {
+        let uint8_ty = self.intern(Node::Const(
+            Name::new("s5:UInt8"),
+            crate::arena::level::Levels::empty(),
+        ));
+        let of_nat = self.intern(Node::Const(
+            Name::new("s5:UInt8s5:ofNat"),
+            crate::arena::level::Levels::empty(),
+        ));
+        let u0 = Levels::from_univs(&[Univ::ZERO]);
+        let array_mk = self.intern(Node::Const(Name::new("s5:Arrays2:mk"), u0));
+        let nil = self.intern(Node::Const(Name::new("s4:Lists3:nil"), u0));
+        let cons = self.intern(Node::Const(Name::new("s4:Lists4:cons"), u0));
+        let mut list = self.apply(nil, [uint8_ty]);
+        for &b in bytes.iter().rev() {
+            let code = self.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(u64::from(b))));
+            let elem = self.apply(of_nat, [code]);
+            list = self.apply(cons, [uint8_ty, elem, list]);
+        }
+        Ok(self.apply(array_mk, [uint8_ty, list]))
+    }
+
     pub(super) fn is_native_application(&self, expr: ExprId) -> bool {
         let Node::App(fun, _) = self.arena.get(expr) else {
             return false;
@@ -161,7 +187,9 @@ impl Kernel {
             _ => fun,
         };
         matches!(&self.arena.get(head), Node::Const(name, _)
-            if name.as_str().strip_prefix("s3:Nat").is_some_and(|field| NatOp::from_field(field).is_some()))
+            if name.as_str().strip_prefix("s3:Nat").is_some_and(|field| NatOp::from_field(field).is_some())
+                || name.as_str() == BYTE_ARRAY_SIZE
+                || name.as_str() == BYTE_ARRAY_GET_AS_NAT)
     }
 
     // Reduce on an open left operand before evaluating a potentially expensive value.
@@ -419,6 +447,19 @@ impl Kernel {
         let Node::App(fun, last) = self.arena.get(term) else {
             return Ok(None);
         };
+        if let Node::Const(name, levels) = self.arena.get(fun)
+            && levels.is_empty()
+            && name.as_str() == BYTE_ARRAY_SIZE
+            && self.has_nat()
+        {
+            let arg = self.whnf(last, depth + 1)?;
+            if let Node::ByteArray(ba) = self.arena.get(arg) {
+                return Ok(Some(self.intern(Node::Nat(
+                    crate::arena::lit::NatLit::from_u64(ba.as_bytes().len() as u64),
+                ))));
+            }
+            return Ok(None);
+        }
         let Node::App(head, first) = self.arena.get(fun) else {
             return Ok(None);
         };
@@ -427,6 +468,24 @@ impl Kernel {
         };
         if !levels.is_empty() {
             return Ok(None);
+        }
+        if name.as_str() == BYTE_ARRAY_GET_AS_NAT && self.has_nat() {
+            let arg1 = self.whnf(first, depth + 1)?;
+            let Node::ByteArray(ba) = self.arena.get(arg1) else {
+                return Ok(None);
+            };
+            let arg2 = self.literal_operand(last, false, depth + 1)?;
+            let Node::Nat(idx) = self.arena.get(arg2) else {
+                return Ok(None);
+            };
+            let bytes = ba.as_bytes();
+            let byte = idx
+                .to_u64()
+                .and_then(|i| bytes.get(i as usize).copied())
+                .unwrap_or(0);
+            return Ok(Some(self.intern(Node::Nat(
+                crate::arena::lit::NatLit::from_u64(u64::from(byte)),
+            ))));
         }
         let Some(op) = self.native_operation(&name.clone()) else {
             return Ok(None);

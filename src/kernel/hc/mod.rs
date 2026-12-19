@@ -19,7 +19,7 @@ use super::{
 use crate::arena::{
     expr::{ExprId, Node},
     level::{LevelNode, Levels, Univ},
-    lit::{NatLit, StrLit},
+    lit::{ByteArrayLit, NatLit, StrLit},
     name::{Name, Params},
 };
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -127,6 +127,7 @@ enum Val {
     Proj(Name, u32, V),
     Nat(NatLit),
     Str(StrLit),
+    ByteArray(ByteArrayLit),
 }
 use Val::*;
 
@@ -342,6 +343,7 @@ fn fingerprint(t: Val) -> u32 {
         Local(i, t) => (i ^ 0x3972_5e09, t),
         Nat(n) => ((n.raw() >> 32) as u32 ^ 0x1423_3e5d, n.raw() as u32),
         Str(s) => (3, s.raw()),
+        ByteArray(b) => (5, b.raw()),
         Sort(u) => (4, u.raw()),
     };
     mix(x, y)
@@ -1231,6 +1233,9 @@ struct Names {
     hadd: Name,
     add: Name,
     string: Name,
+    byte_array: Name,
+    byte_array_size: Name,
+    byte_array_get_as_nat: Name,
     bool_ty: Name,
     yes: Name,
     no: Name,
@@ -1691,6 +1696,9 @@ impl Kernel {
                 hadd: Name::new("s4:HAdds4:hAdd"),
                 add: Name::new("s3:Adds3:add"),
                 string: Name::new(super::literal::STRING),
+                byte_array: Name::new(super::literal::BYTE_ARRAY),
+                byte_array_size: Name::new(super::literal::BYTE_ARRAY_SIZE),
+                byte_array_get_as_nat: Name::new(super::literal::BYTE_ARRAY_GET_AS_NAT),
                 bool_ty: Name::new("s4:Bool"),
                 yes: Name::new("s4:Bools4:true"),
                 no: Name::new("s4:Bools5:false"),
@@ -3751,6 +3759,12 @@ impl Kernel {
                     }
                     self.h_v(Str(s))
                 }
+                Node::ByteArray(b) => {
+                    if self.fast_const(self.hc_names().byte_array).is_none() {
+                        stop!();
+                    }
+                    self.h_v(ByteArray(b))
+                }
                 Node::Proj(n, i, x) => {
                     if self.fast_const(n).is_none() {
                         stop!();
@@ -3941,6 +3955,14 @@ impl Kernel {
         if !self.inductives.contains(&induct) {
             return None;
         }
+        if let Some(info) = self.inductive_infos.get(&induct) {
+            let &(_, fields) = info.ctors.iter().find(|(name, _)| *name == n)?;
+            return Some(Ctor {
+                induct,
+                params: u32::try_from(info.num_params).ok()?,
+                fields: u32::try_from(fields).ok()?,
+            });
+        }
         let rec = self
             .recursors
             .get(&Name::new(&format!("{}s3:rec", induct.as_str())))?;
@@ -3996,6 +4018,7 @@ impl Kernel {
             Lam(..) => "Lam".into(),
             Nat(n) => format!("{:?}", n.to_u64()),
             Str(_) => "str".into(),
+            ByteArray(_) => "byte_array".into(),
         }
     }
 }

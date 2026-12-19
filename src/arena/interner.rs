@@ -1109,6 +1109,7 @@ impl Arena {
             Node::Local(i) => (9u64 ^ (*i as u64).wrapping_mul(K)).wrapping_mul(K),
             Node::Nat(n) => (10u64 ^ n.raw().wrapping_mul(K)).wrapping_mul(K),
             Node::String(s) => (11u64 ^ u64::from(s.raw()).wrapping_mul(K)).wrapping_mul(K),
+            Node::ByteArray(b) => (13u64 ^ u64::from(b.raw()).wrapping_mul(K)).wrapping_mul(K),
             Node::ErasedProof => (12u64).wrapping_mul(K),
         };
         (h ^ (h >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
@@ -2277,7 +2278,7 @@ impl Arena {
                     0
                 }
             }
-            Node::Nat(_) | Node::String(_) | Node::ErasedProof => 0,
+            Node::Nat(_) | Node::String(_) | Node::ByteArray(_) | Node::ErasedProof => 0,
             _ => return None,
         };
         Some(m | META_READY_BIT)
@@ -2712,6 +2713,11 @@ impl Arena {
                 }
                 (Node::String(s1), Node::String(s2)) => {
                     if s1 != s2 {
+                        return false;
+                    }
+                }
+                (Node::ByteArray(b1), Node::ByteArray(b2)) => {
+                    if b1 != b2 && b1.as_bytes() != b2.as_bytes() {
                         return false;
                     }
                 }

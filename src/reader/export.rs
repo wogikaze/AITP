@@ -7,7 +7,7 @@ use crate::{
     error::{Error, Result},
     kernel::{
         Kernel,
-        inductive::{SimpleInductive, SimpleRecursor},
+        inductive::{InductiveFlags, SimpleInductive, SimpleRecursor},
     },
 };
 use serde_json::Value;
@@ -344,6 +344,7 @@ pub(crate) struct Export {
     names: NameTable,
     levels: Table<Univ>,
     exprs: ExprTable,
+    format_v32: bool,
     /// Reusable scratch buffers for zero-allocation fast-path loading.
     u64_buf: Vec<u64>,
     level_buf: Vec<Univ>,
@@ -421,14 +422,21 @@ impl Export {
         self.levels.reserve((est_exprs / 64).max(32));
     }
 
+    pub(crate) fn is_format_v32(&self) -> bool {
+        self.format_v32
+    }
+
     pub(crate) fn new(meta: &Value, identity_exprs: bool) -> Result<Self> {
-        if !matches!(meta["format"]["version"].as_str(), Some("3.1.0" | "3.2.0")) {
-            return Err(invalid("unsupported: lean4export version"));
-        }
+        let format_v32 = match meta["format"]["version"].as_str() {
+            Some("3.1.0") => false,
+            Some("3.2.0") => true,
+            _ => return Err(invalid("unsupported: lean4export version")),
+        };
         Ok(Self {
             names: NameTable::new(),
             levels: Table::with(0, Univ::ZERO),
             exprs: ExprTable::new(identity_exprs),
+            format_v32,
             u64_buf: Vec::with_capacity(8),
             level_buf: Vec::with_capacity(8),
             param_buf: Vec::with_capacity(8),
@@ -707,6 +715,10 @@ impl Export {
             ScannedExpr::Str(off, len) => {
                 Node::String(crate::arena::lit::StrLit::new(slice_str(off, len)))
             }
+            ScannedExpr::ByteArray(off, len) => {
+                let lit = crate::arena::lit::ByteArrayLit::from_hex(slice_str(off, len))?;
+                Node::ByteArray(lit)
+            }
         };
         let term = kernel.intern(node);
         if self.exprs.put(id, term).is_err() {
@@ -781,6 +793,14 @@ impl Export {
                     data.as_str()
                         .ok_or_else(|| invalid("expected string literal"))?,
                 )),
+                "byteArrayVal" => {
+                    let hex = data
+                        .as_str()
+                        .ok_or_else(|| invalid("expected byte array hex string"))?;
+                    let lit = crate::arena::lit::ByteArrayLit::from_hex(hex)
+                        .ok_or_else(|| invalid("invalid byte array hex literal"))?;
+                    Node::ByteArray(lit)
+                }
                 "sort" => Node::Sort(lookup(&self.levels, data)?),
                 "const" => {
                     let us = indices(&self.levels, &data["us"])?;
@@ -915,6 +935,24 @@ fn resolve_names_val(
         .collect()
 }
 
+fn parse_inductive_flags(ty: &Value, format_v32: bool) -> Result<Option<InductiveFlags>> {
+    if !format_v32 {
+        return Ok(None);
+    }
+    let bool_field = |key: &str| {
+        ty[key]
+            .as_bool()
+            .ok_or_else(|| invalid(format!("missing or invalid inductive flag {key}")))
+    };
+    Ok(Some(InductiveFlags {
+        is_impredicative: bool_field("isImpredicative")?,
+        is_k: bool_field("isK")?,
+        has_projections: bool_field("hasProjections")?,
+        has_eta: bool_field("hasEta")?,
+        has_large_elim: bool_field("hasLargeElim")?,
+    }))
+}
+
 pub(crate) fn apply_inductive_value(
     kernel: &mut Kernel,
     data: &Value,
@@ -995,9 +1033,11 @@ pub(crate) fn apply_inductive_value(
             k: rec["k"]
                 .as_bool()
                 .ok_or_else(|| invalid("invalid enumeration recursor K flag"))?,
+            num_minors: Some(ctors.len()),
             rules,
         });
     }
+    let flags = parse_inductive_flags(ty, kernel.is_format_v32())?;
     kernel.add_simple_inductive(SimpleInductive {
         name: type_name,
         num_params,
@@ -1006,6 +1046,7 @@ pub(crate) fn apply_inductive_value(
         ty: get_expr(&ty["type"])?,
         constructors,
         recursors,
+        flags,
     })
 }
 
@@ -1065,6 +1106,7 @@ fn apply_grouped_inductive_value(
             return Err(invalid("invalid grouped constructor membership"));
         }
         total += constructors.len();
+        let flags = parse_inductive_flags(ty, kernel.is_format_v32())?;
         block.push((
             SimpleInductive {
                 name: type_name,
@@ -1074,6 +1116,7 @@ fn apply_grouped_inductive_value(
                 num_indices: index(&ty["numIndices"])?,
                 constructors,
                 recursors: Vec::new(),
+                flags,
             },
             index(&ty["numNested"])?,
         ));
@@ -1108,15 +1151,22 @@ fn apply_grouped_inductive_value(
             k: rec["k"]
                 .as_bool()
                 .ok_or_else(|| invalid("invalid grouped recursor K flag"))?,
+            num_minors: Some(index(&rec["numMinors"])?),
             rules,
         });
     }
-    let total_rules = recursors.iter().map(|rec| rec.rules.len()).sum::<usize>();
-    if recs
-        .iter()
-        .any(|rec| rec["numMinors"].as_u64() != Some(total_rules as u64))
-    {
-        return Err(invalid("invalid grouped recursor minor count"));
+    let has_large_elim = block
+        .first()
+        .and_then(|(d, _)| d.flags)
+        .map_or(true, |f| f.has_large_elim);
+    if has_large_elim {
+        let total_rules = recursors.iter().map(|rec| rec.rules.len()).sum::<usize>();
+        if recs
+            .iter()
+            .any(|rec| rec["numMinors"].as_u64() != Some(total_rules as u64))
+        {
+            return Err(invalid("invalid grouped recursor minor count"));
+        }
     }
     kernel.check_inductive_block(block, recursors)
 }
@@ -1207,6 +1257,8 @@ pub(crate) enum ScannedExpr {
     Nat(u32, u32),
     /// Byte `(offset, len)` inside the record line (validated UTF-8).
     Str(u32, u32),
+    /// Byte `(offset, len)` inside the record line (lowercase hex).
+    ByteArray(u32, u32),
 }
 
 const _: () = assert!(!std::mem::needs_drop::<Scanned>());
@@ -1767,6 +1819,10 @@ fn scan_general(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned> {
             b"strVal" => {
                 let (off, len) = span_of(s.string()?)?;
                 Some((b"ie", Payload::Expr(ScannedExpr::Str(off, len))))
+            }
+            b"byteArrayVal" => {
+                let (off, len) = span_of(s.string()?)?;
+                Some((b"ie", Payload::Expr(ScannedExpr::ByteArray(off, len))))
             }
             b"str" => {
                 s.eat(b'{')?;

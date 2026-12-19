@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 with_interner!(BIG_NATS, BigUint);
 with_str_interner!(STR_LITS);
+with_interner!(BYTE_ARRAYS, [u8]);
 
 const BIG_BIT: u64 = 1u64 << 63;
 
@@ -178,13 +179,81 @@ impl std::fmt::Debug for StrLit {
     }
 }
 
-pub(crate) type FrozenLits = (Arc<Interner<BigUint>>, Arc<StrInterner>);
+/// Compact `Copy` byte array literal (4 bytes, `needs_drop == false`), interned
+/// per thread (and shared via `SharedTables`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ByteArrayLit(u32);
 
-pub(crate) fn freeze_lits() -> FrozenLits {
-    (super::intern::freeze(&BIG_NATS), freeze_str(&STR_LITS))
+impl ByteArrayLit {
+    pub fn new(bytes: &[u8]) -> Self {
+        let id = update(&BYTE_ARRAYS, |table| {
+            table.intern(bytes, |b| Box::leak(b.to_vec().into_boxed_slice()))
+        });
+        Self(id)
+    }
+
+    /// Decode a Lean 4.38 export format 3.2.0 `byteArrayVal` hex string:
+    /// even number of strictly lowercase ASCII hex digits (`0-9`, `a-f`).
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let raw = hex.as_bytes();
+        if raw.len() % 2 != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        let nibble = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                _ => None,
+            }
+        };
+        for pair in raw.chunks_exact(2) {
+            let hi = nibble(pair[0])?;
+            let lo = nibble(pair[1])?;
+            out.push((hi << 4) | lo);
+        }
+        Some(Self::new(&out))
+    }
+
+    #[inline]
+    pub fn as_bytes(self) -> &'static [u8] {
+        lookup(&BYTE_ARRAYS, self.0)
+    }
+
+    #[inline]
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// The literal whose [`Self::raw`] is `raw`.
+    #[inline(always)]
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
 }
 
-pub(crate) fn adopt_lits((nats, strs): FrozenLits) {
+impl std::fmt::Debug for ByteArrayLit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ByteArrayLit({:?})", self.as_bytes())
+    }
+}
+
+pub(crate) type FrozenLits = (
+    Arc<Interner<BigUint>>,
+    Arc<StrInterner>,
+    Arc<Interner<[u8]>>,
+);
+
+pub(crate) fn freeze_lits() -> FrozenLits {
+    (
+        super::intern::freeze(&BIG_NATS),
+        freeze_str(&STR_LITS),
+        super::intern::freeze(&BYTE_ARRAYS),
+    )
+}
+
+pub(crate) fn adopt_lits((nats, strs, bytes): FrozenLits) {
     super::intern::adopt(&BIG_NATS, nats);
     adopt_str(&STR_LITS, strs);
+    super::intern::adopt(&BYTE_ARRAYS, bytes);
 }

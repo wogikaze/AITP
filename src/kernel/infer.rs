@@ -200,6 +200,7 @@ impl Kernel {
             }
             Node::Nat(_) => return self.literal_type(super::literal::NAT),
             Node::String(_) => return self.literal_type(super::literal::STRING),
+            Node::ByteArray(_) => return self.literal_type(super::literal::BYTE_ARRAY),
             Node::Local(index) => return Ok(self.locals[index].0),
             Node::Bvar(index) if index < locals.len() => {
                 let Node::Local(index) = self.arena.get(locals[locals.len() - 1 - index]) else {

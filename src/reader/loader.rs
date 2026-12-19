@@ -23,7 +23,7 @@ use crate::{
     hash::{HashMap, HashSet},
     kernel::{
         Kernel,
-        inductive::{SimpleInductive, SimpleRecursor},
+        inductive::{InductiveFlags, SimpleInductive, SimpleRecursor},
     },
 };
 use std::{
@@ -727,6 +727,7 @@ pub(crate) struct RawSimpleInductive {
     pub(crate) rec_ty: u32,
     pub(crate) rec_k: bool,
     pub(crate) rec_rules: Vec<(u32, u32, usize)>,
+    pub(crate) flags: Option<InductiveFlags>,
     pub(crate) prechecked: Option<(Univ, bool, bool)>,
 }
 
@@ -747,11 +748,32 @@ pub(crate) fn precheck_simple_inductive_ro(
         return None;
     }
     let m = raw.constructors.len();
-    if raw.rec_rules.len() != m {
+    let expected_rules = if raw.flags.is_some_and(|f| !f.has_large_elim) {
+        0
+    } else {
+        m
+    };
+    if raw.rec_rules.len() != expected_rules {
         return None;
     }
-    for (&(cn, _, cf), &(rn, _, rf)) in raw.constructors.iter().zip(raw.rec_rules.iter()) {
-        if resolved_names[cn as usize] != resolved_names[rn as usize] || cf != rf {
+    if expected_rules == m {
+        for (&(cn, _, cf), &(rn, _, rf)) in raw.constructors.iter().zip(raw.rec_rules.iter()) {
+            if resolved_names[cn as usize] != resolved_names[rn as usize] || cf != rf {
+                return None;
+            }
+        }
+    }
+    if let Some(flags) = raw.flags {
+        if flags.has_projections && (m != 1 || n != 0 || flags.is_impredicative) {
+            return None;
+        }
+        if flags.has_eta && !flags.has_projections {
+            return None;
+        }
+        if flags.is_k != raw.rec_k {
+            return None;
+        }
+        if flags.has_large_elim && flags.is_impredicative {
             return None;
         }
     }
@@ -842,7 +864,11 @@ pub(crate) fn precheck_simple_inductive_ro(
             k_empty = true;
         }
     }
-    if m == 1 && n == 0 && any_recursive {
+    if let Some(flags) = raw.flags {
+        if flags.has_eta && any_recursive {
+            return None;
+        }
+    } else if m == 1 && n == 0 && any_recursive {
         return None;
     }
     Some((level, any_recursive, k_empty))
@@ -892,6 +918,14 @@ pub(crate) fn register_raw_simple_inductive(
             )
         })
         .collect();
+    if kernel.is_format_v32() && raw.flags.is_none() {
+        return (
+            Err(Error::new(
+                "missing inductive feature flags in format 3.2.0".into(),
+            )),
+            false,
+        );
+    }
     let decl = SimpleInductive {
         name: ind_name,
         num_params: raw.num_params,
@@ -904,8 +938,10 @@ pub(crate) fn register_raw_simple_inductive(
             params: rec_params,
             ty: ExprId::from_raw(raw.rec_ty + 1).unwrap(),
             k: raw.rec_k,
+            num_minors: Some(raw.constructors.len()),
             rules: rec_rules,
         }],
+        flags: raw.flags,
     };
     let (r, used_pre) = if let Some((level, any_recursive, k_empty)) = raw.prechecked
         && rec_name.as_str().strip_prefix(ind_name.as_str()) == Some("s3:rec")

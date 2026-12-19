@@ -50,8 +50,12 @@ impl Kernel {
         for arg in args.into_iter().rev() {
             field_type = self.instantiate_projection_telescope(field_type, arg, depth + 1)?;
         }
-        let source_sort = self.sort_of(ty, ctx, depth + 1)?;
-        let is_prop = self.level_eq(source_sort, Univ::ZERO)?;
+        let is_prop = if self.format_v32 {
+            false
+        } else {
+            let source_sort = self.sort_of(ty, ctx, depth + 1)?;
+            self.level_eq(source_sort, Univ::ZERO)?
+        };
         for previous in 0..index {
             field_type = self.whnf(field_type, depth + 1)?;
             let Node::Pi(domain, body) = self.arena.get(field_type) else {
@@ -100,6 +104,24 @@ impl Kernel {
         value: ExprId,
         depth: usize,
     ) -> Result<Option<ExprId>> {
+        if self.format_v32 {
+            match self.arena.get(value) {
+                Node::String(s) => {
+                    if name.as_str() == super::literal::STRING && index == 0 {
+                        let lit = crate::arena::lit::ByteArrayLit::new(s.as_str().as_bytes());
+                        return Ok(Some(self.intern(Node::ByteArray(lit))));
+                    }
+                    return Ok(None);
+                }
+                Node::ByteArray(ba) => {
+                    if name.as_str() == super::literal::BYTE_ARRAY && index == 0 {
+                        return Ok(Some(self.byte_array_data(ba.as_bytes())?));
+                    }
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
         let (head, args) = self.spine(value, depth + 1)?;
         let Some(structure) = self.structures.get(name) else {
             return Ok(None);

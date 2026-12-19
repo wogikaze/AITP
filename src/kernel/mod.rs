@@ -149,11 +149,13 @@ pub struct Seed {
     ctor_structures: Arc<HashMap<Name, (Name, usize, usize)>>,
     recursors: Arc<HashMap<Name, recursor::Recursor>>,
     inductives: Arc<HashSet<Name>>,
+    inductive_infos: Arc<HashMap<Name, inductive::InductiveInfo>>,
     quotients: Arc<HashSet<Name>>,
     proof_fields: Arc<HashMap<Name, Vec<bool>>>,
     unsafe_constants: Arc<HashSet<Name>>,
     partial_constants: Arc<HashSet<Name>>,
     canonical_nat: bool,
+    format_v32: bool,
     fuel_limit: Option<usize>,
     susz_ctx: Option<Arc<crate::reader::susz::SuszProofContext>>,
     ndjson_ctx: Option<Arc<crate::reader::ndjson_blocks::NdjsonProofContext>>,
@@ -432,9 +434,19 @@ pub struct Kernel {
     ctor_structures: Arc<HashMap<Name, (Name, usize, usize)>>,
     recursors: Arc<HashMap<Name, recursor::Recursor>>,
     inductives: Arc<HashSet<Name>>,
+    inductive_infos: Arc<HashMap<Name, inductive::InductiveInfo>>,
+    /// Export format 3.2.0 (Lean 4.38+ kernel logic renovation).
+    format_v32: bool,
 }
 
 impl Kernel {
+    pub(crate) fn set_format_v32(&mut self, v32: bool) {
+        self.format_v32 = v32;
+    }
+
+    pub(crate) fn is_format_v32(&self) -> bool {
+        self.format_v32
+    }
     pub fn add(&mut self, decl: Declaration) -> Result<()> {
         let (name, params, ty, value, unfold, theorem) = match decl {
             Declaration::Axiom { name, params, ty } => (name, params, ty, None, false, false),
@@ -2040,7 +2052,13 @@ impl Kernel {
                 literal::NAT_SUCC,
                 literal::NAT_REC,
                 literal::STRING,
+                literal::BYTE_ARRAY,
+                literal::BYTE_ARRAY_SIZE,
+                literal::BYTE_ARRAY_GET_AS_NAT,
                 "s6:Strings6:ofList",
+                "s5:Arrays2:mk",
+                "s5:UInt8",
+                "s5:UInt8s5:ofNat",
                 "s4:Char",
                 "s4:Chars5:ofNat",
                 "s4:Lists3:nil",
@@ -2087,11 +2105,13 @@ impl Kernel {
             ctor_structures: self.ctor_structures.clone(),
             recursors: self.recursors.clone(),
             inductives: self.inductives.clone(),
+            inductive_infos: self.inductive_infos.clone(),
             quotients: self.quotients.clone(),
             proof_fields: self.proof_fields.clone(),
             unsafe_constants: self.unsafe_constants.clone(),
             partial_constants: self.partial_constants.clone(),
             canonical_nat: self.canonical_nat,
+            format_v32: self.format_v32,
             fuel_limit: self.fuel_limit,
             susz_ctx: self.susz_ctx.clone(),
             ndjson_ctx: self.ndjson_ctx.clone(),
@@ -2147,11 +2167,13 @@ impl Kernel {
             ctor_structures: seed.ctor_structures.clone(),
             recursors: seed.recursors.clone(),
             inductives: seed.inductives.clone(),
+            inductive_infos: seed.inductive_infos.clone(),
             quotients: seed.quotients.clone(),
             proof_fields: seed.proof_fields.clone(),
             unsafe_constants: seed.unsafe_constants.clone(),
             partial_constants: seed.partial_constants.clone(),
             canonical_nat: seed.canonical_nat,
+            format_v32: seed.format_v32,
             fuel_limit: seed.fuel_limit,
             susz_ctx: seed.susz_ctx.clone(),
             ndjson_ctx: seed.ndjson_ctx.clone(),

@@ -36,7 +36,7 @@ use crate::{
         expr::{ExprId, Node},
         interner::{ArenaSeqCursor, TempNodeSlab},
         level::{Levels, Univ},
-        lit::{NatLit, StrLit},
+        lit::{ByteArrayLit, NatLit, StrLit},
         name::Name,
     },
     diag,
@@ -90,6 +90,10 @@ enum PatchKind {
         in_lim: u32,
     },
     Str {
+        off: u32,
+        len: u32,
+    },
+    ByteArray {
         off: u32,
         len: u32,
     },
@@ -537,6 +541,22 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
             idx_usize(&rule["nfields"])?,
         ));
     }
+    let flags = if ty.get("isImpredicative").is_some()
+        || ty.get("isK").is_some()
+        || ty.get("hasProjections").is_some()
+        || ty.get("hasEta").is_some()
+        || ty.get("hasLargeElim").is_some()
+    {
+        Some(crate::kernel::inductive::InductiveFlags {
+            is_impredicative: ty["isImpredicative"].as_bool()?,
+            is_k: ty["isK"].as_bool()?,
+            has_projections: ty["hasProjections"].as_bool()?,
+            has_eta: ty["hasEta"].as_bool()?,
+            has_large_elim: ty["hasLargeElim"].as_bool()?,
+        })
+    } else {
+        None
+    };
     Some(RawSimpleInductive {
         name: type_name,
         num_params,
@@ -549,6 +569,7 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
         rec_ty: idx_u32(&rec["type"])?,
         rec_k: rec["k"].as_bool()?,
         rec_rules,
+        flags,
         prechecked: None,
     })
 }
@@ -1672,6 +1693,25 @@ fn parse_line_fallback(
             });
             return Ok(());
         }
+        if let Some(id_v) = obj.get("ie")
+            && obj.len() == 2
+            && let Some(b_v) = obj.get("byteArrayVal")
+        {
+            let id = u32::try_from(id_v.as_u64().ok_or(())?).map_err(|_| ())?;
+            let s = b_v.as_str().ok_or(())?;
+            let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
+            let slen = u32::try_from(s.len()).map_err(|_| ())?;
+            out.str_bytes.extend_from_slice(s.as_bytes());
+            push_ie_direct!(cursor, id, Node::ErasedProof);
+            out.patches.push(NodePatch {
+                ie: id,
+                kind: PatchKind::ByteArray {
+                    off: dst_off,
+                    len: slen,
+                },
+            });
+            return Ok(());
+        }
         if let Some(id_v) = obj.get("in")
             && obj.len() == 2
             && let Some(str_obj) = obj.get("str")
@@ -1872,6 +1912,19 @@ fn parse_line_fallback(
                 out.patches.push(NodePatch {
                     ie: id,
                     kind: PatchKind::Str {
+                        off: dst_off,
+                        len: slen,
+                    },
+                });
+            }
+            ScannedExpr::ByteArray(off, slen) => {
+                let sbytes = &line[off as usize..off as usize + slen as usize];
+                let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
+                out.str_bytes.extend_from_slice(sbytes);
+                push_ie_direct!(cursor, id, Node::ErasedProof);
+                out.patches.push(NodePatch {
+                    ie: id,
+                    kind: PatchKind::ByteArray {
                         off: dst_off,
                         len: slen,
                     },
@@ -2318,9 +2371,12 @@ fn load_parallel_file_with(
     let Some(meta) = header.get("meta") else {
         return Ok(None);
     };
-    if !matches!(meta["format"]["version"].as_str(), Some("3.1.0" | "3.2.0")) {
-        return Ok(None);
-    }
+    let format_v32 = match meta["format"]["version"].as_str() {
+        Some("3.1.0") => false,
+        Some("3.2.0") => true,
+        _ => return Ok(None),
+    };
+    kernel.set_format_v32(format_v32);
     let data_start = first_nl as u64 + 1;
     if data_start >= file_len {
         return Ok(Some(0));
@@ -2680,7 +2736,9 @@ fn load_parallel_file_with(
                                 }
                                 needed_in[type_name as usize].store(1, Ordering::Relaxed);
                             }
-                            PatchKind::Str { .. } | PatchKind::BigNat { .. } => {}
+                            PatchKind::Str { .. }
+                            | PatchKind::ByteArray { .. }
+                            | PatchKind::BigNat { .. } => {}
                         }
                     }
                     // SAFETY: each `idx` is claimed exclusively.
@@ -2900,6 +2958,19 @@ fn load_parallel_file_with(
                         writer.write_one(p.ie as usize, Node::String(StrLit::new(s)));
                     }
                 }
+                PatchKind::ByteArray { off, len } => {
+                    let s = unsafe {
+                        std::str::from_utf8_unchecked(
+                            &c.str_bytes[off as usize..off as usize + len as usize],
+                        )
+                    };
+                    let Some(lit) = ByteArrayLit::from_hex(s) else {
+                        return Ok(None);
+                    };
+                    unsafe {
+                        writer.write_one(p.ie as usize, Node::ByteArray(lit));
+                    }
+                }
                 PatchKind::BigNat { off, len } => {
                     let s = unsafe {
                         std::str::from_utf8_unchecked(
@@ -2997,7 +3068,9 @@ fn load_parallel_file_with(
                                 }
                                 Node::Proj(rn, idx, ExprId::from_raw(st + 1).unwrap())
                             }
-                            PatchKind::Str { .. } | PatchKind::BigNat { .. } => continue,
+                            PatchKind::Str { .. }
+                            | PatchKind::ByteArray { .. }
+                            | PatchKind::BigNat { .. } => continue,
                         };
                         unsafe {
                             writer.write_one(p.ie as usize, node);

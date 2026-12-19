@@ -282,6 +282,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
         let load_span = crate::profiler::enter_span("load_export");
         let mut export = Export::new(meta, use_unindexed)
             .map_err(|err| err.with_prefix(&format!("line {line}: ")))?;
+        kernel.set_format_v32(export.is_format_v32());
         if size >= 4096 {
             export.reserve(size);
             let est_decls = usize::try_from(size / 8192).unwrap_or(0).min(1 << 21);
