@@ -49,18 +49,19 @@ python3 scripts/aitp-profile.py collect mathlib.ndjson --threads 8 -o target/mat
 
 ## 性能
 
-[Lean Kernel Arena](https://arena.lean-lang.org/) の mathlib 除く全 276 テスト（誤判定 0）。
-2026-12-19、GCE `c4-standard-8`（`scripts/arena-build.sh` PGO、デフォルト設定、`leck-kernel` と 2 回交互実行の代表値）。
+[Lean Kernel Arena](https://arena.lean-lang.org/)（Lean 4.38.0-rc1、全 452 テスト、誤判定 0・判定保留 0）。
+2026-12-20、GCE `c4-standard-8`（`scripts/arena-build.sh` PGO、デフォルト設定、`gruszka` と交互実行の代表値）。
 
 | データセット | 命令数 (`instructions:u`) | 時間 | 最大 RSS |
 |---|---:|---:|---:|
-| ALL (276 テスト) | 298.13 G (0.696×) | 16.74 s (0.537×) | 462.0 MiB (0.487×) |
-| reachability | 4.85 G | 0.22 s | 81.2 MiB |
-| init | 14.11 G | 0.67 s | 389.9 MiB |
-| std | 25.03 G | 1.07 s | 408.6 MiB |
-| con-leche | 36.15 G | 1.42 s | 434.2 MiB |
-| cedar | 38.11 G | 1.62 s | 427.6 MiB |
-| navier-stokes-euler | 59.39 G | 2.73 s | 416.4 MiB |
-| cslib | 99.95 G | 4.74 s | 462.0 MiB |
+| 大型 9 件合計 | 676.24 G (0.69×) | 28.78 s (0.64×) | 1854.8 MiB (0.68×) |
+| reachability | 4.89 G | 0.26 s | 76.7 MiB |
+| init | 20.26 G | 0.92 s | 215.1 MiB |
+| std | 41.98 G | 1.67 s | 411.1 MiB |
+| cedar | 39.34 G | 1.67 s | 439.9 MiB |
+| con-leche | 44.13 G | 1.67 s | 528.3 MiB |
+| navier-stokes-euler | 64.65 G | 3.03 s | 449.9 MiB |
+| cslib | 102.02 G | 4.44 s | 502.4 MiB |
+| mathlib | 358.84 G | 15.06 s | 1854.8 MiB |
 
-[計測結果](https://github.com/wogikaze/AITP/actions/runs/49775765865) · [再現手順・研究記録](profiling/README.md)
+[再現手順・研究記録](profiling/README.md)
