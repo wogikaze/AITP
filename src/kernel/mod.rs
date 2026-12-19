@@ -2097,6 +2097,7 @@ impl Kernel {
     /// Check with the memory of a kernel this one replaces.
     pub(crate) fn reuse_hc_storage(&mut self, storage: HcStorage) {
         self.hc = hc::Hc::reuse(storage.0);
+        self.hc.set_overlay_floor(self.session_start);
     }
 
     /// A kernel for checking deferred declarations on this thread, in a
@@ -2104,6 +2105,8 @@ impl Kernel {
     pub fn from_seed(seed: &Seed, recursion_limit: Option<usize>) -> Self {
         seed.tables.adopt();
         let session_start = seed.arena.checkpoint();
+        let mut hc = hc::Hc::with_limit(seed.heap_limit);
+        hc.set_overlay_floor(session_start);
         Self {
             session: session_nodes() > 0,
             session_start,
@@ -2124,7 +2127,7 @@ impl Kernel {
             susz_ctx: seed.susz_ctx.clone(),
             ndjson_ctx: seed.ndjson_ctx.clone(),
             recursion_limit,
-            hc: hc::Hc::with_limit(seed.heap_limit),
+            hc,
             ..Self::default()
         }
     }
@@ -2319,11 +2322,16 @@ impl Kernel {
     fn clear_hc_above(&mut self, floor: usize) {
         self.hc.clear_free_above(floor);
         if self.hc_high > floor {
-            if std::env::var_os("AITP_HC_CLEARS").is_some() {
-                eprintln!("HCCLR line {} high {} floor {}", self.line, self.hc_high, floor);
+            if floor >= self.hc.overlay_floor() {
+                self.hc.clear_tier1_above(floor);
+                self.hc_high = floor;
+            } else {
+                if std::env::var_os("AITP_HC_CLEARS").is_some() {
+                    eprintln!("HCCLR line {} high {} floor {}", self.line, self.hc_high, floor);
+                }
+                self.hc.clear("truncate");
+                self.hc_high = 0;
             }
-            self.hc.clear("truncate");
-            self.hc_high = 0;
         }
     }
 

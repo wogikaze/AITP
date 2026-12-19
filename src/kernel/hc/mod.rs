@@ -162,27 +162,28 @@ struct Binding {
     slot_sub: u32,
     parent_sub: u32,
     anc1: Env,
-    anc3: Env,
+    anc3_sub: u32,
     pad: Env,
 }
 
 const _: () = assert!(std::mem::size_of::<Binding>() == 20);
 
 impl Binding {
-    const SLOT_MASK: u32 = (1 << 26) - 1;
-    const PARENT_MASK: u32 = (1 << 25) - 1;
+    const SLOT_MASK: u32 = (1 << 28) - 1;
+    const PARENT_MASK: u32 = (1 << 27) - 1;
     pub(super) const MAX_SUBS: u32 = (1 << 13) - 1;
 
     #[inline(always)]
     fn new(slot: V, parent: Env, anc1: Env, anc3: Env, sub: u32) -> Self {
         debug_assert!(slot <= Self::SLOT_MASK);
         debug_assert!(parent <= Self::PARENT_MASK);
+        debug_assert!(anc3 <= Self::PARENT_MASK);
         debug_assert!(sub <= Self::MAX_SUBS);
         Self {
-            slot_sub: slot | ((sub & 0x3F) << 26),
-            parent_sub: parent | ((sub >> 6) << 25),
+            slot_sub: slot | ((sub & 0xF) << 28),
+            parent_sub: parent | (((sub >> 4) & 0x1F) << 27),
             anc1,
-            anc3,
+            anc3_sub: anc3 | ((sub >> 9) << 27),
             pad: 0,
         }
     }
@@ -198,15 +199,22 @@ impl Binding {
     }
 
     #[inline(always)]
+    fn anc3(self) -> Env {
+        self.anc3_sub & Self::PARENT_MASK
+    }
+
+    #[inline(always)]
     fn sub(self) -> u32 {
-        (self.slot_sub >> 26) | ((self.parent_sub >> 25) << 6)
+        (self.slot_sub >> 28)
+            | (((self.parent_sub >> 27) & 0x1F) << 4)
+            | ((self.anc3_sub >> 27) << 9)
     }
 
     #[inline(always)]
     fn matches(self, slot: V, parent: Env) -> bool {
         let pair = u64::from(self.slot_sub) | (u64::from(self.parent_sub) << 32);
         let want = u64::from(slot) | (u64::from(parent) << 32);
-        (pair & 0x01FF_FFFF_03FF_FFFF) == want
+        (pair & 0x07FF_FFFF_0FFF_FFFF) == want
     }
 }
 
@@ -472,6 +480,9 @@ struct ValueCache {
     slots: Box<[(u64, V)]>,
     /// `64 - log2(slots.len())`.
     shift: u32,
+    /// Baseline `log2(slots.len())` set by `ready`; adaptive Tier-1 growth
+    /// shrinks back to this size on Tier-1 reset.
+    base_bits: u32,
     dirty: bool,
 }
 
@@ -498,6 +509,7 @@ impl ValueCache {
             used: 0,
             slots: Box::new([]),
             shift: 64,
+            base_bits: Self::MIN_BITS,
             dirty: false,
         }
     }
@@ -514,21 +526,48 @@ impl ValueCache {
             .next_power_of_two()
             .trailing_zeros()
             .clamp(Self::MIN_BITS, max_bits);
+        self.base_bits = bits;
         let want = 1usize << bits;
         if self.slots.len() < want {
-            let mut next: Box<[(u64, V)]> = zeroed_table(want).into_boxed_slice();
-            let shift = 64 - bits;
-            if self.dirty {
-                for &(k, v) in self.slots.iter() {
-                    if v != 0 {
-                        let p = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize;
-                        // SAFETY: `p < want == next.len()`.
-                        unsafe { *next.get_unchecked_mut(p) = (k, v) };
-                    }
+            self.resize(bits);
+        }
+    }
+
+    fn resize(&mut self, bits: u32) {
+        let want = 1usize << bits;
+        let mut next: Box<[(u64, V)]> = zeroed_table(want).into_boxed_slice();
+        let shift = 64 - bits;
+        if self.dirty {
+            for &(k, v) in self.slots.iter() {
+                if v != 0 {
+                    let p = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize;
+                    // SAFETY: `p < want == next.len()`.
+                    unsafe { *next.get_unchecked_mut(p) = (k, v) };
                 }
             }
-            self.slots = next;
-            self.shift = shift;
+        }
+        self.slots = next;
+        self.shift = shift;
+    }
+
+    /// Adaptively expand `eval` during a single giant declaration (e.g. >1M /
+    /// >4M Tier 1 values) to eliminate direct-mapped thrashing and cut both
+    /// steps and Tier 1 slab RSS; shrunk back to `base_bits` on Tier 1 reset.
+    #[cold]
+    #[inline(never)]
+    fn maybe_grow_for_tier1(&mut self, tier1_vals: u32) {
+        if Self::max_bits_override().is_some() {
+            return;
+        }
+        let target_bits = if tier1_vals >= (4 << 20) {
+            19
+        } else if tier1_vals >= (1 << 20) {
+            18
+        } else {
+            return;
+        };
+        if self.slots.len() < (1usize << target_bits) {
+            self.resize(target_bits);
         }
     }
 
@@ -561,6 +600,13 @@ impl ValueCache {
 
     fn clear(&mut self) {
         observe!(self.used = 0;);
+        let base_want = 1usize << self.base_bits;
+        if self.slots.len() > base_want {
+            self.slots = zeroed_table(base_want).into_boxed_slice();
+            self.shift = 64 - self.base_bits;
+            self.dirty = false;
+            return;
+        }
         if self.dirty {
             self.slots.fill((0, 0));
             self.dirty = false;
@@ -570,11 +616,43 @@ impl ValueCache {
     /// Drop only Tier 1 (open value or open env) entries, preserving all
     /// Tier 0 closed evaluation hits across Tier 1 resets.
     fn clear_tier1(&mut self) {
+        self.clear_tier1_and_above(u32::MAX);
+    }
+
+    /// Drop Tier 1 entries and any entry whose `ExprId::raw() > floor`,
+    /// preserving all base-arena Tier 0 evaluation hits across overlay
+    /// truncations, and shrinking back to `base_bits` after adaptive growth.
+    fn clear_tier1_and_above(&mut self, floor: u32) {
+        let base_want = 1usize << self.base_bits;
+        if self.slots.len() > base_want {
+            let mut next: Box<[(u64, V)]> = zeroed_table(base_want).into_boxed_slice();
+            let shift = 64 - self.base_bits;
+            let mut any_kept = false;
+            if self.dirty {
+                for &(k, v) in self.slots.iter() {
+                    if v != 0
+                        && (k >> 32) as u32 <= floor
+                        && (v & heap::TIER1_VAL) == 0
+                        && ((k as u32) & heap::TIER1_ROW) == 0
+                    {
+                        let p = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize;
+                        // SAFETY: `p < base_want == next.len()`.
+                        unsafe { *next.get_unchecked_mut(p) = (k, v) };
+                        any_kept = true;
+                    }
+                }
+            }
+            self.slots = next;
+            self.shift = shift;
+            self.dirty = any_kept;
+            return;
+        }
         if self.dirty {
             let mut any_kept = false;
             for slot in self.slots.iter_mut() {
                 if slot.1 != 0 {
-                    if (slot.1 & heap::TIER1_VAL) != 0
+                    if (slot.0 >> 32) as u32 > floor
+                        || (slot.1 & heap::TIER1_VAL) != 0
                         || ((slot.0 as u32) & heap::TIER1_ROW) != 0
                     {
                         *slot = (0, 0);
@@ -709,7 +787,7 @@ struct FreeCache {
 }
 
 impl FreeCache {
-    const WIDE_BITS: u32 = 12; // 4,096 sets × 2 ways = 8,192 entries (160 KiB, lazy)
+    const WIDE_BITS: u32 = 15; // 32,768 sets × 2 ways = 65,536 entries (1.25 MiB, lazy)
     const WIDE_SHIFT: u32 = 32 - Self::WIDE_BITS;
     const SENTINEL_BIT: u64 = 1u64 << 63;
 
@@ -828,6 +906,27 @@ impl FreeCache {
             self.wide_keys.fill([0; 2]);
         }
     }
+
+    /// Clear only entries with `ExprId::raw() > floor`, keeping base-arena
+    /// free-variable masks intact across overlay session truncations.
+    fn clear_above(&mut self, floor: u32) {
+        for ks in &mut self.keys {
+            if ks[0] > floor {
+                ks[0] = 0;
+            }
+            if ks[1] > floor {
+                ks[1] = 0;
+            }
+        }
+        for ks in &mut self.wide_keys {
+            if ks[0] > floor {
+                ks[0] = 0;
+            }
+            if ks[1] > floor {
+                ks[1] = 0;
+            }
+        }
+    }
 }
 
 /// What a constructor is: its inductive type and its numbers of parameters
@@ -944,8 +1043,21 @@ fn free_budget_limit() -> u32 {
         std::env::var("AITP_FREE_BUDGET")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4096)
+            .unwrap_or(65_536)
     })
+}
+
+/// Frame for iterative post-order free-bvar mask computation (`h_free_mask`).
+#[derive(Clone, Copy)]
+struct FreeFrame {
+    e: ExprId,
+    bound: u128,
+    acc: u128,
+    c1: Option<(ExprId, bool)>,
+    c2: Option<(ExprId, bool)>,
+    next: u8,
+    exact: bool,
+    shift_out: bool,
 }
 
 /// Report peak RSS growth after each declaration (`AITP_RSS_TRACE`).
@@ -973,7 +1085,13 @@ pub(super) struct Hc {
     free: FreeCache,
     /// Highest 1-based `ExprId::raw()` cached in `free`.
     free_high: usize,
+    /// `ExprId::raw()` boundary above which overlay nodes live in parallel
+    /// worker sessions (`u32::MAX` in sequential mode). Any `Lam`/`Pi` whose
+    /// `Scope` references `raw > overlay_floor` is routed to Tier 1 so overlay
+    /// truncations reset only Tier 1 and keep 100% of Tier 0 intact.
+    overlay_floor: u32,
     free_budget: u32,
+    free_stack: Vec<FreeFrame>,
     eval: ValueCache,
     replaced: HashMap<(V, V, V), V>,
     equal0: EqualMap,
@@ -1079,7 +1197,9 @@ impl Hc {
             heap,
             free: FreeCache::new(free_bits),
             free_high: 0,
+            overlay_floor: u32::MAX,
             free_budget: 0,
+            free_stack: Vec::new(),
             eval: ValueCache::new(),
             replaced: HashMap::default(),
             equal0: EqualMap::new(),
@@ -1143,6 +1263,9 @@ impl Hc {
         clear_or_shrink(&mut self.checked_binders, 16384);
         self.univ_done.clear();
         self.levels_done.clear();
+        if self.free_stack.capacity() > 4096 {
+            self.free_stack = Vec::new();
+        }
         if self.univ_eq.capacity() > 32768 {
             self.univ_eq = HashMap::default();
         }
@@ -1166,13 +1289,38 @@ impl Hc {
         );
     }
 
-    /// Clear `free` if an arena truncation invalidated any cached `ExprId`.
+    /// Set the frozen base-arena `ExprId::raw()` ceiling for a parallel worker.
+    pub(super) fn set_overlay_floor(&mut self, floor: usize) {
+        self.overlay_floor = u32::try_from(floor).unwrap_or(u32::MAX);
+    }
+
+    /// Current frozen base-arena `ExprId::raw()` ceiling.
+    #[inline(always)]
+    pub(super) fn overlay_floor(&self) -> usize {
+        self.overlay_floor as usize
+    }
+
+    /// Clear `free` entries invalidated by an arena truncation to `floor`.
     #[inline]
     pub(super) fn clear_free_above(&mut self, floor: usize) {
         if self.free_high > floor {
-            self.free.clear();
-            self.free_high = 0;
+            if floor == 0 {
+                self.free.clear();
+            } else {
+                self.free.clear_above(floor as u32);
+            }
+            self.free_high = floor;
         }
+    }
+
+    /// Reset only Tier 1 and drop `eval` entries above `floor`, keeping 100% of
+    /// Tier 0 closed values, memos, types, WHNFs, and equalities intact.
+    pub(super) fn clear_tier1_above(&mut self, floor: usize) {
+        self.eval.clear_tier1_and_above(floor as u32);
+        clear_or_shrink(&mut self.replaced, 16384);
+        self.equal1.clear_or_shrink(65536);
+        clear_or_shrink(&mut self.checked_binders, 16384);
+        self.heap.reset_tier1();
     }
 
     /// Reset the heap in place. Needed whenever the arena is truncated under
@@ -1537,7 +1685,7 @@ impl Kernel {
     #[inline]
     fn h_v(&mut self, t: Val) -> V {
         let hash = fingerprint(t);
-        let is_t1 = val_is_tier1(t);
+        let is_t1 = val_is_tier1(t, self.hc.overlay_floor);
         let val = self.hc.val;
         let ids = if is_t1 { &self.hc.heap.ids1 } else { &self.hc.heap.ids0 };
         // SAFETY: indices from the index are valid values.
@@ -1590,7 +1738,7 @@ impl Kernel {
             || if s.0 & ABS != 0 {
                 ((s.1 | (s.0 & !ABS)) & heap::TIER1_VAL) != 0
             } else {
-                (s.1 & heap::TIER1_ROW) != 0
+                (s.1 & heap::TIER1_ROW) != 0 || s.0 > self.hc.overlay_floor
             };
         let val = self.hc.val;
         let ids = if is_t1 { &self.hc.heap.ids1 } else { &self.hc.heap.ids0 };
@@ -1609,7 +1757,7 @@ impl Kernel {
             || if s.0 & ABS != 0 {
                 ((s.1 | (s.0 & !ABS)) & heap::TIER1_VAL) != 0
             } else {
-                (s.1 & heap::TIER1_ROW) != 0
+                (s.1 & heap::TIER1_ROW) != 0 || s.0 > self.hc.overlay_floor
             };
         let val = self.hc.val;
         let ids = if is_t1 { &self.hc.heap.ids1 } else { &self.hc.heap.ids0 };
@@ -1663,7 +1811,6 @@ impl Kernel {
                 Let(d, x, b) => merge(merge(top(d), top(x)), top(b)),
                 _ => 0,
             };
-            debug_assert!(top_val != 0);
             unsafe {
                 *top1.add((id - heap::TIER1_VAL) as usize) = top_val;
             }
@@ -1675,6 +1822,9 @@ impl Kernel {
         if is_t1 {
             let count = self.hc.heap.vals1 - heap::TIER1_VAL;
             self.hc.heap.ids1.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
+            if (count & 0xF_FFFF) == 0 {
+                self.hc.eval.maybe_grow_for_tier1(count);
+            }
         } else {
             let count = self.hc.heap.vals0;
             self.hc.heap.ids0.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
@@ -1955,7 +2105,6 @@ impl Kernel {
             for &x in xs {
                 t = merge(t, top(x));
             }
-            debug_assert!(t != 0);
             unsafe {
                 *top1.add((id - heap::TIER1_VAL) as usize) = t;
             }
@@ -1968,6 +2117,9 @@ impl Kernel {
         if is_t1 {
             let count = self.hc.heap.vals1 - heap::TIER1_VAL;
             self.hc.heap.ids1.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
+            if (count & 0xF_FFFF) == 0 {
+                self.hc.eval.maybe_grow_for_tier1(count);
+            }
         } else {
             let count = self.hc.heap.vals0;
             self.hc.heap.ids0.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
@@ -2358,7 +2510,6 @@ impl Kernel {
                     *top1.add((x - heap::TIER1_VAL) as usize)
                 };
                 let top_val = merge(p_top, x_top);
-                debug_assert!(top_val != 0);
                 *env_top1.add((id - heap::TIER1_ROW) as usize) = top_val;
             }
             let b = Binding::new(x, env, anc1, anc3, parent.sub());
@@ -2413,7 +2564,7 @@ impl Kernel {
     #[inline(always)]
     fn h_outer(&self, mut env: Env, mut n: u32) -> Env {
         while n >= 4 {
-            env = (*self.h_row(env)).anc3;
+            env = (*self.h_row(env)).anc3();
             n -= 4;
         }
         if n >= 2 {
@@ -2435,7 +2586,7 @@ impl Kernel {
             if row.slot() == 0 {
                 stop!();
             }
-            env = row.anc3;
+            env = row.anc3();
             n -= 4;
         }
         if n >= 2 {
@@ -2461,104 +2612,183 @@ impl Kernel {
     }
 
     #[inline(always)]
-    fn h_free_child(&mut self, e: ExprId, depth: u16) -> u128 {
+    fn h_free_fast(&self, e: ExprId) -> Option<u128> {
         let meta = self.arena.meta_of(e);
         let small = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
         if small & crate::arena::interner::BVAR_MASK_OVERFLOW == 0 {
-            return u128::from(small);
+            return Some(u128::from(small));
         }
         let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
             & crate::arena::interner::BVAR_FIELD_MASK;
         if bv == crate::arena::interner::BVAR_SAT {
-            return u128::MAX;
+            return Some(u128::MAX);
         }
         if (meta & crate::arena::interner::IS_BVAR_BIT) != 0 {
-            return 1u128 << (bv - 1);
+            return Some(1u128 << (bv - 1));
         }
-        if bv == crate::arena::interner::BVAR_MASK_BITS as u32 + 1 {
-            return u128::from(small & !crate::arena::interner::BVAR_MASK_OVERFLOW)
-                | (1u128 << crate::arena::interner::BVAR_MASK_BITS);
-        }
-        self.h_free_mask(e, depth)
+        None
     }
 
-    /// The exact free bound variables of `e` below 127 (all of them, if
-    /// any is above or the search gives up). Caller has already ruled out
-    /// non-overflow, `IS_BVAR_BIT`, `bv == BVAR_SAT`, and `bv == BVAR_MASK_BITS + 1`.
-    fn h_free_mask(&mut self, e: ExprId, depth: u16) -> u128 {
-        let raw = e.raw();
-        let cacheable = raw != 0;
-        if cacheable {
-            if let Some(m) = self.hc.free.get(raw) {
+    #[inline(always)]
+    fn h_free_bound(&self, e: ExprId) -> u128 {
+        let meta = self.arena.meta_of(e);
+        let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
+            & crate::arena::interner::BVAR_FIELD_MASK;
+        if bv < crate::arena::interner::BVAR_SAT {
+            (1u128 << bv) - 1
+        } else {
+            u128::MAX
+        }
+    }
+
+    /// The exact free bound variables of `e` below 127 (or a sound conservative
+    /// superset bounded by `bv` when the traversal budget runs out), computed
+    /// iteratively with no depth cutoff and zero poisoning of `FreeCache`.
+    /// Caller has already ruled out non-overflow, `IS_BVAR_BIT`, `bv == BVAR_SAT`,
+    /// and `bv == BVAR_MASK_BITS + 1`.
+    fn h_free_mask(&mut self, root: ExprId) -> u128 {
+        let root_raw = root.raw();
+        if root_raw != 0 {
+            if let Some(m) = self.hc.free.get(root_raw) {
                 hc_count!(Counter::FreeHit);
                 return m;
             }
             hc_count!(Counter::FreeMiss);
         }
-        if depth == 0 || self.hc.free_budget == 0 {
-            return u128::MAX;
+        if self.hc.free_budget == 0 {
+            return self.h_free_bound(root);
         }
         self.hc.free_budget -= 1;
-        let outer = |m: u128| if m == u128::MAX { m } else { m >> 1 };
-        let word = self.arena.word(e);
-        let mask = match word >> 62 {
-            0 => {
-                let (f, a) = crate::arena::packed::as_app(word).unwrap();
-                let mf = self.h_free_child(f, depth - 1);
-                if mf == u128::MAX {
-                    u128::MAX
-                } else {
-                    mf | self.h_free_child(a, depth - 1)
-                }
-            }
-            1 => {
-                let (d, b) = crate::arena::packed::as_lam(word).unwrap();
-                let md = self.h_free_child(d, depth - 1);
-                if md == u128::MAX {
-                    u128::MAX
-                } else {
-                    md | outer(self.h_free_child(b, depth - 1))
-                }
-            }
-            2 => {
-                let (d, b) = crate::arena::packed::as_pi(word).unwrap();
-                let md = self.h_free_child(d, depth - 1);
-                if md == u128::MAX {
-                    u128::MAX
-                } else {
-                    md | outer(self.h_free_child(b, depth - 1))
-                }
-            }
-            _ => match self.arena.unpack_word(e, word) {
-                Node::Bvar(b) => {
-                    if b < 127 {
-                        1u128 << b
-                    } else {
-                        u128::MAX
-                    }
-                }
-                Node::Proj(_, _, x) => self.h_free_child(x, depth - 1),
-                Node::Let(t, x, b) => {
-                    let mt = self.h_free_child(t, depth - 1);
-                    if mt == u128::MAX {
-                        u128::MAX
-                    } else {
-                        let mx = mt | self.h_free_child(x, depth - 1);
-                        if mx == u128::MAX {
-                            u128::MAX
-                        } else {
-                            mx | outer(self.h_free_child(b, depth - 1))
-                        }
-                    }
-                }
-                _ => 0,
-            },
-        };
-        if cacheable {
-            self.hc.free.put(raw, mask);
-            self.hc.free_high = self.hc.free_high.max(raw as usize);
+
+        #[inline(always)]
+        fn apply_shift(m: u128, shift: bool) -> u128 {
+            if !shift || m == u128::MAX { m } else { m >> 1 }
         }
-        mask
+
+        let make_frame = |arena: &crate::kernel::Arena, e: ExprId, shift_out: bool| -> (FreeFrame, Option<(ExprId, bool)>) {
+            let meta = arena.meta_of(e);
+            let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
+                & crate::arena::interner::BVAR_FIELD_MASK;
+            let bound = if bv < crate::arena::interner::BVAR_SAT {
+                (1u128 << bv) - 1
+            } else {
+                u128::MAX
+            };
+            let word = arena.word(e);
+            let (acc, c0, c1, c2) = match word >> 62 {
+                0 => {
+                    let (f, a) = crate::arena::packed::as_app(word).unwrap();
+                    (0, Some((f, false)), Some((a, false)), None)
+                }
+                1 => {
+                    let (d, b) = crate::arena::packed::as_lam(word).unwrap();
+                    (0, Some((d, false)), Some((b, true)), None)
+                }
+                2 => {
+                    let (d, b) = crate::arena::packed::as_pi(word).unwrap();
+                    (0, Some((d, false)), Some((b, true)), None)
+                }
+                _ => match arena.unpack_word(e, word) {
+                    Node::Bvar(b) => {
+                        let m = if b < 127 { 1u128 << b } else { u128::MAX };
+                        (m, None, None, None)
+                    }
+                    Node::Proj(_, _, x) => (0, Some((x, false)), None, None),
+                    Node::Let(t, x, b) => (0, Some((t, false)), Some((x, false)), Some((b, true))),
+                    _ => (0, None, None, None),
+                },
+            };
+            (
+                FreeFrame {
+                    e,
+                    bound,
+                    acc,
+                    c1,
+                    c2,
+                    next: 0,
+                    exact: true,
+                    shift_out,
+                },
+                c0,
+            )
+        };
+
+        let mut stack = std::mem::take(&mut self.hc.free_stack);
+        stack.clear();
+        let (f0, mut pending) = make_frame(&self.arena, root, false);
+        stack.push(f0);
+
+        let result = loop {
+            if let Some((child, shift)) = pending.take() {
+                let top = stack.last_mut().unwrap();
+                // If `acc` already covers `bound` exactly (or is `u128::MAX`),
+                // remaining children cannot change `acc & bound`.
+                if (top.acc & top.bound) == top.bound {
+                    continue;
+                }
+                if let Some(m) = self.h_free_fast(child) {
+                    top.acc |= apply_shift(m, shift);
+                    continue;
+                }
+                let craw = child.raw();
+                if craw != 0 {
+                    if let Some(m) = self.hc.free.get(craw) {
+                        hc_count!(Counter::FreeHit);
+                        top.acc |= apply_shift(m, shift);
+                        continue;
+                    }
+                    hc_count!(Counter::FreeMiss);
+                }
+                if self.hc.free_budget == 0 {
+                    let cb = self.h_free_bound(child);
+                    top.acc |= apply_shift(cb, shift);
+                    top.exact = false;
+                    continue;
+                }
+                self.hc.free_budget -= 1;
+                let (nf, nc0) = make_frame(&self.arena, child, shift);
+                stack.push(nf);
+                pending = nc0;
+                continue;
+            }
+
+            let top = stack.last_mut().unwrap();
+            if (top.acc & top.bound) != top.bound {
+                if top.next == 0 {
+                    top.next = 1;
+                    if let Some(c) = top.c1 {
+                        pending = Some(c);
+                        continue;
+                    }
+                }
+                if top.next == 1 {
+                    top.next = 2;
+                    if let Some(c) = top.c2 {
+                        pending = Some(c);
+                        continue;
+                    }
+                }
+            }
+
+            let done = stack.pop().unwrap();
+            let mask = done.acc & done.bound;
+            if done.exact {
+                let raw = done.e.raw();
+                if raw != 0 {
+                    self.hc.free.put(raw, mask);
+                    self.hc.free_high = self.hc.free_high.max(raw as usize);
+                }
+            }
+            if let Some(parent) = stack.last_mut() {
+                parent.acc |= apply_shift(mask, done.shift_out);
+                parent.exact &= done.exact;
+            } else {
+                break mask;
+            }
+        };
+
+        self.hc.free_stack = stack;
+        result
     }
 
     /// The closure of a binder body: the environment cut down to the slots
@@ -2600,12 +2830,9 @@ impl Kernel {
             u128::MAX
         } else if (meta & crate::arena::interner::IS_BVAR_BIT) != 0 {
             1u128 << (bv - 1)
-        } else if bv == crate::arena::interner::BVAR_MASK_BITS as u32 + 1 {
-            u128::from(needs & !crate::arena::interner::BVAR_MASK_OVERFLOW)
-                | (1u128 << crate::arena::interner::BVAR_MASK_BITS)
         } else {
             self.hc.free_budget = free_budget_limit();
-            self.h_free_mask(b, 192)
+            self.h_free_mask(b)
         };
         if mask == u128::MAX {
             return Ok(Scope(b.raw(), env));
@@ -2797,6 +3024,29 @@ impl Kernel {
             }
             base_env
         } else {
+            let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
+                & crate::arena::interner::BVAR_FIELD_MASK;
+            if bv < crate::arena::interner::BVAR_SAT && (bv as usize) <= k {
+                let mut e = if (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0 && base_env != 0
+                {
+                    let sub = self.h_row(base_env).sub();
+                    self.h_root_of(sub)
+                } else {
+                    0
+                };
+                for j in (k - bv as usize)..k {
+                    let bvar_idx = k - 1 - j;
+                    let v = if bvar_idx < crate::arena::interner::BVAR_MASK_BITS
+                        && ((mask >> bvar_idx) & 1) == 0
+                    {
+                        PLACEHOLDER
+                    } else {
+                        args[j]
+                    };
+                    e = self.h_push(e, v);
+                }
+                return self.h_eval(body, e);
+            }
             base_env
         };
         for (j, &arg) in args.iter().enumerate() {
@@ -2891,6 +3141,29 @@ impl Kernel {
             }
             base_env
         } else {
+            let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
+                & crate::arena::interner::BVAR_FIELD_MASK;
+            if bv < crate::arena::interner::BVAR_SAT && (bv as usize) <= k {
+                let mut e = if (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0 && base_env != 0
+                {
+                    let sub = self.h_row(base_env).sub();
+                    self.h_root_of(sub)
+                } else {
+                    0
+                };
+                for j in (k - bv as usize)..k {
+                    let bvar_idx = k - 1 - j;
+                    let v = if bvar_idx < crate::arena::interner::BVAR_MASK_BITS
+                        && ((mask >> bvar_idx) & 1) == 0
+                    {
+                        PLACEHOLDER
+                    } else {
+                        self.h_arg(start + j)
+                    };
+                    e = self.h_push(e, v);
+                }
+                return self.h_eval(body, e);
+            }
             base_env
         };
         for j in 0..k {
@@ -2932,7 +3205,11 @@ impl Kernel {
         observe!(attr::size("eval.probes", 1););
         if let Some((f, a)) = crate::arena::packed::as_app(word) {
             self.h_start()?;
-            let v = self.h_eval_call_closed(f, a)?;
+            let v = if e.raw() > self.hc.overlay_floor {
+                self.h_eval_call_closed_overlay(f, a)?
+            } else {
+                self.h_eval_call_closed(f, a)?
+            };
             self.h_finish();
             self.hc.eval.put(e.raw(), 0, v);
             return Ok(v);
@@ -3128,6 +3405,33 @@ impl Kernel {
                         self.h_reg0(head, slice)
                     } else {
                         self.h_apps0(head, slice)
+                    });
+                }
+            }
+        }
+        self.h_eval_call_long(f, a, 0, &stack)
+    }
+
+    /// Closed application whose `ExprId` lives in a worker overlay (`> overlay_floor`)
+    /// and may therefore contain closed overlay `Lam`/`Pi` nodes routed to Tier 1.
+    #[inline(never)]
+    fn h_eval_call_closed_overlay(&mut self, mut f: ExprId, mut a: ExprId) -> R<V> {
+        let mut stack = [std::mem::MaybeUninit::<V>::uninit(); 20];
+        for at in (0..20).rev() {
+            stack[at].write(self.h_eval_closed(a)?);
+            let w = self.arena.word(f);
+            match crate::arena::packed::as_app(w) {
+                Some((g, x)) => (f, a) = (g, x),
+                None => {
+                    let (head, is_const) = self.h_eval_head_closed(f, w)?;
+                    // SAFETY: entries `at..20` were written.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(stack.as_ptr().add(at) as *const V, 20 - at)
+                    };
+                    return Ok(if is_const {
+                        self.h_reg(head, slice)
+                    } else {
+                        self.h_apps(head, slice)
                     });
                 }
             }
@@ -3577,9 +3881,9 @@ impl Kernel {
     }
 }
 
-/// Bit-only tier classification (`true` iff `top != 0`, zero memory loads).
+/// Bit-only tier classification (`true` iff open or overlay-scoped, zero memory loads).
 #[inline(always)]
-fn val_is_tier1(t: Val) -> bool {
+fn val_is_tier1(t: Val, overlay_floor: u32) -> bool {
     match t {
         Local(..) => true,
         Proj(_, _, x) => (x & heap::TIER1_VAL) != 0,
@@ -3587,6 +3891,7 @@ fn val_is_tier1(t: Val) -> bool {
             (d & heap::TIER1_VAL) != 0
                 || (s.0 & ABS) != 0
                 || (s.1 & heap::TIER1_ROW) != 0
+                || s.0 > overlay_floor
         }
         Let(d, x, b) => ((d | x | b) & heap::TIER1_VAL) != 0,
         _ => false,

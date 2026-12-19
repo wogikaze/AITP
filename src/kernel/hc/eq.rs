@@ -115,6 +115,9 @@ impl Kernel {
         if !self.h_eq(d, e)? {
             return Ok(false);
         }
+        if s == t {
+            return Ok(true);
+        }
         let x = self.h_eigen(d, merge(self.h_scope_top(s), self.h_scope_top(t)));
         let l = self.h_inst(s, x)?;
         let r = self.h_inst(t, x)?;
@@ -136,6 +139,33 @@ impl Kernel {
                 return Ok(None);
             }
         }
+        let is_proj_wrapper = if congr
+            && let App(f, sa, len) = self.h_node(a)
+            && let App(_, sb, len_b) = self.h_node(b)
+            && len == len_b
+            && let Const(n, u) = self.h_node(f)
+            && let Some(fc) = self.fast_const(n)
+            && fc.proj_arg != 0
+            && len == u32::from(fc.proj_arg)
+            && fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) == 0
+            && u.len() == fc.params.len()
+        {
+            let idx = (fc.proj_arg - 1) as usize;
+            // SAFETY: `len == len_b == fc.proj_arg > idx`.
+            let pa = unsafe { *self.hc.args.add(sa as usize + idx) };
+            let pb = unsafe { *self.hc.args.add(sb as usize + idx) };
+            if pa == pb {
+                return Ok(Some(true));
+            }
+            if matches!(self.h_node(self.h_head(pa)), Const(c, _) if self.h_ctor(c).is_some())
+                || matches!(self.h_node(self.h_head(pb)), Const(c, _) if self.h_ctor(c).is_some())
+            {
+                return Ok(None);
+            }
+            true
+        } else {
+            false
+        };
         if self.hc.speculating {
             return if congr {
                 self.h_eq_args(a, b).map(Some)
@@ -150,15 +180,6 @@ impl Kernel {
         // methods (`HAdd.hAdd ... x y`, `HSMul.hSMul ... c x`, where
         // `len > proj_arg`) must keep the full `SPECULATION` budget so comparing
         // their operands does not prematurely unfold `Real`/`zsmulRec`/etc.
-        let is_proj_wrapper = congr
-            && matches!(
-                self.h_node(a),
-                App(f, _, len)
-                    if matches!(
-                        self.h_node(f),
-                        Const(n, _) if self.fast_const(n).is_some_and(|fc| fc.proj_arg != 0 && len == u32::from(fc.proj_arg))
-                    )
-            );
         let step_cap = if congr && !is_proj_wrapper {
             SPECULATION
         } else {
@@ -365,9 +386,24 @@ impl Kernel {
                 _ => return Ok(false),
             }
         }
+        // A safe projection wrapper `λ p_0..p_{k-1} => Proj(S, _, #0)` discards
+        // arguments `0..k-1` on unfold (`h_delta`), so when `n >= k` they do
+        // not affect definitional equality; skipping them avoids comparing huge
+        // implicit type telescopes (e.g. nested `PSigma`).
+        let start = if let Const(k, u) = self.h_node(f)
+            && let Some(fc) = self.fast_const(k)
+            && fc.proj_arg != 0
+            && n >= fc.proj_arg as usize
+            && fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) == 0
+            && u.len() == fc.params.len()
+        {
+            (fc.proj_arg - 1) as usize
+        } else {
+            0
+        };
         let args = self.hc.args;
         let mut lookahead_done = false;
-        for i in 0..n {
+        for i in start..n {
             // SAFETY: arguments of valid applications `a` and `b`.
             let x = unsafe { *args.add(sa + i) };
             let y = unsafe { *args.add(sb + i) };

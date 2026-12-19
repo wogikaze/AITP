@@ -15,33 +15,33 @@ use std::alloc::Layout;
 use std::alloc::{alloc_zeroed, dealloc};
 use std::sync::atomic::AtomicU64;
 
-/// 26-bit value ID + 6-bit hash fingerprint packed into 4 bytes (`FlatIndex`).
-const VAL_ID_BITS: u32 = 26;
+/// 28-bit value ID + 4-bit hash fingerprint packed into 4 bytes (`FlatIndex`).
+const VAL_ID_BITS: u32 = 28;
 const VAL_ID_MASK: u32 = (1 << VAL_ID_BITS) - 1;
 const VAL_TAG_SHIFT: u32 = VAL_ID_BITS;
 
-/// 25-bit row ID + 7-bit hash fingerprint packed into 4 bytes (`FlatRowIndex`).
-const ROW_ID_BITS: u32 = 25;
+/// 27-bit row ID + 5-bit hash fingerprint packed into 4 bytes (`FlatRowIndex`).
+const ROW_ID_BITS: u32 = 27;
 const ROW_ID_MASK: u32 = (1 << ROW_ID_BITS) - 1;
 const ROW_TAG_SHIFT: u32 = ROW_ID_BITS;
 
 /// Virtual capacities (zero physical RAM until touched) and safety ceilings
 /// split into two non-overlapping tiers within the same virtual slabs:
-/// - Tier 0 (closed values, `top == 0`, bit 25 = 0): survives Tier 1 resets
-/// - Tier 1 (open values, `top != 0`, bit 25 = 1): scratch buffer reset
+/// - Tier 0 (closed values, `top == 0`, bit 27 = 0): survives Tier 1 resets
+/// - Tier 1 (open values, `top != 0`, bit 27 = 1): scratch buffer reset
 ///   frequently without disturbing Tier 0 memos, types, or equalities.
-const MAX_VALS: u32 = 1 << VAL_ID_BITS; // 67,108,864
-pub(super) const TIER1_VAL: u32 = 1 << (VAL_ID_BITS - 1); // 33,554,432
+const MAX_VALS: u32 = 1 << VAL_ID_BITS; // 268,435,456
+pub(super) const TIER1_VAL: u32 = 1 << (VAL_ID_BITS - 1); // 134,217,728
 pub(super) const HARD_VALS0: u32 = TIER1_VAL - (1 << 19);
 pub(super) const HARD_VALS1: u32 = MAX_VALS - (1 << 19);
 
-const MAX_ARGS: u32 = 1 << 28; // 268,435,456 (virtual only via MAP_NORESERVE)
-const TIER1_ARGS: u32 = 1 << 27; // 134,217,728
+const MAX_ARGS: u32 = 1 << 29; // 536,870,912 (virtual only via MAP_NORESERVE)
+const TIER1_ARGS: u32 = 1 << 28; // 268,435,456
 pub(super) const HARD_ARGS0: u32 = TIER1_ARGS - (1 << 21);
 pub(super) const HARD_ARGS1: u32 = MAX_ARGS - (1 << 21);
 
-const MAX_ROWS: u32 = 1 << ROW_ID_BITS; // 33,554,432
-pub(super) const TIER1_ROW: u32 = 1 << (ROW_ID_BITS - 1); // 16,777,216
+const MAX_ROWS: u32 = 1 << ROW_ID_BITS; // 134,217,728
+pub(super) const TIER1_ROW: u32 = 1 << (ROW_ID_BITS - 1); // 67,108,864
 pub(super) const HARD_ROWS0: u32 = TIER1_ROW - (1 << 19);
 pub(super) const HARD_ROWS1: u32 = MAX_ROWS - (1 << 19);
 
