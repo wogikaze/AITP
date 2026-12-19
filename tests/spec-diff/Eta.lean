@@ -67,6 +67,13 @@ theorem good_unit_like_under_binder :
 -- kernel only looks for unit-like types at the head, not under Pi or Prod.
 theorem probe_unit_like_fn (f g : Nat → Unit) : f = g := by unchecked (Eq.refl f)
 theorem probe_unit_like_struct_of_units (a b : Unit × PUnit.{1}) : a = b := by unchecked (Eq.refl a)
+structure ProofField' : Type where
+  p : True
+theorem probe_unit_like_proof_field (a b : ProofField') : a = b := by unchecked (Eq.refl a)
+theorem probe_unit_like_nested (a b : (Bool → Unit) × PLift True) : a = b := by unchecked (Eq.refl a)
+theorem probe_unit_like_sigma (a b : (_ : Unit) × (Nat → PUnit.{1})) : a = b := by unchecked (Eq.refl a)
+theorem bad_unit_like_fn_bool (f g : Unit → Bool) : f = g := by unchecked (Eq.refl f)
+theorem bad_unit_like_sigma_nat (a b : (_ : Unit) × Nat) : a = b := by unchecked (Eq.refl a)
 theorem bad_unit_like_bool (a b : Bool) : a = b := by unchecked (Eq.refl a)
 theorem bad_unit_like_one_field (a b : Fin 1) : a = b := by unchecked (Eq.refl a)
 inductive Two'

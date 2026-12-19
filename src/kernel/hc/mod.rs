@@ -70,6 +70,10 @@ macro_rules! lookup {
     }};
 }
 
+#[cfg(feature = "conv")]
+mod conv;
+#[cfg(feature = "conv")]
+pub(crate) use conv::statistics as conv_statistics;
 mod eq;
 mod heap;
 use heap::Heap;
@@ -1206,6 +1210,17 @@ pub(super) struct Hc {
     /// limit, or a speculation's.
     budget: u64,
     speculating: bool,
+    /// `AITP_CONV` / `AITP_CONV_CHECK` flags (see `conv.rs`).
+    #[cfg(feature = "conv")]
+    conv: u8,
+    /// Equalities closed transitively, by tier (`AITP_CONV=trans`).
+    #[cfg(feature = "conv")]
+    trans0: conv::UnionFind,
+    #[cfg(feature = "conv")]
+    trans1: conv::UnionFind,
+    /// Inside an `AITP_CONV_CHECK` check.
+    #[cfg(feature = "conv")]
+    checking: bool,
     /// Closed numbers the fast evaluator may still compute in this
     /// declaration: it does not share work between calls, so many calls on
     /// related numbers redo what the heap would share.
@@ -1309,6 +1324,14 @@ impl Hc {
             steps: 0,
             budget: STEP_LIMIT,
             speculating: false,
+            #[cfg(feature = "conv")]
+            conv: conv::conv_flags(),
+            #[cfg(feature = "conv")]
+            trans0: conv::UnionFind::default(),
+            #[cfg(feature = "conv")]
+            trans1: conv::UnionFind::default(),
+            #[cfg(feature = "conv")]
+            checking: false,
             computations: 0,
             #[cfg(any(feature = "profile", feature = "attribution"))]
             depth: 0,
@@ -1354,6 +1377,12 @@ impl Hc {
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal0.clear_or_shrink(65536);
         self.equal1.clear_or_shrink(32768);
+        #[cfg(feature = "conv")]
+        {
+            self.trans0.clear();
+            #[cfg(feature = "conv")]
+        self.trans1.clear();
+        }
         clear_or_shrink(&mut self.checked_binders, 16384);
         self.univ_done.clear();
         self.levels_done.clear();
@@ -1370,6 +1399,8 @@ impl Hc {
         self.eval.clear_tier1();
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal1.clear_or_shrink(65536);
+        #[cfg(feature = "conv")]
+        self.trans1.clear();
         clear_or_shrink(&mut self.checked_binders, 16384);
     }
 
@@ -1380,6 +1411,8 @@ impl Hc {
     pub(super) fn rollback_tier1(&mut self, v1_mark: V, a1_mark: u32, r1_mark: Env) {
         self.eval.clear_tier1_above(v1_mark, r1_mark);
         self.equal1.retain_below(v1_mark, 65536);
+        #[cfg(feature = "conv")]
+        self.trans1.clear();
         clear_or_shrink(&mut self.replaced, 16384);
         clear_or_shrink(&mut self.checked_binders, 16384);
         self.heap.rollback_tier1(v1_mark, a1_mark, r1_mark);
@@ -1425,6 +1458,8 @@ impl Hc {
         self.eval.clear_tier1_and_above(floor as u32);
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal1.clear_or_shrink(65536);
+        #[cfg(feature = "conv")]
+        self.trans1.clear();
         clear_or_shrink(&mut self.checked_binders, 16384);
         self.heap.reset_tier1();
     }

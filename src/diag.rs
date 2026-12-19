@@ -973,6 +973,8 @@ pub fn finish(
         DECLARATIONS.load(Relaxed),
         megabytes(memory.peak)
     );
+    #[cfg(feature = "conv")]
+    eprintln!("[aitp conv]{}", crate::kernel::conv_statistics());
     if detailed() {
         let mut shares = (0..PHASES)
             .map(|i| (SAMPLES_EXCLUSIVE[i].load(Relaxed), PHASE_NAMES[i]))

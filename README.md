@@ -36,6 +36,8 @@ python3 scripts/run-arena.py target/arena
 python3 scripts/spec-diff.py --binary target/x86_64-unknown-linux-musl/release/aitp
 ```
 
+変換性の実験: `--features conv` で `AITP_CONV=ext,trans`・`AITP_CONV_CHECK=1`（[記録](profiling/2026-12-19-conv-strategies.md)）。
+
 ## hc の計測
 
 Linux x86-64、Python 3.11 以上、GNU binutils を使う。Arena と同じ環境で次を実行する。

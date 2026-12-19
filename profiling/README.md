@@ -25,5 +25,6 @@ VM は計測終了時に削除する。初回以降はイメージを再利用�
 
 - 2026-12-13/14: openai/math の生成は Lean の elaboration が律速。同期バッチ化は lake より遅かった。
 - 2026-12-16: thin-env キャッシュ前倒しの改善は 0.3% 未満（PGO 差未分離）。関数順変更も不採用。
+- 2026-12-19: 変換性の外延性優先・推移閉包・型付き検査（issue #10、`--features conv`）。判定は全モードで不変（`ext` のみ unit-like eta を受理）、命令数は +0.1〜0.2% で既定は据え置き。[記録](2026-12-19-conv-strategies.md)
 - 過去の詳細、出典、再現手順、旧比較表は [変更前の記録](https://github.com/wogikaze/AITP/tree/a675ed5348daf4445f885acc3642814c628f8244/profiling) を参照。
 - 以前の使用方法・診断設定: [旧 README](https://github.com/wogikaze/AITP/blob/a675ed5348daf4445f885acc3642814c628f8244/README.md)

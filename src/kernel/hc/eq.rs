@@ -95,6 +95,10 @@ impl Kernel {
             return Ok(v);
         }
         hc_count!(Counter::EqualMiss);
+        #[cfg(feature = "conv")]
+        if self.hc.conv & conv::CONV_TRANS != 0 && self.hc.trans_same(lo, hi) {
+            return Ok(true);
+        }
         self.h_eq_after_miss(a, b, lo, hi)
     }
 
@@ -124,6 +128,15 @@ impl Kernel {
         }
         let yes = compared?;
         self.h_finish();
+        #[cfg(feature = "conv")]
+        if yes && self.hc.conv != 0 {
+            if self.hc.conv & conv::CONV_CHECK != 0 {
+                self.h_check_typed(a, b)?;
+            }
+            if self.hc.conv & conv::CONV_TRANS != 0 {
+                self.hc.trans_union(lo, hi);
+            }
+        }
         self.hc.equal_insert(lo, hi, yes);
         Ok(yes)
     }
@@ -482,6 +495,8 @@ impl Kernel {
         let mut proof_tested = false;
         let mut observed = false;
         let mut disproved_checked = false;
+        #[cfg(feature = "conv")]
+        let mut ext_tried = self.hc.conv & conv::CONV_EXT == 0;
         let start_steps = self.hc.steps;
         let mut orig_a = a;
         let mut orig_b = b;
@@ -551,6 +566,14 @@ impl Kernel {
                     return Ok(true);
                 }
                 _ => {}
+            }
+            // `AITP_CONV=ext`: extensionality by type before computation.
+            #[cfg(feature = "conv")]
+            if !ext_tried {
+                ext_tried = true;
+                if let Some(r) = self.h_ext_first(a, b)? {
+                    return Ok(r);
+                }
             }
             // Unfolding two different wrappers can expose a common
             // application at different depths: compare against the other
