@@ -20,7 +20,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-LEAN_TOOLCHAIN=${LEAN_TOOLCHAIN:-leanprover/lean4:v4.36.0}
+LEAN_TOOLCHAIN_DEFAULT=leanprover/lean4:v4.38.0-rc1
 export RUSTFLAGS=${RUSTFLAGS--Ctarget-cpu=native -Crelocation-model=static}
 
 host=$(rustc -vV | sed -n 's/^host: //p')
@@ -46,20 +46,25 @@ trap 'rm -rf -- "$work"' EXIT
 # keeps libc.a in glibc's `static` output, which the arena's shell lacks:
 # fetch it from the nixpkgs the arena locks ($ARENA_DIR, else the arena
 # checkout this build runs in), and only if it is the C compiler's glibc.
+arena=${ARENA_DIR:-}
+if [[ -z $arena ]]; then
+    dir=$root
+    while [[ $dir != / ]]; do
+        dir=$(dirname "$dir")
+        if [[ -f $dir/lka.py && -f $dir/flake.lock ]]; then arena=$dir; break; fi
+    done
+fi
+if [[ -z ${LEAN_TOOLCHAIN:-} && -n $arena && -f $arena/tests/init.yaml ]]; then
+    LEAN_TOOLCHAIN=$(sed -n 's/^[[:space:]]*lean_version:[[:space:]]*//p; s/^[[:space:]]*toolchain:[[:space:]]*//p' "$arena/tests/init.yaml" | head -1 | tr -d "\"'")
+fi
+LEAN_TOOLCHAIN=${LEAN_TOOLCHAIN:-$LEAN_TOOLCHAIN_DEFAULT}
+
 link="dynamic glibc"
 static_dir=
 libc_a=$(cc -print-file-name=libc.a)
 if [[ $libc_a == /* && -f $libc_a ]]; then
     static_dir=$(dirname "$libc_a")
 else
-    arena=${ARENA_DIR:-}
-    if [[ -z $arena ]]; then
-        dir=$root
-        while [[ $dir != / ]]; do
-            dir=$(dirname "$dir")
-            if [[ -f $dir/lka.py && -f $dir/flake.lock ]]; then arena=$dir; break; fi
-        done
-    fi
     libc_store=$(dirname "$(dirname "$(cc -print-file-name=libc.so)")")
     if [[ -n $arena && -f $arena/flake.lock && $libc_store == /nix/store/* ]]; then
         rev=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["nodes"]["nixpkgs"]["locked"]["rev"])' "$arena/flake.lock")
@@ -116,7 +121,8 @@ build=(cargo build "${features[@]}" --release --locked --bin aitp --target "$hos
 input=${1:-}
 if [[ -z $input ]]; then
     input=$work/init.ndjson
-    lean_bin=$(lean "+$LEAN_TOOLCHAIN" --print-prefix)/bin
+    lean_prefix=$(lean "+$LEAN_TOOLCHAIN" --print-prefix 2>/dev/null || lean --print-prefix)
+    lean_bin=$lean_prefix/bin
     # leanexport finds Init through the `lean` on PATH: make it this one.
     PATH=$lean_bin:$PATH leanexport Init > "$input"
 fi

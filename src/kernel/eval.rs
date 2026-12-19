@@ -403,7 +403,7 @@ impl Kernel {
         info
     }
 
-    fn classify_constructor(&self, ctor: &Name) -> Option<(usize, usize, bool)> {
+    pub(super) fn classify_constructor(&self, ctor: &Name) -> Option<(usize, usize, bool)> {
         let mut ty = self.raw_constant(ctor)?.ty;
         while let Node::Pi(_, body) = &self.arena.get(ty) {
             ty = *body;

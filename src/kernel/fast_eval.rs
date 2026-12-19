@@ -1537,6 +1537,22 @@ impl Compiler {
         if NAMES
             .iter()
             .any(|name| kernel.visible_constant(&Name::new(name)).is_none())
+            || kernel
+                .classify_constructor(&Name::new(NAMES[0]))
+                .map(|(p, f, _)| (p, f))
+                != Some((0, 1))
+            || kernel
+                .classify_constructor(&Name::new(NAMES[1]))
+                .map(|(p, f, _)| (p, f))
+                != Some((1, 1))
+            || kernel
+                .classify_constructor(&Name::new(NAMES[4]))
+                .map(|(p, f, _)| (p, f))
+                != Some((1, 0))
+            || kernel
+                .classify_constructor(&Name::new(NAMES[5]))
+                .map(|(p, f, _)| (p, f))
+                != Some((1, 2))
         {
             return self.push_ir(Ir::Stuck);
         }
@@ -1559,7 +1575,11 @@ impl Compiler {
             let Some(info) = kernel.structures.get(&Name::new(super::literal::STRING)) else {
                 return self.push_ir(Ir::Stuck);
             };
-            if info.num_params != 0 || info.fields != 2 {
+            let is_valid_fields = kernel
+                .proof_fields
+                .get(&info.ctor)
+                .is_some_and(|pf| pf.as_slice() == [false, true]);
+            if info.num_params != 0 || info.fields != 2 || !is_valid_fields {
                 return self.push_ir(Ir::Stuck);
             }
             let ba = self.compile_byte_array(kernel, value.as_bytes());
@@ -1581,6 +1601,14 @@ impl Compiler {
         if NAMES
             .iter()
             .any(|name| kernel.visible_constant(&Name::new(name)).is_none())
+            || kernel
+                .classify_constructor(&Name::new(NAMES[3]))
+                .map(|(p, f, _)| (p, f))
+                != Some((1, 0))
+            || kernel
+                .classify_constructor(&Name::new(NAMES[4]))
+                .map(|(p, f, _)| (p, f))
+                != Some((1, 2))
         {
             return self.push_ir(Ir::Stuck);
         }

@@ -2,12 +2,12 @@
 name = "aitp"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 
 [features]
 default = []
 profile = []
 attribution = []
-unsafe-skip-checks = []
 
 [profile.release]
 lto = "fat"
@@ -15,13 +15,15 @@ codegen-units = 1
 strip = true
 
 [dependencies]
-mimalloc = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"
 susz = "0.7"
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

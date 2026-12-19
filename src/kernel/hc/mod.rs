@@ -1551,7 +1551,7 @@ impl Kernel {
                 let app2 = |k: &mut Self, g: V, x: V, y: V| k.h_apps(g, &[x, y]);
                 let app1 = |k: &mut Self, g: V, x: V| k.h_apps(g, &[x]);
                 let has_op = |k: &Self, dep: NatOp| {
-                    (k.verified_nat_ops & (1u16 << (dep as u8))) != 0
+                    (k.verified_nat_ops & (1u32 << (dep as u8))) != 0
                 };
                 match op {
                     NatOp::Add => {
@@ -1693,9 +1693,12 @@ impl Kernel {
                                 return Ok(true);
                             }
                         }
-                        let (l7, l1, l3) = (lit(k, 7), lit(k, 1), lit(k, 3));
+                        let (l7, l1, l3, l2, l10, l5) =
+                            (lit(k, 7), lit(k, 1), lit(k, 3), lit(k, 2), lit(k, 10), lit(k, 5));
                         let f71 = app2(k, f, l7, l1);
-                        Ok(k.h_eq(f71, l3)?)
+                        let f72 = app2(k, f, l7, l2);
+                        let f10_1 = app2(k, f, l10, l1);
+                        Ok(k.h_eq(f71, l3)? && k.h_eq(f72, l1)? && k.h_eq(f10_1, l5)?)
                     }
                     NatOp::Div => {
                         let (l7, l2, l3, l0) = (lit(k, 7), lit(k, 2), lit(k, 3), zero);
@@ -1760,6 +1763,184 @@ impl Kernel {
                         Ok(k.h_eq(f05, l5)? && k.h_eq(f63, l5)? && k.h_eq(f55, zero)?)
                     }
                 }
+            })();
+            k.order_limit = saved_limit;
+            ok.unwrap_or(false)
+        })
+    }
+
+    /// Verify `ByteArray.size` satisfies structural recursion on `List UInt8`:
+    /// - `size (mk (Array.mk [])) == 0`
+    /// - `size (mk (Array.mk (x :: xs))) == succ (size (mk (Array.mk xs)))`
+    pub(super) fn hc_verify_byte_array_size(&mut self, name: Name) -> bool {
+        let ba_mk = Name::new("s9:ByteArrays2:mk");
+        let arr_mk = Name::new("s5:Arrays2:mk");
+        let list_ty = Name::new("s4:List");
+        let nil = Name::new("s4:Lists3:nil");
+        let cons = Name::new("s4:Lists4:cons");
+        let uint8 = Name::new("s5:UInt8");
+        if self.constructor_info(&ba_mk).map(|(p, f, _)| (p, f)) != Some((0, 1))
+            || self.constructor_info(&arr_mk).map(|(p, f, _)| (p, f)) != Some((1, 1))
+            || self.constructor_info(&nil).map(|(p, f, _)| (p, f)) != Some((1, 0))
+            || self.constructor_info(&cons).map(|(p, f, _)| (p, f)) != Some((1, 2))
+            || self.visible_constant(&list_ty).is_none()
+            || self.visible_constant(&uint8).is_none()
+        {
+            return false;
+        }
+        self.with_own_heap(|k| {
+            k.hc_begin();
+            k.hc.budget = k.hc.steps.saturating_add(16_384);
+            let saved_limit = k.order_limit.take();
+            let ok = (|| -> R<bool> {
+                let names = k.hc_names();
+                let u0 = Levels::from_univs(&[Univ::ZERO]);
+                let f = k.h_v(Const(name, Levels::EMPTY));
+                let zero = k.h_v(Const(names.zero, Levels::EMPTY));
+                let succ = k.h_v(Const(names.succ, Levels::EMPTY));
+                let u8_v = k.h_v(Const(uint8, Levels::EMPTY));
+                let list_ty_v = k.h_v(Const(list_ty, u0));
+                let list_u8 = k.h_app(list_ty_v, u8_v);
+                let ba_mk_v = k.h_v(Const(ba_mk, Levels::EMPTY));
+                let arr_mk_v = k.h_v(Const(arr_mk, u0));
+                let nil_c = k.h_v(Const(nil, u0));
+                let nil_v = k.h_app(nil_c, u8_v);
+                let cons_v = k.h_v(Const(cons, u0));
+                let wrap = |k: &mut Self, l: V| {
+                    let a = k.h_apps(arr_mk_v, &[u8_v, l]);
+                    k.h_app(ba_mk_v, a)
+                };
+                let empty_ba = wrap(k, nil_v);
+                let sz_empty = k.h_app(f, empty_ba);
+                if !k.h_eq(sz_empty, zero)? {
+                    return Ok(false);
+                }
+                let x = k.h_eigen(u8_v, 0);
+                let xs = k.h_eigen(list_u8, k.h_top(x));
+                let cons_xs = k.h_apps(cons_v, &[u8_v, x, xs]);
+                let ba_cons = wrap(k, cons_xs);
+                let ba_xs = wrap(k, xs);
+                let lhs = k.h_app(f, ba_cons);
+                let sz_xs = k.h_app(f, ba_xs);
+                let rhs = k.h_app(succ, sz_xs);
+                k.h_eq(lhs, rhs)
+            })();
+            k.order_limit = saved_limit;
+            ok.unwrap_or(false)
+        })
+    }
+
+    /// Verify `ByteArray.getAsNat!` satisfies structural recursion on `List UInt8`:
+    /// - `getAsNat! (mk (Array.mk [])) i == 0`
+    /// - `getAsNat! (mk (Array.mk (u :: xs))) 0 == u.toBitVec.toFin.val`
+    /// - `getAsNat! (mk (Array.mk (u :: xs))) (succ i) == getAsNat! (mk (Array.mk xs)) i`
+    pub(super) fn hc_verify_byte_array_get_as_nat(&mut self, name: Name) -> bool {
+        let ba_mk = Name::new("s9:ByteArrays2:mk");
+        let arr_mk = Name::new("s5:Arrays2:mk");
+        let list_ty = Name::new("s4:List");
+        let nil = Name::new("s4:Lists3:nil");
+        let cons = Name::new("s4:Lists4:cons");
+        let uint8 = Name::new("s5:UInt8");
+        let bitvec = Name::new("s6:BitVec");
+        let fin = Name::new("s3:Fin");
+        if self.constructor_info(&ba_mk).map(|(p, f, _)| (p, f)) != Some((0, 1))
+            || self.constructor_info(&arr_mk).map(|(p, f, _)| (p, f)) != Some((1, 1))
+            || self.constructor_info(&nil).map(|(p, f, _)| (p, f)) != Some((1, 0))
+            || self.constructor_info(&cons).map(|(p, f, _)| (p, f)) != Some((1, 2))
+            || self.visible_constant(&list_ty).is_none()
+            || self.visible_constant(&uint8).is_none()
+            || self.visible_constant(&bitvec).is_none()
+            || self.visible_constant(&fin).is_none()
+        {
+            return false;
+        }
+        self.with_own_heap(|k| {
+            k.hc_begin();
+            k.hc.budget = k.hc.steps.saturating_add(16_384);
+            let saved_limit = k.order_limit.take();
+            let ok = (|| -> R<bool> {
+                let names = k.hc_names();
+                let u0 = Levels::from_univs(&[Univ::ZERO]);
+                let f = k.h_v(Const(name, Levels::EMPTY));
+                let nat_ty = k.h_v(Const(names.nat, Levels::EMPTY));
+                let zero = k.h_v(Const(names.zero, Levels::EMPTY));
+                let succ = k.h_v(Const(names.succ, Levels::EMPTY));
+                let u8_v = k.h_v(Const(uint8, Levels::EMPTY));
+                let list_ty_v = k.h_v(Const(list_ty, u0));
+                let list_u8 = k.h_app(list_ty_v, u8_v);
+                let ba_mk_v = k.h_v(Const(ba_mk, Levels::EMPTY));
+                let arr_mk_v = k.h_v(Const(arr_mk, u0));
+                let nil_c = k.h_v(Const(nil, u0));
+                let nil_v = k.h_app(nil_c, u8_v);
+                let cons_v = k.h_v(Const(cons, u0));
+                let wrap = |k: &mut Self, l: V| {
+                    let a = k.h_apps(arr_mk_v, &[u8_v, l]);
+                    k.h_app(ba_mk_v, a)
+                };
+                let u = k.h_eigen(u8_v, 0);
+                let xs = k.h_eigen(list_u8, k.h_top(u));
+                let idx = k.h_eigen(nat_ty, k.h_top(xs));
+                let empty_ba = wrap(k, nil_v);
+                let get_empty = k.h_apps(f, &[empty_ba, idx]);
+                if !k.h_eq(get_empty, zero)? {
+                    return Ok(false);
+                }
+                let cons_xs = k.h_apps(cons_v, &[u8_v, u, xs]);
+                let ba_cons = wrap(k, cons_xs);
+                let ba_xs = wrap(k, xs);
+                let get_zero = k.h_apps(f, &[ba_cons, zero]);
+                let p1 = k.h_v(Proj(uint8, 0, u));
+                let p2 = k.h_v(Proj(bitvec, 0, p1));
+                let u_nat = k.h_v(Proj(fin, 0, p2));
+                if !k.h_eq(get_zero, u_nat)? {
+                    return Ok(false);
+                }
+                let succ_idx = k.h_app(succ, idx);
+                let lhs = k.h_apps(f, &[ba_cons, succ_idx]);
+                let rhs = k.h_apps(f, &[ba_xs, idx]);
+                k.h_eq(lhs, rhs)
+            })();
+            k.order_limit = saved_limit;
+            ok.unwrap_or(false)
+        })
+    }
+
+    /// Verify `UInt8.ofNat n` projects to `Nat.mod n 256` symbolically so
+    /// `ByteArray.getAsNat!` on a `ByteArray` literal matches expanding each
+    /// byte through `UInt8.ofNat`.
+    pub(super) fn hc_verify_uint8_of_nat(&mut self, name: Name) -> bool {
+        use crate::kernel::natural::NatOp;
+        if (self.verified_nat_ops & (1u32 << (NatOp::Mod as u8))) == 0 {
+            return false;
+        }
+        let uint8 = Name::new("s5:UInt8");
+        let bitvec = Name::new("s6:BitVec");
+        let fin = Name::new("s3:Fin");
+        let nat_mod = Name::new("s3:Nats3:mod");
+        if self.visible_constant(&uint8).is_none()
+            || self.visible_constant(&bitvec).is_none()
+            || self.visible_constant(&fin).is_none()
+            || self.visible_constant(&nat_mod).is_none()
+        {
+            return false;
+        }
+        self.with_own_heap(|k| {
+            k.hc_begin();
+            k.hc.budget = k.hc.steps.saturating_add(16_384);
+            let saved_limit = k.order_limit.take();
+            let ok = (|| -> R<bool> {
+                let names = k.hc_names();
+                let nat_ty = k.h_v(Const(names.nat, Levels::EMPTY));
+                let n = k.h_eigen(nat_ty, 0);
+                let of_nat = k.h_v(Const(name, Levels::EMPTY));
+                let u = k.h_app(of_nat, n);
+                let p1 = k.h_v(Proj(uint8, 0, u));
+                let p2 = k.h_v(Proj(bitvec, 0, p1));
+                let lhs = k.h_v(Proj(fin, 0, p2));
+                let m = k.h_v(Const(nat_mod, Levels::EMPTY));
+                let c256 = k.h_v(Nat(NatLit::from_u64(256)));
+                let rhs = k.h_apps(m, &[n, c256]);
+                k.h_eq(lhs, rhs)
             })();
             k.order_limit = saved_limit;
             ok.unwrap_or(false)

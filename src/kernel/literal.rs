@@ -18,6 +18,11 @@ pub(super) const STRING: &str = "s6:String";
 pub(super) const BYTE_ARRAY: &str = "s9:ByteArray";
 pub(super) const BYTE_ARRAY_SIZE: &str = "s9:ByteArrays4:size";
 pub(super) const BYTE_ARRAY_GET_AS_NAT: &str = "s9:ByteArrays9:getAsNat!";
+pub(super) const UINT8_OF_NAT: &str = "s5:UInt8s5:ofNat";
+
+pub(super) const VERIFIED_BYTE_ARRAY_SIZE: u32 = 1u32 << 16;
+pub(super) const VERIFIED_BYTE_ARRAY_GET_AS_NAT: u32 = 1u32 << 17;
+pub(super) const VERIFIED_UINT8_OF_NAT: u32 = 1u32 << 18;
 
 impl Kernel {
     pub(crate) fn lower_nat_literal(&mut self, decimal: &str) -> Result<ExprId> {
@@ -449,7 +454,84 @@ impl Kernel {
     /// has been verified against Lean's standard structural equations.
     pub(super) fn native_operation(&self, name: &Name) -> Option<NatOp> {
         let op = self.native_signature_ok(name)?;
-        ((self.verified_nat_ops & (1u16 << (op as u8))) != 0).then_some(op)
+        ((self.verified_nat_ops & (1u32 << (op as u8))) != 0).then_some(op)
+    }
+
+    #[inline(always)]
+    pub(super) fn has_verified_byte_array_size(&self) -> bool {
+        (self.verified_nat_ops & VERIFIED_BYTE_ARRAY_SIZE) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn has_verified_byte_array_get_as_nat(&self) -> bool {
+        (self.verified_nat_ops & (VERIFIED_BYTE_ARRAY_GET_AS_NAT | VERIFIED_UINT8_OF_NAT))
+            == (VERIFIED_BYTE_ARRAY_GET_AS_NAT | VERIFIED_UINT8_OF_NAT)
+    }
+
+    pub(super) fn byte_array_size_signature_ok(&self, name: &Name) -> bool {
+        let Some(decl) = self.visible_constant(name) else {
+            return false;
+        };
+        if decl.value.is_none()
+            || !decl.params.is_empty()
+            || !self.has_nat()
+            || self.unsafe_constants.contains(name)
+            || self.partial_constants.contains(name)
+        {
+            return false;
+        }
+        let Node::Pi(a, tail) = self.arena.get(decl.ty) else {
+            return false;
+        };
+        let is_const = |id, expected| {
+            matches!(&self.arena.get(id), Node::Const(n, ls) if n.as_str() == expected && ls.is_empty())
+        };
+        is_const(a, BYTE_ARRAY) && is_const(tail, NAT)
+    }
+
+    pub(super) fn byte_array_get_as_nat_signature_ok(&self, name: &Name) -> bool {
+        let Some(decl) = self.visible_constant(name) else {
+            return false;
+        };
+        if decl.value.is_none()
+            || !decl.params.is_empty()
+            || !self.has_nat()
+            || self.unsafe_constants.contains(name)
+            || self.partial_constants.contains(name)
+        {
+            return false;
+        }
+        let Node::Pi(a, tail) = self.arena.get(decl.ty) else {
+            return false;
+        };
+        let Node::Pi(b, tail) = self.arena.get(tail) else {
+            return false;
+        };
+        let is_const = |id, expected| {
+            matches!(&self.arena.get(id), Node::Const(n, ls) if n.as_str() == expected && ls.is_empty())
+        };
+        is_const(a, BYTE_ARRAY) && is_const(b, NAT) && is_const(tail, NAT)
+    }
+
+    pub(super) fn uint8_of_nat_signature_ok(&self, name: &Name) -> bool {
+        let Some(decl) = self.visible_constant(name) else {
+            return false;
+        };
+        if decl.value.is_none()
+            || !decl.params.is_empty()
+            || !self.has_nat()
+            || self.unsafe_constants.contains(name)
+            || self.partial_constants.contains(name)
+        {
+            return false;
+        }
+        let Node::Pi(a, tail) = self.arena.get(decl.ty) else {
+            return false;
+        };
+        let is_const = |id, expected| {
+            matches!(&self.arena.get(id), Node::Const(n, ls) if n.as_str() == expected && ls.is_empty())
+        };
+        is_const(a, NAT) && is_const(tail, "s5:UInt8")
     }
 
     fn reduce_native_uncached(&mut self, term: ExprId, depth: usize) -> Result<Option<ExprId>> {
@@ -460,6 +542,7 @@ impl Kernel {
             && levels.is_empty()
             && name.as_str() == BYTE_ARRAY_SIZE
             && self.has_nat()
+            && self.has_verified_byte_array_size()
         {
             let arg = self.whnf(last, depth + 1)?;
             if let Node::ByteArray(ba) = self.arena.get(arg) {
@@ -478,7 +561,10 @@ impl Kernel {
         if !levels.is_empty() {
             return Ok(None);
         }
-        if name.as_str() == BYTE_ARRAY_GET_AS_NAT && self.has_nat() {
+        if name.as_str() == BYTE_ARRAY_GET_AS_NAT
+            && self.has_nat()
+            && self.has_verified_byte_array_get_as_nat()
+        {
             let arg1 = self.whnf(first, depth + 1)?;
             let Node::ByteArray(ba) = self.arena.get(arg1) else {
                 return Ok(None);
@@ -598,7 +684,7 @@ mod tests {
         let sort = k.intern(Node::Sort(Univ::ONE));
         k.register(Name::new(NAT), Params::EMPTY, sort, None, false, false);
         k.canonical_nat = true;
-        k.verified_nat_ops |= 1u16 << (NatOp::Add as u8);
+        k.verified_nat_ops |= 1u32 << (NatOp::Add as u8);
         let nat = k.literal_type(NAT).unwrap();
         let unary = k.intern(Node::Pi(nat, nat));
         let binary = k.intern(Node::Pi(nat, unary));
@@ -618,5 +704,51 @@ mod tests {
             assert_eq!(k.native_cache.get(&term), Some(&index));
             assert!(k.locals.iter().all(|(_, value)| value.is_some()));
         }
+    }
+
+    #[test]
+    fn hostile_builtin_defs_do_not_verify() {
+        let mut k = Kernel::default();
+        k.refuel();
+        let sort = k.intern(Node::Sort(Univ::ONE));
+        let nat = k.intern(Node::Const(Name::new(NAT), Levels::empty()));
+        let zero = k.intern(Node::Const(Name::new("s3:Nats4:zero"), Levels::empty()));
+        let succ_ty = k.intern(Node::Pi(nat, nat));
+        k.register(Name::new(NAT), Params::EMPTY, sort, None, false, false);
+        k.register(Name::new("s3:Nats4:zero"), Params::EMPTY, nat, None, false, false);
+        k.register(Name::new("s3:Nats4:succ"), Params::EMPTY, succ_ty, None, false, false);
+        k.canonical_nat = true;
+
+        let lit_999 = k.lower_nat_literal("999").unwrap();
+        // Hostile `Nat.add (_ _ : Nat) : Nat := 999`
+        let add_ty = k.intern(Node::Pi(nat, succ_ty));
+        let lam_nat_999 = k.intern(Node::Lam(nat, lit_999));
+        let add_body = k.intern(Node::Lam(nat, lam_nat_999));
+        let add_name = Name::new("s3:Nats3:add");
+        k.register(add_name, Params::EMPTY, add_ty, Some(add_body), true, false);
+        assert!(k.native_operation(&add_name).is_none());
+
+        // Hostile `ByteArray.size (_ : ByteArray) : Nat := 999`
+        let ba = k.intern(Node::Const(Name::new(BYTE_ARRAY), Levels::empty()));
+        k.register(Name::new(BYTE_ARRAY), Params::EMPTY, sort, None, false, false);
+        let size_ty = k.intern(Node::Pi(ba, nat));
+        let size_body = k.intern(Node::Lam(ba, lit_999));
+        let size_name = Name::new(BYTE_ARRAY_SIZE);
+        k.register(size_name, Params::EMPTY, size_ty, Some(size_body), true, false);
+        assert!(!k.has_verified_byte_array_size());
+        let ba_lit = k.intern(Node::ByteArray(crate::arena::lit::ByteArrayLit::new(b"abc")));
+        let size_c = k.intern(Node::Const(size_name, Levels::empty()));
+        let size_app = k.intern(Node::App(size_c, ba_lit));
+        assert_eq!(k.reduce_native(size_app, 0).unwrap(), None);
+
+        // Hostile `ByteArray.getAsNat! (_ : ByteArray) (_ : Nat) : Nat := 999`
+        let get_ty = k.intern(Node::Pi(ba, succ_ty));
+        let get_body = k.intern(Node::Lam(ba, lam_nat_999));
+        let get_name = Name::new(BYTE_ARRAY_GET_AS_NAT);
+        k.register(get_name, Params::EMPTY, get_ty, Some(get_body), true, false);
+        assert!(!k.has_verified_byte_array_get_as_nat());
+        let get_c = k.intern(Node::Const(get_name, Levels::empty()));
+        let get_app = k.apply(get_c, [ba_lit, zero]);
+        assert_eq!(k.reduce_native(get_app, 0).unwrap(), None);
     }
 }

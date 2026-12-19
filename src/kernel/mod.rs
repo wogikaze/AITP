@@ -155,7 +155,7 @@ pub struct Seed {
     unsafe_constants: Arc<HashSet<Name>>,
     partial_constants: Arc<HashSet<Name>>,
     canonical_nat: bool,
-    verified_nat_ops: u16,
+    verified_nat_ops: u32,
     format_v32: bool,
     fuel_limit: Option<usize>,
     susz_ctx: Option<Arc<crate::reader::susz::SuszProofContext>>,
@@ -312,7 +312,10 @@ pub struct Kernel {
     erased_whnf_cache: HashMap<ExprId, ExprId>,
     erased_cheap_cache: HashMap<ExprId, ExprId>,
     canonical_nat: bool,
-    verified_nat_ops: u16,
+    /// Bitmask of `NatOp` variants (bits 0..14) and `ByteArray`/`UInt8`
+    /// built-ins (bits 16..18) whose definitions have been verified against
+    /// Lean's defining equations before enabling native reduction.
+    verified_nat_ops: u32,
     native_cache: HashMap<ExprId, ExprId>,
     fuel_limit: Option<usize>,
     locals: Vec<(ExprId, Option<ExprId>)>,
@@ -750,9 +753,11 @@ impl Kernel {
             && let Some(op) = self.native_signature_ok(&name)
             && self.hc_verify_nat_op(name, op)
         {
-            self.verified_nat_ops |= 1u16 << (op as u8);
+            self.verified_nat_ops |= 1u32 << (op as u8);
             self.local_fast[idx].native_op = Some(op);
             self.local_fast[idx].flags |= FLAG_NATIVE;
+        } else if check_native {
+            self.maybe_verify_builtin(name);
         }
         if unfold {
             self.deferred_fast_defs.push(name);
@@ -1311,9 +1316,44 @@ impl Kernel {
             && let Some(op) = self.native_signature_ok(&name)
             && self.hc_verify_nat_op(name, op)
         {
-            self.verified_nat_ops |= 1u16 << (op as u8);
+            self.verified_nat_ops |= 1u32 << (op as u8);
             self.local_fast[idx].native_op = Some(op);
             self.local_fast[idx].flags |= FLAG_NATIVE;
+        } else {
+            self.maybe_verify_builtin(name);
+        }
+    }
+
+    /// Verify non-`NatOp` built-in shortcuts (`ByteArray.size`,
+    /// `ByteArray.getAsNat!`, `UInt8.ofNat`) against Lean's defining equations
+    /// before enabling fast reduction on them.
+    fn maybe_verify_builtin(&mut self, name: Name) {
+        match name.as_str() {
+            literal::BYTE_ARRAY_SIZE => {
+                if !self.has_verified_byte_array_size()
+                    && self.byte_array_size_signature_ok(&name)
+                    && self.hc_verify_byte_array_size(name)
+                {
+                    self.verified_nat_ops |= literal::VERIFIED_BYTE_ARRAY_SIZE;
+                }
+            }
+            literal::BYTE_ARRAY_GET_AS_NAT => {
+                if (self.verified_nat_ops & literal::VERIFIED_BYTE_ARRAY_GET_AS_NAT) == 0
+                    && self.byte_array_get_as_nat_signature_ok(&name)
+                    && self.hc_verify_byte_array_get_as_nat(name)
+                {
+                    self.verified_nat_ops |= literal::VERIFIED_BYTE_ARRAY_GET_AS_NAT;
+                }
+            }
+            literal::UINT8_OF_NAT => {
+                if (self.verified_nat_ops & literal::VERIFIED_UINT8_OF_NAT) == 0
+                    && self.uint8_of_nat_signature_ok(&name)
+                    && self.hc_verify_uint8_of_nat(name)
+                {
+                    self.verified_nat_ops |= literal::VERIFIED_UINT8_OF_NAT;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2506,8 +2546,6 @@ impl Kernel {
     }
 }
 
-/// Debugging aid: `AITP_SKIP_CHECKS=1` only loads declarations, to time the
-/// reader. Never use it for a verdict.
 /// Nodes a checking session may create before it starts over
 /// (`AITP_SESSION_NODES`; 0 disables sessions).
 fn session_nodes() -> usize {
@@ -2529,13 +2567,6 @@ impl Kernel {
     }
 }
 
-#[cfg(feature = "unsafe-skip-checks")]
-fn skip_checks() -> bool {
-    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SKIP.get_or_init(|| std::env::var("AITP_SKIP_CHECKS").is_ok_and(|v| v == "1"))
-}
-
-#[cfg(not(feature = "unsafe-skip-checks"))]
 #[inline(always)]
 const fn skip_checks() -> bool {
     false

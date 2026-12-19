@@ -96,7 +96,10 @@ impl Kernel {
                     let names = self.hc_names();
                     match self.h_node(a) {
                         Str(s) => {
-                            if n == names.string && i == 0 {
+                            if n == names.string
+                                && i == 0
+                                && self.fast_const(names.byte_array).is_some()
+                            {
                                 hc_count!(Counter::Proj);
                                 self.h_v(ByteArray(ByteArrayLit::new(s.as_str().as_bytes())))
                             } else {
@@ -666,14 +669,17 @@ impl Kernel {
             return Ok(None);
         }
         let names = self.hc_names();
-        if len == 1 && n == names.byte_array_size {
+        if len == 1 && n == names.byte_array_size && self.has_verified_byte_array_size() {
             let b = self.h_whnf(self.h_slice(v)[0])?;
             if let ByteArray(ba) = self.h_node(b) {
                 return Ok(Some(self.h_v(Nat(NatLit::from_u64(ba.as_bytes().len() as u64)))));
             }
             return Ok(None);
         }
-        if len == 2 && n == names.byte_array_get_as_nat {
+        if len == 2
+            && n == names.byte_array_get_as_nat
+            && self.has_verified_byte_array_get_as_nat()
+        {
             let (a, b) = (self.h_slice(v)[0], self.h_slice(v)[1]);
             let a = self.h_whnf(a)?;
             let ByteArray(ba) = self.h_node(a) else {
@@ -833,16 +839,25 @@ impl Kernel {
 
     /// A string literal as `String.ofList` of its characters.
     fn h_expand_string(&mut self, s: StrLit) -> R<V> {
-        let of_list = Name::new("s6:Strings6:ofList");
-        if self.fast_const(of_list).is_none() {
+        let of_list_name = Name::new("s6:Strings6:ofList");
+        let ch_name = Name::new("s4:Char");
+        let of_nat_name = Name::new("s4:Chars5:ofNat");
+        let nil_name = Name::new("s4:Lists3:nil");
+        let cons_name = Name::new("s4:Lists4:cons");
+        if self.fast_const(of_list_name).is_none()
+            || self.fast_const(ch_name).is_none()
+            || self.fast_const(of_nat_name).is_none()
+            || self.fast_const(nil_name).is_none()
+            || self.fast_const(cons_name).is_none()
+        {
             stop!();
         }
-        let of_list = self.h_v(Const(of_list, Levels::EMPTY));
-        let ch = self.h_v(Const(Name::new("s4:Char"), Levels::EMPTY));
-        let of_nat = self.h_v(Const(Name::new("s4:Chars5:ofNat"), Levels::EMPTY));
+        let of_list = self.h_v(Const(of_list_name, Levels::EMPTY));
+        let ch = self.h_v(Const(ch_name, Levels::EMPTY));
+        let of_nat = self.h_v(Const(of_nat_name, Levels::EMPTY));
         let u0 = Levels::from_univs(&[Univ::ZERO]);
-        let nil = self.h_v(Const(Name::new("s4:Lists3:nil"), u0));
-        let cons = self.h_v(Const(Name::new("s4:Lists4:cons"), u0));
+        let nil = self.h_v(Const(nil_name, u0));
+        let cons = self.h_v(Const(cons_name, u0));
         let mut tail = self.h_app(nil, ch);
         for c in s.as_str().chars().rev() {
             self.h_start()?;
@@ -863,7 +878,12 @@ impl Kernel {
         let array_mk_name = Name::new("s5:Arrays2:mk");
         let nil_name = Name::new("s4:Lists3:nil");
         let cons_name = Name::new("s4:Lists4:cons");
-        if self.fast_const(array_mk_name).is_none() || self.fast_const(uint8_name).is_none() {
+        if self.fast_const(array_mk_name).is_none()
+            || self.fast_const(uint8_name).is_none()
+            || self.fast_const(of_nat_name).is_none()
+            || self.fast_const(nil_name).is_none()
+            || self.fast_const(cons_name).is_none()
+        {
             stop!();
         }
         let u0 = Levels::from_univs(&[Univ::ZERO]);

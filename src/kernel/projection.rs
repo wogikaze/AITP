@@ -107,7 +107,12 @@ impl Kernel {
         if self.format_v32 {
             match self.arena.get(value) {
                 Node::String(s) => {
-                    if name.as_str() == super::literal::STRING && index == 0 {
+                    if name.as_str() == super::literal::STRING
+                        && index == 0
+                        && self
+                            .visible_constant(&Name::new(super::literal::BYTE_ARRAY))
+                            .is_some()
+                    {
                         let lit = crate::arena::lit::ByteArrayLit::new(s.as_str().as_bytes());
                         return Ok(Some(self.intern(Node::ByteArray(lit))));
                     }

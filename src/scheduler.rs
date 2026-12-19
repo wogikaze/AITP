@@ -48,12 +48,6 @@ fn scan_block(mut block: Block) -> Block {
 
 static SIZE_HINT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(feature = "unsafe-skip-checks")]
-fn load_only() -> bool {
-    std::env::var("AITP_LOAD_ONLY").is_ok_and(|v| v == "1")
-}
-
-#[cfg(not(feature = "unsafe-skip-checks"))]
 #[inline(always)]
 const fn load_only() -> bool {
     false
