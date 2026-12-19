@@ -1732,9 +1732,20 @@ impl Kernel {
     /// proof-only expressions into a file-backed evictable region `[p_aligned..)`
     /// before freezing the seed for parallel checking.
     pub(crate) fn compact_arena(&mut self, tasks: &mut [Task]) {
+        let min_nodes = crate::arena::interner::compact_min_nodes();
+        let total_exprs = self.arena.checkpoint()
+            + self.susz_ctx.as_ref().map_or(0, |c| c.total_proof_exprs());
+        // For huge lazy `.susz` inputs (>=80M MAIN nodes, e.g. flt / rh-alpoge),
+        // keeping the entire MAIN slab file-backed avoids pinning >1 GB of
+        // persistent nodes into non-evictable anonymous RAM and avoids extra
+        // re-faults on proof-only lemmas.
+        let susz_skip_compact = self.susz_ctx.as_ref().is_some_and(|c| {
+            !c.can_remap() || self.arena.checkpoint() >= 80_000_000
+        });
         if !self.arena.is_unindexed_base()
-            || self.arena.checkpoint() < crate::arena::interner::compact_min_nodes()
-            || self.susz_ctx.is_some()
+            || total_exprs < min_nodes
+            || self.arena.checkpoint() < min_nodes
+            || susz_skip_compact
             || self.ndjson_ctx.is_some()
             || std::env::var("AITP_COMPACT_ARENA").is_ok_and(|v| v == "0")
         {
@@ -1828,7 +1839,11 @@ impl Kernel {
                         roots.push(*ty);
                     }
                 }
-                TaskKind::LazyTheorem(b) => roots.push(b.1),
+                TaskKind::LazyTheorem(b) => {
+                    if is_ref(task.name.raw() as usize) {
+                        roots.push(b.1);
+                    }
+                }
                 TaskKind::SimpleInductive(s) => {
                     roots.push(s.ty);
                     for &(_, cty, _) in &s.constructors {
@@ -1913,6 +1928,11 @@ impl Kernel {
                 }
             }
             Arc::make_mut(&mut self.theorem_values).remap_all(map);
+            if let Some(ctx) = self.susz_ctx.as_mut() {
+                Arc::get_mut(ctx)
+                    .expect("unique susz_ctx before seed")
+                    .remap_main_exprs(&remap, self.arena.checkpoint() as u32);
+            }
             drop(remap);
             let dt_tables = t_tables.elapsed().as_secs_f64();
             let t_metas = std::time::Instant::now();
@@ -2000,7 +2020,9 @@ impl Kernel {
                 vm("RssFile:"),
             );
         }
-        let heap_limit = hc::heap_limit_for(arena.checkpoint(), threads) as u32;
+        let total_exprs = arena.checkpoint()
+            + self.susz_ctx.as_ref().map_or(0, |c| c.total_proof_exprs());
+        let heap_limit = hc::heap_limit_for(total_exprs, threads) as u32;
         if self.susz_ctx.as_ref().is_none_or(|c| !c.needs_name_interner())
             && self.ndjson_ctx.is_none()
             && arena.checkpoint() >= 1_000_000

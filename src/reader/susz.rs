@@ -52,7 +52,7 @@ use std::{
     fmt::Write as _,
     sync::{
         Arc,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -131,6 +131,9 @@ pub(crate) struct SuszProofContext {
     levels: Vec<Univ>,
     /// Sorted by `Name` for compact memory (~35 MB smaller than `HashMap` on Mathlib).
     blocks: Vec<(Name, BlockRef)>,
+    /// Total expressions stored out-of-line in lazy `PROOFS` blocks (used for
+    /// `heap_limit_for` and `compact_arena` sizing to match NDJSON).
+    total_proof_exprs: usize,
 }
 
 thread_local! {
@@ -143,6 +146,41 @@ impl SuszProofContext {
     #[inline]
     pub(crate) fn needs_name_interner(&self) -> bool {
         matches!(self.source, SuszBlockSource::Serial { .. })
+    }
+
+    /// Total expressions in out-of-line lazy `PROOFS` blocks.
+    #[inline]
+    pub(crate) fn total_proof_exprs(&self) -> usize {
+        self.total_proof_exprs
+    }
+
+    /// Whether `MAIN` expression IDs in this context can be remapped in place
+    /// by `compact_arena`.
+    #[inline]
+    pub(crate) fn can_remap(&self) -> bool {
+        matches!(
+            self.source,
+            SuszBlockSource::Fast { own: Some(_), .. }
+        )
+    }
+
+    /// Rewrite every `MAIN` expression reference in `LazyOwnTables::fexprs`
+    /// through `remap` (1-based raw `ExprId` per old 0-based index) after
+    /// `compact_arena`.
+    pub(crate) fn remap_main_exprs(&mut self, remap: &[u32], new_main_exprs: u32) {
+        if let SuszBlockSource::Fast {
+            own: Some(own),
+            main_exprs,
+            ..
+        } = &mut self.source
+        {
+            for id in &mut own.fexprs {
+                let mapped = remap[*id as usize];
+                debug_assert!(mapped != 0);
+                *id = mapped - 1;
+            }
+            *main_exprs = new_main_exprs;
+        }
     }
     fn sorted_blocks(map: HashMap<Name, BlockRef>) -> Vec<(Name, BlockRef)> {
         let mut v: Vec<(Name, BlockRef)> = map.into_iter().collect();
@@ -3731,6 +3769,23 @@ fn check_susz_fast_inner(
     let bytes_base = bytes_ref.as_ptr() as usize;
     let state_ref: Option<&State> = serial_state.as_ref();
     let proof_anomaly = AtomicU8::new(0);
+    // Track which constants/structures are referenced by `MAIN` expressions
+    // (types and unfoldable definition bodies) so `compact_arena` can pack hot
+    // persistent definitions into dense THP RAM and isolate unreferenced leaf
+    // theorem types into the evictable file-backed slab.
+    let ref_bits: Vec<AtomicU64> = (0..max_name_bound.div_ceil(64))
+        .map(|_| AtomicU64::new(0))
+        .collect();
+    #[inline(always)]
+    fn mark_ref(bits: &[AtomicU64], nm: Name) {
+        let raw = nm.raw() as usize;
+        if let Some(word) = bits.get(raw >> 6) {
+            let bit = 1u64 << (raw & 63);
+            if (word.load(Ordering::Relaxed) & bit) == 0 {
+                word.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
+    }
 
     std::thread::scope(|scope| {
         let main_patches = &main_patches;
@@ -3744,6 +3799,7 @@ fn check_susz_fast_inner(
         let next_patch_chunk = &next_patch_chunk;
         let own_tables_ref = own_tables.as_ref();
         let proof_anomaly_ref = &proof_anomaly;
+        let ref_bits_ref = &ref_bits;
 
         for slot in worker_outs.iter_mut() {
             scope.spawn(crate::sampler::worker(move || {
@@ -3768,7 +3824,9 @@ fn check_susz_fast_inner(
                                     1 => single_levels[us_pool[us_off as usize] as usize],
                                     _ => continue,
                                 };
-                                (slot, Node::Const(resolved_names[name as usize], levels))
+                                let nm = resolved_names[name as usize];
+                                mark_ref(ref_bits_ref, nm);
+                                (slot, Node::Const(nm, levels))
                             }
                             MainPatch::Sort { slot, lvl } => {
                                 (slot, Node::Sort(resolved_levels[lvl as usize]))
@@ -3778,12 +3836,16 @@ fn check_susz_fast_inner(
                                 name,
                                 idx,
                                 st,
-                            } => (
-                                slot,
-                                Node::Proj(resolved_names[name as usize], idx, unsafe {
-                                    ExprId::from_raw_unchecked(st + 1)
-                                }),
-                            ),
+                            } => {
+                                let nm = resolved_names[name as usize];
+                                mark_ref(ref_bits_ref, nm);
+                                (
+                                    slot,
+                                    Node::Proj(nm, idx, unsafe {
+                                        ExprId::from_raw_unchecked(st + 1)
+                                    }),
+                                )
+                            }
                         };
                         unsafe {
                             writer.write_one(slot as usize, node);
@@ -4206,6 +4268,7 @@ fn check_susz_fast_inner(
                 let levels_ref = &multi_levels;
                 let names_ref = &resolved_names;
                 let writer_ref = &writer;
+                let ref_bits_ref = &ref_bits;
                 scope.spawn(crate::sampler::worker(move || loop {
                     let s = next.fetch_add(chunk, Ordering::Relaxed);
                     if s >= total {
@@ -4214,10 +4277,12 @@ fn check_susz_fast_inner(
                     let e = (s + chunk).min(total);
                     for i in s..e {
                         let (slot, name, _, _) = patches_ref[i];
+                        let nm = names_ref[name as usize];
+                        mark_ref(ref_bits_ref, nm);
                         unsafe {
                             writer_ref.write_one(
                                 slot as usize,
-                                Node::Const(names_ref[name as usize], levels_ref[i]),
+                                Node::Const(nm, levels_ref[i]),
                             );
                         }
                     }
@@ -4661,6 +4726,7 @@ fn check_susz_fast_inner(
                             names: ctx_names,
                             levels: fb_levels,
                             blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                            total_proof_exprs: total_proof_usize,
                         });
                         kernel.set_susz_context(ctx);
                     }
@@ -4681,11 +4747,13 @@ fn check_susz_fast_inner(
                             names: resolved_names,
                             levels: fb_levels,
                             blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                            total_proof_exprs: total_proof_usize,
                         });
                         kernel.set_susz_context(ctx);
                     }
                     _ => {}
                 }
+                kernel.set_referenced_names(ref_bits.into_iter().map(|a| a.into_inner()).collect());
                 let tasks = kernel.take_tasks();
                 if let Some(failure) = crate::scheduler::check_parallel(kernel, tasks, threads) {
                     return Err(failure);
@@ -4744,6 +4812,7 @@ fn check_susz_fast_inner(
                     names: ctx_names,
                     levels: fb_levels,
                     blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                    total_proof_exprs: total_proof_usize,
                 });
                 kernel.set_susz_context(ctx);
             }
@@ -4764,6 +4833,7 @@ fn check_susz_fast_inner(
                     names: resolved_names,
                     levels: fb_levels,
                     blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                    total_proof_exprs: total_proof_usize,
                 });
                 kernel.set_susz_context(ctx);
             }
@@ -4774,6 +4844,7 @@ fn check_susz_fast_inner(
         drop(decls);
         drop(lp_pool);
         drop(block_root_for_decl);
+        kernel.set_referenced_names(ref_bits.into_iter().map(|a| a.into_inner()).collect());
         let tasks = kernel.take_tasks();
         if let Some(failure) = crate::scheduler::check_parallel(kernel, tasks, threads) {
             return Err(failure);
@@ -5255,6 +5326,7 @@ pub(crate) fn check_susz(
                         names,
                         levels,
                         blocks: SuszProofContext::sorted_blocks(blocks),
+                        total_proof_exprs: 0,
                     });
                     kernel.set_susz_context(ctx);
                 }
@@ -5297,6 +5369,7 @@ pub(crate) fn check_susz(
                             names,
                             levels,
                             blocks: SuszProofContext::sorted_blocks(blocks),
+                            total_proof_exprs: 0,
                         });
                         kernel.set_susz_context(ctx);
                     }
