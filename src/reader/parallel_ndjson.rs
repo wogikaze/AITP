@@ -11,7 +11,7 @@
 //! 2. **Single-pass parallel scan directly into `Arena::nodes` + `raw_names`**:
 //!    Pre-allocates `Arena::nodes` (1.71 GB) and `raw_names` (136 MB) ONCE as
 //!    2 MiB THP-advised `mmap` VMAs. All worker threads steal chunks via
-//!    zero-copy `mmap` (or `pread` when `AITP_MMAP=0`), streaming the ~97%
+//!    zero-copy `mmap` (with `pread` fallback), streaming the ~97%
 //!    dominant JSON lines directly up to `\n` with SWAR 8-byte decimal parsing,
 //!    writing pure `Node`s directly through `ArenaSeqCursor` and raw names
 //!    directly into `raw_names[id]` (backed by 1 `name_bytes` slab per worker).
@@ -2339,8 +2339,7 @@ pub(crate) fn load_parallel_file(
     kernel: &mut Kernel,
     threads: usize,
 ) -> Result<Option<usize>> {
-    let lazy = std::env::var("AITP_NDJSON_LAZY").is_ok_and(|v| v == "1");
-    load_parallel_file_with(file, file_len, kernel, threads, lazy)
+    load_parallel_file_with(file, file_len, kernel, threads, false)
 }
 
 /// [`load_parallel_file`], keeping theorem proofs used by nothing else out
@@ -2352,8 +2351,8 @@ fn load_parallel_file_with(
     threads: usize,
     lazy_proofs: bool,
 ) -> Result<Option<usize>> {
-    let timing = std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1");
-    let use_mmap = std::env::var("AITP_MMAP").map_or(true, |v| v != "0");
+    let timing = false;
+    let use_mmap = true;
     let t0 = Instant::now();
 
     // 1. Parse line 1 header (`{"meta": ...}`).
@@ -3323,16 +3322,12 @@ fn load_parallel_file_with(
     let mut n_ind_fall = 0usize;
     let mut n_ind_grp = 0usize;
     let diag_basic = diag::level() >= diag::BASIC;
-    let slow = std::env::var("AITP_SLOW")
-        .ok()
-        .and_then(|value| value.parse::<f64>().ok());
 
     for c in &all_chunks {
         for d in &c.decls {
             let line_no = c.start_line + d.line_off + 1;
             let ie_l = if d.ie_lim == 0 { c.start_ie } else { d.ie_lim };
             let in_l = if d.in_lim == 0 { c.start_in } else { d.in_lim };
-            let started = slow.map(|_| Instant::now());
             kernel.set_line(line_no);
 
             let (res, needs_discard): (Result<()>, bool) = match &d.payload {
@@ -3530,12 +3525,6 @@ fn load_parallel_file_with(
             decl_count += 1;
             if diag_basic {
                 diag::declaration_end(None, kernel.checkpoint());
-            }
-            if let (Some(limit), Some(started)) = (slow, started) {
-                let seconds = started.elapsed().as_secs_f64();
-                if seconds >= limit {
-                    eprintln!("slow: line {line_no}: {seconds:.2}s");
-                }
             }
         }
     }

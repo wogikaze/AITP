@@ -645,11 +645,6 @@ impl Heap {
     }
 
     #[inline(always)]
-    pub(super) fn subs(&self) -> u32 {
-        self.sub_list.len() as u32
-    }
-
-    #[inline(always)]
     pub(super) fn over_soft0(&self) -> bool {
         self.vals0 > self.soft0
             || self.rows0 > self.soft0 + (self.soft0 >> 2)
@@ -839,18 +834,6 @@ impl Heap {
     /// Reset both Tier 0 and Tier 1 in place, zeroing active memos and
     /// releasing any over-limit slab pages back to the OS.
     pub(super) fn reset_in_place(&mut self) {
-        if std::env::var_os("AITP_HC_HEAPS").is_some() {
-            eprintln!(
-                "HEAP gen {} vals0={} vals1={} rows0={} rows1={} args0={} subs={}",
-                self.generation,
-                self.vals0,
-                self.vals1 - TIER1_VAL,
-                self.rows0,
-                self.rows1 - TIER1_ROW,
-                self.args0_len,
-                self.sub_list.len()
-            );
-        }
         HEAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.reset_tier1();
         let old_vals0 = self.vals0 as usize;

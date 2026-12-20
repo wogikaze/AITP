@@ -110,28 +110,9 @@ impl Default for Config {
 }
 
 impl Config {
-    /// The defaults, overridden by `AITP_NAT_BYTES`, `AITP_NAT_COUNT`,
-    /// `AITP_NAT_POW_BYTES`, `AITP_NAT_POW_COUNT`, `AITP_NAT_REPLAY` and
-    /// `AITP_NAT_LARGE_BITS`.
+    #[inline(always)]
     pub fn from_env() -> Self {
-        static CONFIG: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
-        *CONFIG.get_or_init(|| {
-            fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
-                std::env::var(name)
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(default)
-            }
-            let default = Self::default();
-            Self {
-                large_bits: var("AITP_NAT_LARGE_BITS", default.large_bits),
-                bytes: var("AITP_NAT_BYTES", default.bytes),
-                count: var("AITP_NAT_COUNT", default.count),
-                pow_bytes: var("AITP_NAT_POW_BYTES", default.pow_bytes),
-                pow_count: var("AITP_NAT_POW_COUNT", default.pow_count),
-                replay_depth: var("AITP_NAT_REPLAY", default.replay_depth),
-            }
-        })
+        Self::default()
     }
 }
 

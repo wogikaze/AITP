@@ -3065,7 +3065,7 @@ fn parallel_phase1(
     est_decls: usize,
     mapped_base: Option<usize>,
 ) -> Option<Phase1Out> {
-    let timing = std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1");
+    let timing = false;
     let tp0 = Instant::now();
     if file.counts[0] as usize != total_in || file.counts[2] as usize != main_exprs {
         return None;
@@ -3576,7 +3576,7 @@ fn check_susz_fast_inner(
     skip_checks: bool,
     force_serial: bool,
 ) -> Result<usize> {
-    let timing = std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1");
+    let timing = false;
     let t0 = Instant::now();
     let load_span = crate::profiler::enter_span("load_susz");
 
@@ -3659,9 +3659,7 @@ fn check_susz_fast_inner(
     // `raw_names` / `needed_in` immediately after Phase 2a.
     let total_proof_usize = usize::try_from(total_proof_exprs)
         .map_err(|_| invalid("proof expression count overflow"))?;
-    let lazy_proofs = !skip_checks
-        && total_proof_usize >= 500_000
-        && std::env::var("AITP_SUSZ_EAGER_BLOCKS").map_or(true, |v| v != "1");
+    let lazy_proofs = !skip_checks && total_proof_usize >= 500_000;
 
     // Phase 2a: Parallel 32-shard `Name` interning (only referenced names!).
     let needed_atomic: &[AtomicU8] = unsafe {
@@ -5255,17 +5253,11 @@ pub(crate) fn check_susz(
     let file = File::open(&bytes[..]).map_err(susz_failure)?;
 
     let main_exprs = file.counts[2] as usize;
-    let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
-    let use_unindexed = match unindexed_override.as_deref() {
-        Some("1") => true,
-        Some("0") => false,
-        _ => main_exprs >= 250_000
-            || crate::scheduler::unindexed_by_default(threads, main_exprs >= 250_000, skip_checks),
-    };
-    let force_lazy_blocks = std::env::var("AITP_SUSZ_LAZY_BLOCKS").is_ok_and(|v| v == "1");
+    let use_unindexed = main_exprs >= 250_000
+        || crate::scheduler::unindexed_by_default(threads, main_exprs >= 250_000, skip_checks);
     let defer = threads > 1 || use_unindexed || skip_checks;
 
-    if use_unindexed && defer && !force_lazy_blocks {
+    if use_unindexed && defer {
         // SAFETY: `File<'a>` borrows `&bytes[..]` only inside `check_susz_fast`,
         // which drops `file` before `bytes` is moved or dropped.
         let file_detached: File<'static> = unsafe { std::mem::transmute(file) };
@@ -5274,9 +5266,7 @@ pub(crate) fn check_susz(
 
     if use_unindexed {
         kernel.disable_arena_index();
-    } else if main_exprs >= 64
-        && std::env::var("AITP_PRESIZE").map_or(true, |value| value != "0")
-    {
+    } else if main_exprs >= 64 {
         kernel.reserve_nodes(main_exprs);
     }
     if defer {

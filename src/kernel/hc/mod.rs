@@ -79,13 +79,13 @@ mod reduce;
 
 /// Giving up: the declaration is rejected.
 #[derive(Debug)]
-pub(super) struct Stop(pub u32);
+pub(super) struct Stop;
 
 type R<T> = Result<T, Stop>;
 
 macro_rules! stop {
     () => {
-        return Err(Stop(line!()))
+        return Err(Stop)
     };
 }
 pub(super) use stop;
@@ -470,6 +470,7 @@ impl SubCache {
         }
     }
 
+    #[cfg(feature = "attribution")]
     fn len(&self) -> usize {
         self.writes.min(self.slots.len())
     }
@@ -495,16 +496,6 @@ impl ValueCache {
     const MIN_BITS: u32 = 8;
     const MAX_BITS: u32 = 16;
 
-    fn max_bits_override() -> Option<u32> {
-        static BITS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-        *BITS.get_or_init(|| {
-            std::env::var("AITP_EVAL_BITS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|&b| (Self::MIN_BITS..=20).contains(&b))
-        })
-    }
-
     fn new() -> Self {
         Self {
             #[cfg(feature = "attribution")]
@@ -522,7 +513,7 @@ impl ValueCache {
     /// growth prevents locking `eval` to `MIN_BITS` slots from declaration #1.
     fn ready(&mut self, exprs: usize, soft: usize) {
         let cap = exprs.min(soft.saturating_mul(4));
-        let max_bits = Self::max_bits_override().unwrap_or(Self::MAX_BITS);
+        let max_bits = Self::MAX_BITS;
         let bits = (cap / 4)
             .max(1)
             .next_power_of_two()
@@ -558,9 +549,6 @@ impl ValueCache {
     #[cold]
     #[inline(never)]
     fn maybe_grow_for_tier1(&mut self, tier1_vals: u32) {
-        if Self::max_bits_override().is_some() {
-            return;
-        }
         let target_bits = if tier1_vals >= (4 << 20) {
             19
         } else if tier1_vals >= (1 << 20) {
@@ -726,6 +714,7 @@ impl EqualMap {
         }
     }
 
+    #[cfg(feature = "attribution")]
     #[inline(always)]
     fn len(&self) -> usize {
         self.len
@@ -1127,14 +1116,9 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
     })
 }
 
-fn free_budget_limit() -> u32 {
-    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("AITP_FREE_BUDGET")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(65_536)
-    })
+#[inline(always)]
+const fn free_budget_limit() -> u32 {
+    65_536
 }
 
 /// Frame for iterative post-order free-bvar mask computation (`h_free_mask`).
@@ -1148,23 +1132,6 @@ struct FreeFrame {
     next: u8,
     exact: bool,
     shift_out: bool,
-}
-
-/// Report peak RSS growth after each declaration (`AITP_RSS_TRACE`).
-fn rss_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("AITP_RSS_TRACE").is_some())
-}
-
-/// Report declarations whose Tier 1 heap grows past 1M values (`AITP_BIG_TIER1`).
-fn big_tier1_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("AITP_BIG_TIER1").is_some())
-}
-
-fn debug() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("AITP_HC_DEBUG").is_some())
 }
 
 pub(super) struct Hc {
@@ -1363,9 +1330,6 @@ impl Hc {
         }););
         #[cfg(feature = "profile")]
         crate::profiler::count(crate::profiler::Counter::HcClear, 1);
-        if std::env::var_os("AITP_HC_MEMO").is_some() {
-            self.report();
-        }
         self.eval.clear();
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal0.clear_or_shrink(65536);
@@ -1414,16 +1378,6 @@ impl Hc {
             self.unit_like.clear();
         }
         self.heap.rollback_tier1(v1_mark, a1_mark, r1_mark);
-    }
-
-    fn report(&self) {
-        let h = &self.heap;
-        eprintln!(
-            "MEMO gen {} vals0 {} vals1 {} rows0 {} rows1 {} subs {} | eq0 {} eq1 {} replaced {} binders {} univ {} levels {}",
-            h.generation, h.vals0, h.vals1 - heap::TIER1_VAL, h.rows0, h.rows1 - heap::TIER1_ROW, h.subs(),
-            self.equal0.len(), self.equal1.len(), self.replaced.len(),
-            self.checked_binders.len(), self.univ_done.len(), self.levels_done.len()
-        );
     }
 
     /// Set the frozen base-arena `ExprId::raw()` ceiling for a parallel worker.
@@ -2178,15 +2132,6 @@ impl Kernel {
             count(if result.is_ok() { Counter::HcAccept } else { Counter::HcStop }, 1);
             count(Counter::HcSteps, steps);
         }
-        if rss_trace() {
-            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let hwm = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
-                s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
-            }).unwrap_or(0);
-            if hwm > LAST.swap(hwm, Relaxed) {
-                eprintln!("HWM {hwm} KB after {name} steps {steps} vals {}", self.hc.heap.values());
-            }
-        }
         if crate::diag::level() >= crate::diag::BASIC {
             STEPS.fetch_add(steps, Relaxed);
         }
@@ -2194,14 +2139,6 @@ impl Kernel {
             eprintln!("ST {steps} {} {name} @{}", self.hc.heap.values(), self.line);
         }
         let v1_used = self.hc.heap.vals1 - heap::TIER1_VAL;
-        if big_tier1_trace() && v1_used >= 1_000_000 {
-            let a1_used = self.hc.heap.args1_len - heap::TIER1_ARGS;
-            let r1_used = self.hc.heap.rows1 - heap::TIER1_ROW;
-            eprintln!(
-                "[BIG_T1] @{} v1={} a1={} r1={} steps={} {}",
-                self.line, v1_used, a1_used, r1_used, steps, name
-            );
-        }
         if v1_used > self.hc.heap.soft1.saturating_mul(4) {
             self.hc.forget_tier1();
             self.hc.heap.reset_tier1();
@@ -2211,11 +2148,8 @@ impl Kernel {
                 ACCEPTED.fetch_add(1, Relaxed);
                 true
             }
-            Err(Stop(line)) => {
+            Err(Stop) => {
                 STOPPED.fetch_add(1, Relaxed);
-                if debug() {
-                    eprintln!("HC STOP line {} at {line} after {steps} steps", self.line);
-                }
                 self.h_reset_after_stop();
                 false
             }
@@ -2968,7 +2902,7 @@ impl Kernel {
         if let Some(&r) = lookup!("univ_eq", UnivEqHit, UnivEqMiss, self.hc.univ_eq, &key) {
             return Ok(r);
         }
-        let r = self.level_eq(a, b).map_err(|_| Stop(line!()))?;
+        let r = self.level_eq(a, b).map_err(|_| Stop)?;
         self.hc.univ_eq.insert(key, r);
         Ok(r)
     }
@@ -3553,7 +3487,7 @@ impl Kernel {
             return if idx < k as u64 {
                 Ok(args[k - 1 - idx as usize])
             } else {
-                self.h_slot(base_env, u32::try_from(idx - k as u64).map_err(|_| Stop(line!()))?)
+                self.h_slot(base_env, u32::try_from(idx - k as u64).map_err(|_| Stop)?)
             };
         }
         let mask = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
@@ -3670,7 +3604,7 @@ impl Kernel {
             return if idx < k as u64 {
                 Ok(self.h_arg(end - 1 - idx as usize))
             } else {
-                self.h_slot(base_env, u32::try_from(idx - k as u64).map_err(|_| Stop(line!()))?)
+                self.h_slot(base_env, u32::try_from(idx - k as u64).map_err(|_| Stop)?)
             };
         }
         let mask = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
@@ -3805,12 +3739,12 @@ impl Kernel {
     fn h_eval_bvar_slow(&mut self, e: ExprId, env: Env) -> R<V> {
         let word = self.arena.word(e);
         if let Some(i) = crate::arena::packed::as_bvar(word) {
-            return self.h_slot(env, u32::try_from(i).map_err(|_| Stop(line!()))?);
+            return self.h_slot(env, u32::try_from(i).map_err(|_| Stop)?);
         }
         let Node::Bvar(i) = self.arena.unpack_word(e, word) else {
             unreachable!()
         };
-        self.h_slot(env, u32::try_from(i).map_err(|_| Stop(line!()))?)
+        self.h_slot(env, u32::try_from(i).map_err(|_| Stop)?)
     }
 
     /// Evaluate an expression under a non-empty environment (`env != 0`).
@@ -3915,7 +3849,7 @@ impl Kernel {
         }
         if let Some(idx) = crate::arena::packed::as_bvar(word) {
             return Ok((
-                self.h_slot(env, u32::try_from(idx).map_err(|_| Stop(line!()))?)?,
+                self.h_slot(env, u32::try_from(idx).map_err(|_| Stop)?)?,
                 false,
             ));
         }

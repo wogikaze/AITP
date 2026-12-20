@@ -424,7 +424,7 @@ impl Kernel {
                 break;
             }
             let params = fc.params;
-            let Some(value) = self.resolve_theorem_value(&n).map_err(|_| Stop(line!()))? else {
+            let Some(value) = self.resolve_theorem_value(&n).map_err(|_| Stop)? else {
                 break;
             };
             if params.len() != us.len() || unfolded == THEOREM_UNFOLD_LIMIT {

@@ -51,7 +51,7 @@ DECL = re.compile(
 )
 AITP_MODES = {
     "aitp": {},
-    "aitp-base": {"AITP_NBE": "0", "AITP_FAST_EVAL": "0"},
+    "aitp-base": {"AITP_FAST_EVAL": "0"},
 }
 
 

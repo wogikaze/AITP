@@ -1,2 +1,0 @@
-# Verbatim git patches: their blank context lines are " " by format.
-*.patch -whitespace

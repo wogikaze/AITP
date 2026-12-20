@@ -1,7 +1,0 @@
-name = "batch-elab"
-defaultTargets = ["batch-elab"]
-
-[[lean_exe]]
-name = "batch-elab"
-root = "Main"
-supportInterpreter = true

@@ -63,5 +63,3 @@ python3 scripts/aitp-profile.py collect mathlib.ndjson --threads 8 -o target/mat
 | navier-stokes-euler | 64.65 G | 3.03 s | 449.9 MiB |
 | cslib | 102.02 G | 4.44 s | 502.4 MiB |
 | mathlib | 358.84 G | 15.06 s | 1854.8 MiB |
-
-[再現手順・研究記録](profiling/README.md)

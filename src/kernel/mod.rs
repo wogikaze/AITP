@@ -255,44 +255,6 @@ impl Task {
             TaskKind::SimpleInductive(s) => idx(s.ty),
         }
     }
-
-    /// Prefix covering up to the first two encoded namespace components
-    /// (`s<len>:<part>` / `n<num>:`) for namespace-locality task grouping.
-    pub(crate) fn namespace_key(&self) -> &'static str {
-        let s = self.name.as_str();
-        let bytes = s.as_bytes();
-        let mut i = 0usize;
-        let mut comps = 0usize;
-        while i < bytes.len() && comps < 2 {
-            match bytes[i] {
-                b's' => {
-                    i += 1;
-                    let mut len = 0usize;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        len = len * 10 + usize::from(bytes[i] - b'0');
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == b':' {
-                        i += 1;
-                    }
-                    i = (i + len).min(bytes.len());
-                    comps += 1;
-                }
-                b'n' => {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == b':' {
-                        i += 1;
-                    }
-                    comps += 1;
-                }
-                _ => break,
-            }
-        }
-        &s[..i]
-    }
 }
 
 #[derive(Default)]
@@ -1818,13 +1780,11 @@ impl Kernel {
             || self.arena.checkpoint() < min_nodes
             || susz_skip_compact
             || self.ndjson_ctx.is_some()
-            || std::env::var("AITP_COMPACT_ARENA").is_ok_and(|v| v == "0")
         {
             self.referenced_names = None;
             self.long_edge_bits = None;
             return;
         }
-        let t0 = std::time::Instant::now();
         // Drop redundant loader maps before allocating the remap table to keep
         // peak RSS during compaction below the check budget.
         self.env_len = self.env.len();
@@ -1838,18 +1798,14 @@ impl Kernel {
             }
         };
         let mut roots: Vec<ExprId> = Vec::with_capacity(self.local_fast.len());
-        let mut kept_consts = 0usize;
-        let mut total_consts = 0usize;
         for (idx, fc) in self.local_fast.iter().enumerate() {
             if fc.ty.is_none() {
                 continue;
             }
-            total_consts += 1;
             let always = (fc.flags
                 & (FLAG_INDUCTIVE | FLAG_RECURSOR | FLAG_QUOTIENT | FLAG_NATIVE))
                 != 0;
             if always || is_ref(idx) {
-                kept_consts += 1;
                 if let Some(ty) = fc.ty {
                     roots.push(ty);
                 }
@@ -1931,8 +1887,6 @@ impl Kernel {
         }
         drop(ref_bits);
         let pre_long_edges = self.long_edge_bits.take();
-        let old_n = self.arena.checkpoint();
-        let t_compact = std::time::Instant::now();
         let compact_res = std::thread::scope(|scope| {
             scope.spawn(move || {
                 drop(old_env);
@@ -1940,13 +1894,11 @@ impl Kernel {
             });
             self.arena.compact_persistent(&roots, pre_long_edges)
         });
-        let Some((remap, p, p_aligned, old_garbage)) = compact_res else {
+        let Some((remap, p, _p_aligned, old_garbage)) = compact_res else {
             return;
         };
-        let dt_compact = t_compact.elapsed().as_secs_f64();
-        let t_tables = std::time::Instant::now();
         drop(roots);
-        let (dt_tables, dt_metas) = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             // `old_garbage` has already been evicted via `MADV_DONTNEED`, so
             // unmapping + closing its `O_TMPFILE` concurrently adds ~0 RSS and
             // hides the kernel teardown behind table remap and metadata fill.
@@ -2005,39 +1957,8 @@ impl Kernel {
                     .remap_main_exprs(&remap, self.arena.checkpoint() as u32);
             }
             drop(remap);
-            let dt_tables = t_tables.elapsed().as_secs_f64();
-            let t_metas = std::time::Instant::now();
             self.arena.fill_base_metas_parallel(0, p);
-            (dt_tables, t_metas.elapsed().as_secs_f64())
         });
-        if std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1") {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-            let vm = |k: &str| {
-                status
-                    .lines()
-                    .find(|l| l.starts_with(k))
-                    .unwrap_or("")
-                    .trim()
-                    .to_string()
-            };
-            eprintln!(
-                "[aitp compact] {:.3}s (cp={:.3}s tbl={:.3}s meta={:.3}s) kept_consts={}/{} persistent={}/{} ({:.1}%) p_aligned={} | {} | {} | {} | {}",
-                t0.elapsed().as_secs_f64(),
-                dt_compact,
-                dt_tables,
-                dt_metas,
-                kept_consts,
-                total_consts,
-                p,
-                old_n,
-                (p as f64) * 100.0 / (old_n.max(1) as f64),
-                p_aligned,
-                vm("VmRSS:"),
-                vm("VmHWM:"),
-                vm("RssAnon:"),
-                vm("RssFile:"),
-            );
-        }
     }
 
     /// Freeze everything read so far for checking deferred declarations on
@@ -2068,29 +1989,6 @@ impl Kernel {
         self.env = Arc::default();
         self.heights = Arc::default();
         self.fast_consts = Some(fast_consts.clone());
-        if std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1") {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-            let vm = |k: &str| {
-                status
-                    .lines()
-                    .find(|l| l.starts_with(k))
-                    .unwrap_or("")
-                    .trim()
-                    .to_string()
-            };
-            eprintln!(
-                "[aitp seed_mem] arena_nodes={} fast_consts={} env_len={} structs={} recs={} | {} | {} | {} | {}",
-                arena.checkpoint(),
-                fast_consts.len(),
-                env_len,
-                self.structures.len(),
-                self.recursors.len(),
-                vm("VmRSS:"),
-                vm("VmHWM:"),
-                vm("RssAnon:"),
-                vm("RssFile:"),
-            );
-        }
         let total_exprs = arena.checkpoint()
             + self.susz_ctx.as_ref().map_or(0, |c| c.total_proof_exprs());
         let heap_limit = hc::heap_limit_for(total_exprs, threads) as u32;
@@ -2440,9 +2338,6 @@ impl Kernel {
                 self.hc.clear_tier1_above(floor);
                 self.hc_high = floor;
             } else {
-                if std::env::var_os("AITP_HC_CLEARS").is_some() {
-                    eprintln!("HCCLR line {} high {} floor {}", self.line, self.hc_high, floor);
-                }
                 self.hc.clear("truncate");
                 self.hc_high = 0;
             }
@@ -2546,16 +2441,10 @@ impl Kernel {
     }
 }
 
-/// Nodes a checking session may create before it starts over
-/// (`AITP_SESSION_NODES`; 0 disables sessions).
-fn session_nodes() -> usize {
-    static NODES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *NODES.get_or_init(|| {
-        std::env::var("AITP_SESSION_NODES")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(32_768)
-    })
+/// Nodes a checking session may create before it starts over.
+#[inline(always)]
+const fn session_nodes() -> usize {
+    32_768
 }
 
 /// Whether a term has neither loose bound variables nor locals, so that

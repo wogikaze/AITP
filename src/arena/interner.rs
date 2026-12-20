@@ -334,12 +334,10 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
     })
 }
 
-/// Whether large node slabs (`>= 24 MiB`) use file-backed sliding-window
-/// eviction (`AITP_FILE_SLAB=0` disables it).
 #[cfg(target_os = "linux")]
-fn file_slabs_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("AITP_FILE_SLAB").map_or(true, |v| v != "0"))
+#[inline(always)]
+const fn file_slabs_enabled() -> bool {
+    true
 }
 
 impl Drop for BulkSlab {
@@ -674,15 +672,10 @@ impl ArenaNodeWriter {
     }
 }
 
-/// Configured long-range edge promotion distance for persistent/proof compaction.
-pub(crate) fn long_edge_distance() -> usize {
-    static DIST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *DIST.get_or_init(|| {
-        std::env::var("AITP_LONG_EDGE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(524_288)
-    })
+/// Long-range edge promotion distance for persistent/proof compaction.
+#[inline(always)]
+pub(crate) const fn long_edge_distance() -> usize {
+    524_288
 }
 
 /// Fast sequential cursor over a disjoint `[start..end)` range of `Arena::nodes`.
@@ -1280,8 +1273,6 @@ impl Arena {
             {
                 return None;
             }
-            let timing = std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1");
-            let t_cp0 = std::time::Instant::now();
             let n = self.nodes.len;
             let mut bits = vec![0u64; n.div_ceil(64)];
             let mark = |bits: &mut [u64], idx: usize| -> bool {
@@ -1527,8 +1518,6 @@ impl Arena {
                 }
             }
             self.evict_nodes_range(0, evict_hi);
-            let dt_l1 = t_cp0.elapsed().as_secs_f64();
-            let t_cp1 = std::time::Instant::now();
             let n_threads = std::thread::available_parallelism()
                 .map_or(1, |p| p.get())
                 .min(8);
@@ -1664,8 +1653,6 @@ impl Arena {
                 remap.set_len(n);
             }
             drop(bits);
-            let dt_l2 = t_cp1.elapsed().as_secs_f64();
-            let t_cp2 = std::time::Instant::now();
 
             let dst_nodes_base = nodes_slab.ptr as *mut u64;
             let q_nodes_ptr = unsafe { nodes_slab.ptr.add(p_node_bytes) };
@@ -1895,7 +1882,6 @@ impl Arena {
                 meta_ptrs.push(unsafe { (metas_slab.ptr as *const AtomicU32).add(c * CHUNK) });
             }
 
-            let dt_l3 = t_cp2.elapsed().as_secs_f64();
             let old_nodes = std::mem::replace(
                 &mut self.nodes,
                 Chunked {
@@ -1918,12 +1904,6 @@ impl Arena {
             );
             let old_wide = std::mem::replace(&mut self.wide, new_wide);
             self.evict_start_ie = p_aligned;
-            if timing {
-                eprintln!(
-                    "[aitp cp_sub] l1={:.3}s l2_alloc_remap={:.3}s l3_copy={:.3}s",
-                    dt_l1, dt_l2, dt_l3,
-                );
-            }
             let old_garbage: Box<dyn std::any::Any + Send> = Box::new((old_nodes, old_metas, old_wide));
             Some((remap, p, p_aligned, old_garbage))
         }

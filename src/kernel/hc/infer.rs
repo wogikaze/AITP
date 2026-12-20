@@ -240,14 +240,6 @@ impl Kernel {
             }
         };
         if !self.h_eq(ty, t)? {
-            if super::debug() {
-                eprintln!(
-                    "HC MISMATCH {} : {} vs {}",
-                    self.h_show(v, 4),
-                    self.h_show(ty, 5),
-                    self.h_show(t, 5)
-                );
-            }
             stop!();
         }
         Ok(())

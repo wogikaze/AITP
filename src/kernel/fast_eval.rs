@@ -43,15 +43,9 @@ fn fast_eval_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("AITP_FAST_EVAL").map_or(true, |v| v != "0"))
 }
 
-fn gc_node_limit() -> usize {
-    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("AITP_GC_LIMIT")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(GC_NODE_LIMIT)
-    })
+#[inline(always)]
+const fn gc_node_limit() -> usize {
+    GC_NODE_LIMIT
 }
 
 /// Step limit for a single closed-Boolean evaluation.
