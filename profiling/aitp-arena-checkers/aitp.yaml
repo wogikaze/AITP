@@ -11,6 +11,6 @@ description: |
 language: rust
 url: https://github.com/wogikaze/AITP
 ref: main
-rev: a640db6aa54e1425656d8826395c2611e057ffa8
+rev: 6259a42fb445a7c3f0619145f07f90ab2abfa8f9
 build: bash scripts/arena-build.sh
 run: ./target/arena-build/aitp "$IN"
