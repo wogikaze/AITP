@@ -54,8 +54,12 @@ if [[ -z $arena ]]; then
         if [[ -f $dir/lka.py && -f $dir/flake.lock ]]; then arena=$dir; break; fi
     done
 fi
-if [[ -z ${LEAN_TOOLCHAIN:-} && -n $arena && -f $arena/tests/init.yaml ]]; then
-    LEAN_TOOLCHAIN=$(sed -n 's/^[[:space:]]*lean_version:[[:space:]]*//p; s/^[[:space:]]*toolchain:[[:space:]]*//p' "$arena/tests/init.yaml" | head -1 | tr -d "\"'")
+if [[ -z ${LEAN_TOOLCHAIN:-} && -n $arena ]]; then
+    if [[ -f $arena/tests/lean-toolchain ]]; then
+        LEAN_TOOLCHAIN=$(head -1 "$arena/tests/lean-toolchain" | tr -d '[:space:]')
+    elif [[ -f $arena/tests/init.yaml ]]; then
+        LEAN_TOOLCHAIN=$(sed -n 's/^[[:space:]]*lean_version:[[:space:]]*//p; s/^[[:space:]]*toolchain:[[:space:]]*//p' "$arena/tests/init.yaml" | head -1 | tr -d "\"'")
+    fi
 fi
 LEAN_TOOLCHAIN=${LEAN_TOOLCHAIN:-$LEAN_TOOLCHAIN_DEFAULT}
 
