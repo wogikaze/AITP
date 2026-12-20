@@ -21,10 +21,7 @@ on:
         default: "init-prelude reachability init std cedar con-leche navier-stokes-euler cslib mathlib"
       checkers:
         description: Checker names to run (space-separated)
-        # sieve is not built or run: it times out on con-leche (920 s) and
-        # cslib (1600 s) and errors on mathlib, so it never finishes a large
-        # test.
-        default: "aitp aitp4 gruszka nano-lean nanoda slean leck-kernel con-leche con-ron"
+        default: "aitp aitp4 gruszka pestka con-leche con-ron con-agua official"
 
 permissions:
   contents: read
@@ -34,14 +31,15 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GCP_PROJECT: shomei-aitp
-  GCP_ZONE: asia-northeast1-b
-  WIF_PROVIDER: projects/239599738010/locations/global/workloadIdentityPools/github/providers/aitp
-  WIF_SERVICE_ACCOUNT: aitp-bench-ci@shomei-aitp.iam.gserviceaccount.com
+  GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+  GCP_ZONE: ${{ vars.GCP_ZONE || 'asia-northeast1-b' }}
+  WIF_PROVIDER: ${{ vars.WIF_PROVIDER }}
+  WIF_SERVICE_ACCOUNT: ${{ vars.WIF_SERVICE_ACCOUNT }}
   VM: aitp-arena-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   start:
+    if: vars.GCP_PROJECT != '' && vars.WIF_PROVIDER != '' && vars.WIF_SERVICE_ACCOUNT != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read

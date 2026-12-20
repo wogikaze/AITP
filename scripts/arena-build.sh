@@ -147,6 +147,12 @@ for run in $(seq "${PGO_REPEAT:-3}"); do
         AITP_COMPACT_FORCE=0 LLVM_PROFILE_FILE="$work/raw/$run-%p-%m.profraw" "$dest/$host/release/aitp" "$input" >/dev/null || [[ $? == 1 ]]
     fi
 done
+# Also train the single-threaded small-file reader + literal/eta/proj paths
+# (Init alone only exercises the multi-threaded parallel_ndjson path).
+for fix in "$root"/tests/spec-diff/fixtures/accept/{Literal,Eta,ProjQuot}*.ndjson; do
+    [[ -f $fix ]] || continue
+    LLVM_PROFILE_FILE="$work/raw/small-%p-%m.profraw" "$dest/$host/release/aitp" "$fix" >/dev/null || [[ $? == 1 ]]
+done
 "$profdata" merge -o "$work/aitp.profdata" "$work/raw"/*.profraw
 
 RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$work/aitp.profdata" "${build[@]}" 2> >(tee "$work/build.log" >&2)

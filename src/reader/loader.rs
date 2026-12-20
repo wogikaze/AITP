@@ -89,6 +89,26 @@ pub(crate) fn madvise_dontneed(ptr: *const u8, length: usize) {
     }
 }
 
+/// `MADV_WILLNEED` the page-aligned span covering `ptr..ptr + length` so the OS
+/// queues asynchronous readahead for cold-cache file scans.
+#[cfg(unix)]
+pub(crate) fn madvise_willneed(ptr: *const u8, length: usize) {
+    const MADV_WILLNEED: i32 = 3;
+    if length == 0 {
+        return;
+    }
+    let page = page_size();
+    let begin = ptr as usize;
+    let aligned_start = begin & !(page - 1);
+    let end = begin.saturating_add(length);
+    let bytes = end - aligned_start;
+    if bytes > 0 {
+        unsafe {
+            let _ = madvise(aligned_start as *mut std::ffi::c_void, bytes, MADV_WILLNEED);
+        }
+    }
+}
+
 /// Read-only `mmap`ped file with `MADV_SEQUENTIAL`.
 #[cfg(unix)]
 pub(crate) struct MappedFile {

@@ -82,6 +82,20 @@ impl Kernel {
 
     #[inline]
     fn h_core_inner(&mut self, t: V) -> R<V> {
+        match self.h_node(t) {
+            App(f, ..) => match self.h_node(f) {
+                Const(n, _) => {
+                    let flags = self.fast_const(n).map_or(0, |fc| fc.flags);
+                    if flags & (FLAG_RECURSOR | FLAG_QUOTIENT) == 0 {
+                        return Ok(t);
+                    }
+                }
+                Local(..) | Sort(_) | Pi(..) | Nat(_) | Str(_) | ByteArray(_) => return Ok(t),
+                _ => {}
+            },
+            Let(..) | Proj(..) => {}
+            _ => return Ok(t),
+        }
         let cached = self.h_memo_core(t);
         if cached != 0 {
             observe!(self.decision(t, None, "", "core.hit", "cached"););
@@ -287,15 +301,18 @@ impl Kernel {
             }
         }
 
+        // Fast path: if `major_arg` is already a constructor application of
+        // this recursor's inductive, it is already in WHNF; skip `h_whnf`.
+        if let Some(r) =
+            self.h_iota_ctor(t, name, major_arg, root, xs, before, pos, constructor_params)?
+        {
+            return Ok(r);
+        }
+
         // 2. For an eta-expandable structure, avoid WHNF on a proof major
         // premise (Lean PR #15371: proofs need not normalize, e.g. Coquand's
         // paradox, so eta-expand before reducing).
         let skip_major_whnf = if has_structure {
-            if let Some(r) =
-                self.h_iota_ctor(t, name, major_arg, root, xs, before, pos, constructor_params)?
-            {
-                return Ok(r);
-            }
             match self.h_proof_class(major_arg) {
                 Some(is_proof) => is_proof,
                 None => {

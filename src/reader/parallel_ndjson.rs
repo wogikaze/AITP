@@ -1998,11 +1998,15 @@ fn scan_slice_direct(
     let mut lines = out.line_count;
     let hot_end = safe_end.saturating_sub(128);
     let base = buf.as_ptr();
-    // Periodically drop resident mmap pages behind the scan cursor so a
-    // multi-GB file does not accumulate in RSS for the whole load phase
-    // (pages re-fault transparently if ever touched again).
+    // Keep 8–16 MiB of asynchronous readahead in flight ahead of the scan cursor
+    // while dropping resident pages behind it so multi-GB files stream fast on
+    // cold cache without accumulating in RSS.
+    const WINDOW: usize = 8usize << 20;
+    if release_mmap && buf.len() >= (1usize << 20) {
+        crate::reader::loader::madvise_willneed(base, buf.len().min(WINDOW * 2));
+    }
     let mut released_to = 0usize;
-    let mut next_release = 8usize << 20;
+    let mut next_release = WINDOW;
     let mut id_ascii = IdAscii::new(cursor.index() as u32);
     while pos < hot_end {
         if release_mmap && pos >= next_release {
@@ -2010,8 +2014,15 @@ fn scan_slice_direct(
                 unsafe { base.add(released_to) },
                 pos - released_to,
             );
+            let prefetch_start = pos + WINDOW;
+            if prefetch_start < buf.len() {
+                crate::reader::loader::madvise_willneed(
+                    unsafe { base.add(prefetch_start) },
+                    (buf.len() - prefetch_start).min(WINDOW),
+                );
+            }
             released_to = pos;
-            next_release = pos + (8usize << 20);
+            next_release = pos + WINDOW;
         }
         let line_off = lines;
         lines += 1;

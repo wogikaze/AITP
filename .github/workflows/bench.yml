@@ -39,14 +39,17 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GCP_PROJECT: shomei-aitp
-  GCP_ZONE: asia-northeast1-b
-  WIF_PROVIDER: projects/239599738010/locations/global/workloadIdentityPools/github/providers/aitp
-  WIF_SERVICE_ACCOUNT: aitp-bench-ci@shomei-aitp.iam.gserviceaccount.com
+  GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+  GCP_ZONE: ${{ vars.GCP_ZONE || 'asia-northeast1-b' }}
+  WIF_PROVIDER: ${{ vars.WIF_PROVIDER }}
+  WIF_SERVICE_ACCOUNT: ${{ vars.WIF_SERVICE_ACCOUNT }}
   VM: aitp-bench-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   start:
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      vars.GCP_PROJECT != '' && vars.WIF_PROVIDER != '' && vars.WIF_SERVICE_ACCOUNT != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
