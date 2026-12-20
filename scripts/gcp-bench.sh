@@ -166,7 +166,7 @@ run)
     mkdir -p "$out"
     gc scp --zone "$zone" --quiet "$vm:results.tgz" "$vm:run.log" "$out/"
     tar -xzf "$out/results.tgz" -C "$out"
-    echo "results: $out/_results  (python3 scripts/parse-arena-results.py --results-dir $out/_results)"
+    echo "results: $out/_results"
     exit "$status"
     ;;
 attach) attach "${1:?attach setup|run}" ;;

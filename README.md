@@ -36,17 +36,6 @@ python3 scripts/run-arena.py target/arena
 python3 scripts/spec-diff.py --binary target/x86_64-unknown-linux-musl/release/aitp
 ```
 
-## hc の計測
-
-Linux x86-64、Python 3.11 以上、GNU binutils を使う。Arena と同じ環境で次を実行する。
-
-```sh
-scripts/arena-build.sh --attribution
-python3 scripts/aitp-profile.py collect mathlib.ndjson --threads 8 -o target/mathlib-1
-```
-
-性能比較は各版で `scripts/arena-build.sh` を実行して `aitp` と `aitp.json` を保存し、`python3 scripts/aitp-profile.py compare target/arena base/aitp head/aitp --threads 8 --reps 5 -o target/ab-1` で交互計測する。詳細な帰属には `scripts/arena-build.sh --stacks`・`scripts/heap-build.sh` と `--all` / `--stats` / `--trace` / `--allocations` / `--locality` を併用する。
-
 ## 性能
 
 [Lean Kernel Arena](https://arena.lean-lang.org/)（Lean 4.38.0-rc1、全 452 テスト、誤判定 0・判定保留 0）。
