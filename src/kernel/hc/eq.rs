@@ -4,7 +4,7 @@ use super::*;
 use crate::kernel::natural::NatOp;
 
 /// Initial / minimum budget for adaptive congruence speculation.
-pub(super) const SPECULATION_MIN: u64 = 5120;
+pub(super) const SPECULATION_MIN: u64 = 2048;
 /// Maximum budget for adaptive congruence speculation (handles deep trees like
 /// `perf/args-before-unfold-tree` in Θ(n) while dovetailing bounds wasted work
 /// on chains like `perf/discarded-argument-chain` to O(unfold_work)).
@@ -561,34 +561,11 @@ impl Kernel {
                             }
                         }
                     }
-                    let (App(f, sa, la), App(g, sb, lb)) = (self.h_node(a), self.h_node(b)) else {
+                    let (App(f, ..), App(g, ..)) = (self.h_node(a), self.h_node(b)) else {
                         unreachable!()
                     };
-                    // An inductive type or constructor has no definition to unfold.
+                    // An inductive type has no definition to unfold.
                     if f == g {
-                        if la == 1
-                            && lb == 1
-                            && let Const(k, _) = self.h_node(f)
-                            && let Some(c) = self.h_ctor(k)
-                            && c.params == 0
-                            && c.fields == 1
-                            && self.h_proof_class(a) == Some(false)
-                        {
-                            let x = unsafe { *self.hc.args.add(sa as usize) };
-                            let y = unsafe { *self.hc.args.add(sb as usize) };
-                            if self.h_proof_class(x) == Some(false) {
-                                a = x;
-                                b = y;
-                                orig_a = x;
-                                orig_b = y;
-                                proof_tested = false;
-                                observed = false;
-                                disproved_checked = false;
-                                self.hc.compare_path.truncate(path_base);
-                                path_len = 0;
-                                continue;
-                            }
-                        }
                         if !self.hc.speculating
                             && matches!(self.h_node(f), Const(k, _) if self.is_inductive(k))
                         {
