@@ -1903,10 +1903,7 @@ impl Kernel {
             // unmapping + closing its `O_TMPFILE` concurrently adds ~0 RSS and
             // hides the kernel teardown behind table remap and metadata fill.
             scope.spawn(move || drop(old_garbage));
-            let map = |e: ExprId| -> ExprId {
-                let idx = (e.raw() as usize) - 1;
-                ExprId::from_raw(remap[idx]).expect("remapped ExprId")
-            };
+            let map = |e: ExprId| -> ExprId { remap.map_id(e) };
             for fc in &mut self.local_fast {
                 if let Some(ty) = fc.ty.as_mut() {
                     *ty = map(*ty);

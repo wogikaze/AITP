@@ -167,7 +167,11 @@ impl SuszProofContext {
     /// Rewrite every `MAIN` expression reference in `LazyOwnTables::fexprs`
     /// through `remap` (1-based raw `ExprId` per old 0-based index) after
     /// `compact_arena`.
-    pub(crate) fn remap_main_exprs(&mut self, remap: &[u32], new_main_exprs: u32) {
+    pub(crate) fn remap_main_exprs(
+        &mut self,
+        remap: &crate::arena::interner::CompactRemap,
+        new_main_exprs: u32,
+    ) {
         if let SuszBlockSource::Fast {
             own: Some(own),
             main_exprs,
@@ -175,7 +179,7 @@ impl SuszProofContext {
         } = &mut self.source
         {
             for id in &mut own.fexprs {
-                let mapped = remap[*id as usize];
+                let mapped = remap.map_raw(*id as usize);
                 debug_assert!(mapped != 0);
                 *id = mapped - 1;
             }

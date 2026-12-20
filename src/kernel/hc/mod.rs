@@ -1092,11 +1092,11 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
             if arena_nodes < 8_000_000 {
                 380_000
             } else if arena_nodes < 11_000_000 {
-                300_000
+                140_000
             } else if arena_nodes < 13_500_000 {
-                240_000
+                140_000
             } else if arena_nodes < 16_000_000 {
-                260_000
+                160_000
             } else if arena_nodes < 32_000_000 {
                 340_000
             } else {

@@ -32,7 +32,7 @@ pub(crate) fn compact_min_nodes() -> usize {
         if std::env::var("AITP_COMPACT_FORCE").is_ok_and(|v| v == "1") {
             1_000_000
         } else {
-            16_000_000
+            8_000_000
         }
     })
 }
@@ -953,6 +953,63 @@ fn contiguous_prefix<T>(ptrs: &[*const T], len: usize) -> usize {
     (chunks * CHUNK).min(len)
 }
 
+/// Rank-indexed bijective remapping produced by [`Arena::compact_persistent`].
+///
+/// Stores `bits` (1 bit/node) + `cum` (1 `u32` per 64 nodes) = 0.1875 B/node
+/// (~41 MiB on Mathlib) instead of a 4 B/node `Vec<u32>` (~880 MiB).
+pub(crate) struct CompactRemap {
+    bits: Vec<u64>,
+    cum: Vec<u32>,
+    p_aligned: u32,
+    n: usize,
+    p: usize,
+}
+
+impl CompactRemap {
+    /// Count of persistent (`1`) bits strictly before `idx` (`0..=n`).
+    #[inline(always)]
+    pub(crate) fn rank1(&self, idx: usize) -> usize {
+        if idx >= self.n {
+            return self.p;
+        }
+        let w = idx >> 6;
+        let bit = idx & 63;
+        // SAFETY: `idx < self.n`, so `w < self.bits.len() == self.cum.len()`.
+        let word = unsafe { *self.bits.get_unchecked(w) };
+        let base = unsafe { *self.cum.get_unchecked(w) } as usize;
+        base + (word & ((1u64 << bit) - 1)).count_ones() as usize
+    }
+
+    /// Count of proof-only (`0`) bits strictly before `idx` (`0..=n`).
+    #[inline(always)]
+    pub(crate) fn rank0(&self, idx: usize) -> usize {
+        idx.min(self.n) - self.rank1(idx)
+    }
+
+    /// Map a 0-based old expression index to its 1-based new raw `ExprId`.
+    #[inline(always)]
+    pub(crate) fn map_raw(&self, idx: usize) -> u32 {
+        debug_assert!(idx < self.n);
+        let w = idx >> 6;
+        let bit = idx & 63;
+        // SAFETY: callers always pass valid old indices `< self.n`.
+        let word = unsafe { *self.bits.get_unchecked(w) };
+        let base = unsafe { *self.cum.get_unchecked(w) };
+        let rank1 = base + (word & ((1u64 << bit) - 1)).count_ones();
+        if ((word >> bit) & 1) != 0 {
+            rank1 + 1
+        } else {
+            self.p_aligned + (idx as u32 - rank1) + 1
+        }
+    }
+
+    /// Map an old `ExprId` to its remapped `ExprId`.
+    #[inline(always)]
+    pub(crate) fn map_id(&self, id: ExprId) -> ExprId {
+        unsafe { ExprId::from_raw_unchecked(self.map_raw(id.index())) }
+    }
+}
+
 /// Hash-consed expression nodes with per-node metadata (SoA: 16B `Node` array +
 /// 4B `AtomicU32` metadata array, computed lazily on unindexed base arenas).
 pub struct Arena {
@@ -1258,7 +1315,7 @@ impl Arena {
         &mut self,
         roots: &[ExprId],
         pre_long_edges: Option<Vec<u64>>,
-    ) -> Option<(Vec<u32>, usize, usize, Box<dyn std::any::Any + Send>)> {
+    ) -> Option<(CompactRemap, usize, usize, Box<dyn std::any::Any + Send>)> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (roots, pre_long_edges);
@@ -1571,95 +1628,53 @@ impl Arena {
             let nodes_slab = BulkSlab::alloc_split(p_node_bytes, q_node_bytes)?;
             let metas_slab = BulkSlab::alloc_split_anon(p_meta_bytes, q_meta_bytes)?;
 
-            // Store 1-based raw `ExprId` (`dst + 1`) directly in `remap` so
-            // Loop 3 and callers skip `+ 1` on every child reference.
-            let mut remap: Vec<u32> = Vec::with_capacity(n);
-            let remap_addr = remap.as_mut_ptr() as usize;
-            let fill_remap_range = |bits_slice: &[u64],
-                                    range: std::ops::Range<usize>,
-                                    mut next_p: u32,
-                                    mut next_q: u32,
-                                    remap_ptr: *mut u32| {
-                for w_idx in range {
-                    let word = bits_slice[w_idx];
-                    let base = w_idx << 6;
-                    let lim = (n - base).min(64);
-                    if word == 0 {
-                        let mut q_id = next_q;
-                        for b in 0..lim {
-                            unsafe {
-                                remap_ptr.add(base + b).write(q_id);
-                            }
-                            q_id += 1;
+            // Build per-word cumulative popcounts (~14 MiB on Mathlib) instead of
+            // a 4 B/node `Vec<u32>` (~880 MiB), cutting compaction RSS peak by >800 MiB.
+            let mut cum: Vec<u32> = Vec::with_capacity(num_words);
+            let cum_addr = cum.as_mut_ptr() as usize;
+            let fill_cum_range =
+                |bits_slice: &[u64], range: std::ops::Range<usize>, mut acc: u32, cum_ptr: *mut u32| {
+                    for w_idx in range {
+                        unsafe {
+                            cum_ptr.add(w_idx).write(acc);
                         }
-                        next_q = q_id;
-                    } else if word == u64::MAX {
-                        let mut p_id = next_p;
-                        for b in 0..lim {
-                            unsafe {
-                                remap_ptr.add(base + b).write(p_id);
-                            }
-                            p_id += 1;
-                        }
-                        next_p = p_id;
-                    } else {
-                        let mut w = word;
-                        for b in 0..lim {
-                            let is_p = (w & 1) as u32;
-                            w >>= 1;
-                            let dst_raw = if is_p != 0 { next_p } else { next_q };
-                            unsafe {
-                                remap_ptr.add(base + b).write(dst_raw);
-                            }
-                            next_p += is_p;
-                            next_q += 1 - is_p;
-                        }
+                        acc += bits_slice[w_idx].count_ones();
                     }
-                }
-            };
+                };
             if remap_workers <= 1 {
-                fill_remap_range(
-                    &bits,
-                    0..num_words,
-                    1u32,
-                    (p_aligned + 1) as u32,
-                    remap.as_mut_ptr(),
-                );
+                fill_cum_range(&bits, 0..num_words, 0u32, cum.as_mut_ptr());
             } else {
                 let mut starts = Vec::with_capacity(remap_workers);
-                let mut acc_p = 1u32;
-                let mut acc_q = (p_aligned + 1) as u32;
+                let mut acc_p = 0u32;
                 for (t, range) in ranges.iter().enumerate() {
-                    starts.push((range.clone(), acc_p, acc_q));
-                    let node_lo = range.start << 6;
-                    let node_hi = (range.end << 6).min(n);
-                    let nodes_in_range = node_hi.saturating_sub(node_lo);
-                    let pc = p_counts[t];
-                    let qc = nodes_in_range - pc;
-                    acc_p += pc as u32;
-                    acc_q += qc as u32;
+                    starts.push((range.clone(), acc_p));
+                    acc_p += p_counts[t] as u32;
                 }
                 let bits_ref = bits.as_slice();
                 std::thread::scope(|scope| {
-                    for (range, sp, sq) in starts {
+                    for (range, sp) in starts {
                         scope.spawn(move || {
-                            fill_remap_range(bits_ref, range, sp, sq, remap_addr as *mut u32);
+                            fill_cum_range(bits_ref, range, sp, cum_addr as *mut u32);
                         });
                     }
                 });
             }
-            // SAFETY: every index `0..n` was written exactly once above.
+            // SAFETY: every index `0..num_words` was written exactly once above.
             unsafe {
-                remap.set_len(n);
+                cum.set_len(num_words);
             }
-            drop(bits);
+            let remap = CompactRemap {
+                bits,
+                cum,
+                p_aligned: p_aligned as u32,
+                n,
+                p,
+            };
 
             let dst_nodes_base = nodes_slab.ptr as *mut u64;
             let q_nodes_ptr = unsafe { nodes_slab.ptr.add(p_node_bytes) };
             let new_wide = Box::new(WideStore::default());
             const MADV_DONTNEED: i32 = 4;
-            let remap_slice = remap.as_slice();
-            let r_ptr = remap_slice.as_ptr();
             const WAVE_CHUNKS: usize = 8;
             const SUB_BITS: u32 = 16;
             const SUB_LEN: usize = 1 << SUB_BITS;
@@ -1669,13 +1684,12 @@ impl Arena {
             let num_waves = total_subs.div_ceil(wave_subs);
             let dst_addr = dst_nodes_base as usize;
             let q_nodes_addr = q_nodes_ptr as usize;
-            let r_addr = r_ptr as usize;
             let src_ptrs = self.nodes.ptrs.as_slice();
             let src_ptrs_addr = src_ptrs.as_ptr() as usize;
             let old_wide = &*self.wide;
             let new_wide_ref = &*new_wide;
-            let evict_wave = |wave_start_ie: usize,
-                              wave_end_ie: usize,
+            let remap_ref = &remap;
+            let evict_wave = |wave_end_ie: usize,
                               old_evict: &mut usize,
                               q_evict: &mut usize| {
                 let old_end = wave_end_ie.saturating_sub(262_144);
@@ -1683,18 +1697,9 @@ impl Arena {
                     self.evict_nodes_range(*old_evict, old_end);
                     *old_evict = old_end;
                 }
-                // `remap` is monotonically increasing on `q` nodes, so the last
-                // `q` node in `[0..wave_end_ie)` bounds all completed `q` writes.
-                let mut q_written = *q_evict;
-                let mut probe = wave_end_ie;
-                while probe > wave_start_ie {
-                    probe -= 1;
-                    let dst = (unsafe { *(r_addr as *const u32).add(probe) } as usize) - 1;
-                    if dst >= p_aligned {
-                        q_written = dst - p_aligned + 1;
-                        break;
-                    }
-                }
+                // `remap` is monotonically increasing on `q` nodes, so `rank0(wave_end_ie)`
+                // is the exact count of completed `q` writes across `[0..wave_end_ie)`.
+                let q_written = remap_ref.rank0(wave_end_ie);
                 let q_end = q_written.saturating_sub(262_144);
                 if q_end > *q_evict {
                     let lo = (*q_evict * 8).next_multiple_of(4096);
@@ -1715,9 +1720,9 @@ impl Arena {
             if workers <= 1 {
                 let mut old_evict = 0usize;
                 let mut q_evict = 0usize;
-                let map_id = |id: ExprId| -> ExprId {
-                    unsafe { ExprId::from_raw_unchecked(*r_ptr.add(id.index())) }
-                };
+                let map_id = |id: ExprId| -> ExprId { remap_ref.map_id(id) };
+                let bits_ptr = remap_ref.bits.as_ptr();
+                let cum_ptr = remap_ref.cum.as_ptr();
                 for w in 0..num_waves {
                     let s_lo = w * wave_subs;
                     let s_hi = (s_lo + wave_subs).min(total_subs);
@@ -1727,16 +1732,26 @@ impl Arena {
                         let c = s_start >> CHUNK_BITS;
                         let c_off = s_start & (CHUNK - 1);
                         let src = unsafe { src_ptrs[c].add(c_off) };
+                        let mut next_p = unsafe { *cum_ptr.add(s_start >> 6) } as usize;
+                        let mut next_q = p_aligned + (s_start - next_p);
                         for off in 0..s_len {
-                            let i = s_start + off;
-                            let dst = (unsafe { *r_ptr.add(i) } as usize) - 1;
+                            let bword = unsafe { *bits_ptr.add((s_start + off) >> 6) };
+                            let dst = if ((bword >> (off & 63)) & 1) != 0 {
+                                let d = next_p;
+                                next_p += 1;
+                                d
+                            } else {
+                                let d = next_q;
+                                next_q += 1;
+                                d
+                            };
                             let word = unsafe { *src.add(off) };
                             let tag = word >> 62;
                             let new_word = if tag < 3 {
                                 let a_old = ((word >> 31) & ID_MASK) as usize - 1;
                                 let b_old = (word & ID_MASK) as usize - 1;
-                                let a_new = u64::from(unsafe { *r_ptr.add(a_old) });
-                                let b_new = u64::from(unsafe { *r_ptr.add(b_old) });
+                                let a_new = u64::from(remap_ref.map_raw(a_old));
+                                let b_new = u64::from(remap_ref.map_raw(b_old));
                                 (tag << 62) | (a_new << 31) | b_new
                             } else if super::packed::is_wide(word) {
                                 let mapped = match unpack(word, old_wide) {
@@ -1756,12 +1771,7 @@ impl Arena {
                             }
                         }
                     }
-                    evict_wave(
-                        s_lo << SUB_BITS,
-                        (s_hi << SUB_BITS).min(n),
-                        &mut old_evict,
-                        &mut q_evict,
-                    );
+                    evict_wave((s_hi << SUB_BITS).min(n), &mut old_evict, &mut q_evict);
                 }
             } else {
                 // Single persistent thread pool across all waves with 64K-node
@@ -1777,10 +1787,9 @@ impl Arena {
                         let evict_wave = &evict_wave;
                         scope.spawn(move || {
                             let dst_base = dst_addr as *mut u64;
-                            let rp = r_addr as *const u32;
-                            let map_id = |id: ExprId| -> ExprId {
-                                unsafe { ExprId::from_raw_unchecked(*rp.add(id.index())) }
-                            };
+                            let map_id = |id: ExprId| -> ExprId { remap_ref.map_id(id) };
+                            let bits_ptr = remap_ref.bits.as_ptr();
+                            let cum_ptr = remap_ref.cum.as_ptr();
                             let mut old_evict = 0usize;
                             let mut q_evict = 0usize;
                             for w in 0..num_waves {
@@ -1799,16 +1808,26 @@ impl Arena {
                                     let src = unsafe {
                                         (*(src_ptrs_addr as *const *const u64).add(c)).add(c_off)
                                     };
+                                    let mut next_p = unsafe { *cum_ptr.add(s_start >> 6) } as usize;
+                                    let mut next_q = p_aligned + (s_start - next_p);
                                     for off in 0..s_len {
-                                        let i = s_start + off;
-                                        let dst = (unsafe { *rp.add(i) } as usize) - 1;
+                                        let bword = unsafe { *bits_ptr.add((s_start + off) >> 6) };
+                                        let dst = if ((bword >> (off & 63)) & 1) != 0 {
+                                            let d = next_p;
+                                            next_p += 1;
+                                            d
+                                        } else {
+                                            let d = next_q;
+                                            next_q += 1;
+                                            d
+                                        };
                                         let word = unsafe { *src.add(off) };
                                         let tag = word >> 62;
                                         let new_word = if tag < 3 {
                                             let a_old = ((word >> 31) & ID_MASK) as usize - 1;
                                             let b_old = (word & ID_MASK) as usize - 1;
-                                            let a_new = u64::from(unsafe { *rp.add(a_old) });
-                                            let b_new = u64::from(unsafe { *rp.add(b_old) });
+                                            let a_new = u64::from(remap_ref.map_raw(a_old));
+                                            let b_new = u64::from(remap_ref.map_raw(b_old));
                                             (tag << 62) | (a_new << 31) | b_new
                                         } else if super::packed::is_wide(word) {
                                             let mapped = match unpack(word, old_wide) {
@@ -1835,12 +1854,7 @@ impl Arena {
                                 }
                                 barrier.wait();
                                 if tid == 0 {
-                                    evict_wave(
-                                        s_lo << SUB_BITS,
-                                        (s_hi << SUB_BITS).min(n),
-                                        &mut old_evict,
-                                        &mut q_evict,
-                                    );
+                                    evict_wave((s_hi << SUB_BITS).min(n), &mut old_evict, &mut q_evict);
                                 }
                             }
                         });
@@ -2990,6 +3004,50 @@ mod tests {
             assert_ne!(meta & META_READY_BIT, 0);
             assert_eq!(meta, lazy.meta_of(id), "node {index}");
         }
+    }
+
+    #[test]
+    fn compact_remap_matches_linear_scan() {
+        let n = 500usize;
+        let p_aligned = 256u32;
+        let mut bits = vec![0u64; n.div_ceil(64)];
+        // Mix all-0 word, all-1 word, alternating bits, and trailing partial word.
+        bits[1] = u64::MAX;
+        bits[2] = 0xAAAA_5555_0F0F_F0F0;
+        bits[4] = 0x1234_5678_9ABC_DEF0;
+        bits[7] = (1u64 << 0) | (1u64 << 19) | (1u64 << 51);
+        let mut cum = Vec::with_capacity(bits.len());
+        let mut acc = 0u32;
+        for &w in &bits {
+            cum.push(acc);
+            acc += w.count_ones();
+        }
+        let p = acc as usize;
+        let remap = CompactRemap {
+            bits: bits.clone(),
+            cum,
+            p_aligned,
+            n,
+            p,
+        };
+        let mut next_p = 1u32;
+        let mut next_q = p_aligned + 1;
+        for i in 0..n {
+            let is_p = ((bits[i >> 6] >> (i & 63)) & 1) != 0;
+            let expected = if is_p {
+                let d = next_p;
+                next_p += 1;
+                d
+            } else {
+                let d = next_q;
+                next_q += 1;
+                d
+            };
+            assert_eq!(remap.map_raw(i), expected, "idx {i}");
+            assert_eq!(remap.rank1(i) + remap.rank0(i), i);
+        }
+        assert_eq!(remap.rank1(n), p);
+        assert_eq!(remap.rank0(n), n - p);
     }
 }
 

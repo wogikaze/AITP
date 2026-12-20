@@ -1536,13 +1536,14 @@ fn parse_non_pure_streaming(
                 let mut p = 14;
                 let lp_start = out.decl_lp_pool.len();
                 if skip_u32_array(slice, &mut p) && eat_lit(slice, &mut p, b",\"hints\":") {
+                    const ABBREV_H30: u32 = 0x3FFF_FFFF;
                     let height_opt = if eat_lit(slice, &mut p, b"\"abbrev\"") {
-                        Some(u32::MAX)
+                        Some(ABBREV_H30)
                     } else if eat_lit(slice, &mut p, b"\"opaque\"") {
                         Some(0u32)
                     } else if eat_lit(slice, &mut p, b"{\"regular\":") {
                         let h = parse_u32_delim(slice, &mut p);
-                        if h.is_some() && eat_lit(slice, &mut p, b"}") && h != Some(u32::MAX) {
+                        if h.is_some_and(|v| v < ABBREV_H30) && eat_lit(slice, &mut p, b"}") {
                             h
                         } else {
                             None
@@ -1550,7 +1551,7 @@ fn parse_non_pure_streaming(
                     } else {
                         None
                     };
-                    if let Some(height) = height_opt
+                    if let Some(h30) = height_opt
                         && eat_lit(slice, &mut p, b",\"levelParams\":")
                         && parse_u32_array_into(slice, &mut p, &mut out.decl_lp_pool)
                         && eat_lit(slice, &mut p, b",\"name\":")
@@ -1575,9 +1576,9 @@ fn parse_non_pure_streaming(
                             && &slice[p..p + 3] == b"}}\n"
                         {
                             let lp_len = out.decl_lp_pool.len() - lp_start;
-                            if lp_start < (1 << 24) && lp_len < 64 {
-                                let lp_meta =
-                                    (lp_start as u32) | ((lp_len as u32) << 24) | (safety << 30);
+                            if lp_start < (1 << 20) && lp_len < (1 << 12) {
+                                let lp_meta = (lp_start as u32) | ((lp_len as u32) << 20);
+                                let height_meta = h30 | (safety << 30);
                                 out.decls.push(ChunkDecl {
                                     line_off,
                                     byte_start: out.line_start,
@@ -1588,7 +1589,7 @@ fn parse_non_pure_streaming(
                                         ty,
                                         val,
                                         lp_meta,
-                                        height,
+                                        height_meta,
                                     }),
                                 });
                                 *pos = start + p + 3;
@@ -1956,14 +1957,13 @@ fn parse_line_fallback(
                     )?;
                 }
                 ScannedDecl::Def { lp_meta, .. } => {
-                    let old_off = *lp_meta & 0x00FF_FFFF;
-                    let lp_len = (*lp_meta >> 24) & 0x3F;
-                    let safety = *lp_meta >> 30;
+                    let old_off = *lp_meta & 0x000F_FFFF;
+                    let lp_len = *lp_meta >> 20;
                     let new_off = relocate(&mut out.decl_lp_pool, u64_pool, old_off, lp_len)?;
-                    if new_off >= (1 << 24) {
+                    if new_off >= (1 << 20) {
                         return Err(());
                     }
-                    *lp_meta = new_off | (lp_len << 24) | (safety << 30);
+                    *lp_meta = new_off | (lp_len << 20);
                 }
             }
             out.decls.push(ChunkDecl {
@@ -2795,8 +2795,8 @@ fn load_parallel_file_with(
                                         name,
                                         ty,
                                         Some(val),
-                                        lp_meta & 0x00FF_FFFF,
-                                        (lp_meta >> 24) & 0x3F,
+                                        lp_meta & 0x000F_FFFF,
+                                        lp_meta >> 20,
                                     ),
                                     ScannedDecl::Axiom {
                                         name,
@@ -3389,15 +3389,16 @@ fn load_parallel_file_with(
                             ty,
                             val,
                             lp_meta,
-                            height,
+                            height_meta,
                         } => {
-                            let lp_off = lp_meta & 0x00FF_FFFF;
-                            let lp_len = (lp_meta >> 24) & 0x3F;
-                            let safety = (lp_meta >> 30) as u8;
-                            let h = if height == u32::MAX {
+                            let lp_off = lp_meta & 0x000F_FFFF;
+                            let lp_len = lp_meta >> 20;
+                            let safety = (height_meta >> 30) as u8;
+                            let raw_h = height_meta & 0x3FFF_FFFF;
+                            let h = if raw_h == 0x3FFF_FFFF {
                                 u64::MAX
                             } else {
-                                u64::from(height)
+                                u64::from(raw_h)
                             };
                             (
                                 name,
@@ -3652,6 +3653,37 @@ mod tests {
             assert_eq!(crate::scheduler::check_parallel(&mut kernel, tasks, 2).is_none(), ok);
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn parallel_loader_handles_many_def_level_params() {
+        let mut data = String::from("{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n");
+        let n_params = 70u32;
+        for i in 1..=n_params {
+            data.push_str(&format!("{{\"in\":{i},\"str\":{{\"pre\":0,\"str\":\"u{i}\"}}}}\n"));
+        }
+        let def_name = n_params + 1;
+        data.push_str(&format!(
+            "{{\"in\":{def_name},\"str\":{{\"pre\":0,\"str\":\"manyParamsDef\"}}}}\n"
+        ));
+        data.push_str("{\"ie\":0,\"sort\":0}\n");
+        data.push_str("{\"ie\":1,\"sort\":0}\n");
+        let lps = (1..=n_params)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        data.push_str(&format!(
+            "{{\"def\":{{\"all\":[{def_name}],\"hints\":{{\"regular\":9}},\"levelParams\":[{lps}],\"name\":{def_name},\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+        ));
+        let (path, file, len) = temp_file_with(&data);
+        let mut kernel = Kernel::default();
+        kernel.disable_arena_index();
+        kernel.defer_checks();
+        let count = load_parallel_file(&file, len, &mut kernel, 2)
+            .expect("export should load")
+            .expect("def with >= 64 levelParams must stay on parallel fast path");
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

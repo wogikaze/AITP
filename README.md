@@ -43,12 +43,12 @@ python3 scripts/spec-diff.py --binary target/x86_64-unknown-linux-musl/release/a
 
 | データセット | 命令数 (`instructions:u`) | 時間 | 最大 RSS |
 |---|---:|---:|---:|
-| 大型 9 件合計 | 676.24 G (0.69×) | 28.78 s (0.64×) | 1854.8 MiB (0.68×) |
-| reachability | 4.89 G | 0.26 s | 76.7 MiB |
-| init | 20.26 G | 0.92 s | 215.1 MiB |
-| std | 41.98 G | 1.67 s | 411.1 MiB |
-| cedar | 39.34 G | 1.67 s | 439.9 MiB |
-| con-leche | 44.13 G | 1.67 s | 528.3 MiB |
-| navier-stokes-euler | 64.65 G | 3.03 s | 449.9 MiB |
-| cslib | 102.02 G | 4.44 s | 502.4 MiB |
-| mathlib | 358.84 G | 15.06 s | 1854.8 MiB |
+| 大型 9 件合計 | 596.39 G (0.61×) | 26.91 s (0.55×) | 875.4 MiB (0.31×) |
+| reachability | 4.85 G | 0.21 s | 76.1 MiB |
+| init | 19.61 G | 0.97 s | 215.4 MiB |
+| std | 34.43 G | 1.57 s | 252.0 MiB |
+| cedar | 41.83 G | 1.87 s | 272.0 MiB |
+| con-leche | 45.14 G | 1.82 s | 372.6 MiB |
+| navier-stokes-euler | 65.12 G | 3.18 s | 441.0 MiB |
+| cslib | 102.99 G | 4.79 s | 493.9 MiB |
+| mathlib | 282.30 G | 12.47 s | 875.4 MiB |

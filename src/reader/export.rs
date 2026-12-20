@@ -583,11 +583,12 @@ impl Export {
                         ty,
                         val,
                         lp_meta,
-                        height,
+                        height_meta,
                     } => {
-                        let lp_off = lp_meta & 0x00FF_FFFF;
-                        let lp_len = (lp_meta >> 24) & 0x3F;
-                        let safety = (lp_meta >> 30) as u8;
+                        let lp_off = lp_meta & 0x000F_FFFF;
+                        let lp_len = lp_meta >> 20;
+                        let safety = (height_meta >> 30) as u8;
+                        let raw_h = height_meta & 0x3FFF_FFFF;
                         let name = self.names.resolve(name as usize)?;
                         let ty = self.exprs.get(ty as usize)?;
                         let val = self.exprs.get(val as usize)?;
@@ -605,7 +606,7 @@ impl Export {
                         if let Err(err) = res {
                             return Some(Err(err));
                         }
-                        let height = if height == u32::MAX { u64::MAX } else { u64::from(height) };
+                        let height = if raw_h == 0x3FFF_FFFF { u64::MAX } else { u64::from(raw_h) };
                         kernel.set_height(name, height);
                         return Some(Ok(true));
                     }
@@ -1193,13 +1194,14 @@ pub(crate) enum ScannedDecl {
         lp_off: u32,
         lp_len: u16,
     },
-    /// `lp_meta = (safety << 30) | (lp_len << 24) | lp_off`; `height == u32::MAX` means `abbrev`.
+    /// `lp_meta = (lp_len << 20) | lp_off` (up to 4095 level params, 1M pool offset);
+    /// `height_meta = (safety << 30) | height` (`0x3FFF_FFFF` means `abbrev`).
     Def {
         name: u32,
         ty: u32,
         val: u32,
         lp_meta: u32,
-        height: u32,
+        height_meta: u32,
     },
     Axiom {
         name: u32,
@@ -1389,23 +1391,25 @@ fn scan_decl(
             if (seen & REQ) != REQ || (seen & !ALLOWED) != 0 {
                 return None;
             }
-            if lp_off >= (1 << 24) || lp_len >= 64 || safety >= 4 {
+            if lp_off >= (1 << 20) || lp_len >= (1 << 12) || safety >= 4 {
                 return None;
             }
-            let h32 = if height == u64::MAX {
-                u32::MAX
-            } else if height < u64::from(u32::MAX) {
+            const ABBREV_H30: u32 = 0x3FFF_FFFF;
+            let h30 = if height == u64::MAX {
+                ABBREV_H30
+            } else if height < u64::from(ABBREV_H30) {
                 height as u32
             } else {
                 return None;
             };
-            let lp_meta = lp_off | (lp_len << 24) | (u32::from(safety) << 30);
+            let lp_meta = lp_off | (lp_len << 20);
+            let height_meta = h30 | (u32::from(safety) << 30);
             Some(ScannedDecl::Def {
                 name,
                 ty,
                 val,
                 lp_meta,
-                height: h32,
+                height_meta,
             })
         }
         b"axiom" => {
