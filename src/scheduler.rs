@@ -60,7 +60,9 @@ fn default_threads(size: usize, skip: bool) -> usize {
     let all = std::thread::available_parallelism().map_or(1, |n| n.get().min(24));
     if skip || size == 0 {
         all.min(8)
-    } else if size >= (512 << 20) {
+    } else if size >= (256 << 20) {
+        // Init (397 MB) checks in 0.69 s on 8 threads, 0.77 s on 4, for the
+        // same instructions (c4-standard-8).
         all.min(8)
     } else if size >= (2 << 20) {
         all.min(4)
