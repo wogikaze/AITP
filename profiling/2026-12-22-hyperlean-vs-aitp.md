@@ -1,0 +1,83 @@
+# 2026-12-22 hyperlean read against aitp: where the instruction gap is
+
+Follows `2026-12-22-handoff-hyperlean-study.md`. hyperlean `b2cb4ec`
+(`src/{value,tables,eval,conv,reduce,derive,infer}.rs` read in full), aitp
+`c5898bb`.
+
+## Result
+
+The gap is not an engine-wide constant factor. It is in conversion.
+
+Inclusive Ir, 1 thread, same machine and flags (below):
+
+| | init aitp | init hyperlean | con-leche aitp | con-leche hyperlean |
+|---|---|---|---|---|
+| total | 17.15 G | 12.79 G | 49.54 G | 28.92 G |
+| conversion (`h_eq_after_miss` / `def_eq_slow`) | 8.41 G | 4.38 G | 27.28 G | 11.85 G |
+| everything else | 8.74 G | 8.41 G | 22.26 G | 17.07 G |
+| closure capture, self (`h_capture*`, `h_free_mask` / `trimmed`, `deep_agree`) | 1.08 G | 0.26 G | 5.94 G | 1.48 G |
+
+- init: conversion is 4.03 G of the 4.36 G gap (92 %). Outside conversion
+  the two engines cost the same, although hyperlean checks on syntax and
+  aitp on values. This agrees with the syn1 experiment of 12-21.
+- con-leche: conversion is 15.4 G of the 20.6 G gap (75 %).
+- Closure capture is a self cost that occurs inside and outside conversion
+  (the split was not measured): 4.5 G more than hyperlean on con-leche, which
+  is close to the 5.2 G gap outside conversion there.
+
+## Conditions
+
+WSL2 host (no PMU), `valgrind --tool=callgrind` 3.22, `-j 1` /
+`AITP_THREADS=1`, arena exports `init.ndjson` (348 MB) and `con-leche.ndjson`
+(702 MB). Both built without PGO, `-C target-cpu=x86-64-v3`, fat LTO:
+hyperlean `cargo build --profile prof`; aitp `cargo build --release --target
+x86_64-unknown-linux-gnu` with `CARGO_PROFILE_RELEASE_STRIP=false
+CARGO_PROFILE_RELEASE_DEBUG=1` (dynamic glibc runs under valgrind as is).
+PGO builds on the VM are 11.65 G / 16.2 G on init: same ratio.
+`scripts/cg-agg.py` gives self Ir and call counts per function; inclusive
+figures are `callgrind_annotate --inclusive=yes`, first recursion level.
+Counters: aitp `--features profile` (with `ids`/`eids` misses counted in
+`h_v_new`, `h_reg_new`, `h_push_new`, not committed); hyperlean
+`HYPERLEAN_STATS=1` plus a cumulative count of `Store::recs`/`envs` at each
+reset (local patch).
+
+## Event counts
+
+| | init aitp | init hyperlean | con-leche aitp | con-leche hyperlean |
+|---|---|---|---|---|
+| values created | 11.12 M | 6.53 M | 21.83 M | 11.38 M |
+| environment rows created | 10.65 M | 6.06 M | 23.98 M | 12.17 M |
+| eval misses | 14.44 M | 10.03 M | 31.15 M | 20.37 M |
+| type misses (`ty` / `infer_*_miss`) | 6.43 M | 4.40 M | 13.34 M | 9.18 M |
+| conversions past the memo | 1.60 M | 1.20 M | 3.72 M | 2.94 M |
+| unfolds (hyperlean: plain + `fire_rule` calls) | 1.71 M | 0.48 + 0.74 M | 2.84 M | 0.69 + 1.03 M |
+| iota (hyperlean: `reduce_iota` calls) | 0.43 M | 0.12 M | 1.04 M | 0.26 M |
+| whole-heap resets | 22 (+138 Tier 1) | 9 | 28 (+216 Tier 1) | 17 |
+| max RSS | 124 MB | 296 MB | 159 MB | 540 MB |
+
+Cost per event is close (eval miss 229 vs ~316 Ir self, application lookup
+149 vs 121 Ir, new row 86 vs 57 Ir). aitp does 1.4–1.9 times the events.
+
+## Mechanisms
+
+Share = hyperlean's Ir on init (self unless marked incl.).
+
+| hyperlean | aitp instead | hyperlean share | measured in aitp | expected if ported |
+|---|---|---|---|---|
+| Lazy delta loop `def_eq_distinct`: per turn a UF find, ≤ 4 past heads, two `delta_height`, one memoized `unfold_step` + `whnf_core`. Head kind from a 1-byte `head_class` table. | `h_compare_loop` runs per turn `h_numeric_kind` ×2–4, up to 32 `compare_path` entries, Bool observation, `h_literal_eta` ×2, `h_bounded_core`/`h_core` ×2, `h_ctor`. | `def_eq_slow`, `def_eq_distinct`, `quick_def_eq`, `args_eq`, `probe_same_head`, `def_eq_pi`/`lam`, `app_core`: 0.83 G (6.5 %); con-leche 2.11 G | `h_eq_after_miss`, `h_eq_args`, `h_speculate`, `h_eq_binders`, `h_numeric_kind`, `h_literal_eta`, `h_ctor`, `h_core_inner` self: init 2.20 G, con-leche 9.49 G. con-leche: 1053 Ir self per `h_eq_after_miss`; per conversion 7.5 `h_numeric_kind` and 8.9 `h_core_inner` calls (all callers). | upper estimate from the self-cost difference: init −1 G (6 %), con-leche −6 G (12 %) |
+| Union-find over values: every `whnf_core`, unfold, `whnf` alias, forced closure and positive `def_eq` is unioned; `def_eq` first compares roots; `args_uf_congruent`; bounded structural `same_conv` (fuel 512) before anything else. | `EqualMap` of exact pairs, no transitivity; memo of reducts per value but no link from a reduct back. | `uf_find_slow` 39 M, `same_conv` + `same` 255 M (con-leche 652 M). Its own ablation: no UF for lambdas +3.0 %. | Not measured. Successful congruence checks are 8.0 M of 24.7 M steps and 28 % of eval misses on init (13.1 M of 53.4 M steps, 22 % on con-leche): this is the work UF can answer. Failed or expired speculation is only 1 % of steps on init, 6 % on con-leche. | unknown: prototype needed. Bound: the conversion gap left after the row above (init ~3 G, con-leche ~9 G) |
+| Exact 64-bit free-variable mask per node from the parser (`fact_mask`), `trimmed(env, mask)` memoized in a direct-mapped `TrimWindow`; `deep_agree` past 64. | 31-bit mask in `meta`; beyond it `h_free_mask` walks the term (cache hit rate 35 %) and `h_capture_mask128` re-pushes up to 128 rows. | `trimmed` 264 M (2.1 %), 88 Ir/call | init 1.08 G; con-leche 5.94 G (12 %): `h_free_mask` 1.61 M calls × 1260 Ir, `h_capture_mask128` 1.63 M × 1113 Ir, `h_capture` 7.09 M × 226 Ir | con-leche −4 G (8 %), init −0.7 G (4 %): the difference to hyperlean |
+| Retention: one flush past 1.55 M table entries (~700 K values). | Tier 0 flush at the worker's soft limit, Tier 1 at 76 K values. | (its own: −15.5 % against small tables) | soft0 = soft1 = 1.5 M: init values 11.1 → 7.9 M, eval misses 14.4 → 11.5 M, steps 24.7 → 19.1 M, RSS 124 → 334 MB; con-leche values 21.8 → 17.5 M, steps 53.4 → 45.2 M, RSS 159 → 339 MB. soft0 only (1 M): values 9.0 M, RSS 181 MB. | 12-21 measured −11 % Ir at 2 M, wall +0.1 s, RSS ×2 on 8 threads. A decision on RSS/wall, not a port. |
+| Derived rules (`derive.rs`): after 32 unfolds of `(name, levels)` the definition is run on fresh locals, split on recursor majors (≤ 4) and compiled to a template; `fire_rule` builds the reduct with no body evaluation, no iota, with self tail calls. `direct_rec_fields`: iota applies the minor to fields and IHs without the rule RHS. | Every unfold evaluates the body, every iota instantiates the rule RHS. `fast_eval` covers closed Bool/Nat only. | `fire_rule` 333 M self, 1.48 G incl. (742 K fires, 137 rules) | `h_iota` incl. 3.44 G against `reduce_iota` + `fire_rule` 2.19 G on init; 8.66 G against 3.73 G on con-leche (overlaps conversion) | ≤ 1.2 G init, ≤ 4.9 G con-leche; 1.3 K lines |
+| Check on syntax, `VAL_UNUSED` for arguments the codomain never reads, typed-binder closures for lambda types. | Evaluate, then infer on values; `h_abstract_pi` + `h_replace`. | `infer_spine` 2.13 G (16.6 %) | Outside conversion the totals match (first table). syn1 (12-21) was +10–14 %. `h_replace` is 0.14 G on init. | none: do not port |
+| Lambda domains as `Delayed` closures. | Domain evaluated with the lambda. | `force_delayed` 17 M | Eval misses under a lambda domain: 397 K of 14.4 M (2.7 %) on init, 58 K of 31.1 M on con-leche. | ≤ 0.2 G init: do not port |
+| `agrees` window: last environment per node, hit if it agrees on the mask. | Direct-mapped `(expr, env cut at the outermost used binder)`. | inside `eval_spine` | Not separated. Eval misses: hyperlean 10.0 M with 9 resets, aitp 11.5 M with 2. | small |
+
+## Order
+
+1. Closure capture for deep contexts: mechanical, 8 % of con-leche.
+2. `h_compare_loop` per-turn cost: a class byte per head constant to skip
+   the numeric / literal / Bool tests, memo and identity tests first.
+3. Union-find prototype, to measure it.
+4. Retention, once 1–3 show what is left: it costs RSS and wall.
+5. Derived rules.
