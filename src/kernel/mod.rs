@@ -1360,6 +1360,29 @@ impl Kernel {
         domains: &[ExprId; 32],
         order: u32,
     ) -> u8 {
+        match Self::classify_return_split(arena, table, cur, arity, domains, order) {
+            Ok(class) => class,
+            Err((u, class)) => {
+                if hc::univ_nonzero(u) {
+                    class
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// [`Self::classify_return_expr`] without reading the level table (which
+    /// is thread-local): `Err((u, class))` means `class` if `u` is nonzero,
+    /// else 0.
+    fn classify_return_split(
+        arena: &Arena,
+        table: &[FastConst],
+        cur: ExprId,
+        arity: usize,
+        domains: &[ExprId; 32],
+        order: u32,
+    ) -> std::result::Result<u8, (crate::arena::level::Univ, u8)> {
         if let Node::Bvar(j) = arena.get(cur) {
             if j < arity {
                 let bind_idx = arity - 1 - j;
@@ -1367,14 +1390,14 @@ impl Kernel {
                     && let Node::Sort(u) = arena.get(domains[bind_idx])
                 {
                     if u.is_zero() {
-                        return PROOF_CLASS_PROOF_ALWAYS;
+                        return Ok(PROOF_CLASS_PROOF_ALWAYS);
                     }
-                    if hc::univ_nonzero(u) && arity <= 252 {
-                        return (arity + 1) as u8;
+                    if arity <= 252 {
+                        return Err((u, (arity + 1) as u8));
                     }
                 }
             }
-            return 0;
+            return Ok(0);
         }
         let (head_e, m) = arena.application_shape(cur);
         if let Node::Const(head_name, _) = arena.get(head_e)
@@ -1387,16 +1410,16 @@ impl Kernel {
             && m + 1 == usize::from(hfc.prop_arity)
         {
             if (hfc.flags & FLAG_NEVER_PROP) == 0 {
-                return PROOF_CLASS_PROOF_ALWAYS;
+                return Ok(PROOF_CLASS_PROOF_ALWAYS);
             }
             if (hfc.flags & FLAG_INDUCTIVE) != 0 {
-                return PROOF_CLASS_NON_PROOF_ALWAYS;
+                return Ok(PROOF_CLASS_NON_PROOF_ALWAYS);
             }
             if arity <= 252 {
-                return (arity + 1) as u8;
+                return Ok((arity + 1) as u8);
             }
         }
-        0
+        Ok(0)
     }
 
     /// Populate `prop_arity`, `FLAG_NEVER_PROP`, and `proof_class` across all
@@ -1405,64 +1428,109 @@ impl Kernel {
     fn classify_fast_consts(&mut self) {
         let evict_start = self.arena.evict_start_ie();
         let len = self.local_fast.len();
-        // Pass 1: classify all type & Prop formers (`... -> Sort u`).
-        for idx in 0..len {
-            let fc = self.local_fast[idx];
-            let Some(ty) = fc.ty else { continue };
-            if (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) != 0 {
-                continue;
+        let threads = if len >= 1 << 16 {
+            std::thread::available_parallelism().map_or(1, |p| p.get()).min(8)
+        } else {
+            1
+        };
+        let per = len.div_ceil(threads).max(1);
+        let arena = &self.arena;
+        let skip = |fc: &FastConst| -> Option<ExprId> {
+            let ty = fc.ty?;
+            if (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) != 0
+                || (evict_start != 0 && (ty.raw() as usize) > evict_start)
+            {
+                return None;
             }
-            if evict_start != 0 && (ty.raw() as usize) > evict_start {
-                continue;
-            }
-            let mut cur = ty;
-            let mut arity = 0usize;
-            while let Some((_, b)) = self.arena.pi(cur) {
-                cur = b;
-                arity += 1;
-            }
-            if let Node::Sort(u) = self.arena.get(cur) {
-                let pa = if arity < 255 { (arity + 1) as u8 } else { 0 };
-                let entry = &mut self.local_fast[idx];
-                if u.is_zero() {
-                    entry.prop_arity = pa;
-                } else if hc::univ_nonzero(u) {
-                    entry.flags |= FLAG_NEVER_PROP;
-                    entry.prop_arity = pa;
+            Some(ty)
+        };
+        // Pass 1: classify all type & Prop formers (`... -> Sort u`). Each
+        // entry is read and written only by itself.
+        let pass1 = |base: usize, chunk: &mut [FastConst]| -> Vec<(usize, crate::arena::level::Univ, u8)> {
+            let mut pending = Vec::new();
+            for (off, entry) in chunk.iter_mut().enumerate() {
+                let Some(ty) = skip(entry) else { continue };
+                let mut cur = ty;
+                let mut arity = 0usize;
+                while let Some((_, b)) = arena.pi(cur) {
+                    cur = b;
+                    arity += 1;
                 }
-                entry.proof_class = PROOF_CLASS_NON_PROOF_ALWAYS;
+                if let Node::Sort(u) = arena.get(cur) {
+                    let pa = if arity < 255 { (arity + 1) as u8 } else { 0 };
+                    if u.is_zero() {
+                        entry.prop_arity = pa;
+                    } else {
+                        pending.push((base + off, u, pa));
+                    }
+                    entry.proof_class = PROOF_CLASS_NON_PROOF_ALWAYS;
+                }
+            }
+            pending
+        };
+        let pending: Vec<Vec<(usize, crate::arena::level::Univ, u8)>> = if threads <= 1 {
+            vec![pass1(0, &mut self.local_fast)]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .local_fast
+                    .chunks_mut(per)
+                    .enumerate()
+                    .map(|(k, chunk)| scope.spawn(move || pass1(k * per, chunk)))
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("classify worker")).collect()
+            })
+        };
+        for (idx, u, pa) in pending.into_iter().flatten() {
+            if hc::univ_nonzero(u) {
+                let entry = &mut self.local_fast[idx];
+                entry.flags |= FLAG_NEVER_PROP;
+                entry.prop_arity = pa;
             }
         }
-        // Pass 2: classify value & proof constants from their return type head.
-        for idx in 0..len {
-            let fc = self.local_fast[idx];
-            if fc.proof_class != 0 || (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) != 0 {
-                continue;
-            }
-            let Some(ty) = fc.ty else { continue };
-            if evict_start != 0 && (ty.raw() as usize) > evict_start {
-                continue;
-            }
-            let mut cur = ty;
-            let mut arity = 0usize;
-            let mut domains = [ty; 32];
-            while let Some((d, b)) = self.arena.pi(cur) {
-                if arity < 32 {
-                    domains[arity] = d;
+        // Pass 2: classify value & proof constants from their return type
+        // head. It reads only what pass 1 wrote, so entries are independent.
+        let table = &self.local_fast;
+        let pass2 = |range: std::ops::Range<usize>| -> Vec<std::result::Result<u8, (crate::arena::level::Univ, u8)>> {
+            let mut out = vec![Ok(0u8); range.len()];
+            for (slot, fc) in out.iter_mut().zip(&table[range]) {
+                if fc.proof_class != 0 {
+                    continue;
                 }
-                cur = b;
-                arity += 1;
+                let Some(ty) = skip(fc) else { continue };
+                let mut cur = ty;
+                let mut arity = 0usize;
+                let mut domains = [ty; 32];
+                while let Some((d, b)) = arena.pi(cur) {
+                    if arity < 32 {
+                        domains[arity] = d;
+                    }
+                    cur = b;
+                    arity += 1;
+                }
+                *slot = Self::classify_return_split(arena, table, cur, arity, &domains, fc.order);
             }
-            let pc = Self::classify_return_expr(
-                &self.arena,
-                &self.local_fast,
-                cur,
-                arity,
-                &domains,
-                fc.order,
-            );
+            out
+        };
+        let classes: Vec<Vec<std::result::Result<u8, (crate::arena::level::Univ, u8)>>> = if threads <= 1 {
+            vec![pass2(0..len)]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..len)
+                    .step_by(per)
+                    .map(|lo| scope.spawn(move || pass2(lo..(lo + per).min(len))))
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("classify worker")).collect()
+            })
+        };
+        for (entry, class) in self.local_fast.iter_mut().zip(classes.into_iter().flatten()) {
+            let pc = match class {
+                Ok(pc) => pc,
+                Err((u, pc)) if hc::univ_nonzero(u) => pc,
+                Err(_) => 0,
+            };
             if pc != 0 {
-                self.local_fast[idx].proof_class = pc;
+                entry.proof_class = pc;
             }
         }
     }

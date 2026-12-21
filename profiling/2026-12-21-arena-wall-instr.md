@@ -70,6 +70,7 @@ equal 1.3 M / 1.8 M, heap clears 21.
 | no arena compaction (`compact_min` = ∞, c4d) | | | 4.36 → 4.10 s | 11.65 → 11.08 s | compact is serial (cslib 278 ms, mathlib 707 ms) but RSS 500 → 834 MB, 900 → 1717 MB: parallelize instead |
 | init on 8 threads (file ≥ 256 MB, was ≥ 512 MB) | 16.26 / 0.69–0.73 s (was 0.77–0.80) | | | | same instructions, RSS 210 → 415 MB: committed |
 | parallel reachability mark in compaction (3 runs each, aitp-dev) | 16.27 / 0.70 | 30.51 / 1.18 | 100.62 / 4.33 (serial 4.47) | 279.78 / 11.55 (serial 11.81) | same persistent set (count + hash), mark 395 → 125 ms, RSS unchanged: committed |
+| parallel `classify_fast_consts` in `seed` (3 runs each) | 16.21 / 0.68 | 30.53 / 1.15 | 100.53 / 4.18 (serial 4.23) | 279.79 / 11.06 (serial 11.27) | same classes (hash): committed |
 
 ### fast_eval open disproof (3330141)
 
@@ -149,7 +150,17 @@ serial gap). It now runs as a parallel closure with atomic bits: 125 ms on
 mathlib and 54 ms on cslib, with the same set. Each thread evicts a block's
 pages when it finishes the block. Without that, mathlib RSS rose from 890 to
 1170 MB. The persistent set is the closure of roots plus the long-edge
-targets the loader pre-marked. 
+targets the loader pre-marked.
+
+`seed` (mathlib 276 ms, cslib 147 ms) was mostly `classify_fast_consts`
+(two passes walking every constant's Pi telescope through cold arena
+pages). Both passes are per-constant: pass 2 reads only the `prop_arity` /
+flags that pass 1 wrote. They now run on 8 threads. `univ_nonzero` reads the
+thread-local level table, so workers return the level and the main thread
+decides. The class table hash is identical; `seed` takes 114 ms on mathlib
+and 58 ms on cslib. `finalize_fast_const_hints` (55 ms on mathlib) is
+still serial.
+
 The mathlib CPU timeline (0.25 s samples, 8 vCPU) shows ~1 core busy at
 1.0 s and 1.8 s and all 8 cores only from 2.07 s; the remaining 9 s is
 parallel checking.
