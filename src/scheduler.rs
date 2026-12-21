@@ -4,7 +4,7 @@ use crate::{
     kernel::{Kernel, Task},
     reader::{export::Export, ndjson},
 };
-use serde_json::Value;
+use crate::reader::json;
 use crate::reader::export::Scanned;
 use std::io::{BufRead, Cursor, Read};
 
@@ -249,7 +249,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
         kernel.defer_checks();
     }
     let mut count = 0;
-    if let Ok(header) = serde_json::from_slice::<Value>(&first)
+    if let Ok(header) = json::from_slice(&first)
         && let Some(meta) = header.get("meta")
     {
         let load_span = crate::profiler::enter_span("load_export");
@@ -301,7 +301,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                 return Ok(false);
             }
             let decode = diag::enter(Phase::Decode, 0, 0);
-            let record = serde_json::from_slice(bytes).map_err(|err| at_line(err.to_string()))?;
+            let record = json::from_slice(bytes).map_err(|err| at_line(err.to_string()))?;
             drop(decode);
             let checkpoint = kernel.checkpoint();
             kernel.set_line(number);

@@ -36,7 +36,7 @@ use crate::{
     kernel::Kernel,
     reader::export::{Scanned, ScannedExpr, scan_into},
 };
-use serde_json::Value;
+use crate::reader::json::{self, Value};
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
@@ -295,7 +295,7 @@ pub(crate) fn compact(
 pub(crate) fn inductive_expr_refs(data: &Value, out: &mut Vec<u32>) {
     match data {
         Value::Object(map) => {
-            for (k, v) in map {
+            for (k, v) in map.iter() {
                 if (k == "type" || k == "rhs")
                     && let Some(n) = v.as_u64()
                 {
@@ -384,7 +384,7 @@ fn classify_slow(line: &[u8], pool: &mut Vec<u64>) -> LineKind {
     match scan_into(line, pool) {
         Some(Scanned::Expr(..)) => LineKind::Expr,
         Some(_) => LineKind::Skip,
-        None => match serde_json::from_slice::<Value>(line) {
+        None => match json::from_slice(line) {
             Ok(Value::Object(map)) if map.contains_key("ie") => LineKind::Expr,
             _ => LineKind::Skip,
         },
@@ -598,7 +598,7 @@ impl NdjsonProofContext {
                 }
                 Some(_) => return Err(invalid("expected an expression record")),
                 None => {
-                    let val: Value = serde_json::from_slice(line)
+                    let val: Value = json::from_slice(line)
                         .map_err(|e| invalid(format!("invalid record: {e}")))?;
                     let obj = val.as_object().ok_or_else(|| invalid("invalid record"))?;
                     let eid = obj.get("ie").and_then(Value::as_u64);

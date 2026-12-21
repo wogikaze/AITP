@@ -57,7 +57,7 @@ use crate::{
         simd,
     },
 };
-use serde_json::Value;
+use crate::reader::json::{self, Value};
 use std::{
     fs::File,
     os::unix::fs::FileExt,
@@ -1660,7 +1660,7 @@ fn parse_line_fallback(
     let cur_ie_lim = cursor.index() as u32;
 
     if line.starts_with(b"{\"inductive\":") {
-        let val: Value = serde_json::from_slice(line).map_err(|_| ())?;
+        let val: Value = json::from_slice(line).map_err(|_| ())?;
         let obj = val.as_object().ok_or(())?;
         if obj.len() != 1 {
             return Err(());
@@ -1683,7 +1683,7 @@ fn parse_line_fallback(
 
     u64_pool.clear();
     let Some(scanned) = scan_into(line, u64_pool) else {
-        let val: Value = serde_json::from_slice(line).map_err(|_| malformed())?;
+        let val: Value = json::from_slice(line).map_err(|_| malformed())?;
         let obj = val.as_object().ok_or(())?;
         if let Some(id_v) = obj.get("ie")
             && obj.len() == 2
@@ -2385,7 +2385,7 @@ fn load_parallel_file_with(
     let Some(first_nl) = simd::find_newline(&head_buf[..head_read]) else {
         return Ok(None);
     };
-    let Ok(header) = serde_json::from_slice::<Value>(&head_buf[..first_nl]) else {
+    let Ok(header) = json::from_slice(&head_buf[..first_nl]) else {
         return Ok(None);
     };
     let Some(meta) = header.get("meta") else {

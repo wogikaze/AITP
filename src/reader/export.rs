@@ -10,7 +10,7 @@ use crate::{
         inductive::{InductiveFlags, SimpleInductive, SimpleRecursor},
     },
 };
-use serde_json::Value;
+use crate::reader::json::Value;
 use std::collections::HashMap;
 
 /// Values by export index. lean4export numbers records consecutively, so a
