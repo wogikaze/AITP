@@ -73,6 +73,7 @@ equal 1.3 M / 1.8 M, heap clears 21.
 | parallel `classify_fast_consts` in `seed` (3 runs each) | 16.21 / 0.68 | 30.53 / 1.15 | 100.53 / 4.18 (serial 4.23) | 279.79 / 11.06 (serial 11.27) | same classes (hash): committed |
 | `MADV_POPULATE_WRITE` on the metadata slab before the post-compaction fill (6 runs each, 2 A/B sets) | | | 4.28 (was 4.30), sys −0.3 s | 11.25 (was 11.38), sys −0.7 s | committed |
 | write proof-only nodes with `pwrite` instead of the shared mapping | | | 4.11 (map 4.19) | 11.12 (map 10.98) | identical nodes, sys unchanged (6.12 vs 6.18): dropped |
+| loader file slab striped over 4 MiB O_TMPFILEs (one inode lock each) | 0.725 (head 0.742) | 1.200 (1.228) | 4.02 (4.07), sys −0.55 s | 10.57 (10.71), sys −1.5 s | load 1.175 → 1.006 s (patch+ind 0.22 → 0.073 s), RSS unchanged: committed |
 
 ### fast_eval open disproof (3330141)
 
@@ -178,7 +179,11 @@ sys is ~7 CPU-s of ~87: page faults 5.1 s, dirty-folio locking 1.4 s, zap
 
 Between 0.8 and 1.2 s (end of the load) 3470 of 4246 samples are in the
 kernel, 2339 of them dirtying folios: that is the ~0.3 s low-CPU window at
-the end of loading. THP on the VM is `madvise`, `use_zero_page=1`.
+the end of loading. Phase 3a rewrites placeholder nodes on pages the scan
+already evicted, and all writers shared one file's lock. With one file per
+4 MiB stripe, patch+ind takes 0.073 s instead of 0.22 s. Load phases
+(mathlib, after): scan 0.69, names 0.065, levels 0.03, patch+ind 0.073,
+decls 0.14 s (serial registration in file order). THP on the VM is `madvise`, `use_zero_page=1`.
 
 The mathlib CPU timeline (0.25 s samples, 8 vCPU) shows ~1 core busy at
 1.0 s and 1.8 s and all 8 cores only from 2.07 s; the remaining 9 s is

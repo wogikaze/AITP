@@ -379,18 +379,29 @@ fn is_real_disk_fs(dir: &std::path::Path) -> bool {
     ft != TMPFS_MAGIC && ft != RAMFS_MAGIC
 }
 
-/// A slab in a shared mapping of an unnamed temporary file on a real disk
+/// A slab in shared mappings of unnamed temporary files on a real disk
 /// filesystem. Completed expression ranges are dropped explicitly from RSS via
 /// `MADV_DONTNEED` after scanning, patching, and sliding-window checking; only
 /// the prelude and active window stay resident.
+///
+/// The slab is one address range made of `FILE_STRIPE`-byte stripes, each
+/// backed by its own file: loader threads write different stripes at once,
+/// and a page made dirty takes its file's lock, which one file would make
+/// every writer wait on.
 #[cfg(target_os = "linux")]
 fn file_slab(bytes: usize) -> Option<BulkSlab> {
-    use std::os::fd::IntoRawFd;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
+    const PROT_NONE: i32 = 0;
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
     const MAP_SHARED: i32 = 1;
+    const MAP_PRIVATE: i32 = 2;
+    const MAP_FIXED: i32 = 0x10;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_NORESERVE: i32 = 0x4000;
     const O_TMPFILE: i32 = 0o20000000 | 0o200000;
+    const FILE_STRIPE: usize = 4 << 20;
     let open = |dir: &std::path::Path| {
         if !is_real_disk_fs(dir) {
             return None;
@@ -403,19 +414,46 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
             .ok()
     };
     let tmp = std::env::temp_dir();
-    let file = open(&tmp)
-        .or_else(|| open(std::path::Path::new("/var/tmp")))
-        .or_else(|| open(std::path::Path::new(".")))?;
-    file.set_len(bytes as u64).ok()?;
-    let fd = file.into_raw_fd();
-    unsafe {
-        let _ = libc::fallocate(fd, 0, 0, bytes as libc::off_t);
-    }
-    let ptr = unsafe { mmap(std::ptr::null_mut(), bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
-    // The mapping keeps the file alive.
-    unsafe { close(fd) };
+    let dir = [tmp.as_path(), std::path::Path::new("/var/tmp"), std::path::Path::new(".")]
+        .into_iter()
+        .find(|d| open(d).is_some())?
+        .to_path_buf();
+    let ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            bytes,
+            PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
     if ptr.is_null() || ptr as isize == -1 {
         return None;
+    }
+    let mut off = 0;
+    while off < bytes {
+        let len = FILE_STRIPE.min(bytes - off);
+        let mapped = open(&dir).and_then(|file| {
+            file.set_len(len as u64).ok()?;
+            let fd = file.as_raw_fd();
+            unsafe {
+                let _ = libc::fallocate(fd, 0, 0, len as libc::off_t);
+            }
+            let target = unsafe { (ptr as *mut u8).add(off) as *mut std::ffi::c_void };
+            // The mapping keeps the file alive once `file` is closed.
+            let got = unsafe {
+                mmap(target, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0)
+            };
+            (got == target).then_some(())
+        });
+        if mapped.is_none() {
+            unsafe {
+                let _ = munmap(ptr, bytes);
+            }
+            return None;
+        }
+        off += len;
     }
     Some(BulkSlab {
         ptr: ptr as *mut u8,
