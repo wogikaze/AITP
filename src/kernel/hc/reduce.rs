@@ -87,6 +87,18 @@ impl Kernel {
             observe!(self.decision(t, None, "", "core.hit", "cached"););
             return Ok(cached);
         }
+        // An application whose head is an ordinary constant cannot reduce
+        // here: delta unfolding is `h_delta`, and only recursors and quotient
+        // eliminators have iota/quotient rules.
+        if let App(f, ..) = self.h_node(t)
+            && let Const(n, _) = self.h_node(f)
+            && self.fast_const(n).is_none_or(|fc| {
+                fc.flags & (FLAG_RECURSOR | FLAG_QUOTIENT) == 0
+            })
+        {
+            self.h_set_core(t, t);
+            return Ok(t);
+        }
         self.h_start()?;
         let v = match self.h_node(t) {
             Let(_, _, b) => self.h_core(b)?,

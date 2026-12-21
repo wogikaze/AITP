@@ -21,6 +21,8 @@ const CHEAP_OFFSET_EVAL: u64 = 64;
 /// Steps a bounded WHNF check in `h_observe_bool` may take before handing off
 /// to `fast_eval`, so medium reflection goals keep `hc` memo sharing.
 const OBSERVE_WHNF_BUDGET: u64 = 12_288;
+/// Unfolded past heads kept for the meeting check (as in hyperlean).
+const PAST_CAP: usize = 4;
 
 impl Kernel {
     /// Alpha equivalence, without unfolding or proof irrelevance.
@@ -105,6 +107,11 @@ impl Kernel {
 
     #[inline(never)]
     fn h_eq_after_miss(&mut self, a: V, b: V, lo: V, hi: V) -> R<bool> {
+        let ra = self.hc.heap.uf_find(a);
+        let rb = self.hc.heap.uf_find(b);
+        if ra == rb {
+            return Ok(true);
+        }
         let v1_mark = self.hc.heap.vals1;
         let a1_mark = self.hc.heap.args1_len;
         let r1_mark = self.hc.heap.rows1;
@@ -128,6 +135,9 @@ impl Kernel {
             self.hc.rollback_tier1(v1_mark, a1_mark, r1_mark);
         }
         let yes = compared?;
+        if yes {
+            self.hc.heap.uf_union(a, b);
+        }
         self.h_finish();
         self.hc.equal_insert(lo, hi, yes);
         Ok(yes)
@@ -177,6 +187,7 @@ impl Kernel {
             let pa = unsafe { *self.hc.args.add(sa as usize + idx) };
             let pb = unsafe { *self.hc.args.add(sb as usize + idx) };
             if pa == pb {
+                self.hc.heap.uf_union(a, b);
                 return Ok(Some(true));
             }
             if matches!(self.h_node(self.h_head(pa)), Const(c, _) if self.h_ctor(c).is_some())
@@ -190,7 +201,11 @@ impl Kernel {
         };
         if self.hc.speculating {
             return if congr {
-                self.h_eq_args(a, b).map(Some)
+                let r = self.h_eq_args(a, b)?;
+                if r {
+                    self.hc.heap.uf_union(a, b);
+                }
+                Ok(Some(r))
             } else {
                 Ok(None)
             };
@@ -255,6 +270,9 @@ impl Kernel {
             }
             Ok(None)
         } else {
+            if matches!(&r, Ok(true)) {
+                self.hc.heap.uf_union(a, b);
+            }
             r.map(Some)
         }
     }
@@ -465,6 +483,9 @@ impl Kernel {
             if x == y {
                 continue;
             }
+            if self.hc.heap.uf_find(x) == self.hc.heap.uf_find(y) {
+                continue;
+            }
             let pc = self.h_proof_class(x).or_else(|| self.h_proof_class(y));
             if pc == Some(true) {
                 continue;
@@ -524,9 +545,23 @@ impl Kernel {
         let mut orig_a = a;
         let mut orig_b = b;
         let mut path_len = 0usize;
+        let mut last_a = a;
+        let mut last_b = b;
         loop {
             if a == b {
                 return Ok(true);
+            }
+            if a != last_a || b != last_b {
+                if self.hc.heap.uf_find(a) == self.hc.heap.uf_find(b) {
+                    return Ok(true);
+                }
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                if let Some(v) = self.hc.equal_get(lo, hi) {
+                    hc_count!(Counter::EqualHit);
+                    return Ok(v);
+                }
+                last_a = a;
+                last_b = b;
             }
             let mut congr_failed = false;
             // Fast-return leaf & binder heads before scanning for numeric
@@ -615,7 +650,7 @@ impl Kernel {
                         return Ok(true);
                     }
                 }
-                if path_len < 32 {
+                if path_len < PAST_CAP {
                     self.hc.compare_path.push((a, b));
                     path_len += 1;
                 }

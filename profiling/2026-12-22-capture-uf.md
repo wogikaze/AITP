@@ -1,0 +1,59 @@
+# 2026-12-22 Closure capture, compare loop, union-find
+
+Follows `2026-12-22-hyperlean-vs-aitp.md`. Goal: large tests first.
+
+## Changes
+
+- Arena metadata widened from 32 to 64 bits: exact free-bvar mask for
+  `0..59`, overflow at 59, then `IS_BVAR`, `HAS_LOCAL`, `META_READY`,
+  `UNIV_PARAM`. `under_binder_meta` keeps a conservative top mask bit when
+  overflow is set, mirroring the old saturating highest-bvar field.
+- Closure capture uses the exact mask directly for masks up to 59 bits
+  (`h_capture_mask32` / `h_capture_mask64`, sparse `trailing_zeros` +
+  `h_outer`), with the old 128-bit `h_free_mask` fallback only past 59.
+  No trim memo: the recursive `TrimWindow` and a top-level-only variant were
+  both measured slower on Init.
+- Conversion loop: memo check after `a`/`b` change, past-head cap 4 (was
+  32), and a no-op fast path in `h_core_inner` for applications whose head is
+  an ordinary constant (delta unfolding is `h_delta`).
+- Union-find over values (4 B/value, path halving). Tier 0 roots never point
+  into Tier 1; surviving Tier 1 links are repaired on rollback and fresh
+  slots are roots on allocation. Unions are recorded for whnf and delta
+  memo results, positive equalities and successful speculation; UF is
+  checked in `h_eq_after_miss`, `h_eq_args` and after loop values change.
+- Not kept: head-class byte in `FastConst` (extra `fast_const` in
+  `h_literal_eta` cost more than it saved) and trim caches.
+
+## Measurements
+
+WSL2, `valgrind --tool=callgrind`, `AITP_THREADS=1`, non-PIE symbol builds
+unless noted.
+
+| | init | con-leche |
+|---|---:|---:|
+| original HEAD `f1ceed0` (PIE dynamic) | 17.395 G | 50.516 G |
+| exact-mask capture (PIE dynamic) | 17.340 G | 48.894 G |
+| + memo / past cap / core fast path | 17.144 G | |
+| + union-find | 17.181 G | 42.825 G |
+
+The UF regression on init is ~37 M (0.2 %); on con-leche it saves 6.07 G
+(12.4 % from the sparse-capture build, 15.2 % from the original).
+
+Profile counters (`--features profile`, con-leche, 1 thread):
+
+| | sparse capture | + UF |
+|---|---:|---:|
+| steps | 53.01 M | 47.20 M |
+| eval misses | 30.81 M | 30.08 M |
+| equal hits | 5.41 M | 1.93 M |
+| equal misses | 3.69 M | 3.28 M |
+
+Small arena suite (`run-arena.py`, 442 tests): 0 wrong, 0 declined.
+
+## Tried and dropped
+
+- Recursive trim memo: init 17.451 G (+56 M), con-leche trim hit rate 21 %.
+- Top-level trim memo: init 17.386 G (+46 M), con-leche hit rate 15 %.
+- `FastConst` head-class skip in `h_ctor`/`h_literal_eta`: init 17.185 G
+  (+41 M over 17.144 G); `h_literal_eta` self +27 M, `h_core_inner` +42 M.
+- Speculation failure cache not worth it on Init: 559 K calls, 528 K true.

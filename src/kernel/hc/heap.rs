@@ -502,6 +502,9 @@ pub(super) struct Heap {
     pub(super) soft1: u32,
     pub(super) val: Slab<Val>,
     pub(super) memo: Slab<Memo>,
+    /// Union-find parent links (`0` = root), 4 B/value. Tier 0 roots never
+    /// point into Tier 1, so a Tier 1 reset cannot invalidate them.
+    pub(super) uf: Slab<V>,
     pub(super) top1: Slab<u32>,
     pub(super) args: Slab<V>,
     pub(super) env: Slab<Binding>,
@@ -550,6 +553,7 @@ impl Heap {
             soft1,
             val: Slab::new(MAX_VALS as usize),
             memo: Slab::new(MAX_VALS as usize),
+            uf: Slab::new(MAX_VALS as usize),
             top1: Slab::new(TIER1_VAL as usize),
             args: Slab::new(MAX_ARGS as usize),
             env: Slab::new(MAX_ROWS as usize),
@@ -627,6 +631,59 @@ impl Heap {
         } else {
             v < self.vals0
         }
+    }
+
+    /// Canonical representative of `v`'s equivalence class (Tarjan path
+    /// halving). `0` is a root link, so value 0 is never a valid value.
+    #[inline(always)]
+    pub(super) fn uf_find(&mut self, v: V) -> V {
+        // SAFETY: `v` is a live value index.
+        let p = unsafe { *self.uf.ptr().add(v as usize) };
+        if p == 0 {
+            return v;
+        }
+        self.uf_find_slow(v, p)
+    }
+
+    #[inline(never)]
+    fn uf_find_slow(&mut self, mut v: V, mut p: V) -> V {
+        loop {
+            // SAFETY: `p` is a live value index.
+            let gp = unsafe { *self.uf.ptr().add(p as usize) };
+            if gp == 0 {
+                return p;
+            }
+            // SAFETY: `v` is a live value index.
+            unsafe { *self.uf.ptr().add(v as usize) = gp };
+            v = gp;
+            // SAFETY: `v` is a live value index.
+            p = unsafe { *self.uf.ptr().add(v as usize) };
+            if p == 0 {
+                return v;
+            }
+        }
+    }
+
+    /// Union two live values. A Tier 0 representative always stays the root,
+    /// so Tier 1 resets cannot invalidate a Tier 0 class.
+    #[inline(always)]
+    pub(super) fn uf_union(&mut self, a: V, b: V) {
+        let ra = self.uf_find(a);
+        let rb = self.uf_find(b);
+        if ra == rb {
+            return;
+        }
+        let (root, child) = if (ra & TIER1_VAL) == 0 && (rb & TIER1_VAL) != 0 {
+            (ra, rb)
+        } else if (ra & TIER1_VAL) != 0 && (rb & TIER1_VAL) == 0 {
+            (rb, ra)
+        } else if ra < rb {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
+        // SAFETY: `child` is a live value index.
+        unsafe { *self.uf.ptr().add(child as usize) = root };
     }
 
     #[inline(always)]
@@ -730,6 +787,14 @@ impl Heap {
             if delta_v >= v1_mark {
                 m.delta = 0;
             }
+        }
+        // Keep surviving Tier 1 union-find links inside the surviving range:
+        // a root in the discarded tail would otherwise be reused as a parent.
+        for id in TIER1_VAL..v1_mark {
+            let root = self.uf_find(id);
+            let parent = if root >= v1_mark || root == id { 0 } else { root };
+            // SAFETY: `id` is within the live Tier 1 value range.
+            unsafe { *self.uf.ptr().add(id as usize) = parent };
         }
 
         // 2. Zero tail memos in the partial page at `v1_mark` and release full
@@ -873,12 +938,17 @@ impl Heap {
         self.roots.clear();
         self.limit = 0;
         self.generation += 1;
+        // Values 0 and 1 are reserved and never reallocated through
+        // `alloc_value*`; clear any stale union-find links they acquired.
+        self.uf.zero_range(0, 2);
         self.init_base();
     }
 
     #[inline(always)]
     pub(super) fn alloc_value0(&mut self) -> V {
         let id = self.vals0;
+        // SAFETY: `id` is below `MAX_VALS`; a fresh slot starts as a root.
+        unsafe { *self.uf.ptr().add(id as usize) = 0 };
         if id < TIER1_VAL - 1 {
             self.vals0 = id + 1;
             id
@@ -890,6 +960,8 @@ impl Heap {
     #[inline(always)]
     pub(super) fn alloc_value1(&mut self) -> V {
         let id = self.vals1;
+        // SAFETY: `id` is below `MAX_VALS`; a fresh slot starts as a root.
+        unsafe { *self.uf.ptr().add(id as usize) = 0 };
         if id < MAX_VALS - 1 {
             self.vals1 = id + 1;
             id

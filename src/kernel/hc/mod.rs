@@ -2712,6 +2712,9 @@ impl Kernel {
     }
 
     pub(super) fn h_set_wh(&mut self, v: V, r: V) {
+        if v != r {
+            self.hc.heap.uf_union(v, r);
+        }
         if (v & heap::TIER1_VAL) != 0 {
             if self.hc.heap.wh1.insert(v, r) {
                 self.m_mut(v).core |= SIDE;
@@ -2745,6 +2748,9 @@ impl Kernel {
     }
 
     pub(super) fn h_set_delta(&mut self, v: V, d: V) {
+        if v != d {
+            self.hc.heap.uf_union(v, d);
+        }
         if (v & heap::TIER1_VAL) != 0 || (d & heap::TIER1_VAL) == 0 {
             let m = self.m_mut(v);
             if m.delta & !SIDE == 0 {
@@ -3127,13 +3133,16 @@ impl Kernel {
         if small & crate::arena::interner::BVAR_MASK_OVERFLOW == 0 {
             return Some(u128::from(small));
         }
-        let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
-            & crate::arena::interner::BVAR_FIELD_MASK;
-        if bv == crate::arena::interner::BVAR_SAT {
-            return Some(u128::MAX);
-        }
         if (meta & crate::arena::interner::IS_BVAR_BIT) != 0 {
-            return Some(1u128 << (bv - 1));
+            let word = self.arena.word(e);
+            let idx = if let Some(i) = crate::arena::packed::as_bvar(word) {
+                i
+            } else if let Node::Bvar(i) = self.arena.unpack_word(e, word) {
+                i as u64
+            } else {
+                unreachable!()
+            };
+            return Some(if idx < 127 { 1u128 << idx } else { u128::MAX });
         }
         None
     }
@@ -3141,12 +3150,10 @@ impl Kernel {
     #[inline(always)]
     fn h_free_bound(&self, e: ExprId) -> u128 {
         let meta = self.arena.meta_of(e);
-        let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
-            & crate::arena::interner::BVAR_FIELD_MASK;
-        if bv < crate::arena::interner::BVAR_SAT {
-            (1u128 << bv) - 1
-        } else {
+        if (meta & crate::arena::interner::BVAR_MASK_OVERFLOW) != 0 {
             u128::MAX
+        } else {
+            u128::from(meta & crate::arena::interner::BVAR_MASK_ALL_BITS)
         }
     }
 
@@ -3154,7 +3161,7 @@ impl Kernel {
     /// superset bounded by `bv` when the traversal budget runs out), computed
     /// iteratively with no depth cutoff and zero poisoning of `FreeCache`.
     /// Caller has already ruled out non-overflow, `IS_BVAR_BIT`, `bv == BVAR_SAT`,
-    /// and `bv == BVAR_MASK_BITS + 1`.
+    /// and that its exact 59-bit mask is incomplete.
     fn h_free_mask(&mut self, root: ExprId) -> u128 {
         let root_raw = root.raw();
         if root_raw != 0 {
@@ -3176,12 +3183,10 @@ impl Kernel {
 
         let make_frame = |arena: &crate::kernel::Arena, e: ExprId, shift_out: bool| -> (FreeFrame, Option<(ExprId, bool)>) {
             let meta = arena.meta_of(e);
-            let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
-                & crate::arena::interner::BVAR_FIELD_MASK;
-            let bound = if bv < crate::arena::interner::BVAR_SAT {
-                (1u128 << bv) - 1
-            } else {
+            let bound = if (meta & crate::arena::interner::BVAR_MASK_OVERFLOW) != 0 {
                 u128::MAX
+            } else {
+                u128::from(meta & crate::arena::interner::BVAR_MASK_ALL_BITS)
             };
             let word = arena.word(e);
             let (acc, c0, c1, c2) = match word >> 62 {
@@ -3311,6 +3316,7 @@ impl Kernel {
         }
         let meta = self.arena.meta_of(b);
         let needs = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
+        let overflow = (needs & crate::arena::interner::BVAR_MASK_OVERFLOW) != 0;
         let open = (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0;
         if needs < 2 && !open {
             return Ok(Scope(b.raw(), 0));
@@ -3330,15 +3336,26 @@ impl Kernel {
         if needs < 2 {
             return Ok(Scope(b.raw(), scope));
         }
-        if needs & crate::arena::interner::BVAR_MASK_OVERFLOW == 0 {
-            return self.h_capture_mask32(b, env, scope, needs >> 1);
+        if !overflow {
+            let fields = needs >> 1;
+            if fields == 0 {
+                return Ok(Scope(b.raw(), scope));
+            }
+            if fields <= u32::MAX as u64 {
+                return self.h_capture_mask32(b, env, scope, fields as u32);
+            }
+            return self.h_capture_mask64(b, env, scope, fields);
         }
-        let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
-            & crate::arena::interner::BVAR_FIELD_MASK;
-        let mask = if bv == crate::arena::interner::BVAR_SAT {
-            u128::MAX
-        } else if (meta & crate::arena::interner::IS_BVAR_BIT) != 0 {
-            1u128 << (bv - 1)
+        let mask = if (meta & crate::arena::interner::IS_BVAR_BIT) != 0 {
+            let word = self.arena.word(b);
+            let idx = if let Some(i) = crate::arena::packed::as_bvar(word) {
+                i
+            } else if let Node::Bvar(i) = self.arena.unpack_word(b, word) {
+                i as u64
+            } else {
+                unreachable!()
+            };
+            if idx < 127 { 1u128 << idx } else { u128::MAX }
         } else {
             self.hc.free_budget = free_budget_limit();
             self.h_free_mask(b)
@@ -3351,6 +3368,7 @@ impl Kernel {
 
     /// Single-pass `u32` closure capture using sparse `trailing_zeros` + `h_outer`
     /// jumps (skips zero-bit runs 4 rows per load instead of walking 1 by 1).
+    #[inline]
     fn h_capture_mask32(&mut self, e: ExprId, env: Env, root: Env, fields: u32) -> R<Scope> {
         debug_assert!(fields != 0);
         if fields == 1 {
@@ -3364,7 +3382,70 @@ impl Kernel {
             }
             return Ok(Scope(e.raw(), self.h_push(root, v)));
         }
-        let mut slots = [std::mem::MaybeUninit::<(V, u32)>::uninit(); 21];
+        let mut slots = [std::mem::MaybeUninit::<(V, u32)>::uninit(); 32];
+        let mut count = 0usize;
+        let mut old = env;
+        let mut rem = fields;
+        let mut all_pad = true;
+        while rem != 0 {
+            let tz = rem.trailing_zeros();
+            if tz != 0 {
+                if all_pad && tz <= 4 {
+                    for _ in 0..tz {
+                        let r = *self.h_row(old);
+                        if r.slot() != PLACEHOLDER {
+                            all_pad = false;
+                        }
+                        old = r.parent();
+                    }
+                } else {
+                    all_pad = false;
+                    old = self.h_outer(old, tz);
+                }
+                rem >>= tz;
+            }
+            let row = *self.h_row(old);
+            let v = row.slot();
+            if v == 0 {
+                stop!();
+            }
+            slots[count].write((v, tz));
+            count += 1;
+            old = row.parent();
+            rem >>= 1;
+        }
+        if old == root && all_pad {
+            return Ok(Scope(e.raw(), env));
+        }
+        let mut scope = root;
+        for idx in (0..count).rev() {
+            let (v, tz) = unsafe { slots[idx].assume_init() };
+            scope = self.h_push(scope, v);
+            for _ in 0..tz {
+                scope = self.h_push(scope, PLACEHOLDER);
+            }
+        }
+        Ok(Scope(e.raw(), scope))
+    }
+
+    /// Single-pass `u64` closure capture using sparse `trailing_zeros` +
+    /// `h_outer` jumps (skips zero-bit runs 4 rows per load instead of
+    /// walking 1 by 1).
+    #[inline]
+    fn h_capture_mask64(&mut self, e: ExprId, env: Env, root: Env, fields: u64) -> R<Scope> {
+        debug_assert!(fields != 0);
+        if fields == 1 {
+            let row = *self.h_row(env);
+            let v = row.slot();
+            if v == 0 {
+                stop!();
+            }
+            if row.parent() == root {
+                return Ok(Scope(e.raw(), env));
+            }
+            return Ok(Scope(e.raw(), self.h_push(root, v)));
+        }
+        let mut slots = [std::mem::MaybeUninit::<(V, u32)>::uninit(); 64];
         let mut count = 0usize;
         let mut old = env;
         let mut rem = fields;
@@ -3470,10 +3551,8 @@ impl Kernel {
         }
         let meta = self.arena.meta_of(body);
         if (meta & crate::arena::interner::IS_BVAR_BIT) != 0 {
-            let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
-                & crate::arena::interner::BVAR_FIELD_MASK;
-            let idx = if bv < crate::arena::interner::BVAR_SAT {
-                u64::from(bv - 1)
+            let idx = if (meta & crate::arena::interner::BVAR_MASK_OVERFLOW) == 0 {
+                u64::from((meta & crate::arena::interner::BVAR_MASK_ALL_BITS).trailing_zeros())
             } else {
                 let word = self.arena.word(body);
                 if let Some(i) = crate::arena::packed::as_bvar(word) {
@@ -3501,7 +3580,7 @@ impl Kernel {
             return self.h_eval(body, env);
         }
         let mut env = if (mask & crate::arena::interner::BVAR_MASK_OVERFLOW) == 0 {
-            let hi = (31 - mask.leading_zeros()) as usize;
+            let hi = (63 - mask.leading_zeros()) as usize;
             if hi < k {
                 let tz = mask.trailing_zeros() as usize;
                 let mut key = if (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0 && base_env != 0
@@ -3533,29 +3612,6 @@ impl Kernel {
             }
             base_env
         } else {
-            let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
-                & crate::arena::interner::BVAR_FIELD_MASK;
-            if bv < crate::arena::interner::BVAR_SAT && (bv as usize) <= k {
-                let mut e = if (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0 && base_env != 0
-                {
-                    let sub = self.h_row(base_env).sub();
-                    self.h_root_of(sub)
-                } else {
-                    0
-                };
-                for j in (k - bv as usize)..k {
-                    let bvar_idx = k - 1 - j;
-                    let v = if bvar_idx < crate::arena::interner::BVAR_MASK_BITS
-                        && ((mask >> bvar_idx) & 1) == 0
-                    {
-                        PLACEHOLDER
-                    } else {
-                        args[j]
-                    };
-                    e = self.h_push(e, v);
-                }
-                return self.h_eval(body, e);
-            }
             base_env
         };
         for (j, &arg) in args.iter().enumerate() {
@@ -3587,10 +3643,8 @@ impl Kernel {
         }
         let meta = self.arena.meta_of(body);
         if (meta & crate::arena::interner::IS_BVAR_BIT) != 0 {
-            let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
-                & crate::arena::interner::BVAR_FIELD_MASK;
-            let idx = if bv < crate::arena::interner::BVAR_SAT {
-                u64::from(bv - 1)
+            let idx = if (meta & crate::arena::interner::BVAR_MASK_OVERFLOW) == 0 {
+                u64::from((meta & crate::arena::interner::BVAR_MASK_ALL_BITS).trailing_zeros())
             } else {
                 let word = self.arena.word(body);
                 if let Some(i) = crate::arena::packed::as_bvar(word) {
@@ -3618,7 +3672,7 @@ impl Kernel {
             return self.h_eval(body, env);
         }
         let mut env = if (mask & crate::arena::interner::BVAR_MASK_OVERFLOW) == 0 {
-            let hi = (31 - mask.leading_zeros()) as usize;
+            let hi = (63 - mask.leading_zeros()) as usize;
             if hi < k {
                 let tz = mask.trailing_zeros() as usize;
                 let mut key = if (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0 && base_env != 0
@@ -3650,29 +3704,6 @@ impl Kernel {
             }
             base_env
         } else {
-            let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
-                & crate::arena::interner::BVAR_FIELD_MASK;
-            if bv < crate::arena::interner::BVAR_SAT && (bv as usize) <= k {
-                let mut e = if (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0 && base_env != 0
-                {
-                    let sub = self.h_row(base_env).sub();
-                    self.h_root_of(sub)
-                } else {
-                    0
-                };
-                for j in (k - bv as usize)..k {
-                    let bvar_idx = k - 1 - j;
-                    let v = if bvar_idx < crate::arena::interner::BVAR_MASK_BITS
-                        && ((mask >> bvar_idx) & 1) == 0
-                    {
-                        PLACEHOLDER
-                    } else {
-                        self.h_arg(start + j)
-                    };
-                    e = self.h_push(e, v);
-                }
-                return self.h_eval(body, e);
-            }
             base_env
         };
         for j in 0..k {
@@ -3755,10 +3786,9 @@ impl Kernel {
         debug_assert!(env != 0);
         let meta = self.arena.meta_of(e);
         if (meta & crate::arena::interner::IS_BVAR_BIT) != 0 {
-            let bv = (meta >> crate::arena::interner::BVAR_SHIFT)
-                & crate::arena::interner::BVAR_FIELD_MASK;
-            if bv < crate::arena::interner::BVAR_SAT {
-                let v = self.h_row(self.h_outer(env, bv - 1)).slot();
+            if (meta & crate::arena::interner::BVAR_MASK_OVERFLOW) == 0 {
+                let idx = (meta & crate::arena::interner::BVAR_MASK_ALL_BITS).trailing_zeros();
+                let v = self.h_row(self.h_outer(env, idx)).slot();
                 if v != 0 {
                     return Ok(v);
                 }
