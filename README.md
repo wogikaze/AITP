@@ -38,7 +38,8 @@ python3 scripts/spec-diff.py --binary target/x86_64-unknown-linux-musl/release/a
 
 ## 性能
 
-[Lean Kernel Arena](https://arena.lean-lang.org/)（Lean 4.38.0-rc1、全 452 テスト、誤判定 0・判定保留 0）。
+[Lean Kernel Arena](https://arena.lean-lang.org/)（Lean 4.38.0-rc1）。
+2026-12-21 の配布分 467 件で誤受理・誤拒否・判定保留はいずれも 0 件（musl release）。
 2026-12-20、GCE `c4-standard-8`（`scripts/arena-build.sh` PGO、デフォルト設定、`gruszka` と交互実行の代表値）。
 
 | データセット | 命令数 (`instructions:u`) | 時間 | 最大 RSS |

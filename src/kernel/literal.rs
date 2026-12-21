@@ -99,9 +99,32 @@ impl Kernel {
             })
     }
 
+    // A literal introduces an inhabitant even when no constructor is
+    // mentioned in the term. Check the representation before assigning its type.
+    pub(super) fn has_string(&mut self) -> bool {
+        let name = Name::new(STRING);
+        let Some(info) = self.structures.get(&name) else {
+            return false;
+        };
+        if info.num_params != 0 || !self.visible_constant(&name).is_some_and(|decl| {
+            decl.params.is_empty() && matches!(self.arena.get(decl.ty), Node::Sort(Univ::ONE))
+        }) {
+            return false;
+        }
+        let ctor_name = info.ctor;
+        ctor_name.as_str() == "s6:Strings11:ofByteArray"
+            && info.fields == 2
+            && self.ensure_proof_fields(ctor_name) == Some(&[false, true][..])
+            && self.visible_constant(&ctor_name).is_some_and(|ctor| {
+                matches!(self.arena.get(ctor.ty), Node::Pi(dom, _)
+                    if matches!(self.arena.get(dom), Node::Const(n, ls)
+                        if n.as_str() == BYTE_ARRAY && ls.is_empty()))
+            })
+    }
+
     pub(super) fn literal_type(&mut self, name: &str) -> Result<ExprId> {
         if (name == NAT && (!self.has_nat() || self.visible_constant(&Name::new(NAT)).is_none()))
-            || (name == STRING && self.visible_constant(&Name::new(STRING)).is_none())
+            || (name == STRING && !self.has_string())
             || (name == BYTE_ARRAY && self.visible_constant(&Name::new(BYTE_ARRAY)).is_none())
         {
             return Err(Error::new(format!("missing canonical literal type {name}")));

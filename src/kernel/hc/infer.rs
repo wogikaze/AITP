@@ -277,7 +277,7 @@ impl Kernel {
 
     fn h_string_type(&mut self) -> R<V> {
         let string = self.hc_names().string;
-        if self.fast_const(string).is_none() {
+        if !self.has_string() || self.fast_const(string).is_none() {
             stop!();
         }
         Ok(self.h_v_const(string, Levels::EMPTY))
