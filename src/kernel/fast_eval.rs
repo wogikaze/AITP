@@ -56,6 +56,8 @@ const MAX_FRAME_DEPTH: usize = 1 << 22;
 const MAX_INLINE_SIZE: usize = 48;
 const MAX_INLINE_DEPTH: u8 = 16;
 const MAX_IR_NODES: usize = 200_000;
+/// IR nodes an open disproof may add to the compiler (see `fast_eval_disprove_open`).
+const OPEN_IR_BUDGET: usize = 16_384;
 
 // ---------------------------------------------------------------------------
 // Tagged 32-bit value handles (unboxed small Nat / Bool / Erased + heap ptrs)
@@ -366,6 +368,12 @@ struct Compiler {
     /// Lazily compiled real Lean bodies for `NatOp` constants, used only when
     /// open-term neutral disproof passes a neutral/local argument to a native op.
     native_fallbacks: [Option<Option<(u16, IrId)>>; 16],
+    /// Compilation stops (compiling to `Stuck`) once `ir` reaches this
+    /// length: `MAX_IR_NODES`, or less for a budgeted open disproof.
+    ir_limit: usize,
+    /// A budgeted compilation ran out: compiled definitions may contain
+    /// `Stuck` parts, so the next evaluation starts from a fresh compiler.
+    ir_exhausted: bool,
 }
 
 impl Compiler {
@@ -398,6 +406,8 @@ impl Compiler {
             bool_false_ir: IrId(0),
             stuck_ir: IrId(0),
             native_fallbacks: [None; 16],
+            ir_limit: MAX_IR_NODES,
+            ir_exhausted: false,
         };
         c.bool_true_def = c.intern_def(Name::new(BOOL_TRUE));
         c.bool_false_def = c.intern_def(Name::new(BOOL_FALSE));
@@ -550,7 +560,7 @@ impl Compiler {
             Ir::Bool(true) => return self.bool_true_ir,
             Ir::Bool(false) => return self.bool_false_ir,
             Ir::Stuck => return self.stuck_ir,
-            _ if self.ir.len() >= MAX_IR_NODES => return self.stuck_ir,
+            _ if self.ir.len() >= self.ir_limit => return self.stuck_ir,
             Ir::SmallNat(_) | Ir::Nat(_) | Ir::Const(_) | Ir::Local(_) => 0,
             Ir::Bvar(idx) => {
                 self.capture_overflow |= idx == u16::MAX;
@@ -616,7 +626,7 @@ impl Compiler {
         if args.is_empty() {
             return head;
         }
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             return self.stuck_ir;
         }
         let Ok(len) = u16::try_from(args.len()) else {
@@ -849,7 +859,7 @@ impl Compiler {
         if delta == 0 || self.ir_capture[id.0 as usize] <= cutoff {
             return id;
         }
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             return self.stuck_ir;
         }
         match self.ir[id.0 as usize] {
@@ -1153,7 +1163,7 @@ impl Compiler {
         if ar == 0 {
             return body;
         }
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             return self.stuck_ir;
         }
         let (uses, under_lam) = self.count_param_uses(body, ar);
@@ -1197,7 +1207,7 @@ impl Compiler {
             if (c.ir_capture[id.0 as usize] as usize) <= depth {
                 return id;
             }
-            if c.ir.len() >= MAX_IR_NODES {
+            if c.ir.len() >= c.ir_limit {
                 return c.stuck_ir;
             }
             match c.ir[id.0 as usize] {
@@ -1396,7 +1406,7 @@ impl Compiler {
     }
 
     fn compile_expr(&mut self, kernel: &Kernel, nats: &mut NatStore, expr: ExprId) -> IrId {
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             return self.stuck_ir;
         }
         if let Some(&id) = self.expr_cache.get(&expr) {
@@ -1624,7 +1634,7 @@ impl Compiler {
     /// argument erasure, `Native2`, `IfBool`, `CaseNat`, and 1-ctor structure
     /// recursor projection lowering.
     fn opt_ir(&mut self, kernel: &mut Kernel, nats: &mut NatStore, id: IrId, depth: u8) -> IrId {
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             return self.stuck_ir;
         }
         if depth > 0 && self.resolving_depth == 0 && self.ir_capture[id.0 as usize] == 0 {
@@ -1635,7 +1645,7 @@ impl Compiler {
             return cached;
         }
         let out = self.opt_ir_inner(kernel, nats, id, depth);
-        if cacheable && self.ir.len() < MAX_IR_NODES {
+        if cacheable && self.ir.len() < self.ir_limit {
             self.opt_cache.insert(id, out);
             self.opt_cache.insert(out, out);
         }
@@ -2522,7 +2532,7 @@ impl Compiler {
             DefKind::Unresolved(name) => name,
             _ => return,
         };
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             self.defs[def_id as usize] = DefKind::Stuck;
             return;
         }
@@ -3548,6 +3558,7 @@ impl FastEvalState {
             || self.has_bool != has_bool
             || order_regressed
             || self.compiler.ir.len() >= MAX_IR_NODES
+            || self.compiler.ir_exhausted
             || self.compiler.defs.len() > 8_192
             || self.nats.bytes() > (8 << 20);
         if need_full_reset {
@@ -3621,7 +3632,7 @@ impl FastEvalState {
 
 struct Machine<'a> {
     kernel: &'a mut Kernel,
-    compiler: Compiler,
+    pub(super) compiler: Compiler,
     heap: Heap,
     nats: NatStore,
     memo: FnMemo,
@@ -7355,6 +7366,10 @@ impl Kernel {
         let mut machine = Machine::from_state(self, *boxed);
         machine.allow_locals = true;
         machine.step_limit = 3_000_000;
+        // Refutations that pay off compile a few thousand IR nodes; the
+        // ones that compile whole libraries never conclude (init: 66 calls
+        // to the 200K limit, none refuted). Cap the compilation.
+        machine.compiler.ir_limit = (machine.compiler.ir.len() + OPEN_IR_BUDGET).min(MAX_IR_NODES);
         let raw_a = machine
             .compiler
             .compile_expr(machine.kernel, &mut machine.nats, a);
@@ -7377,7 +7392,10 @@ impl Kernel {
             env_start: 0,
             env_len: 0,
         });
-        let refuted = machine.disprove_open_equal(ha, hb);
+        let exhausted = machine.compiler.ir.len() >= machine.compiler.ir_limit;
+        let refuted = !exhausted && machine.disprove_open_equal(ha, hb);
+        machine.compiler.ir_exhausted |= machine.compiler.ir.len() >= machine.compiler.ir_limit;
+        machine.compiler.ir_limit = MAX_IR_NODES;
         let (kernel, st) = machine.into_state();
         kernel.fast_eval_open = Some(Box::new(st));
         kernel.in_fast_eval = false;
