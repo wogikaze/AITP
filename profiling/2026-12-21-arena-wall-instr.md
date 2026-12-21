@@ -68,6 +68,8 @@ equal 1.3 M / 1.8 M, heap clears 21.
 | syntax-directed check (syn1, below) | 18.65 / 0.92 | 34.20 / 1.34 | 112.58 / 4.97 | 318.93 / 13.31 | worse: not committed |
 | Tier 1 soft limit 150K / 300K / 600K values (now 76K) | 16.08 / 16.10 / 16.02 | 29.76 / 29.97 / 29.78 | 99.99 / 99.38 / 99.33 | | −1 % instructions, wall +0.0/+0.06/+0.13 s (init), RSS +40–300 MB: dropped |
 | no arena compaction (`compact_min` = ∞, c4d) | | | 4.36 → 4.10 s | 11.65 → 11.08 s | compact is serial (cslib 278 ms, mathlib 707 ms) but RSS 500 → 834 MB, 900 → 1717 MB: parallelize instead |
+| init on 8 threads (file ≥ 256 MB, was ≥ 512 MB) | 16.26 / 0.69–0.73 s (was 0.77–0.80) | | | | same instructions, RSS 210 → 415 MB: committed |
+| parallel reachability mark in compaction (3 runs each, aitp-dev) | 16.27 / 0.70 | 30.51 / 1.18 | 100.62 / 4.33 (serial 4.47) | 279.78 / 11.55 (serial 11.81) | same persistent set (count + hash), mark 395 → 125 ms, RSS unchanged: committed |
 
 ### fast_eval open disproof (3330141)
 
@@ -117,6 +119,9 @@ About 6.7 G of init's 16.7 G instructions are evaluation (h_eval_miss 19 %,
 h_evaluate 10.6 %, h_reg* 8.4 %, h_push_new 1.6 % self), for 15.5 M misses
 and 29.5 M hits: ~430 instructions per miss including the hits under it.
 
+Side finding: 3330141 raised con-leche from 45.1–45.3 G to 46.5–47.6 G
+instructions (wall 1.72 → 1.75 s). Not yet explained.
+
 ## Serial phases before checking (c4d, `AITP_TIMING` prints, removed)
 
 Between "loaded" and the first checked declaration, one thread runs:
@@ -139,12 +144,12 @@ Inside `compact_arena` (aitp-dev, cumulative ms, 2 runs agree within 5 ms):
 | `fill_base_metas_parallel` | 8 | 68 | 164 |
 | total | | 362 | 873–905 |
 
-The mark sweep is the largest serial block (0.4 s of mathlib's ~1 s
-serial gap). The persistent set is the closure of roots plus the long-edge
-targets the loader pre-marked. A parallel closure with atomic bits would
-give the same set, but it reads the file-backed node slab out of order,
-where the serial sweep evicts as it goes. RSS has to be checked.
-
+The mark sweep was the largest serial block (0.4 s of mathlib's ~1 s
+serial gap). It now runs as a parallel closure with atomic bits: 125 ms on
+mathlib and 54 ms on cslib, with the same set. Each thread evicts a block's
+pages when it finishes the block. Without that, mathlib RSS rose from 890 to
+1170 MB. The persistent set is the closure of roots plus the long-edge
+targets the loader pre-marked. 
 The mathlib CPU timeline (0.25 s samples, 8 vCPU) shows ~1 core busy at
 1.0 s and 1.8 s and all 8 cores only from 2.07 s; the remaining 9 s is
 parallel checking.

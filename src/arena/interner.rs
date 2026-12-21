@@ -37,6 +37,98 @@ pub(crate) fn compact_min_nodes() -> usize {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn compact_mark_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |p| p.get()).min(8)
+}
+
+/// Close `bits` (one bit per node of the slab whose chunk base pointers start
+/// at `ptrs_addr`) under the child relation on `threads` threads. Every node
+/// set on entry is expanded by the thread that claims its block; every node
+/// set later is expanded by the thread whose `fetch_or` set it, so each node
+/// is expanded exactly once and the result is the same set as a serial pass.
+/// `evict` drops the pages of a node range once its block is done.
+#[cfg(target_os = "linux")]
+fn mark_closure_parallel(
+    bits: &mut [u64],
+    ptrs_addr: usize,
+    wide: &WideStore,
+    threads: usize,
+    evict: &(dyn Fn(usize, usize) + Sync),
+) {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    const ID_MASK: u64 = (1 << 31) - 1;
+    const BLOCK_WORDS: usize = CHUNK >> 6;
+    let init: Vec<u64> = bits.to_vec();
+    // SAFETY: `AtomicU64` has the layout of `u64`, and `bits` is borrowed
+    // mutably for the whole call, so these are the only accesses.
+    let abits: &[AtomicU64] =
+        unsafe { std::slice::from_raw_parts(bits.as_ptr().cast::<AtomicU64>(), bits.len()) };
+    let num_words = init.len();
+    let blocks = num_words.div_ceil(BLOCK_WORDS);
+    let next = AtomicUsize::new(0);
+    let init = init.as_slice();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let ptrs = ptrs_addr as *const *const u64;
+                let mut stack: Vec<u32> = Vec::new();
+                let set = |idx: usize, stack: &mut Vec<u32>| {
+                    let w = &abits[idx >> 6];
+                    let m = 1u64 << (idx & 63);
+                    if (w.load(Relaxed) & m) == 0 && (w.fetch_or(m, Relaxed) & m) == 0 {
+                        stack.push(idx as u32);
+                    }
+                };
+                let expand = |i: usize, stack: &mut Vec<u32>| {
+                    // SAFETY: `i` is a node index below the slab length.
+                    let word = unsafe { *(*ptrs.add(i >> CHUNK_BITS)).add(i & (CHUNK - 1)) };
+                    if (word >> 62) < 3 {
+                        set(((word >> 31) & ID_MASK) as usize - 1, stack);
+                        set((word & ID_MASK) as usize - 1, stack);
+                    } else if super::packed::is_wide(word) {
+                        match unpack(word, wide) {
+                            Node::Let(a, b, c) => {
+                                set(a.index(), stack);
+                                set(b.index(), stack);
+                                set(c.index(), stack);
+                            }
+                            Node::Proj(_, _, a) => set(a.index(), stack),
+                            Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
+                                set(a.index(), stack);
+                                set(b.index(), stack);
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                loop {
+                    let b = next.fetch_add(1, Relaxed);
+                    if b >= blocks {
+                        break;
+                    }
+                    let blk = blocks - 1 - b;
+                    let hi = ((blk + 1) * BLOCK_WORDS).min(num_words);
+                    for w_idx in (blk * BLOCK_WORDS..hi).rev() {
+                        let mut w = init[w_idx];
+                        while w != 0 {
+                            let bit = 63 - w.leading_zeros() as usize;
+                            w ^= 1u64 << bit;
+                            expand((w_idx << 6) | bit, &mut stack);
+                            while let Some(j) = stack.pop() {
+                                expand(j as usize, &mut stack);
+                            }
+                        }
+                    }
+                    // Most edges point down, so a finished block is rarely
+                    // read again: drop its pages as the serial sweep does.
+                    evict(blk * CHUNK, (blk + 1) * CHUNK);
+                }
+            });
+        }
+    });
+}
+
 /// A single large `mmap` slab: either anonymous (optionally 2 MiB THP-advised)
 /// or backed by an unnamed temporary file (`O_TMPFILE` on a real disk
 /// filesystem) so completed expression ranges can be evicted from RSS via
@@ -1449,6 +1541,15 @@ impl Arena {
                         evict_hi = c_start + 524_288;
                     }
                 }
+            } else if n >= (1 << 22) && compact_mark_threads() > 1 {
+                // Pages are evicted after the closure instead of during it.
+                mark_closure_parallel(
+                    &mut bits,
+                    self.nodes.ptrs.as_ptr() as usize,
+                    &self.wide,
+                    compact_mark_threads(),
+                    &|lo, hi| self.evict_nodes_range(lo, hi),
+                );
             } else {
                 let num_words = bits.len();
                 let node_ptrs = self.nodes.ptrs.as_slice();
