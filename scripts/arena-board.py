@@ -5,6 +5,7 @@
 
 Per metric (instructions, wall time, max RSS): the tests on which another
 checker with the same verdict is at least as good, worst ratio first."""
+import sys,json,glob,collections,statistics
 d=sys.argv[1]; N=int(sys.argv[2]) if len(sys.argv)>2 else 15
 R=collections.defaultdict(dict)
 for f in glob.glob(d+'/*.json'):
