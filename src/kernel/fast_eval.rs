@@ -1579,9 +1579,11 @@ impl Compiler {
             let Some(info) = kernel.structures.get(&Name::new(super::literal::STRING)) else {
                 return self.push_ir(Ir::Stuck);
             };
+            // A deferred `String` has them per worker (`with_fast_eval`).
             let is_valid_fields = kernel
                 .proof_fields
                 .get(&info.ctor)
+                .or_else(|| kernel.local_proof_fields.get(&info.ctor))
                 .is_some_and(|pf| pf.as_slice() == [false, true]);
             if info.num_params != 0 || info.fields != 2 || !is_valid_fields {
                 return self.push_ir(Ir::Stuck);
@@ -7184,6 +7186,18 @@ pub(super) fn closed_pair_key(a: ExprId, b: ExprId) -> (ExprId, ExprId) {
 impl Kernel {
     fn with_fast_eval<T>(&mut self, f: impl FnOnce(&mut Machine<'_>) -> T) -> T {
         debug_assert!(!self.in_fast_eval);
+        // A string literal compiles to `String.ofByteArray bytes proof` only
+        // when the constructor's proof fields are known, and the compiler
+        // sees the kernel read-only: a `String` loaded with deferred checks
+        // has none until asked. Without them every literal was stuck.
+        if self.format_v32
+            && let Some(ctor) = self
+                .structures
+                .get(&Name::new(super::literal::STRING))
+                .map(|info| info.ctor)
+        {
+            self.ensure_proof_fields(ctor);
+        }
         self.in_fast_eval = true;
         let mut boxed = self
             .fast_eval

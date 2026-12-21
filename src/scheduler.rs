@@ -148,11 +148,19 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
             );
         }
         if file_len >= FAST_SCAN_MIN {
-            let threads = std::env::var("AITP_THREADS")
+            let threads_env = std::env::var("AITP_THREADS")
                 .ok()
-                .and_then(|value| value.parse().ok())
+                .and_then(|value| value.parse::<usize>().ok());
+            let threads = threads_env
                 .unwrap_or_else(|| default_threads(file_len as usize, load_only()))
                 .max(1);
+            // As the line-by-line reader does for inputs of this size: start
+            // on one thread, and add workers if checking turns out slow.
+            let adaptive_threads = if threads_env.is_none() && threads == 1 && file_len >= (512 << 10) {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+            } else {
+                1
+            };
             let mut kernel = Kernel::default();
             kernel.disable_arena_index();
             kernel.defer_checks();
@@ -167,7 +175,7 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
                         return Ok(count);
                     }
                     let tasks = kernel.take_tasks();
-                    if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
+                    if let Some(failure) = check_tasks(&mut kernel, tasks, threads, adaptive_threads) {
                         return Err(failure);
                     }
                     return Ok(count);
