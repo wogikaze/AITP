@@ -74,6 +74,8 @@ equal 1.3 M / 1.8 M, heap clears 21.
 | `MADV_POPULATE_WRITE` on the metadata slab before the post-compaction fill (6 runs each, 2 A/B sets) | | | 4.28 (was 4.30), sys −0.3 s | 11.25 (was 11.38), sys −0.7 s | committed |
 | write proof-only nodes with `pwrite` instead of the shared mapping | | | 4.11 (map 4.19) | 11.12 (map 10.98) | identical nodes, sys unchanged (6.12 vs 6.18): dropped |
 | loader file slab striped over 4 MiB O_TMPFILEs (one inode lock each) | 0.725 (head 0.742) | 1.200 (1.228) | 4.02 (4.07), sys −0.55 s | 10.57 (10.71), sys −1.5 s | load 1.175 → 1.006 s (patch+ind 0.22 → 0.073 s), RSS unchanged: committed |
+| `MADV_POPULATE_WRITE` on a proof's metadata pages (≥ 2048 nodes) before its lazy fill (8 runs each, 2 sets) | 0.708 (0.687) | 1.167 (1.170) | 4.18 (4.27) | 11.03 (11.31), sys −0.5 s | the remaining `wp_page_copy` (0.5 CPU-s) was the per-task fill during checking: committed |
+| dynamic block scheduling for `classify_fast_consts` | | | 18 ms (same) | 44 ms (42 ms) | no gain: dropped |
 
 ### fast_eval open disproof (3330141)
 

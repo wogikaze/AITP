@@ -2642,6 +2642,38 @@ impl Arena {
         });
     }
 
+    /// The whole pages of anonymous metadata covering `start..end`, if any.
+    #[cfg(target_os = "linux")]
+    fn anon_metas_pages(&self, start: usize, end: usize) -> Option<(usize, usize)> {
+        let slab = self.metas.bulk_slabs.last()?;
+        if self.base.is_some()
+            || slab.file_backed
+            || end > contiguous_prefix(&self.metas.ptrs, self.metas.len)
+        {
+            return None;
+        }
+        let base = self.metas.ptrs[0] as usize;
+        let lo = (base + start * 4).next_multiple_of(4096);
+        let hi = (base + end * 4) & !4095;
+        (hi > lo).then_some((lo, hi))
+    }
+
+    /// [`Self::fill_base_metas_range`] for a proof about to be checked: its
+    /// metadata pages are made writable first when there are several, for
+    /// the reason [`Self::populate_metas_parallel`] gives.
+    pub(crate) fn fill_proof_metas(&self, start: usize, end: usize) {
+        #[cfg(target_os = "linux")]
+        if end.saturating_sub(start) >= 2048
+            && let Some((lo, hi)) = self.anon_metas_pages(start, end)
+        {
+            const MADV_POPULATE_WRITE: i32 = 23;
+            unsafe {
+                let _ = madvise(lo as *mut std::ffi::c_void, hi - lo, MADV_POPULATE_WRITE);
+            }
+        }
+        self.fill_base_metas_range(start, end);
+    }
+
     /// Make the anonymous metadata pages of `start..end` writable before the
     /// fill. The fill reads a slot before writing it, so an untouched page
     /// would first map the (huge) zero page and then take a copy-on-write
@@ -2650,16 +2682,7 @@ impl Arena {
         #[cfg(target_os = "linux")]
         {
             const MADV_POPULATE_WRITE: i32 = 23;
-            let Some(slab) = self.metas.bulk_slabs.last() else { return };
-            if slab.file_backed || end > contiguous_prefix(&self.metas.ptrs, self.metas.len) {
-                return;
-            }
-            let base = self.metas.ptrs[0] as usize;
-            let lo = (base + start * 4).next_multiple_of(4096);
-            let hi = (base + end * 4) & !4095;
-            if hi <= lo {
-                return;
-            }
+            let Some((lo, hi)) = self.anon_metas_pages(start, end) else { return };
             let workers = std::thread::available_parallelism().map_or(1, |p| p.get()).min(8);
             let step = ((hi - lo).div_ceil(workers)).next_multiple_of(2 << 20);
             std::thread::scope(|scope| {

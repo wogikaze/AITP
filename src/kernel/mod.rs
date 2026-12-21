@@ -170,7 +170,7 @@ impl Seed {
 
     /// See [`Arena::fill_base_metas_range`].
     pub(crate) fn fill_arena_metas_range(&self, start: usize, end: usize) {
-        self.arena.fill_base_metas_range(start, end);
+        self.arena.fill_proof_metas(start, end);
     }
 
     pub(crate) fn arena_nodes(&self) -> usize {
