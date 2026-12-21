@@ -71,6 +71,8 @@ equal 1.3 M / 1.8 M, heap clears 21.
 | init on 8 threads (file ≥ 256 MB, was ≥ 512 MB) | 16.26 / 0.69–0.73 s (was 0.77–0.80) | | | | same instructions, RSS 210 → 415 MB: committed |
 | parallel reachability mark in compaction (3 runs each, aitp-dev) | 16.27 / 0.70 | 30.51 / 1.18 | 100.62 / 4.33 (serial 4.47) | 279.78 / 11.55 (serial 11.81) | same persistent set (count + hash), mark 395 → 125 ms, RSS unchanged: committed |
 | parallel `classify_fast_consts` in `seed` (3 runs each) | 16.21 / 0.68 | 30.53 / 1.15 | 100.53 / 4.18 (serial 4.23) | 279.79 / 11.06 (serial 11.27) | same classes (hash): committed |
+| `MADV_POPULATE_WRITE` on the metadata slab before the post-compaction fill (6 runs each, 2 A/B sets) | | | 4.28 (was 4.30), sys −0.3 s | 11.25 (was 11.38), sys −0.7 s | committed |
+| write proof-only nodes with `pwrite` instead of the shared mapping | | | 4.11 (map 4.19) | 11.12 (map 10.98) | identical nodes, sys unchanged (6.12 vs 6.18): dropped |
 
 ### fast_eval open disproof (3330141)
 
@@ -160,6 +162,23 @@ thread-local level table, so workers return the level and the main thread
 decides. The class table hash is identical; `seed` takes 114 ms on mathlib
 and 58 ms on cslib. `finalize_fast_const_hints` (55 ms on mathlib) is
 still serial.
+
+### Kernel time (mathlib, cpu-clock with kernel stacks, `kptr_restrict=0`)
+
+sys is ~7 CPU-s of ~87: page faults 5.1 s, dirty-folio locking 1.4 s, zap
+(`MADV_DONTNEED`) 0.5 s, munmap 0.3 s. By caller:
+
+| caller | kind | CPU-s |
+|---|---|---|
+| loader node writes into the O_TMPFILE `MAP_SHARED` slab | `folio_mark_dirty` spinlock (one inode lock, contended) | 1.23 |
+| `fill_base_metas_range` / `ensure_base_meta` | `wp_page_copy`: read maps the huge zero page, then the write takes a 4K COW fault | 1.1 + 0.35 lock |
+| compaction rewrite (closure) | `do_shared_fault` on the new proof-only file slab, then zap | 0.97 + 0.71 |
+| loader (closure) | `do_shared_fault` | 0.70 |
+| `scan_chunk_direct` | `do_shared_fault` | 0.60 |
+
+Between 0.8 and 1.2 s (end of the load) 3470 of 4246 samples are in the
+kernel, 2339 of them dirtying folios: that is the ~0.3 s low-CPU window at
+the end of loading. THP on the VM is `madvise`, `use_zero_page=1`.
 
 The mathlib CPU timeline (0.25 s samples, 8 vCPU) shows ~1 core busy at
 1.0 s and 1.8 s and all 8 cores only from 2.07 s; the remaining 9 s is

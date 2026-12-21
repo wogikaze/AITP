@@ -2569,6 +2569,7 @@ impl Arena {
             self.fill_base_metas_range(start, end);
             return;
         }
+        self.populate_metas_parallel(start, end);
         // Pre-fill the prelude sequentially so early tiles are ready before
         // workers fan out, then run a lock-free parallel pass that defers any
         // cross-tile unready child rather than recursing across threads.
@@ -2601,6 +2602,41 @@ impl Arena {
                 });
             }
         });
+    }
+
+    /// Make the anonymous metadata pages of `start..end` writable before the
+    /// fill. The fill reads a slot before writing it, so an untouched page
+    /// would first map the (huge) zero page and then take a copy-on-write
+    /// fault, which also loses the huge page.
+    fn populate_metas_parallel(&self, start: usize, end: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            const MADV_POPULATE_WRITE: i32 = 23;
+            let Some(slab) = self.metas.bulk_slabs.last() else { return };
+            if slab.file_backed || end > contiguous_prefix(&self.metas.ptrs, self.metas.len) {
+                return;
+            }
+            let base = self.metas.ptrs[0] as usize;
+            let lo = (base + start * 4).next_multiple_of(4096);
+            let hi = (base + end * 4) & !4095;
+            if hi <= lo {
+                return;
+            }
+            let workers = std::thread::available_parallelism().map_or(1, |p| p.get()).min(8);
+            let step = ((hi - lo).div_ceil(workers)).next_multiple_of(2 << 20);
+            std::thread::scope(|scope| {
+                let mut a = lo;
+                while a < hi {
+                    let b = (a + step).min(hi);
+                    scope.spawn(move || unsafe {
+                        let _ = madvise(a as *mut std::ffi::c_void, b - a, MADV_POPULATE_WRITE);
+                    });
+                    a = b;
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (start, end);
     }
 
     /// Compute metadata linearly over `start..end` of an unindexed base arena.
