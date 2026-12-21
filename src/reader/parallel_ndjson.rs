@@ -152,6 +152,16 @@ impl WorkerScratch {
     }
 }
 
+/// Set when a line is certainly malformed (not JSON, or a literal of the
+/// wrong shape): the export is rejected without the line-by-line reader
+/// loading and checking everything before that line again.
+static MALFORMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cold]
+fn malformed() {
+    MALFORMED.store(true, Ordering::Relaxed);
+}
+
 struct ChunkScanResult {
     ok: bool,
     /// Absolute file offset of the line being parsed by the non-pure paths.
@@ -1673,14 +1683,14 @@ fn parse_line_fallback(
 
     u64_pool.clear();
     let Some(scanned) = scan_into(line, u64_pool) else {
-        let val: Value = serde_json::from_slice(line).map_err(|_| ())?;
+        let val: Value = serde_json::from_slice(line).map_err(|_| malformed())?;
         let obj = val.as_object().ok_or(())?;
         if let Some(id_v) = obj.get("ie")
             && obj.len() == 2
             && let Some(s_v) = obj.get("strVal")
         {
             let id = u32::try_from(id_v.as_u64().ok_or(())?).map_err(|_| ())?;
-            let s = s_v.as_str().ok_or(())?;
+            let s = s_v.as_str().ok_or_else(malformed)?;
             let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
             let slen = u32::try_from(s.len()).map_err(|_| ())?;
             out.str_bytes.extend_from_slice(s.as_bytes());
@@ -1699,7 +1709,7 @@ fn parse_line_fallback(
             && let Some(b_v) = obj.get("byteArrayVal")
         {
             let id = u32::try_from(id_v.as_u64().ok_or(())?).map_err(|_| ())?;
-            let s = b_v.as_str().ok_or(())?;
+            let s = b_v.as_str().ok_or_else(malformed)?;
             let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
             let slen = u32::try_from(s.len()).map_err(|_| ())?;
             out.str_bytes.extend_from_slice(s.as_bytes());
@@ -2602,6 +2612,9 @@ fn load_parallel_file_with(
     let t_unmap1 = Instant::now();
 
     if aborted.load(Ordering::Relaxed) != 0 {
+        if MALFORMED.load(Ordering::Relaxed) {
+            return Err(Error::new("malformed export line".to_owned()));
+        }
         if timing {
             eprintln!("[aitp load_timing] fallback: direct scan aborted");
         }
@@ -2975,7 +2988,7 @@ fn load_parallel_file_with(
                         )
                     };
                     let Some(lit) = ByteArrayLit::from_hex(s) else {
-                        return Ok(None);
+                        return Err(Error::new("malformed byteArrayVal literal".to_owned()));
                     };
                     unsafe {
                         writer.write_one(p.ie as usize, Node::ByteArray(lit));
@@ -2998,12 +3011,9 @@ fn load_parallel_file_with(
             }
         }
     }
-    let max_name_raw = resolved_names
-        .iter()
-        .map(|n| n.raw() as usize)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    // Not the maximum over `resolved_names`: slots of unneeded names are
+    // uninitialized, and garbage there sized this bitmap by up to 512 MiB.
+    let max_name_raw = max_name_bound.max(1);
     let ref_bits: Vec<std::sync::atomic::AtomicU64> = (0..max_name_raw.div_ceil(64))
         .map(|_| std::sync::atomic::AtomicU64::new(0))
         .collect();

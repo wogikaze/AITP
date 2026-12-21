@@ -89,7 +89,7 @@ pub fn set_size_hint(bytes: u64) {
 /// loader (with at least two workers): even a few MB load several times
 /// faster than through the line-by-line reader, which also checks nothing
 /// until the whole export is read.
-const FAST_SCAN_MIN: u64 = 1 << 20;
+const FAST_SCAN_MIN: u64 = 200 << 10;
 
 /// Bytes of export per expression node, rounded down (mathlib: about 59).
 const BYTES_PER_NODE: u64 = 56;
