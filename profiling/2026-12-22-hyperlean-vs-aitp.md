@@ -125,8 +125,39 @@ is 0.21 G of init). Same conditions as above, changes cumulative:
 | rule table 512 -> 16 K entries (direct-mapped) | 14.40 | 27.00 | 39.25 | 32.26 |
 | threshold 256 -> 32 | 13.71 | 26.45 | 38.18 | 31.37 |
 
-8 threads, 3 runs, medians, still without PGO: init 17.16 -> 15.73 G, 0.80 ->
-0.73 s, 556 -> 495 MiB; con-leche 39.08 -> 34.88 G, 1.74 -> 1.56 s, 712 -> 637
-MiB; std 30.10 -> 28.36 G (wall too noisy). 455 small tests: verdicts equal to
-the base. Open: the PGO build, and whether values built on fresh locals of a
-dummy type may stay in the memos (hyperlean switches memoization off instead).
+That version was unsound. Rule parameters had the type `Prop`, so terms of a
+type parameter were proofs, equal by proof irrelevance, and a stuck K cast got a
+rule reducing it (`tests/derived_rules`: `derive-wip` and the last row above both
+accept the false statement and reject the true one). hyperlean uses `Prop` too,
+but turns K, eta and memos off while deriving. Fixes on `derive-fix`:
+
+- Parameters have a type of which nothing can be inferred; a reduction that
+  needs it is stuck. No measurable cost.
+- Speculations count unfolds and derive rules too (20-30 % of all unfolds): -3..-7 %.
+- Native `Nat` operations stay folded in rules. Unfolded, `Nat.div x y` became
+  `Nat.div.go`, counting in unary on literals: std and cedar did not finish.
+- No rules for their auxiliary definitions (`Nat.ble._f`): a fire is one step,
+  so a speculation counted much further before running out (cedar hung).
+
+Prototype with tunables, conditions as above: init 12.74, std 24.98, cedar
+35.81, con-leche 28.72 (hyperlean 13.03, 24.28, 33.96, 28.06). Thresholds 2-32
+are within 3 %; 32 is best. Structure splits are worth <= 1 % and were left out.
+
+PGO, 8 threads, `cbe0449` -> `4dd73ca`, medians (3 runs; last three tests 2):
+
+| | G instructions | hyperlean | wall s | RSS MiB |
+|---|---:|---:|---:|---:|
+| init | 15.19 -> 12.47 (-18 %) | 11.65 | 0.83 -> 0.64 | 553 -> 416 |
+| std | 26.60 -> 23.25 (-13 %) | 21.81 | 1.34 -> 1.13 | 603 -> 447 |
+| con-leche | 34.71 -> 28.44 (-18 %) | 25.22 | 1.78 -> 1.52 | 703 -> 531 |
+| cedar | 37.35 -> 33.16 (-11 %) | 30.54 | 1.99 -> 1.73 | 700 -> 546 |
+| navier-stokes-euler | 61.26 -> 59.12 (-3.5 %) | 55.24 | 3.26 -> 2.97 | 564 -> 528 |
+| cslib | 98.60 -> 93.72 (-5 %) | 86.30 | 4.77 -> 4.58 | 653 -> 636 |
+| mathlib | 271.6 -> 265.7 (-2 %) | 261.7 | 12.55 -> 12.62 | 1251 -> 1236 |
+
+reachability and init-prelude are unchanged. In hyperlean itself the rules are
+worth 2.7 % on mathlib and navier-stokes-euler and 5.6 % on cslib, so little is
+left there. Checks: 442 small Arena tests correct; every fire compared with
+the plain unfolding (3000 steps) on init, std and con-leche: 1,919,979 equal, 0
+different, 132 undecided. On cedar that check mode itself rejects
+`pe_datetime_toTime` (no difference reported; the normal build accepts it).
