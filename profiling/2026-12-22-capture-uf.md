@@ -128,3 +128,14 @@ Instructions do not depend on the worker count (non-PGO, con-leche: 1 / 2 / 4 /
 remove. The gap is engine work: evaluation (`h_eval_miss` self 15.7 % on
 cedar), conversion (`h_eq_after_miss` 39 % inclusive) and capture (`h_capture_mask32`
 6 %).
+
+## cedar counters (`--features profile`, 1 worker, `38afb15`)
+
+steps 57.0 M; beta 19.95 M; delta 4.49 M (unfold 3.19 M); iota 0.84 M;
+nat 2.80 M. Caches (hit %): eval 63.9 (36.0 M misses), ty 49.8 (17.8 M
+misses), core 39.3 (9.9 M), equal 27.6 (4.5 M), wh 20.4 (3.9 M), delta 9.6
+(4.1 M), checked_binders 20.4 (2.2 M). About 1100 instructions per eval miss
+overall; eval misses (36 M) and type misses (17.8 M) are where the volume is,
+and the low wh / delta hit rates mean unfolding results are rarely reused.
+Next measurement: per-miss-kind instruction cost (eval of App / Lam / Pi /
+Const; type of App vs Lam) to see which kind a cheaper path could cover.
