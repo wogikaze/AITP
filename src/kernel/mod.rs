@@ -1614,6 +1614,21 @@ impl Kernel {
         }
     }
 
+    /// Mark the names of an unsafe inductive (its type, constructors and
+    /// recursors) so that safe declarations may not refer to them.
+    pub(super) fn mark_unsafe_names(&mut self, names: impl IntoIterator<Item = Name>) {
+        let names: Vec<Name> = names.into_iter().collect();
+        {
+            let set = Arc::make_mut(&mut self.unsafe_constants);
+            for &name in &names {
+                set.insert(name);
+            }
+        }
+        for name in names {
+            self.sync_fast_const(name);
+        }
+    }
+
     pub(crate) fn add_untrusted(
         &mut self,
         name: Name,

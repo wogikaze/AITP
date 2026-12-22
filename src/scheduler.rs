@@ -229,9 +229,12 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
             return Ok(0);
         }
         line += 1;
-        if !first.iter().all(u8::is_ascii_whitespace) {
-            break;
+        if first.iter().all(u8::is_ascii_whitespace) {
+            return Err(Error::new(format!(
+                "line {line}: unexpected blank line in export"
+            )));
         }
+        break;
     }
 
     let mut kernel = Kernel::default();
@@ -257,6 +260,26 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
         kernel.defer_checks();
     }
     let mut count = 0;
+    // lean4export 3.1 exports may start with a UTF-8 BOM; the official
+    // 4.36 checker accepts it, while the 4.38 checker rejects it. Match the
+    // format's checker: accept the BOM only for 3.1.0.
+    if first.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let version = json::from_slice(&first[3..])
+            .ok()
+            .and_then(|v| {
+                v.get("meta")
+                    .and_then(|m| m.get("format"))
+                    .and_then(|f| f.get("version"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            });
+        if version.as_deref() != Some("3.1.0") {
+            return Err(Error::new(format!(
+                "line {line}: unexpected byte order mark in export"
+            )));
+        }
+        first.drain(..3);
+    }
     if let Ok(header) = json::from_slice(&first)
         && let Some(meta) = header.get("meta")
     {
@@ -306,7 +329,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                 }
             }
             if bytes.iter().all(u8::is_ascii_whitespace) {
-                return Ok(false);
+                return Err(at_line("unexpected blank line in export".into()));
             }
             let decode = diag::enter(Phase::Decode, 0, 0);
             let record = json::from_slice(bytes).map_err(|err| at_line(err.to_string()))?;
@@ -491,10 +514,6 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                                     count: &mut usize|
              -> Result<()> {
                 *number += 1;
-                if line_bytes.is_empty() {
-                    diag::read_bytes(1, *number as u64);
-                    return Ok(());
-                }
                 if fast_scan {
                     let checkpoint = kernel.checkpoint();
                     kernel.set_line(*number);

@@ -526,12 +526,13 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
     let num_indices = idx_usize(&ty["numIndices"])?;
     let type_name = idx_u32(&ty["name"])?;
     let type_params = idx_arr(&ty["levelParams"])?;
-    if ty["isUnsafe"].as_bool() != Some(false) || idx_arr(&ty["all"])? != [type_name] {
+    let is_unsafe = ty["isUnsafe"].as_bool()?;
+    if idx_arr(&ty["all"])? != [type_name] {
         return None;
     }
     let mut constructors = Vec::with_capacity(ctors.len());
     for (i, ctor) in ctors.iter().enumerate() {
-        if ctor["isUnsafe"].as_bool() != Some(false)
+        if ctor["isUnsafe"].as_bool() != Some(is_unsafe)
             || idx_usize(&ctor["numParams"])? != num_params
             || idx_usize(&ctor["cidx"])? != i
             || idx_u32(&ctor["induct"])? != type_name
@@ -540,9 +541,6 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
             return None;
         }
         let fields = idx_usize(&ctor["numFields"])?;
-        if fields > 512 {
-            return None;
-        }
         constructors.push((idx_u32(&ctor["name"])?, idx_u32(&ctor["type"])?, fields));
     }
     if idx_arr(&ty["ctors"])?
@@ -552,7 +550,7 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
         return None;
     }
     let rec = &recs[0];
-    if rec["isUnsafe"].as_bool() != Some(false)
+    if rec["isUnsafe"].as_bool() != Some(is_unsafe)
         || idx_usize(&rec["numParams"])? != num_params
         || idx_usize(&rec["numIndices"])? != num_indices
         || rec["numMotives"].as_u64() != Some(1)
@@ -599,6 +597,7 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
         rec_k: rec["k"].as_bool()?,
         rec_rules,
         flags,
+        is_unsafe,
         prechecked: None,
     })
 }

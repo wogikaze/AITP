@@ -39,7 +39,7 @@ use crate::{
     hash::{HashMap, HashSet},
     kernel::{
         Kernel,
-        inductive::{SimpleInductive, SimpleRecursor},
+        inductive::{InductiveFlags, SimpleInductive, SimpleRecursor},
     },
     reader::loader::{
         CompactRawName, FastDeclKind, FileBytes, ParamsCache, RawNameSlab, RawSimpleInductive,
@@ -62,6 +62,16 @@ use susz::read::{
 };
 
 const INLINE_NAT_LIMIT: u64 = 1u64 << 63;
+
+fn map_susz_flags(flags: Option<susz::read::IndFlags>) -> Option<InductiveFlags> {
+    flags.map(|f| InductiveFlags {
+        is_impredicative: f.is_impredicative,
+        is_k: f.is_k,
+        has_projections: f.has_projections,
+        has_eta: f.has_eta,
+        has_large_elim: f.has_large_elim,
+    })
+}
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::new(msg.into())
@@ -666,6 +676,7 @@ struct OwnedIndType {
     all: Vec<u32>,
     ctors: Vec<u32>,
     num_nested: u64,
+    flags: Option<InductiveFlags>,
     is_unsafe: bool,
 }
 
@@ -774,7 +785,7 @@ impl SuszFastVisit {
             return None;
         }
         let ty = &ind.types[0];
-        if ty.num_nested != 0 || ty.is_unsafe {
+        if ty.num_nested != 0 {
             return None;
         }
         let num_params = usize::try_from(ty.num_params).ok()?;
@@ -792,7 +803,7 @@ impl SuszFastVisit {
         let mut constructors = Vec::with_capacity(ind.ctors.len());
         let mut ty_ctors_iter = ty.ctors.iter();
         for (i, ctor) in ind.ctors.iter().enumerate() {
-            if ctor.is_unsafe
+            if ctor.is_unsafe != ty.is_unsafe
                 || usize::try_from(ctor.num_params).ok()? != num_params
                 || usize::try_from(ctor.cidx).ok()? != i
                 || ctor.induct != type_name
@@ -801,9 +812,6 @@ impl SuszFastVisit {
                 return None;
             }
             let fields = usize::try_from(ctor.num_fields).ok()?;
-            if fields > 512 {
-                return None;
-            }
             if ty_ctors_iter.next() != Some(ctor.head.name) {
                 return None;
             }
@@ -814,7 +822,7 @@ impl SuszFastVisit {
         }
 
         let rec = &ind.recs[0];
-        if rec.is_unsafe
+        if rec.is_unsafe != ty.is_unsafe
             || usize::try_from(rec.num_params).ok()? != num_params
             || usize::try_from(rec.num_indices).ok()? != num_indices
             || rec.num_motives != 1
@@ -860,7 +868,8 @@ impl SuszFastVisit {
             rec_ty: rec.head.ty,
             rec_k: rec.k,
             rec_rules,
-            flags: None,
+            flags: map_susz_flags(ty.flags),
+            is_unsafe: ty.is_unsafe,
             prechecked: None,
         }))
     }
@@ -883,6 +892,7 @@ impl SuszFastVisit {
                 all,
                 ctors,
                 num_nested: ty.num_nested,
+                flags: map_susz_flags(ty.flags),
                 is_unsafe: ty.is_unsafe,
             });
         }
@@ -1238,7 +1248,7 @@ fn register_owned_simple_inductive(
     let type_name = resolved_names[ty.head.name as usize];
     let type_params = resolve_name_vec(&ty.head.params, resolved_names);
     let type_expr = ExprId::from_raw(ty.head.ty + 1).unwrap();
-    if ty.is_unsafe || resolve_name_vec(&ty.all, resolved_names) != [type_name] {
+    if resolve_name_vec(&ty.all, resolved_names) != [type_name] {
         return Err(invalid("invalid enumeration metadata"));
     }
     let mut constructors = Vec::with_capacity(ind.ctors.len());
@@ -1246,7 +1256,7 @@ fn register_owned_simple_inductive(
         let ctor_name = resolved_names[ctor.head.name as usize];
         let ctor_params = resolve_name_vec(&ctor.head.params, resolved_names);
         let ctor_ty = ExprId::from_raw(ctor.head.ty + 1).unwrap();
-        if ctor.is_unsafe
+        if ctor.is_unsafe != ty.is_unsafe
             || to_usize(ctor.num_params)? != num_params
             || to_usize(ctor.cidx)? != i
             || resolved_names[ctor.induct as usize] != type_name
@@ -1255,9 +1265,6 @@ fn register_owned_simple_inductive(
             return Err(invalid("invalid enumeration constructor metadata"));
         }
         let fields = to_usize(ctor.num_fields)?;
-        if fields > 512 {
-            return Err(invalid("unsupported: more than 512 constructor fields"));
-        }
         constructors.push((ctor_name, ctor_ty, fields));
     }
     if resolve_name_vec(&ty.ctors, resolved_names)
@@ -1271,7 +1278,7 @@ fn register_owned_simple_inductive(
         let rec_name = resolved_names[rec.head.name as usize];
         let rec_params = resolve_name_vec(&rec.head.params, resolved_names);
         let rec_ty = ExprId::from_raw(rec.head.ty + 1).unwrap();
-        if rec.is_unsafe
+        if rec.is_unsafe != ty.is_unsafe
             || to_usize(rec.num_params)? != num_params
             || to_usize(rec.num_indices)? != num_indices
             || rec.num_motives != 1
@@ -1305,7 +1312,8 @@ fn register_owned_simple_inductive(
         ty: type_expr,
         constructors,
         recursors,
-        flags: None,
+        flags: ty.flags,
+        is_unsafe: ty.is_unsafe,
     })
 }
 
@@ -1322,13 +1330,14 @@ fn register_owned_grouped_inductive(
         .iter()
         .map(|ty| resolved_names[ty.head.name as usize])
         .collect();
+    let block_unsafe = ind.types.first().is_some_and(|ty| ty.is_unsafe);
     let mut block = Vec::with_capacity(ind.types.len());
     let mut total = 0usize;
     for ty in &ind.types {
         let type_name = resolved_names[ty.head.name as usize];
         let type_params = resolve_name_vec(&ty.head.params, resolved_names);
         let type_expr = ExprId::from_raw(ty.head.ty + 1).unwrap();
-        if ty.is_unsafe || resolve_name_vec(&ty.all, resolved_names) != members {
+        if ty.is_unsafe != block_unsafe || resolve_name_vec(&ty.all, resolved_names) != members {
             return Err(invalid("invalid inductive block membership"));
         }
         let num_params = to_usize(ty.num_params)?;
@@ -1340,7 +1349,7 @@ fn register_owned_grouped_inductive(
             let ctor_name = resolved_names[ctor.head.name as usize];
             let ctor_params = resolve_name_vec(&ctor.head.params, resolved_names);
             let ctor_ty = ExprId::from_raw(ctor.head.ty + 1).unwrap();
-            if ctor.is_unsafe
+            if ctor.is_unsafe != block_unsafe
                 || to_usize(ctor.num_params)? != num_params
                 || to_usize(ctor.cidx)? != constructors.len()
                 || ctor_params != type_params
@@ -1366,7 +1375,8 @@ fn register_owned_grouped_inductive(
                 num_indices: to_usize(ty.num_indices)?,
                 constructors,
                 recursors: Vec::new(),
-                flags: None,
+                flags: ty.flags,
+                is_unsafe: block_unsafe,
             },
             to_usize(ty.num_nested)?,
         ));
@@ -1379,7 +1389,7 @@ fn register_owned_grouped_inductive(
         let rec_name = resolved_names[rec.head.name as usize];
         let rec_params = resolve_name_vec(&rec.head.params, resolved_names);
         let rec_ty = ExprId::from_raw(rec.head.ty + 1).unwrap();
-        if rec.is_unsafe
+        if rec.is_unsafe != block_unsafe
             || resolve_name_vec(&rec.all, resolved_names) != members
             || to_usize(rec.num_motives)? != ind.recs.len()
             || to_usize(rec.num_params)? != block[0].0.num_params
@@ -2486,11 +2496,15 @@ impl<'a> ChunkScanner<'a> {
             if reflexive {
                 self.boolean()?;
             }
-            if flagged {
-                for _ in 0..5 {
-                    self.boolean()?;
+            let flags = if flagged {
+                let mut f = [false; 5];
+                for slot in &mut f {
+                    *slot = self.boolean()?;
                 }
-            }
+                Some(susz::read::IndFlags::from_array(f))
+            } else {
+                None
+            };
             types.push(OwnedIndType {
                 head: OwnedHead { name, params, ty },
                 num_params,
@@ -2498,6 +2512,7 @@ impl<'a> ChunkScanner<'a> {
                 all,
                 ctors,
                 num_nested,
+                flags: map_susz_flags(flags),
                 is_unsafe,
             });
         }
@@ -2711,7 +2726,7 @@ fn try_simple_from_owned(ind: &OwnedInductive) -> Option<Box<RawSimpleInductive>
         return None;
     }
     let ty = &ind.types[0];
-    if ty.num_nested != 0 || ty.is_unsafe {
+    if ty.num_nested != 0 {
         return None;
     }
     let num_params = usize::try_from(ty.num_params).ok()?;
@@ -2723,7 +2738,7 @@ fn try_simple_from_owned(ind: &OwnedInductive) -> Option<Box<RawSimpleInductive>
     let params = ty.head.params.clone();
     let mut constructors = Vec::with_capacity(ind.ctors.len());
     for (i, ctor) in ind.ctors.iter().enumerate() {
-        if ctor.is_unsafe
+        if ctor.is_unsafe != ty.is_unsafe
             || usize::try_from(ctor.num_params).ok()? != num_params
             || usize::try_from(ctor.cidx).ok()? != i
             || ctor.induct != type_name
@@ -2744,7 +2759,7 @@ fn try_simple_from_owned(ind: &OwnedInductive) -> Option<Box<RawSimpleInductive>
         return None;
     }
     let rec = &ind.recs[0];
-    if rec.is_unsafe
+    if rec.is_unsafe != ty.is_unsafe
         || usize::try_from(rec.num_params).ok()? != num_params
         || usize::try_from(rec.num_indices).ok()? != num_indices
         || rec.num_motives != 1
@@ -2771,7 +2786,8 @@ fn try_simple_from_owned(ind: &OwnedInductive) -> Option<Box<RawSimpleInductive>
         rec_ty: rec.head.ty,
         rec_k: rec.k,
         rec_rules,
-        flags: None,
+        flags: ty.flags,
+        is_unsafe: ty.is_unsafe,
         prechecked: None,
     }))
 }
@@ -3584,6 +3600,8 @@ fn check_susz_fast_inner(
     let t0 = Instant::now();
     let load_span = crate::profiler::enter_span("load_susz");
 
+    let format_v32 = file.section(susz::format::SEC_FLAGS).is_some();
+    kernel.set_format_v32(format_v32);
     kernel.disable_arena_index();
     kernel.defer_checks();
 
@@ -3619,6 +3637,7 @@ fn check_susz_fast_inner(
             // Parallel attempt may have written part of the arena; the kernel
             // was a fresh default at entry, so reset and redo serially.
             *kernel = Kernel::default();
+            kernel.set_format_v32(format_v32);
             kernel.disable_arena_index();
             kernel.defer_checks();
         }
@@ -4180,6 +4199,7 @@ fn check_susz_fast_inner(
         drop(load_span);
         *kernel = Kernel::default();
         let file = File::open(&bytes[..]).map_err(susz_failure)?;
+        kernel.set_format_v32(file.section(susz::format::SEC_FLAGS).is_some());
         let file: File<'static> = unsafe { std::mem::transmute(file) };
         return check_susz_fast_inner(bytes, backing_file, file, kernel, threads, skip_checks, true);
     }
@@ -4993,13 +5013,13 @@ impl SuszVisit<'_> {
         let num_params = to_usize(ty.num_params)?;
         let num_indices = to_usize(ty.num_indices)?;
         let (type_name, type_params, type_expr) = self.head(&ty.head);
-        if ty.is_unsafe || self.resolve_names(ty.all) != [type_name] {
+        if self.resolve_names(ty.all) != [type_name] {
             return Err(invalid("invalid enumeration metadata"));
         }
         let mut constructors = Vec::with_capacity(ind.ctors.len());
         for (i, ctor) in ind.ctors.iter().enumerate() {
             let (ctor_name, ctor_params, ctor_ty) = self.head(&ctor.head);
-            if ctor.is_unsafe
+            if ctor.is_unsafe != ty.is_unsafe
                 || to_usize(ctor.num_params)? != num_params
                 || to_usize(ctor.cidx)? != i
                 || self.names[ctor.induct as usize] != type_name
@@ -5008,9 +5028,6 @@ impl SuszVisit<'_> {
                 return Err(invalid("invalid enumeration constructor metadata"));
             }
             let fields = to_usize(ctor.num_fields)?;
-            if fields > 512 {
-                return Err(invalid("unsupported: more than 512 constructor fields"));
-            }
             constructors.push((ctor_name, ctor_ty, fields));
         }
         if self
@@ -5023,7 +5040,7 @@ impl SuszVisit<'_> {
         let mut recursors = Vec::with_capacity(ind.recs.len());
         for rec in &ind.recs {
             let (rec_name, rec_params, rec_ty) = self.head(&rec.head);
-            if rec.is_unsafe
+            if rec.is_unsafe != ty.is_unsafe
                 || to_usize(rec.num_params)? != num_params
                 || to_usize(rec.num_indices)? != num_indices
                 || rec.num_motives != 1
@@ -5057,7 +5074,8 @@ impl SuszVisit<'_> {
             ty: type_expr,
             constructors,
             recursors,
-            flags: None,
+            flags: map_susz_flags(ty.flags),
+            is_unsafe: ty.is_unsafe,
         })
     }
 
@@ -5070,11 +5088,12 @@ impl SuszVisit<'_> {
             .iter()
             .map(|ty| self.names[ty.head.name as usize])
             .collect();
+        let block_unsafe = ind.types.first().is_some_and(|ty| ty.is_unsafe);
         let mut block = Vec::with_capacity(ind.types.len());
         let mut total = 0usize;
         for ty in &ind.types {
             let (type_name, type_params, type_expr) = self.head(&ty.head);
-            if ty.is_unsafe || self.resolve_names(ty.all) != members {
+            if ty.is_unsafe != block_unsafe || self.resolve_names(ty.all) != members {
                 return Err(invalid("invalid inductive block membership"));
             }
             let num_params = to_usize(ty.num_params)?;
@@ -5084,7 +5103,7 @@ impl SuszVisit<'_> {
                     continue;
                 }
                 let (ctor_name, ctor_params, ctor_ty) = self.head(&ctor.head);
-                if ctor.is_unsafe
+                if ctor.is_unsafe != block_unsafe
                     || to_usize(ctor.num_params)? != num_params
                     || to_usize(ctor.cidx)? != constructors.len()
                     || ctor_params != type_params
@@ -5110,7 +5129,8 @@ impl SuszVisit<'_> {
                     num_indices: to_usize(ty.num_indices)?,
                     constructors,
                     recursors: Vec::new(),
-                    flags: None,
+                    flags: map_susz_flags(ty.flags),
+                    is_unsafe: block_unsafe,
                 },
                 to_usize(ty.num_nested)?,
             ));
@@ -5121,7 +5141,7 @@ impl SuszVisit<'_> {
         let mut recursors = Vec::with_capacity(ind.recs.len());
         for rec in &ind.recs {
             let (rec_name, rec_params, rec_ty) = self.head(&rec.head);
-            if rec.is_unsafe
+            if rec.is_unsafe != block_unsafe
                 || self.resolve_names(rec.all) != members
                 || to_usize(rec.num_motives)? != ind.recs.len()
                 || to_usize(rec.num_params)? != block[0].0.num_params
@@ -5256,6 +5276,7 @@ pub(crate) fn check_susz(
     skip_checks: bool,
 ) -> Result<usize> {
     let file = File::open(&bytes[..]).map_err(susz_failure)?;
+    kernel.set_format_v32(file.section(susz::format::SEC_FLAGS).is_some());
 
     let main_exprs = file.counts[2] as usize;
     let use_unindexed = main_exprs >= 250_000

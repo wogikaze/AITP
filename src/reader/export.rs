@@ -977,14 +977,15 @@ pub(crate) fn apply_inductive_value(
     let num_indices = index(&ty["numIndices"])?;
     let type_name = resolve_name_val(&ty["name"], resolve_name)?;
     let type_params = resolve_names_val(&ty["levelParams"], resolve_name)?;
-    if ty["isUnsafe"].as_bool() != Some(false)
-        || resolve_names_val(&ty["all"], resolve_name)? != [type_name]
-    {
+    let is_unsafe = ty["isUnsafe"]
+        .as_bool()
+        .ok_or_else(|| invalid("invalid enumeration safety flag"))?;
+    if resolve_names_val(&ty["all"], resolve_name)? != [type_name] {
         return Err(invalid("invalid enumeration metadata"));
     }
     let mut constructors = Vec::new();
     for (i, ctor) in ctors.iter().enumerate() {
-        if ctor["isUnsafe"].as_bool() != Some(false)
+        if ctor["isUnsafe"].as_bool() != Some(is_unsafe)
             || index(&ctor["numParams"])? != num_params
             || index(&ctor["cidx"])? != i
             || resolve_name_val(&ctor["induct"], resolve_name)? != type_name
@@ -993,9 +994,6 @@ pub(crate) fn apply_inductive_value(
             return Err(invalid("invalid enumeration constructor metadata"));
         }
         let fields = index(&ctor["numFields"])?;
-        if fields > 512 {
-            return Err(invalid("unsupported: more than 512 constructor fields"));
-        }
         constructors.push((
             resolve_name_val(&ctor["name"], resolve_name)?,
             get_expr(&ctor["type"])?,
@@ -1010,7 +1008,7 @@ pub(crate) fn apply_inductive_value(
     }
     let mut recursors = Vec::new();
     for rec in array(data, "recs")? {
-        if rec["isUnsafe"].as_bool() != Some(false)
+        if rec["isUnsafe"].as_bool() != Some(is_unsafe)
             || index(&rec["numParams"])? != num_params
             || index(&rec["numIndices"])? != num_indices
             || rec["numMotives"].as_u64() != Some(1)
@@ -1048,6 +1046,7 @@ pub(crate) fn apply_inductive_value(
         constructors,
         recursors,
         flags,
+        is_unsafe,
     })
 }
 
@@ -1070,11 +1069,15 @@ fn apply_grouped_inductive_value(
     for ty in types {
         members.push(resolve_name_val(&ty["name"], resolve_name)?);
     }
+    let block_unsafe = types
+        .first()
+        .and_then(|ty| ty["isUnsafe"].as_bool())
+        .ok_or_else(|| invalid("invalid inductive block safety flag"))?;
     let mut block = Vec::new();
     let mut total = 0;
     for ty in types {
         let type_name = resolve_name_val(&ty["name"], resolve_name)?;
-        if ty["isUnsafe"].as_bool() != Some(false)
+        if ty["isUnsafe"].as_bool() != Some(block_unsafe)
             || resolve_names_val(&ty["all"], resolve_name)? != members
         {
             return Err(invalid("invalid inductive block membership"));
@@ -1086,7 +1089,7 @@ fn apply_grouped_inductive_value(
             if resolve_name_val(&ctor["induct"], resolve_name)? != type_name {
                 continue;
             }
-            if ctor["isUnsafe"].as_bool() != Some(false)
+            if ctor["isUnsafe"].as_bool() != Some(block_unsafe)
                 || index(&ctor["numParams"])? != num_params
                 || index(&ctor["cidx"])? != constructors.len()
                 || resolve_names_val(&ctor["levelParams"], resolve_name)? != type_params
@@ -1118,6 +1121,7 @@ fn apply_grouped_inductive_value(
                 constructors,
                 recursors: Vec::new(),
                 flags,
+                is_unsafe: block_unsafe,
             },
             index(&ty["numNested"])?,
         ));
@@ -1127,7 +1131,7 @@ fn apply_grouped_inductive_value(
     }
     let mut recursors = Vec::new();
     for rec in recs {
-        if rec["isUnsafe"].as_bool() != Some(false)
+        if rec["isUnsafe"].as_bool() != Some(block_unsafe)
             || resolve_names_val(&rec["all"], resolve_name)? != members
             || index(&rec["numMotives"])? != recs.len()
             || index(&rec["numParams"])? != block[0].0.num_params

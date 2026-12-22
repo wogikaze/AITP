@@ -389,6 +389,11 @@ pub(super) fn compute_slices(
     b: &[u64],
     pool: &mut Vec<Vec<u64>>,
 ) -> Result<Computed, TooLarge> {
+    // Lean's kernel refuses to evaluate `Nat.pow` unless the exponent fits in
+    // a 32-bit unsigned integer, even when the result would be 0 or 1.
+    if op == NatOp::Pow && (b.len() > 1 || b.first().is_some_and(|&v| v > u32::MAX as u64)) {
+        return Err(TooLarge(op));
+    }
     if a.len() <= 1 && b.len() <= 1 {
         let x = a.first().copied().unwrap_or(0);
         let y = b.first().copied().unwrap_or(0);
@@ -516,6 +521,9 @@ pub(super) fn compute_slices(
             Ok(finish_buf(out, pool))
         }
         NatOp::Pow => {
+            if b.len() > 1 || b.first().is_some_and(|&v| v > u32::MAX as u64) {
+                return Err(TooLarge(op));
+            }
             if b.is_empty() {
                 return Ok(Computed::Small(1));
             }

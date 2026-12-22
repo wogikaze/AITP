@@ -35,6 +35,7 @@ pub(crate) struct SimpleInductive {
     pub constructors: Vec<(Name, ExprId, usize)>,
     pub recursors: Vec<SimpleRecursor>,
     pub flags: Option<InductiveFlags>,
+    pub is_unsafe: bool,
 }
 
 pub(crate) struct SimpleRecursor {
@@ -104,15 +105,24 @@ impl Kernel {
         Ok((domains, ty))
     }
 
-    /// The telescope of an inductive type's type: like Lean, the result
-    /// may be reduced to expose more binders (e.g. a definition unfolding
-    /// to a function type supplies indices).
+    /// The telescope of an inductive type's type. As in Lean, the `params`
+    /// leading binders must be syntactic `Pi`s (`get_params`), while indices
+    /// may be exposed by unfolding (`check_inductive_types` whnfs the rest).
     pub(super) fn type_telescope(
         &mut self,
         mut ty: ExprId,
-        count: usize,
+        params: usize,
+        indices: usize,
     ) -> Result<(Vec<ExprId>, ExprId)> {
+        let count = params + indices;
         let mut domains = Vec::new();
+        while domains.len() < params {
+            let Node::Pi(domain, body) = self.arena.get(ty) else {
+                return Err(Error::new("invalid inductive telescope".into()));
+            };
+            domains.push(domain);
+            ty = body;
+        }
         loop {
             while domains.len() < count
                 && let Node::Pi(domain, body) = self.arena.get(ty)
@@ -316,9 +326,6 @@ impl Kernel {
         self.refuel();
         let p = decl.num_params;
         let n = decl.num_indices;
-        if p > 1024 || n > 1024 {
-            return Ok(Some(decl));
-        }
         if decl.recursors.len() != 1
             || decl.recursors[0]
                 .name
@@ -696,7 +703,7 @@ impl Kernel {
 
         let p = decl.num_params;
         let n = decl.num_indices;
-        let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
+        let (domains, sort) = self.type_telescope(decl.ty, p, n)?;
         let Node::Sort(level) = self.arena.get(sort) else {
             return Err(Error::new("invalid inductive result sort".into()));
         };
@@ -768,7 +775,7 @@ impl Kernel {
                         for &arg in &args {
                             if self.mentions(arg, &decl.name)? {
                                 return Err(Error::new(
-                                    "unsupported: nested recursive field argument".into(),
+                                    "invalid nested occurrence in a recursive field index".into(),
                                 ));
                             }
                         }
@@ -792,7 +799,9 @@ impl Kernel {
                                 ));
                             }
                         }
-                        return Err(Error::new("unsupported: nested recursive field".into()));
+                        return Err(Error::new(
+                            "invalid nested occurrence in a constructor field".into(),
+                        ));
                     } else {
                         for &domain in &binders {
                             if self.mentions(domain, &decl.name)? {
@@ -971,7 +980,15 @@ impl Kernel {
 
     pub(crate) fn add_simple_inductive(&mut self, mut decl: SimpleInductive) -> Result<()> {
         let _frame = crate::diag::enter(crate::diag::Phase::Inductive, decl.ty.raw(), 0);
-        if self.defer {
+        let unsafe_names = decl.is_unsafe.then(|| {
+            let mut names = vec![decl.name];
+            names.extend(decl.constructors.iter().map(|(n, _, _)| *n));
+            names.extend(decl.recursors.iter().map(|r| r.name));
+            names
+        });
+        // Unsafe inductives are verified on the loading thread so that their
+        // names can be marked unsafe before other declarations are checked.
+        if self.defer && !decl.is_unsafe {
             match self.try_defer_simple_inductive(decl)? {
                 None => return Ok(()),
                 Some(fallback) => decl = fallback,
@@ -986,21 +1003,21 @@ impl Kernel {
             span.finish(if res.is_ok() { "ok" } else { "error" }, self.checkpoint(), || self.profile_tables());
         }
         self.arena.end_temp_index(temp_idx);
+        if res.is_ok() && let Some(names) = unsafe_names {
+            self.mark_unsafe_names(names);
+        }
         res
     }
 
     fn add_simple_inductive_inline(&mut self, decl: SimpleInductive) -> Result<()> {
         let p = decl.num_params;
         let n = decl.num_indices;
-        if p > 1024 || n > 1024 {
-            return Err(Error::new("unsupported: inductive telescope limit".into()));
-        }
         let rec_name = Name::from(format!("{}s3:rec", decl.name.as_str()));
         if decl.recursors.len() != 1 || decl.recursors[0].name != rec_name {
             return Err(Error::new("invalid inductive recursor name or count".into()));
         }
         self.add_lowered(decl.name, decl.params.clone(), decl.ty, None, false, false)?;
-        let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
+        let (domains, sort) = self.type_telescope(decl.ty, p, n)?;
         let Node::Sort(level) = self.arena.get(sort) else {
             return Err(Error::new("invalid inductive result sort".into()));
         };
@@ -1073,7 +1090,7 @@ impl Kernel {
                         for &arg in &args {
                             if self.mentions(arg, &decl.name)? {
                                 return Err(Error::new(
-                                    "unsupported: nested recursive field argument".into(),
+                                    "invalid nested occurrence in a recursive field index".into(),
                                 ));
                             }
                         }
@@ -1097,7 +1114,9 @@ impl Kernel {
                                 ));
                             }
                         }
-                        return Err(Error::new("unsupported: nested recursive field".into()));
+                        return Err(Error::new(
+                            "invalid nested occurrence in a constructor field".into(),
+                        ));
                     } else {
                         for &domain in &binders {
                             if self.mentions(domain, &decl.name)? {

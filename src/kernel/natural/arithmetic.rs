@@ -112,6 +112,7 @@ pub fn compute(op: NatOp, a: &BigUint, b: &BigUint) -> Result<NatResult, TooLarg
         NatOp::And => a & b,
         NatOp::Or => a | b,
         NatOp::Xor => a ^ b,
+        NatOp::Pow if b.to_u32().is_none() => return Err(TooLarge(op)),
         NatOp::Pow if b.is_zero() => BigUint::one(),
         NatOp::Pow if *a <= BigUint::one() => a.clone(),
         NatOp::Pow => {
@@ -157,6 +158,9 @@ pub fn compute(op: NatOp, a: &BigUint, b: &BigUint) -> Result<NatResult, TooLarg
 #[cfg(test)]
 pub fn compute_ref(op: NatOp, a: NatRef, b: NatRef) -> Result<NatValue, TooLarge> {
     if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
+        if op == NatOp::Pow && u32::try_from(y).is_err() {
+            return Err(TooLarge(op));
+        }
         if let Some(result) = compute_small(op, x, y) {
             return Ok(result);
         }
@@ -266,6 +270,9 @@ fn compute_big_small(op: NatOp, a: &BigUint, b: u64) -> Result<NatValue, TooLarg
 
 #[cfg(test)]
 fn compute_small_big(op: NatOp, a: u64, b: &BigUint) -> Result<NatValue, TooLarge> {
+    if op == NatOp::Pow && b.to_u32().is_none() {
+        return Err(TooLarge(op));
+    }
     Ok(match op {
         NatOp::Add => NatValue::Big(b + a),
         NatOp::Sub => NatValue::Small(0),
@@ -308,6 +315,7 @@ pub fn compute_small(op: NatOp, a: u64, b: u64) -> Option<NatValue> {
         NatOp::And => a & b,
         NatOp::Or => a | b,
         NatOp::Xor => a ^ b,
+        NatOp::Pow if u32::try_from(b).is_err() => return None,
         NatOp::Pow if b == 0 => 1,
         NatOp::Pow if a <= 1 => a,
         NatOp::Pow => a.checked_pow(u32::try_from(b).ok()?)?,
