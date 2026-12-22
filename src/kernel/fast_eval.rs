@@ -326,6 +326,10 @@ struct IrAnalysis {
     arity: u16,
     used_mask: u64,
     cheap_ctor: bool,
+    /// Whether the node leaves out what tells its term from others: it holds
+    /// a `Stuck` part (every type is one), or a constant with universe
+    /// levels.
+    lossy: bool,
 }
 
 struct Compiler {
@@ -419,6 +423,7 @@ impl Compiler {
         c.bool_true_ir = c.push_ir_raw(Ir::Bool(true), 0);
         c.bool_false_ir = c.push_ir_raw(Ir::Bool(false), 0);
         c.stuck_ir = c.push_ir_raw(Ir::Stuck, 0);
+        c.analysis[c.stuck_ir.0 as usize].lossy = true;
         c
     }
 
@@ -523,9 +528,10 @@ impl Compiler {
             }
         }
         let idx = id.0 as usize;
-        let tag = depth.saturating_add(1);
+        // 0 marks an empty entry; the largest depth has no tag.
+        let tag = depth.wrapping_add(1);
         let (cached_tag, cached_mask) = self.ir_free[idx];
-        if cached_tag == tag {
+        if cached_tag == tag && tag != 0 {
             return cached_mask;
         }
         let mut mask = 0u64;
@@ -616,7 +622,45 @@ impl Compiler {
             }
             Ir::EtaWrap { outer_var, .. } => outer_var + 1,
         };
-        self.push_ir_raw(node, cap)
+        let lossy = self.has_lossy_child(node);
+        let id = self.push_ir_raw(node, cap);
+        self.analysis[id.0 as usize].lossy = lossy;
+        id
+    }
+
+    #[inline]
+    fn is_lossy(&self, id: IrId) -> bool {
+        self.analysis[id.0 as usize].lossy
+    }
+
+    #[inline]
+    fn has_lossy_child(&self, node: Ir) -> bool {
+        match node {
+            Ir::Erased
+            | Ir::Bvar(_)
+            | Ir::SmallNat(_)
+            | Ir::Nat(_)
+            | Ir::Bool(_)
+            | Ir::Const(_)
+            | Ir::Local(_) => false,
+            Ir::Stuck => true,
+            Ir::App { head, args_start, args_len } => {
+                let s = args_start as usize;
+                self.is_lossy(head)
+                    || self.ir_args[s..s + args_len as usize].iter().any(|&a| self.is_lossy(a))
+            }
+            Ir::Lam { body: a, .. }
+            | Ir::Proj { target: a, .. }
+            | Ir::EtaWrap { fallback_lam: a, .. } => self.is_lossy(a),
+            Ir::Let { val: a, body: b } | Ir::Native2 { a, b, .. } => {
+                self.is_lossy(a) || self.is_lossy(b)
+            }
+            Ir::IfBool { cond: a, on_false: b, on_true: c }
+            | Ir::CaseNat { target: a, on_zero: b, on_succ: c }
+            | Ir::CaseList { target: a, on_nil: b, on_cons: c } => {
+                self.is_lossy(a) || self.is_lossy(b) || self.is_lossy(c)
+            }
+        }
     }
 
     fn push_app(&mut self, head: IrId, args: &[IrId]) -> IrId {
@@ -1434,7 +1478,9 @@ impl Compiler {
                         self.push_ir(Ir::Stuck)
                     } else {
                         let def_id = self.intern_def(name);
-                        self.push_ir(Ir::Const(def_id))
+                        let id = self.push_ir(Ir::Const(def_id));
+                        self.analysis[id.0 as usize].lossy |= !levels.is_empty();
+                        id
                     }
                 } else {
                     self.push_ir(Ir::Stuck)
@@ -5029,6 +5075,9 @@ impl<'a> Machine<'a> {
                             fallback_lam,
                         } => {
                             let clo = self.eval_eta_wrap(arity, outer_var, drop_mask, fallback_lam);
+                            if clo == H::STUCK {
+                                return Err(Stuck);
+                            }
                             mode = EvalMode::Return(clo);
                         }
                         Ir::Let { val, body } => {
@@ -6949,6 +6998,11 @@ impl Machine<'_> {
     /// (irrelevance). Both are values of one type, so the constructors'
     /// parameters and universe levels, which that type determines, are not
     /// compared. `false` when equality cannot be established.
+    ///
+    /// Values leave things out: every type is `STUCK`, and the instances of
+    /// a definition at different universe levels share its body and its
+    /// value. Two equal handles therefore do not make two equal terms unless
+    /// nothing is left out of them (`identifies_term`).
     fn prove_equal(&mut self, a: H, b: H) -> R<bool> {
         let has_nat = self.kernel.has_nat();
         let has_bool = self.kernel.is_canonical_bool();
@@ -6961,16 +7015,17 @@ impl Machine<'_> {
     }
 
     fn prove_equal_pending(&mut self, base: usize, has_nat: bool, has_bool: bool) -> R<bool> {
+        let mut visits = 1 << 16;
         while self.arg_stack.len() > base {
             let n = self.arg_stack.len();
             let x = self.heap.deref(self.arg_stack[n - 2]);
             let y = self.heap.deref(self.arg_stack[n - 1]);
-            if x == y {
-                self.arg_stack.truncate(n - 2);
-                continue;
-            }
             if x == H::ERASED || x == H::STUCK || y == H::ERASED || y == H::STUCK {
                 return Ok(false);
+            }
+            if x == y && self.identifies_term(x, &mut visits) {
+                self.arg_stack.truncate(n - 2);
+                continue;
             }
             // Both stay rooted on `arg_stack` while the other is evaluated.
             let vx = self.run_nested(x)?;
@@ -6980,8 +7035,11 @@ impl Machine<'_> {
             let vx = self.heap.deref(self.arg_stack[n - 2]);
             let vy = self.heap.deref(vy);
             self.arg_stack.truncate(n - 2);
-            if vx == vy {
+            if vx == vy && self.identifies_term(vx, &mut visits) {
                 continue;
+            }
+            if visits == 0 {
+                return Ok(false);
             }
             if has_nat
                 && let (Some(nx), Some(ny)) = (self.extract_nat_head(vx), self.extract_nat_head(vy))
@@ -7107,6 +7165,68 @@ impl Machine<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether every term with the value `h` is the same one, up to proofs
+    /// and what its type determines. `false` when that takes more than
+    /// `visits` nodes, which it counts down.
+    fn identifies_term(&self, h: H, visits: &mut usize) -> bool {
+        let mut todo = vec![h];
+        let mut seen = crate::hash::HashSet::default();
+        while let Some(h) = todo.pop() {
+            let h = self.heap.deref(h);
+            if h.is_imm() {
+                if h.as_small_nat().is_some() || h.as_bool().is_some() || h.as_local().is_some() {
+                    continue;
+                }
+                // A type, a proof, or a tag that many neutral terms share.
+                return false;
+            }
+            if !seen.insert(h) {
+                continue;
+            }
+            if *visits == 0 {
+                return false;
+            }
+            *visits -= 1;
+            match self.heap.nodes[h.0 as usize] {
+                Obj::Nat(_) => {}
+                Obj::Clo { body: ir, env_start, env_len, .. }
+                | Obj::Thunk { ir, env_start, env_len } => {
+                    if self.compiler.is_lossy(ir) {
+                        return false;
+                    }
+                    let s = env_start as usize;
+                    todo.extend_from_slice(&self.heap.args[s..s + env_len as usize]);
+                }
+                Obj::App { def_id, args_start, args_len } => {
+                    let s = args_start as usize;
+                    let args = &self.heap.args[s..s + args_len as usize];
+                    match self.compiler.defs[def_id as usize] {
+                        DefKind::Ctor { num_params, num_fields, proof_mask }
+                            if args_len == num_params + num_fields =>
+                        {
+                            let fields = &args[usize::from(num_params)..];
+                            todo.extend(fields.iter().enumerate().filter_map(|(i, &field)| {
+                                (i >= 64 || proof_mask & (1u64 << i) == 0).then_some(field)
+                            }));
+                        }
+                        DefKind::QuotMk if args_len == 3 => todo.push(args[2]),
+                        _ => {
+                            // The value does not keep the constant's levels.
+                            let name = self.compiler.def_names[def_id as usize];
+                            if !self.kernel.raw_constant(&name).is_some_and(|c| c.params.is_empty())
+                            {
+                                return false;
+                            }
+                            todo.extend_from_slice(args);
+                        }
+                    }
+                }
+                Obj::Ind(_) | Obj::Fwd(_) => return false,
+            }
+        }
+        true
     }
 
     /// Apply the single rule of a K-like recursor to its parameters, motives
