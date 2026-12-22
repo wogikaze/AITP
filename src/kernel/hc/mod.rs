@@ -3441,21 +3441,24 @@ impl Kernel {
         let mut count = 0usize;
         let mut old = env;
         let mut rem = fields;
-        let mut all_pad = true;
+        // The row `keep` of slot `keep_at`, below which no bound slot was
+        // left out: if the walk ends at `root`, it is part of the result.
+        let (mut keep, mut keep_at) = (env, 0);
         while rem != 0 {
             let tz = rem.trailing_zeros();
             if tz != 0 {
-                if all_pad && tz <= 4 {
+                let mut unchanged = tz <= 4;
+                if unchanged {
                     for _ in 0..tz {
                         let r = *self.h_row(old);
-                        if r.slot() != PLACEHOLDER {
-                            all_pad = false;
-                        }
+                        unchanged &= r.slot() == PLACEHOLDER;
                         old = r.parent();
                     }
                 } else {
-                    all_pad = false;
                     old = self.h_outer(old, tz);
+                }
+                if !unchanged {
+                    (keep, keep_at) = (old, count);
                 }
                 rem >>= tz;
             }
@@ -3469,10 +3472,18 @@ impl Kernel {
             old = row.parent();
             rem >>= 1;
         }
-        if old == root && all_pad {
-            return Ok(Scope(e.raw(), env));
-        }
         let mut scope = root;
+        if old == root {
+            scope = keep;
+            if keep != env {
+                // SAFETY: `keep_at < count`, as a slot follows every gap.
+                let (_, tz) = unsafe { slots[keep_at].assume_init() };
+                for _ in 0..tz {
+                    scope = self.h_push(scope, PLACEHOLDER);
+                }
+            }
+            count = keep_at;
+        }
         for idx in (0..count).rev() {
             let (v, tz) = unsafe { slots[idx].assume_init() };
             scope = self.h_push(scope, v);
