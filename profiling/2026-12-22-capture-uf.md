@@ -80,3 +80,26 @@ navier-stokes-euler and cslib gain 1 % for +4 % wall: unchanged. 1.6 M gains
 only 0.5 % more. The default for ≥ 6 workers below 16 M nodes is now 800 K
 (init 17.65, std 30.92, cedar 42.93, con-leche 41.58 G). Still above
 hyperlean (cedar 30.5 G, con-leche 25.2 G). `scripts/heap-sweep.sh` runs it.
+
+## Derived rules (ported, measured, not kept)
+
+On top of `3028c65` (retention), a hyperlean-style derived-rules port was
+built on the `derive-wip` branch: fresh-local body evaluation, recursor-major
+decision-tree splits, a 512-entry hot table, threshold 256, `FxHash` compiler
+maps, fixed-size compiler/firing arrays, `ConstApp`, and lightweight
+projection reduction. It derives 230 / 417 rules (init / con-leche) and fires
+200 K / 547 K times. The PGO binary (`e21e519`) is still slower than the
+retention baseline:
+
+| test | retention instructions | derived instructions | retention wall | derived wall |
+|---|---:|---:|---:|---:|
+| init | 15.26–15.28 G | 18.20–18.40 G | 0.69–0.70 s | 0.85–0.91 s |
+| con-leche | 34.72–34.95 G | 39.33–39.80 G | 1.56–1.60 s | 1.86–1.96 s |
+
+Firing existing rules during speculation (`3fba867`) makes con-leche profile
+steps neutral (46.419 M vs 46.446 M, eval misses −1.9 %) but init is still
++4.9 % steps and +3.7 % eval misses. The compilation of templates and the
+template interpreter cost more than the body evaluation they replace. Missing
+hyperlean pieces include structure (`Proj`) blocker splits, self-tail-call
+optimisation, and its full direct-leaf path. Not merged; WIP is on
+`derive-wip`.
