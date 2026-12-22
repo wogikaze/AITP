@@ -561,7 +561,7 @@ impl Kernel {
             let span = crate::attribution::begin(self.line, name.as_str(),
                 if theorem { "thm" } else if unfold { "def" } else if value.is_some() { "opaque" }
                 else { "axiom" }, "inline", self);
-            let result = self.check_constant(name, &params, ty, value, theorem);
+            let result = self.check_constant(name, params, ty, value, theorem);
             #[cfg(feature = "attribution")]
             if let Some(span) = span {
                 span.finish(if result.is_ok() { "ok" } else { "error" }, self.checkpoint(), || self.profile_tables());
@@ -1081,7 +1081,7 @@ impl Kernel {
     fn check_constant(
         &mut self,
         name: Name,
-        params: &[Name],
+        params: Params,
         ty: ExprId,
         value: Option<ExprId>,
         theorem: bool,
@@ -1089,7 +1089,7 @@ impl Kernel {
         #[cfg(feature = "profile")]
         let decl_start = crate::profiler::is_enabled().then(std::time::Instant::now);
         crate::profile_span!("check_decl");
-        self.params.set(params);
+        self.params.set(&params);
         self.refuel();
         reset(&mut self.refuted_closed);
         // The hash-consed checker decides all constant declarations
@@ -1796,7 +1796,7 @@ impl Kernel {
     ) -> Result<()> {
         self.add_lowered(*name, params, ty, None, false, false)?;
         if let Some(value) = value {
-            let result = self.check_constant(*name, &params, ty, Some(value), false);
+            let result = self.check_constant(*name, params, ty, Some(value), false);
             if result.is_err() {
                 Arc::make_mut(&mut self.env).remove(name);
                 self.sync_fast_const(*name);
@@ -2293,7 +2293,7 @@ impl Kernel {
                 self.order_limit = Some(task.order);
                 if self.session {
                     let value = Some(self.decode_lazy(*block)?);
-                    let result = self.check_constant(task.name, params, *ty, value, true);
+                    let result = self.check_constant(task.name, *params, *ty, value, true);
                     if self.checkpoint() - self.session_start > session_nodes() {
                         self.end_session();
                     }
@@ -2307,7 +2307,7 @@ impl Kernel {
                         return Err(err);
                     }
                 };
-                let result = self.check_constant(task.name, params, *ty, value, true);
+                let result = self.check_constant(task.name, *params, *ty, value, true);
                 self.discard_temporary(checkpoint);
                 result
             }
@@ -2329,12 +2329,12 @@ impl Kernel {
                     // Type is checked before `name` is visible; value may reference
                     // `name` itself (for `partial` self-recursion).
                     self.order_limit = Some(task.order);
-                    let mut result = self.check_constant(task.name, params, *ty, None, false);
+                    let mut result = self.check_constant(task.name, *params, *ty, None, false);
                     if result.is_ok()
                         && let Some(val) = *value
                     {
                         self.order_limit = Some(task.order + 1);
-                        result = self.check_constant(task.name, params, *ty, Some(val), false);
+                        result = self.check_constant(task.name, *params, *ty, Some(val), false);
                     }
                     self.allow_unsafe = false;
                     self.allow_partial = false;
@@ -2349,14 +2349,14 @@ impl Kernel {
                 self.order_limit = Some(task.order);
                 if self.session {
                     let result =
-                        self.check_constant(task.name, params, *ty, *value, theorem);
+                        self.check_constant(task.name, *params, *ty, *value, theorem);
                     if self.checkpoint() - self.session_start > session_nodes() {
                         self.end_session();
                     }
                     return result;
                 }
                 let checkpoint = self.checkpoint();
-                let result = self.check_constant(task.name, params, *ty, *value, theorem);
+                let result = self.check_constant(task.name, *params, *ty, *value, theorem);
                 self.discard_temporary(checkpoint);
                 result
             }

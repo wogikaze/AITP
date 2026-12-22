@@ -5,7 +5,7 @@ use super::*;
 impl Kernel {
     pub(super) fn hc_declaration(
         &mut self,
-        params: &[Name],
+        params: Params,
         ty: ExprId,
         value: Option<ExprId>,
         theorem: bool,
@@ -13,7 +13,7 @@ impl Kernel {
         // Disjoint declarations share canonical universe parameters, so
         // that they share values.
         let canon = self.h_canonical(params.len());
-        let ctx = self.h_root(Params::from_names(params), canon);
+        let ctx = self.h_root(params, canon);
         let tyv = self.h_eval(ty, ctx)?;
         let level = self.h_sort(tyv)?;
         if theorem && !self.h_zero(level)? {

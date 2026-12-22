@@ -1199,6 +1199,8 @@ pub(super) struct Hc {
     univ_eq: HashMap<(Univ, Univ), bool>,
     /// Canonical universe parameters for a declaration's own.
     canon: Vec<Univ>,
+    /// The lists of the first 0, 1, ... of `canon`, 16 at most.
+    canon_lists: Vec<Levels>,
     /// Shared path buffer for `h_compare` so deep recursive comparisons do not
     /// put a 256-byte array on every stack frame.
     compare_path: Vec<(V, V)>,
@@ -1322,6 +1324,7 @@ impl Hc {
             levels_done: SubCache::new(sub_bits),
             univ_eq: HashMap::default(),
             canon: Vec::new(),
+            canon_lists: Vec::new(),
             compare_path: Vec::new(),
             ctors: HashMap::default(),
             names: None,
@@ -1497,7 +1500,7 @@ impl Kernel {
     pub(super) fn hc_check(
         &mut self,
         name: Name,
-        params: &[Name],
+        params: Params,
         ty: ExprId,
         value: Option<ExprId>,
         theorem: bool,
@@ -1516,7 +1519,7 @@ impl Kernel {
     fn hc_check_here(
         &mut self,
         name: Name,
-        params: &[Name],
+        params: Params,
         ty: ExprId,
         value: Option<ExprId>,
         theorem: bool,
@@ -3000,12 +3003,21 @@ impl Kernel {
 
     /// The canonical universe parameters of a declaration with `n`.
     fn h_canonical(&mut self, n: usize) -> Levels {
+        if let Some(&levels) = self.hc.canon_lists.get(n) {
+            return levels;
+        }
         while self.hc.canon.len() < n {
             let s = format!("_hc{}", self.hc.canon.len());
             let name = Name::new(&format!("s{}:{s}", s.len()));
             self.hc.canon.push(Univ::param(name));
         }
-        Levels::from_univs(&self.hc.canon[..n])
+        if n > 16 {
+            return Levels::from_univs(&self.hc.canon[..n]);
+        }
+        for k in self.hc.canon_lists.len()..=n {
+            self.hc.canon_lists.push(Levels::from_univs(&self.hc.canon[..k]));
+        }
+        self.hc.canon_lists[n]
     }
 
     // -----------------------------------------------------------------------
