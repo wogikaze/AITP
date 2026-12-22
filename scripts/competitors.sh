@@ -38,6 +38,8 @@ cd "\$HOME/competitors/lean-jl/src" || exit 99
 JULIA_DEPOT_PATH="\$HOME/competitors/lean-jl/depot" exec $julia -O3 --min-optlevel=3 --inline=yes --startup-file=no --threads=1 --project=. bin/check.jl "\$1"
 EOF
 sort -u -o "$new/libs" "$new/libs"
+# Julia is in no binary cache, so its store paths travel with the copy
+nix-store --export $(nix-store -qR "${julia%/bin/julia}") | gzip -1 > "$new/julia.nar.gz"
 chmod +x "$new"/*/run
 for c in slean rpylean hyperlean lean-jl; do
     echo "$c $(git -C "$built/$c/src" rev-parse HEAD)"
@@ -62,6 +64,7 @@ set -euo pipefail
 . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
 [[ ! -e $HOME/competitors ]] || mv "$HOME/competitors" "$HOME/competitors.old-$(date +%s)"
 tar -C "$HOME" -xzf "$HOME/competitors.tgz"
+gzip -dc "$HOME/competitors/julia.nar.gz" | sudo "$(command -v nix-store)" --import >/dev/null
 xargs nix-store --add-root "$HOME/competitors/lib-root" --indirect -r < "$HOME/competitors/libs" >/dev/null
 cat "$HOME/competitors/versions"
 EOS
