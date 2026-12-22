@@ -216,7 +216,12 @@ impl SideMap {
         }
     }
 
-    fn clear(&mut self, max_slots: usize) {
+    #[cfg(feature = "attribution")]
+    pub(super) fn entries(&self) -> (usize, &[u64]) {
+        (self.len, &self.entries)
+    }
+
+    pub(super) fn clear(&mut self, max_slots: usize) {
         if self.entries.len() > max_slots && max_slots >= 1024 {
             self.entries = Vec::new();
             self.len = 0;

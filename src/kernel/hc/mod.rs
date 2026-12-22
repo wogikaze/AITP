@@ -1190,7 +1190,8 @@ pub(super) struct Hc {
     replaced: HashMap<(V, V, V), V>,
     equal0: EqualMap,
     equal1: EqualMap,
-    checked_binders: HashMap<V, V>,
+    /// The type a lambda or a `let` was last checked against.
+    checked_binders: heap::SideMap,
     /// Memoized `h_is_unit_like` results (cleared whenever Tier 1 resets).
     unit_like: crate::hash::HashMap<V, bool>,
     univ_done: SubCache,
@@ -1315,7 +1316,7 @@ impl Hc {
             replaced: HashMap::default(),
             equal0: EqualMap::new(),
             equal1: EqualMap::new(),
-            checked_binders: HashMap::default(),
+            checked_binders: heap::SideMap::default(),
             unit_like: crate::hash::HashMap::default(),
             univ_done: SubCache::new(sub_bits),
             levels_done: SubCache::new(sub_bits),
@@ -1375,7 +1376,7 @@ impl Hc {
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal0.clear_or_shrink(65536);
         self.equal1.clear_or_shrink(32768);
-        clear_or_shrink(&mut self.checked_binders, 16384);
+        self.checked_binders.clear(16384);
         if self.unit_like.capacity() > 4096 {
             self.unit_like = crate::hash::HashMap::default();
         } else {
@@ -1397,7 +1398,7 @@ impl Hc {
         self.eval.clear_tier1();
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal1.clear_or_shrink(65536);
-        clear_or_shrink(&mut self.checked_binders, 16384);
+        self.checked_binders.clear(16384);
         if self.unit_like.capacity() > 4096 {
             self.unit_like = crate::hash::HashMap::default();
         } else {
@@ -1413,7 +1414,7 @@ impl Hc {
         self.eval.clear_tier1_above(v1_mark, r1_mark);
         self.equal1.retain_below(v1_mark, 65536);
         clear_or_shrink(&mut self.replaced, 16384);
-        clear_or_shrink(&mut self.checked_binders, 16384);
+        self.checked_binders.clear(16384);
         if self.unit_like.capacity() > 4096 {
             self.unit_like = crate::hash::HashMap::default();
         } else {
@@ -1452,7 +1453,7 @@ impl Hc {
         self.eval.clear_tier1_and_above(floor as u32);
         clear_or_shrink(&mut self.replaced, 16384);
         self.equal1.clear_or_shrink(65536);
-        clear_or_shrink(&mut self.checked_binders, 16384);
+        self.checked_binders.clear(16384);
         self.heap.reset_tier1();
     }
 
@@ -2102,7 +2103,7 @@ impl Kernel {
             #[cfg(feature = "profile")]
             crate::profiler::count(crate::profiler::Counter::HcPartialClear, 1);
             self.hc.eval.clear();
-            self.hc.checked_binders.clear();
+            self.hc.checked_binders.clear(16384);
         }
         if limit > self.hc.heap.limit {
             self.hc.heap.limit = limit;

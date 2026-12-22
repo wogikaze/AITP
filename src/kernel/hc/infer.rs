@@ -169,7 +169,7 @@ impl Kernel {
         res
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn h_check_miss_body(&mut self, v: V, t: V, known: V) -> R<()> {
         hc_count!(if matches!(known, 1..ABS) { Counter::TyHit } else { Counter::TyMiss });
         let ty = if matches!(known, 1..ABS) {
@@ -183,14 +183,13 @@ impl Kernel {
                     ty
                 }
                 Lam(d, s) => {
-                    if let Some(&prev) = lookup!(
-                        "checked_binders",
-                        CheckedBindersHit,
-                        CheckedBindersMiss,
-                        self.hc.checked_binders,
-                        &v
-                    ) && self.h_eq(prev, t)?
-                    {
+                    let prev = self.hc.checked_binders.get(v);
+                    hc_count!(if prev != 0 {
+                        Counter::CheckedBindersHit
+                    } else {
+                        Counter::CheckedBindersMiss
+                    });
+                    if prev != 0 && self.h_eq(prev, t)? {
                         return Ok(());
                     }
                     let (e, r) = self.h_pi(t)?;
@@ -218,14 +217,13 @@ impl Kernel {
                     return Ok(());
                 }
                 Let(d, x, b) => {
-                    if let Some(&prev) = lookup!(
-                        "checked_binders",
-                        CheckedBindersHit,
-                        CheckedBindersMiss,
-                        self.hc.checked_binders,
-                        &v
-                    ) && self.h_eq(prev, t)?
-                    {
+                    let prev = self.hc.checked_binders.get(v);
+                    hc_count!(if prev != 0 {
+                        Counter::CheckedBindersHit
+                    } else {
+                        Counter::CheckedBindersMiss
+                    });
+                    if prev != 0 && self.h_eq(prev, t)? {
                         return Ok(());
                     }
                     self.h_sort(d)?;

@@ -56,7 +56,7 @@ impl Hc {
             "replaced":map(&self.replaced),
             "equal0":table::<u64>(self.equal0.len(), &self.equal0.entries),
             "equal1":table::<u64>(self.equal1.len(), &self.equal1.entries),
-            "checked_binders":map(&self.checked_binders),
+            "checked_binders":table::<u64>(self.checked_binders.entries().0, self.checked_binders.entries().1),
             "univ":table::<(u64,u32)>(self.univ_done.len(), &self.univ_done.slots),
             "levels":table::<(u64,u32)>(self.levels_done.len(), &self.levels_done.slots),
             "univ_eq":map(&self.univ_eq),
