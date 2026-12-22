@@ -10,11 +10,11 @@ use super::*;
 use crate::kernel::literal::{NAT_SUCC, NAT_ZERO};
 use crate::hash::HashMap;
 
-const HOT_BITS: u32 = 9;
+const HOT_BITS: u32 = 14;
 const HOT_SIZE: usize = 1 << HOT_BITS;
 const HOT_SHIFT: u32 = 64 - HOT_BITS;
 const HOT_NEVER: u32 = 1;
-const HOT_THRESHOLD: u32 = 256;
+const HOT_THRESHOLD: u32 = 32;
 const HOT_COUNT_LIMIT: u32 = HOT_THRESHOLD + 1;
 const HOT_RULE_BASE: u32 = 1024;
 const MAX_DERIVE_RULES: usize = 4096;
@@ -407,16 +407,12 @@ impl Kernel {
         let saved_depth = self.hc.depth;
 
         let dummy_ty = self.h_v_sort(Univ::ZERO);
-        let v1_mark = self.hc.heap.vals1;
-        let a1_mark = self.hc.heap.args1_len;
-        let r1_mark = self.hc.heap.rows1;
 
         let mut slots = Vec::with_capacity(arity + 16);
         let mut slot_ids = Vec::with_capacity(arity + 16);
         for _ in 0..arity {
             let v = self.h_local(dummy_ty);
             let Val::Local(id, _) = self.h_node(v) else {
-                self.hc.rollback_tier1(v1_mark, a1_mark, r1_mark);
                 return None;
             };
             slot_ids.push(id);
@@ -464,7 +460,6 @@ impl Kernel {
             Ok(Some(n)) => Some(n),
             _ => None,
         };
-        self.hc.rollback_tier1(v1_mark, a1_mark, r1_mark);
         let root_node = root_node?;
         if matches!(
             builder.nodes.get(root_node as usize),

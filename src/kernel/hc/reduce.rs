@@ -501,7 +501,7 @@ impl Kernel {
     pub(super) fn h_delta(&mut self, t: V, _side: &'static str) -> R<V> {
         #[cfg(feature = "attribution")]
         let mark = attr::interval(self.hc.steps);
-        let result = self.h_delta_inner(t);
+        let result = self.h_delta_inner(t, _side == "whnf");
         #[cfg(feature = "attribution")]
         if let Some(mark) = mark {
             mark.finish(self.hc.steps, || serde_json::json!({
@@ -515,7 +515,7 @@ impl Kernel {
     }
 
     #[inline]
-    fn h_delta_inner(&mut self, t: V) -> R<V> {
+    fn h_delta_inner(&mut self, t: V, jump: bool) -> R<V> {
         hc_count!(Counter::Delta);
         let cached = self.h_memo_delta(t);
         if cached != 0 {
@@ -547,8 +547,14 @@ impl Kernel {
                     !self.hc.speculating,
                 )?
         {
-            self.h_set_delta(t, r);
-            return Ok(r);
+            let to_rec = matches!(self.h_node(self.h_head(r)), Const(m, _) if self.recursors.contains_key(&m));
+            if !to_rec {
+                self.h_set_delta(t, r);
+                return Ok(r);
+            }
+            if jump {
+                return Ok(r);
+            }
         }
         let r = self.h_apply_source(value, root, args.as_slice())?;
         self.h_set_delta(t, r);
