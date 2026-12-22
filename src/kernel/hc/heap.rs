@@ -1040,10 +1040,16 @@ impl Heap {
     }
 
     #[inline(always)]
-    pub(super) fn find_row_or_slot(&self, slot: V, parent: Env, is_t1: bool) -> Result<Env, usize> {
+    pub(super) fn find_row_or_slot(
+        &self,
+        slot: V,
+        parent: Env,
+        hash: u32,
+        is_t1: bool,
+    ) -> Result<Env, usize> {
         let env = self.env.ptr();
         let eids = if is_t1 { &self.eids1 } else { &self.eids0 };
-        eids.find_or_slot(super::row_hash(slot, parent), |row| {
+        eids.find_or_slot(hash, |row| {
             // SAFETY: a published row.
             unsafe { *env.add(row as usize) }.matches(slot, parent)
         })

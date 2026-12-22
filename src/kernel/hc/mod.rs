@@ -2244,7 +2244,8 @@ impl Kernel {
         // SAFETY: indices from the index are valid values.
         match ids.find_or_slot(hash, |j| unsafe { *val.add(j as usize) } == t) {
             Ok(found) => found,
-            Err(pos) => self.h_v_new(t, hash, pos, is_t1),
+            Err(pos) if is_t1 => self.h_v_new::<true>(t, hash, pos),
+            Err(pos) => self.h_v_new::<false>(t, hash, pos),
         }
     }
 
@@ -2256,7 +2257,7 @@ impl Kernel {
             matches!(unsafe { *val.add(j as usize) }, Const(n2, ls2) if n2 == n && ls2 == ls)
         }) {
             Ok(found) => found,
-            Err(pos) => self.h_v_new(Const(n, ls), hash, pos, false),
+            Err(pos) => self.h_v_new::<false>(Const(n, ls), hash, pos),
         }
     }
 
@@ -2268,7 +2269,7 @@ impl Kernel {
             matches!(unsafe { *val.add(j as usize) }, Sort(u2) if u2 == u)
         }) {
             Ok(found) => found,
-            Err(pos) => self.h_v_new(Sort(u), hash, pos, false),
+            Err(pos) => self.h_v_new::<false>(Sort(u), hash, pos),
         }
     }
 
@@ -2280,7 +2281,7 @@ impl Kernel {
             matches!(unsafe { *val.add(j as usize) }, Local(i2, ty2) if i2 == i && ty2 == ty)
         }) {
             Ok(found) => found,
-            Err(pos) => self.h_v_new(Local(i, ty), hash, pos, true),
+            Err(pos) => self.h_v_new::<true>(Local(i, ty), hash, pos),
         }
     }
 
@@ -2299,7 +2300,8 @@ impl Kernel {
             matches!(unsafe { *val.add(j as usize) }, Pi(d2, s2) if d2 == d && s2 == s)
         }) {
             Ok(found) => found,
-            Err(pos) => self.h_v_new(Pi(d, s), hash, pos, is_t1),
+            Err(pos) if is_t1 => self.h_v_new::<true>(Pi(d, s), hash, pos),
+            Err(pos) => self.h_v_new::<false>(Pi(d, s), hash, pos),
         }
     }
 
@@ -2318,28 +2320,43 @@ impl Kernel {
             matches!(unsafe { *val.add(j as usize) }, Lam(d2, s2) if d2 == d && s2 == s)
         }) {
             Ok(found) => found,
-            Err(pos) => self.h_v_new(Lam(d, s), hash, pos, is_t1),
+            Err(pos) if is_t1 => self.h_v_new::<true>(Lam(d, s), hash, pos),
+            Err(pos) => self.h_v_new::<false>(Lam(d, s), hash, pos),
+        }
+    }
+
+    /// The next value of Tier 1 (`T1`) or 0. Near the end of the slab the
+    /// declaration stops at its next step.
+    #[inline(always)]
+    fn h_new_value<const T1: bool>(&mut self) -> V {
+        let id = if T1 { self.hc.heap.alloc_value1() } else { self.hc.heap.alloc_value0() };
+        if id >= if T1 { heap::HARD_VALS1 } else { heap::HARD_VALS0 } {
+            self.h_hit_hard_limit();
+        }
+        id
+    }
+
+    /// Index the value `id` just written.
+    #[inline(always)]
+    fn h_index_value<const T1: bool>(&mut self, id: V, hash: u32, pos: usize) {
+        let (val, args) = (self.hc.val, self.hc.args);
+        if T1 {
+            let count = self.hc.heap.vals1 - heap::TIER1_VAL;
+            self.hc.heap.ids1.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
+            if (count & 0xF_FFFF) == 0 {
+                self.hc.eval.maybe_grow_for_tier1(count);
+            }
+        } else {
+            let count = self.hc.heap.vals0;
+            self.hc.heap.ids0.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
         }
     }
 
     #[inline(never)]
-    fn h_v_new(&mut self, t: Val, hash: u32, pos: usize, is_t1: bool) -> V {
-        let id = if is_t1 {
-            let id = self.hc.heap.alloc_value1();
-            if id >= heap::HARD_VALS1 {
-                self.h_hit_hard_limit();
-            }
-            id
-        } else {
-            let id = self.hc.heap.alloc_value0();
-            if id >= heap::HARD_VALS0 {
-                self.h_hit_hard_limit();
-            }
-            id
-        };
-        let (val, top1, args, env_top1) =
-            (self.hc.val, self.hc.top1, self.hc.args, self.hc.env_top1);
-        if is_t1 {
+    fn h_v_new<const T1: bool>(&mut self, t: Val, hash: u32, pos: usize) -> V {
+        let id = self.h_new_value::<T1>();
+        let (val, top1, env_top1) = (self.hc.val, self.hc.top1, self.hc.env_top1);
+        if T1 {
             let top = |v: V| -> u32 {
                 if (v & heap::TIER1_VAL) == 0 {
                     0
@@ -2372,16 +2389,7 @@ impl Kernel {
         unsafe {
             val.add(id as usize).write(t);
         }
-        if is_t1 {
-            let count = self.hc.heap.vals1 - heap::TIER1_VAL;
-            self.hc.heap.ids1.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
-            if (count & 0xF_FFFF) == 0 {
-                self.hc.eval.maybe_grow_for_tier1(count);
-            }
-        } else {
-            let count = self.hc.heap.vals0;
-            self.hc.heap.ids0.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
-        }
+        self.h_index_value::<T1>(id, hash, pos);
         observe!(observe::created(t););
         id
     }
@@ -2420,7 +2428,8 @@ impl Kernel {
         });
         match found {
             Ok(id) => id,
-            Err(pos) => self.h_reg_new(f, &[a0], hash, pos, is_t1),
+            Err(pos) if is_t1 => self.h_reg_new::<true>(f, &[a0], hash, pos),
+            Err(pos) => self.h_reg_new::<false>(f, &[a0], hash, pos),
         }
     }
 
@@ -2439,7 +2448,8 @@ impl Kernel {
         });
         match found {
             Ok(id) => id,
-            Err(pos) => self.h_reg_new(f, &[a0, a1], hash, pos, is_t1),
+            Err(pos) if is_t1 => self.h_reg_new::<true>(f, &[a0, a1], hash, pos),
+            Err(pos) => self.h_reg_new::<false>(f, &[a0, a1], hash, pos),
         }
     }
 
@@ -2462,7 +2472,8 @@ impl Kernel {
         });
         match found {
             Ok(id) => id,
-            Err(pos) => self.h_reg_new(f, &[a0, a1, a2], hash, pos, is_t1),
+            Err(pos) if is_t1 => self.h_reg_new::<true>(f, &[a0, a1, a2], hash, pos),
+            Err(pos) => self.h_reg_new::<false>(f, &[a0, a1, a2], hash, pos),
         }
     }
 
@@ -2487,7 +2498,8 @@ impl Kernel {
         });
         match found {
             Ok(id) => id,
-            Err(pos) => self.h_reg_new(f, &[a0, a1, a2, a3], hash, pos, is_t1),
+            Err(pos) if is_t1 => self.h_reg_new::<true>(f, &[a0, a1, a2, a3], hash, pos),
+            Err(pos) => self.h_reg_new::<false>(f, &[a0, a1, a2, a3], hash, pos),
         }
     }
 
@@ -2501,7 +2513,7 @@ impl Kernel {
             _ => false,
         }) {
             Ok(id) => id,
-            Err(pos) => self.h_reg_new(f, &[a0], hash, pos, false),
+            Err(pos) => self.h_reg_new::<false>(f, &[a0], hash, pos),
         }
     }
 
@@ -2517,7 +2529,7 @@ impl Kernel {
             _ => false,
         }) {
             Ok(id) => id,
-            Err(pos) => self.h_reg_new(f, &[a0, a1], hash, pos, false),
+            Err(pos) => self.h_reg_new::<false>(f, &[a0, a1], hash, pos),
         }
     }
 
@@ -2537,7 +2549,7 @@ impl Kernel {
             _ => false,
         }) {
             Ok(id) => id,
-            Err(pos) => self.h_reg_new(f, &[a0, a1, a2], hash, pos, false),
+            Err(pos) => self.h_reg_new::<false>(f, &[a0, a1, a2], hash, pos),
         }
     }
 
@@ -2559,7 +2571,7 @@ impl Kernel {
             _ => false,
         }) {
             Ok(id) => id,
-            Err(pos) => self.h_reg_new(f, &[a0, a1, a2, a3], hash, pos, false),
+            Err(pos) => self.h_reg_new::<false>(f, &[a0, a1, a2, a3], hash, pos),
         }
     }
 
@@ -2583,7 +2595,7 @@ impl Kernel {
         });
         match found {
             Ok(id) => id,
-            Err(pos) => self.h_reg_new(f, xs, hash, pos, false),
+            Err(pos) => self.h_reg_new::<false>(f, xs, hash, pos),
         }
     }
 
@@ -2623,30 +2635,21 @@ impl Kernel {
         });
         match found {
             Ok(id) => id,
-            Err(pos) => self.h_reg_new(f, xs, hash, pos, is_t1),
+            Err(pos) if is_t1 => self.h_reg_new::<true>(f, xs, hash, pos),
+            Err(pos) => self.h_reg_new::<false>(f, xs, hash, pos),
         }
     }
 
     #[inline(never)]
-    fn h_reg_new(&mut self, f: V, xs: &[V], hash: u32, pos: usize, is_t1: bool) -> V {
+    fn h_reg_new<const T1: bool>(&mut self, f: V, xs: &[V], hash: u32, pos: usize) -> V {
         let n = u32::try_from(xs.len()).expect("application arity");
-        let (id, start) = if is_t1 {
-            let id = self.hc.heap.alloc_value1();
-            let start = self.hc.heap.alloc_args1(n);
-            if id >= heap::HARD_VALS1 || start >= heap::HARD_ARGS1 {
-                self.h_hit_hard_limit();
-            }
-            (id, start)
-        } else {
-            let id = self.hc.heap.alloc_value0();
-            let start = self.hc.heap.alloc_args0(n);
-            if id >= heap::HARD_VALS0 || start >= heap::HARD_ARGS0 {
-                self.h_hit_hard_limit();
-            }
-            (id, start)
-        };
+        let id = self.h_new_value::<T1>();
+        let start = if T1 { self.hc.heap.alloc_args1(n) } else { self.hc.heap.alloc_args0(n) };
+        if start >= if T1 { heap::HARD_ARGS1 } else { heap::HARD_ARGS0 } {
+            self.h_hit_hard_limit();
+        }
         let (val, top1, args) = (self.hc.val, self.hc.top1, self.hc.args);
-        if is_t1 {
+        if T1 {
             let top = |v: V| -> u32 {
                 if (v & heap::TIER1_VAL) == 0 {
                     0
@@ -2655,28 +2658,30 @@ impl Kernel {
                 }
             };
             let mut t = top(f);
-            for &x in xs {
+            for (i, &x) in xs.iter().enumerate() {
                 t = merge(t, top(x));
+                // SAFETY: `start..start+n` were freshly allocated.
+                unsafe { *args.add(start as usize + i) = x };
             }
             unsafe {
                 *top1.add((id - heap::TIER1_VAL) as usize) = t;
             }
-        }
-        // SAFETY: `id` and `start..start+n` were freshly allocated.
-        unsafe {
-            std::ptr::copy_nonoverlapping(xs.as_ptr(), args.add(start as usize), xs.len());
-            val.add(id as usize).write(App(f, start, n));
-        }
-        if is_t1 {
-            let count = self.hc.heap.vals1 - heap::TIER1_VAL;
-            self.hc.heap.ids1.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
-            if (count & 0xF_FFFF) == 0 {
-                self.hc.eval.maybe_grow_for_tier1(count);
-            }
         } else {
-            let count = self.hc.heap.vals0;
-            self.hc.heap.ids0.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
+            // SAFETY: as above. Few arguments are copied without a call.
+            unsafe {
+                let to = args.add(start as usize);
+                match *xs {
+                    [a] => *to = a,
+                    [a, b] => to.cast::<[V; 2]>().write([a, b]),
+                    [a, b, c] => to.cast::<[V; 3]>().write([a, b, c]),
+                    [a, b, c, d] => to.cast::<[V; 4]>().write([a, b, c, d]),
+                    _ => std::ptr::copy_nonoverlapping(xs.as_ptr(), to, xs.len()),
+                }
+            }
         }
+        // SAFETY: `id` was freshly allocated.
+        unsafe { val.add(id as usize).write(App(f, start, n)) };
+        self.h_index_value::<T1>(id, hash, pos);
         observe!(observe::created(self.h_node(id)); attr::size("args", xs.len()););
         id
     }
@@ -3034,30 +3039,27 @@ impl Kernel {
                 return found;
             }
             let is_t1 = (env & heap::TIER1_ROW) != 0;
-            return self.h_push_new(env, x, usize::MAX, is_t1);
+            return if is_t1 {
+                self.h_push_new::<true>(env, x, 0, 0)
+            } else {
+                self.h_push_new::<false>(env, x, 0, 0)
+            };
         }
         let is_t1 = ((env & heap::TIER1_ROW) != 0) | ((x & heap::TIER1_VAL) != 0);
-        match self.hc.heap.find_row_or_slot(x, env, is_t1) {
+        let hash = row_hash(x, env);
+        match self.hc.heap.find_row_or_slot(x, env, hash, is_t1) {
             Ok(found) => found,
-            Err(pos) => self.h_push_new(env, x, pos, is_t1),
+            Err(pos) if is_t1 => self.h_push_new::<true>(env, x, hash, pos),
+            Err(pos) => self.h_push_new::<false>(env, x, hash, pos),
         }
     }
 
     #[inline(never)]
-    fn h_push_new(&mut self, env: Env, x: V, pos: usize, is_t1: bool) -> Env {
-        let id = if is_t1 {
-            let id = self.hc.heap.alloc_row1();
-            if id >= heap::HARD_ROWS1 {
-                self.h_hit_hard_limit();
-            }
-            id
-        } else {
-            let id = self.hc.heap.alloc_row0();
-            if id >= heap::HARD_ROWS0 {
-                self.h_hit_hard_limit();
-            }
-            id
-        };
+    fn h_push_new<const T1: bool>(&mut self, env: Env, x: V, hash: u32, pos: usize) -> Env {
+        let id = if T1 { self.hc.heap.alloc_row1() } else { self.hc.heap.alloc_row0() };
+        if id >= if T1 { heap::HARD_ROWS1 } else { heap::HARD_ROWS0 } {
+            self.h_hit_hard_limit();
+        }
         let rows = self.hc.env;
         let top1 = self.hc.top1;
         let env_top1 = self.hc.env_top1;
@@ -3066,7 +3068,7 @@ impl Kernel {
             let parent = &mut *rows.add(env as usize);
             let anc1 = parent.parent();
             let anc3 = (*rows.add(anc1 as usize)).anc1;
-            if is_t1 {
+            if T1 {
                 let p_top = if (env & heap::TIER1_ROW) == 0 {
                     0
                 } else {
@@ -3087,8 +3089,8 @@ impl Kernel {
             }
         }
         if x != PLACEHOLDER {
-            let eids = if is_t1 { &mut self.hc.heap.eids1 } else { &mut self.hc.heap.eids0 };
-            eids.insert_at(pos, id, row_hash(x, env), rows);
+            let eids = if T1 { &mut self.hc.heap.eids1 } else { &mut self.hc.heap.eids0 };
+            eids.insert_at(pos, id, hash, rows);
         }
         observe!(attr::binding_depth(|| {
             let mut depth = 0;
