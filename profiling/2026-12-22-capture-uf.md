@@ -103,3 +103,13 @@ template interpreter cost more than the body evaluation they replace. Missing
 hyperlean pieces include structure (`Proj`) blocker splits, self-tail-call
 optimisation, and its full direct-leaf path. Not merged; WIP is on
 `derive-wip`.
+
+Compile-only diagnostic (`474d2f2`, same port, rules compiled but never
+fired): init 16.19–16.24 G (+6.2 % over retention), con-leche 38.26–38.92 G
+(+10–12 %). The remaining ~+13 % init / +1–4 % con-leche is the firing
+itself: even with templates already compiled, replacing body evaluation with
+template execution costs more than it saves. The templates are compiled from
+the WHNF under fresh locals and only split on recursor majors, so reductions
+that depend on structure projections or other actual-argument values stay
+stuck and are left for the caller. The generic interpreter also bypasses the
+eval cache and lacks hyperlean's full direct-leaf/TCO paths.
