@@ -1,26 +1,32 @@
-//! Compiled templates for hot definitions.
+//! Compiled decision trees for hot definitions.
 //!
 //! After a definition has been unfolded repeatedly, its body is evaluated on
-//! fresh locals and compiled into a flat register program.  Later unfolds run
-//! that program instead of evaluating the body again.  This follows
-//! hyperlean's derived rules, initially without decision-tree splits.
+//! fresh locals.  Stuck recursor applications on those locals become splits;
+//! each constructor branch is evaluated separately and compiled into a flat
+//! register program.  Later unfolds walk the tree instead of evaluating the
+//! body again.  This follows hyperlean's derived rules.
 
 use super::*;
+use crate::kernel::literal::{NAT_SUCC, NAT_ZERO};
 use std::collections::{HashMap, HashSet};
 
-const HOT_BITS: u32 = 11;
+const HOT_BITS: u32 = 9;
 const HOT_SIZE: usize = 1 << HOT_BITS;
 const HOT_SHIFT: u32 = 64 - HOT_BITS;
 const HOT_NEVER: u32 = 1;
-const HOT_THRESHOLD: u32 = 32;
+const HOT_THRESHOLD: u32 = 64;
 const HOT_COUNT_LIMIT: u32 = HOT_THRESHOLD + 1;
 const HOT_RULE_BASE: u32 = 1024;
 const MAX_DERIVE_RULES: usize = 4096;
-const MAX_ARITY: usize = 32;
+const MAX_ARITY: usize = 16;
+const MAX_SPLITS: u32 = 4;
+const MAX_NODES: usize = 64;
+const MAX_CTORS: usize = 8;
+const MAX_SLOTS: usize = 60;
 const DERIVE_BUDGET: u64 = 1 << 15;
 const MAX_VREGS: u16 = 255;
-const MAX_EREGS: u16 = 64;
-const MAX_OPS: usize = 4096;
+const MAX_EREGS: u16 = 128;
+const MAX_OPS: usize = 256;
 const MAX_CLOSED_NODES: usize = 256;
 const MAX_COMPILE_DEPTH: u16 = 64;
 const FIRE_DERIVED: bool = true;
@@ -98,12 +104,56 @@ enum TemplateOp {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DeriveNode {
+    Leaf {
+        ops_start: u32,
+        ops_len: u16,
+        out: u8,
+    },
+    Split {
+        slot: u16,
+        branch_start: u32,
+        branch_len: u16,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DeriveBranch {
+    ctor: Name,
+    levels: Levels,
+    nargs: u16,
+    node: u32,
+}
+
 #[derive(Debug)]
 struct DeriveRule {
     arity: u8,
+    root: u32,
+    nodes: Vec<DeriveNode>,
+    branches: Vec<DeriveBranch>,
     ops: Vec<TemplateOp>,
     op_args: Vec<u8>,
-    out: u8,
+}
+
+#[derive(Clone, Copy)]
+struct DSlot {
+    local: V,
+    local_id: u32,
+    head: V,
+    first_child: usize,
+    nchildren: usize,
+}
+
+enum Blocker {
+    Rec { rec_name: Name, rec_levels: Levels },
+}
+
+struct RuleBuilder {
+    nodes: Vec<DeriveNode>,
+    branches: Vec<DeriveBranch>,
+    ops: Vec<TemplateOp>,
+    op_args: Vec<u8>,
 }
 
 struct CompileCtx<'a> {
@@ -321,15 +371,16 @@ impl Kernel {
         }
     }
 
-    /// Evaluate `value` (a definition body) on fresh locals and compile it.
+    /// Evaluate `value` (a definition body) on fresh locals and compile it
+    /// into a decision tree.
     fn h_compile_derive_rule(&mut self, value: ExprId, root: Env) -> Option<usize> {
         let mut arity = 0usize;
-        let mut body = value;
+        let mut cur = value;
         while arity < MAX_ARITY {
-            let Some((_, b)) = self.arena.lam(body) else {
+            let Some((_, b)) = self.arena.lam(cur) else {
                 break;
             };
-            body = b;
+            cur = b;
             arity += 1;
         }
         if arity == 0 {
@@ -350,26 +401,43 @@ impl Kernel {
         let a1_mark = self.hc.heap.args1_len;
         let r1_mark = self.hc.heap.rows1;
 
-        let mut fresh = Vec::with_capacity(arity);
-        let mut slot_ids = Vec::with_capacity(arity);
+        let mut slots = Vec::with_capacity(arity + 16);
+        let mut slot_ids = Vec::with_capacity(arity + 16);
         for _ in 0..arity {
             let v = self.h_local(dummy_ty);
-            if let Val::Local(id, _) = self.h_node(v) {
-                slot_ids.push(id);
-            } else {
+            let Val::Local(id, _) = self.h_node(v) else {
                 self.hc.rollback_tier1(v1_mark, a1_mark, r1_mark);
                 return None;
-            }
-            fresh.push(v);
+            };
+            slot_ids.push(id);
+            slots.push(DSlot {
+                local: v,
+                local_id: id,
+                head: 0,
+                first_child: 0,
+                nchildren: 0,
+            });
         }
 
+        let mut builder = RuleBuilder {
+            nodes: Vec::new(),
+            branches: Vec::new(),
+            ops: Vec::new(),
+            op_args: Vec::new(),
+        };
         let limit = (self.hc.steps + DERIVE_BUDGET).min(saved_budget);
         self.hc.budget = limit;
         self.hc.derive.deriving = true;
-        let res = match self.h_eval_with_args(root, &fresh, body) {
-            Ok(v) => self.h_whnf(v),
-            Err(err) => Err(err),
-        };
+        let res = self.h_explore_derive(
+            value,
+            root,
+            arity,
+            dummy_ty,
+            &mut slots,
+            &mut slot_ids,
+            &mut builder,
+            0,
+        );
 
         self.hc.budget = saved_budget;
         self.hc.derive.deriving = saved_deriving;
@@ -382,24 +450,47 @@ impl Kernel {
             self.hc.depth = saved_depth;
         }
 
-        let rule = match res {
-            Ok(v) => self.h_compile_rule_value(v, &slot_ids, arity),
-            Err(_) => None,
+        let root_node = match res {
+            Ok(Some(n)) => Some(n),
+            _ => None,
         };
         self.hc.rollback_tier1(v1_mark, a1_mark, r1_mark);
-        let rule = rule?;
+        let root_node = root_node?;
+        if matches!(
+            builder.nodes.get(root_node as usize),
+            Some(DeriveNode::Leaf { ops_len: 0, .. })
+        ) {
+            return None;
+        }
+        let rule = DeriveRule {
+            arity: arity as u8,
+            root: root_node,
+            nodes: builder.nodes,
+            branches: builder.branches,
+            ops: builder.ops,
+            op_args: builder.op_args,
+        };
         let rule_idx = self.hc.derive.rules.len();
         self.hc.derive.rules.push(Some(rule));
         hc_count!(Counter::DeriveRules);
         Some(rule_idx)
     }
 
-    fn h_compile_rule_value(
+    fn h_push_leaf(&mut self, r: V, slot_ids: &[u32], builder: &mut RuleBuilder) -> u32 {
+        let leaf = self.h_compile_leaf(r, slot_ids, builder);
+        let idx = builder.nodes.len() as u32;
+        builder.nodes.push(leaf);
+        idx
+    }
+
+    fn h_compile_leaf(
         &mut self,
         v: V,
         slot_ids: &[u32],
-        arity: usize,
-    ) -> Option<DeriveRule> {
+        builder: &mut RuleBuilder,
+    ) -> DeriveNode {
+        let ops_start = builder.ops.len() as u32;
+        let args_base = builder.op_args.len() as u32;
         let mut ctx = CompileCtx {
             val_map: HashMap::new(),
             env_map: HashMap::new(),
@@ -409,16 +500,246 @@ impl Kernel {
             nvregs: 0,
             neregs: 0,
         };
-        let out = self.h_compile_val(v, &mut ctx, 0)?;
-        if ctx.ops.len() > MAX_OPS {
-            return None;
+        let Some(out) = self.h_compile_val(v, &mut ctx, 0) else {
+            return DeriveNode::Leaf {
+                ops_start: 0,
+                ops_len: 0,
+                out: 0,
+            };
+        };
+        let ops_len = ctx.ops.len();
+        if ops_len > MAX_OPS {
+            return DeriveNode::Leaf {
+                ops_start: 0,
+                ops_len: 0,
+                out: 0,
+            };
         }
-        Some(DeriveRule {
-            arity: arity as u8,
-            ops: ctx.ops,
-            op_args: ctx.op_args,
+        for op in ctx.ops {
+            let op = match op {
+                TemplateOp::App {
+                    dst,
+                    head,
+                    args_start,
+                    args_len,
+                } => TemplateOp::App {
+                    dst,
+                    head,
+                    args_start: args_start + args_base,
+                    args_len,
+                },
+                other => other,
+            };
+            builder.ops.push(op);
+        }
+        builder.op_args.extend_from_slice(&ctx.op_args);
+        DeriveNode::Leaf {
+            ops_start,
+            ops_len: ops_len as u16,
             out,
-        })
+        }
+    }
+
+    fn h_slot_of_local(slots: &[DSlot], id: u32) -> Option<usize> {
+        slots.iter().position(|s| s.local_id == id)
+    }
+
+    fn h_resolve_slot(&mut self, slots: &[DSlot], idx: usize, depth: u32) -> R<V> {
+        if depth > MAX_SPLITS + 1 {
+            stop!();
+        }
+        let s = slots[idx];
+        if s.head == 0 {
+            return Ok(s.local);
+        }
+        let mut args = Vec::with_capacity(s.nchildren);
+        for j in 0..s.nchildren {
+            args.push(self.h_resolve_slot(slots, s.first_child + j, depth + 1)?);
+        }
+        Ok(self.h_apps(s.head, &args))
+    }
+
+    fn h_find_blocker(&self, mut v: V, slots: &[DSlot]) -> Option<(usize, Blocker)> {
+        for _ in 0..8 {
+            match self.h_node(v) {
+                Val::App(..) => {
+                    let head = self.h_head(v);
+                    match self.h_node(head) {
+                        Val::Const(n, us) => {
+                            if self
+                                .fast_const(n)
+                                .is_some_and(|fc| fc.flags & FLAG_RECURSOR != 0)
+                            {
+                                let rec = self.recursors.get(&n)?;
+                                let major_idx = rec.num_params
+                                    + rec.num_motives
+                                    + rec.num_minors
+                                    + rec.num_indices;
+                                let args = self.h_slice(v);
+                                if args.len() <= major_idx {
+                                    return None;
+                                }
+                                let major = args[major_idx];
+                                if let Val::Local(id, _) = self.h_node(major)
+                                    && let Some(slot) = Self::h_slot_of_local(slots, id)
+                                {
+                                    return Some((
+                                        slot,
+                                        Blocker::Rec {
+                                            rec_name: n,
+                                            rec_levels: us,
+                                        },
+                                    ));
+                                }
+                                v = major;
+                                continue;
+                            }
+                            return None;
+                        }
+                        Val::Proj(..) => {
+                            v = head;
+                            continue;
+                        }
+                        _ => return None,
+                    }
+                }
+                Val::Proj(_, _, x) => {
+                    v = x;
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn h_explore_derive(
+        &mut self,
+        value: ExprId,
+        root: Env,
+        arity: usize,
+        dummy_ty: V,
+        slots: &mut Vec<DSlot>,
+        slot_ids: &mut Vec<u32>,
+        builder: &mut RuleBuilder,
+        depth: u32,
+    ) -> R<Option<u32>> {
+        if builder.nodes.len() >= MAX_NODES {
+            return Ok(None);
+        }
+        let mut args = Vec::with_capacity(arity);
+        for i in 0..arity {
+            args.push(self.h_resolve_slot(slots, i, 0)?);
+        }
+        let v = self.h_apply_source(value, root, &args)?;
+        let r = self.h_whnf(v)?;
+
+        let split = if depth < MAX_SPLITS {
+            self.h_find_blocker(r, slots)
+        } else {
+            None
+        };
+        let Some((slot_idx, Blocker::Rec { rec_name, rec_levels })) = split else {
+            return Ok(Some(self.h_push_leaf(r, slot_ids, builder)));
+        };
+
+        let ctor_names: Vec<Name> = match self.recursors.get(&rec_name) {
+            Some(rec) if !rec.rules.is_empty() && rec.rules.len() <= MAX_CTORS => {
+                rec.rules.iter().map(|&(name, _, _)| name).collect()
+            }
+            _ => return Ok(Some(self.h_push_leaf(r, slot_ids, builder))),
+        };
+        let mut ctors = Vec::with_capacity(ctor_names.len());
+        let mut induct = None;
+        for ctor_name in ctor_names {
+            let Some(c) = self.h_ctor(ctor_name) else {
+                return Ok(Some(self.h_push_leaf(r, slot_ids, builder)));
+            };
+            if induct.is_none() {
+                induct = Some(c.induct);
+            }
+            ctors.push((ctor_name, c.params as usize + c.fields as usize));
+        }
+        let Some(induct) = induct else {
+            return Ok(Some(self.h_push_leaf(r, slot_ids, builder)));
+        };
+        let ind_nlevels = self
+            .fast_const(induct)
+            .map(|fc| fc.params.len())
+            .unwrap_or(0);
+        let rec_ls = rec_levels.as_slice();
+        let (ctor_levels, branch_levels) = if rec_ls.len() == ind_nlevels {
+            (rec_levels, rec_levels)
+        } else if rec_ls.len() == ind_nlevels + 1 {
+            let cl = Levels::from_univs(&rec_ls[1..]);
+            (cl, cl)
+        } else {
+            return Ok(Some(self.h_push_leaf(r, slot_ids, builder)));
+        };
+
+        let mut local_branches = Vec::with_capacity(ctors.len());
+        for (ctor_name, nargs) in ctors {
+            if slots.len() + nargs > MAX_SLOTS {
+                return Ok(None);
+            }
+            let k = slots.len();
+            for _ in 0..nargs {
+                let v = self.h_local(dummy_ty);
+                let Val::Local(id, _) = self.h_node(v) else {
+                    return Ok(None);
+                };
+                slot_ids.push(id);
+                slots.push(DSlot {
+                    local: v,
+                    local_id: id,
+                    head: 0,
+                    first_child: 0,
+                    nchildren: 0,
+                });
+            }
+            let ctor_head = self.h_v_const(ctor_name, ctor_levels);
+            slots[slot_idx].head = ctor_head;
+            slots[slot_idx].first_child = k;
+            slots[slot_idx].nchildren = nargs;
+
+            let child = self.h_explore_derive(
+                value,
+                root,
+                arity,
+                dummy_ty,
+                slots,
+                slot_ids,
+                builder,
+                depth + 1,
+            )?;
+
+            slots[slot_idx].head = 0;
+            slots[slot_idx].first_child = 0;
+            slots[slot_idx].nchildren = 0;
+            slots.truncate(k);
+            slot_ids.truncate(k);
+
+            let Some(child) = child else {
+                return Ok(None);
+            };
+            local_branches.push(DeriveBranch {
+                ctor: ctor_name,
+                levels: branch_levels,
+                nargs: nargs as u16,
+                node: child,
+            });
+        }
+        let branch_start = builder.branches.len() as u32;
+        let branch_len = local_branches.len() as u16;
+        builder.branches.extend(local_branches);
+        let idx = builder.nodes.len() as u32;
+        builder.nodes.push(DeriveNode::Split {
+            slot: slot_idx as u16,
+            branch_start,
+            branch_len,
+        });
+        Ok(Some(idx))
     }
 
     fn h_compile_val(&mut self, v: V, ctx: &mut CompileCtx, depth: u16) -> Option<u8> {
@@ -603,86 +924,149 @@ impl Kernel {
             return Err(err);
         }
         hc_count!(Counter::DeriveFires);
-        let mut vregs = [0u32; 256];
-        let mut eregs = [0u32; 64];
-        let ops_result = (|| -> R<()> {
-            for &op in &rule.ops {
-                match op {
-                    TemplateOp::Const { dst, val } => vregs[dst as usize] = val,
-                    TemplateOp::Slot { dst, slot } => vregs[dst as usize] = xs[slot as usize],
-                    TemplateOp::App {
-                        dst,
-                        head,
-                        args_start,
-                        args_len,
+        let result = (|| -> R<Option<V>> {
+            let mut env_slots = Vec::with_capacity(arity + 16);
+            env_slots.extend_from_slice(&xs[..arity]);
+            let mut node_idx = rule.root;
+            loop {
+                let node = *rule.nodes.get(node_idx as usize).ok_or(Stop)?;
+                match node {
+                    DeriveNode::Leaf {
+                        ops_start,
+                        ops_len,
+                        out,
                     } => {
-                        let mut args = Args::new();
-                        for i in 0..args_len as usize {
-                            let r = rule.op_args[args_start as usize + i] as usize;
-                            args.push(vregs[r]);
+                        if ops_len == 0 {
+                            return Ok(None);
                         }
-                        vregs[dst as usize] = self.h_apps(vregs[head as usize], args.as_slice());
-                    }
-                    TemplateOp::Proj { dst, src, name, idx } => {
-                        let v = self.h_v(Val::Proj(name, idx, vregs[src as usize]));
-                        vregs[dst as usize] = self.h_core(v)?;
-                    }
-                    TemplateOp::Let {
-                        dst,
-                        ty,
-                        val,
-                        body,
-                    } => {
-                        vregs[dst as usize] = self.h_v(Val::Let(
-                            vregs[ty as usize],
-                            vregs[val as usize],
-                            vregs[body as usize],
-                        ));
-                    }
-                    TemplateOp::Binder {
-                        dst,
-                        pi,
-                        dom,
-                        expr,
-                        env,
-                    } => {
-                        let scope = Scope(expr, eregs[env as usize]);
-                        let dom_v = vregs[dom as usize];
-                        vregs[dst as usize] = self.h_v(if pi {
-                            Val::Pi(dom_v, scope)
+                        let mut vregs = [0u32; 256];
+                        let mut eregs = [0u32; 128];
+                        for &op in &rule.ops
+                            [ops_start as usize..ops_start as usize + ops_len as usize]
+                        {
+                            match op {
+                                TemplateOp::Const { dst, val } => vregs[dst as usize] = val,
+                                TemplateOp::Slot { dst, slot } => {
+                                    vregs[dst as usize] = env_slots[slot as usize];
+                                }
+                                TemplateOp::App {
+                                    dst,
+                                    head,
+                                    args_start,
+                                    args_len,
+                                } => {
+                                    let mut args = Args::new();
+                                    for i in 0..args_len as usize {
+                                        let r = rule.op_args[args_start as usize + i] as usize;
+                                        args.push(vregs[r]);
+                                    }
+                                    vregs[dst as usize] =
+                                        self.h_apps(vregs[head as usize], args.as_slice());
+                                }
+                                TemplateOp::Proj { dst, src, name, idx } => {
+                                    let v =
+                                        self.h_v(Val::Proj(name, idx, vregs[src as usize]));
+                                    vregs[dst as usize] = self.h_core(v)?;
+                                }
+                                TemplateOp::Let {
+                                    dst,
+                                    ty,
+                                    val,
+                                    body,
+                                } => {
+                                    vregs[dst as usize] = self.h_v(Val::Let(
+                                        vregs[ty as usize],
+                                        vregs[val as usize],
+                                        vregs[body as usize],
+                                    ));
+                                }
+                                TemplateOp::Binder {
+                                    dst,
+                                    pi,
+                                    dom,
+                                    expr,
+                                    env,
+                                } => {
+                                    let scope = Scope(expr, eregs[env as usize]);
+                                    let dom_v = vregs[dom as usize];
+                                    vregs[dst as usize] = self.h_v(if pi {
+                                        Val::Pi(dom_v, scope)
+                                    } else {
+                                        Val::Lam(dom_v, scope)
+                                    });
+                                }
+                                TemplateOp::ConstEnv { dst, env } => eregs[dst as usize] = env,
+                                TemplateOp::PushEnv { dst, tail, head } => {
+                                    eregs[dst as usize] =
+                                        self.h_push(eregs[tail as usize], vregs[head as usize]);
+                                }
+                            }
+                        }
+                        let out = vregs[out as usize];
+                        let result = if xs.len() > arity {
+                            self.h_apps(out, &xs[arity..])
                         } else {
-                            Val::Lam(dom_v, scope)
-                        });
+                            out
+                        };
+                        return Ok(Some(result));
                     }
-                    TemplateOp::ConstEnv { dst, env } => eregs[dst as usize] = env,
-                    TemplateOp::PushEnv { dst, tail, head } => {
-                        eregs[dst as usize] =
-                            self.h_push(eregs[tail as usize], vregs[head as usize]);
+                    DeriveNode::Split {
+                        slot,
+                        branch_start,
+                        branch_len,
+                    } => {
+                        let w = self.h_whnf(env_slots[slot as usize])?;
+                        let branches = &rule.branches[branch_start as usize
+                            ..branch_start as usize + branch_len as usize];
+                        let mut chosen = None;
+                        match self.h_node(w) {
+                            Val::Nat(n) => {
+                                let (target, args) = if n.is_zero() {
+                                    (NAT_ZERO, Vec::new())
+                                } else {
+                                    (NAT_SUCC, vec![self.h_v(Val::Nat(n.pred()))])
+                                };
+                                for &br in branches {
+                                    if br.ctor.as_str() == target
+                                        && br.nargs as usize == args.len()
+                                    {
+                                        chosen = Some((br, args));
+                                        break;
+                                    }
+                                }
+                            }
+                            Val::App(..) => {
+                                let head = self.h_head(w);
+                                if let Val::Const(ctor, levels) = self.h_node(head) {
+                                    let args: Vec<V> = self.h_slice(w).to_vec();
+                                    for &br in branches {
+                                        if br.ctor == ctor
+                                            && br.nargs as usize == args.len()
+                                            && br.levels.raw() == levels.raw()
+                                        {
+                                            chosen = Some((br, args));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        let Some((br, args)) = chosen else {
+                            return Ok(None);
+                        };
+                        env_slots.extend_from_slice(&args);
+                        node_idx = br.node;
                     }
                 }
             }
-            Ok(())
         })();
-        if let Err(err) = ops_result {
-            if self.hc.derive.generation == generation
-                && let Some(slot) = self.hc.derive.rules.get_mut(rule_idx)
-            {
-                *slot = Some(rule);
-            }
-            return Err(err);
-        }
-        let out = vregs[rule.out as usize];
-        let result = if xs.len() > arity {
-            self.h_apps(out, &xs[arity..])
-        } else {
-            out
-        };
         if self.hc.derive.generation == generation
             && let Some(slot) = self.hc.derive.rules.get_mut(rule_idx)
         {
             *slot = Some(rule);
         }
         self.h_finish();
-        Ok(Some(result))
+        result
     }
 }
