@@ -2404,6 +2404,7 @@ fn load_parallel_file_with(
 
     let load_span = crate::profiler::enter_span("load_export");
     let workers = threads.max(1);
+    crate::arena::interner::set_workers(workers);
     let data_len = file_len - data_start;
 
     // Probe `total_ie` and `total_in` from the tail of the file.

@@ -31,10 +31,22 @@ pub(crate) fn compact_min_nodes() -> usize {
     *MIN.get_or_init(|| {
         if std::env::var("AITP_COMPACT_FORCE").is_ok_and(|v| v == "1") {
             1_000_000
+        } else if ONE_WORKER.load(Ordering::Relaxed) {
+            64_000_000
         } else {
             8_000_000
         }
     })
+}
+
+/// Whether the export is loaded and checked with one worker. Its heap exists
+/// once, which leaves room for the whole arena of a larger input, and
+/// splitting that costs 5 % of the instructions.
+static ONE_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tell [`compact_min_nodes`] the number of workers, before its first use.
+pub(crate) fn set_workers(workers: usize) {
+    ONE_WORKER.store(workers == 1, Ordering::Relaxed);
 }
 
 #[cfg(target_os = "linux")]
