@@ -1080,13 +1080,20 @@ fn heap_limit_override() -> Option<usize> {
     })
 }
 
+/// Values, and as many open ones (`open_limit_for`), that a lone worker keeps on a
+/// small input: the whole of init-prelude fits.
+const SOLO_SMALL_HEAP: u32 = 100_000;
+
 /// Scale the per-worker heap limit with the input's expression count and
 /// worker count unless `AITP_HC_HEAP` overrides it. At 6–8 workers, capping
 /// per-worker heaps to 180k–220k keeps working sets inside L3 cache (improving
 /// wall time) while staying well below the RSS budget.
 pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
     heap_limit_override().unwrap_or_else(|| {
-        if arena_nodes < 100_000 {
+        if threads == 1 && (20_000..100_000).contains(&arena_nodes) {
+            // Below this the bigger tables cost more than they save.
+            SOLO_SMALL_HEAP as usize
+        } else if arena_nodes < 100_000 {
             24_000
         } else if arena_nodes < 500_000 {
             64_000
@@ -1125,14 +1132,18 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
 /// L2 cache, and from 6 workers on two share the L2 of a core: init, std,
 /// cedar and con-leche ran 2-4 % faster on 8 workers with 50,000 than with
 /// 96,000, for at most 1 % more instructions.
-pub(super) const fn open_limit_for(limit: u32, threads: usize) -> u32 {
-    if threads >= 6 {
+pub(super) fn open_limit_for(limit: u32, threads: usize) -> u32 {
+    if threads == 1 && limit == SOLO_SMALL_HEAP {
+        return limit;
+    }
+    let most = if threads >= 6 {
         50_000
     } else if limit >= 480_000 {
         96_000
     } else {
         76_000
-    }
+    };
+    (limit / 4).clamp(1024, most)
 }
 
 #[inline(always)]
