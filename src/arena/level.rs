@@ -303,7 +303,7 @@ struct Made {
 const OP_SUCC: u32 = 1;
 const OP_MAX: u32 = 2;
 const OP_IMAX: u32 = 3;
-const MADE_BITS: u32 = 9;
+const MADE_BITS: u32 = 11;
 
 thread_local! {
     /// The levels this thread made last, by operator and operands, in front
