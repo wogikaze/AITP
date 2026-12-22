@@ -535,6 +535,8 @@ pub(super) struct Heap {
     sub_cache: Box<[(u64, Env)]>,
     sub_cache_shift: u32,
     roots: Vec<Env>,
+    /// The substitutions of the root rows whose number a row cannot hold.
+    wide_subs: HashMap<Env, u32>,
     pub(super) vals0: u32,
     pub(super) vals1: u32,
     pub(super) args0_len: u32,
@@ -586,6 +588,7 @@ impl Heap {
             sub_cache: Box::new([]),
             sub_cache_shift: 64 - sub_cache_bits,
             roots: Vec::new(),
+            wide_subs: HashMap::default(),
             vals0: 0,
             vals1: TIER1_VAL,
             args0_len: 0,
@@ -722,7 +725,7 @@ impl Heap {
     pub(super) fn over_soft0(&self) -> bool {
         self.vals0 > self.soft0
             || self.rows0 > self.soft0 + (self.soft0 >> 2)
-            || self.sub_list.len() > (super::Binding::MAX_SUBS as usize / 2)
+            || self.sub_list.len() > (super::Binding::WIDE_SUB as usize / 2)
     }
 
     #[inline(always)]
@@ -953,6 +956,7 @@ impl Heap {
             self.sub_cache.fill((0, 0));
         }
         self.roots.clear();
+        self.wide_subs.clear();
         self.limit = 0;
         self.generation += 1;
         // Values 0 and 1 are reserved and never reallocated through
@@ -1073,9 +1077,13 @@ impl Heap {
             return env;
         }
         let id = self.alloc_row0();
+        let tag = sub.min(Binding::WIDE_SUB);
+        if tag == Binding::WIDE_SUB {
+            self.wide_subs.insert(id, sub);
+        }
         // SAFETY: `id < TIER1_ROW`.
         unsafe {
-            self.env.ptr().add(id as usize).write(Binding::new(0, id, id, id, sub));
+            self.env.ptr().add(id as usize).write(Binding::new(0, id, id, id, tag));
         }
         self.roots[sub as usize] = id;
         id
@@ -1120,11 +1128,37 @@ impl Heap {
             return s;
         }
         let s = self.sub_list.len() as u32;
-        assert!(s <= Binding::MAX_SUBS, "hc substitution limit exceeded");
         self.sub_list.push((params, levels));
         self.roots.push(0);
         self.sub_map.insert((params, levels), s);
         s
+    }
+
+    /// The root row of `env`, whose tag is `tag`: a row with a substitution
+    /// descends from the root row of it.
+    #[inline(always)]
+    pub(super) fn root_row(&self, env: Env, tag: u32) -> Env {
+        if tag == Binding::WIDE_SUB { self.wide_root(env) } else { self.roots[tag as usize] }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wide_root(&self, mut env: Env) -> Env {
+        loop {
+            // SAFETY: a published row; ancestors are published before it.
+            let next = unsafe { *self.env.ptr().add(env as usize) }.anc3();
+            if next == env {
+                return env;
+            }
+            env = next;
+        }
+    }
+
+    /// The substitution of a row tagged `WIDE_SUB`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wide_sub(&self, env: Env) -> u32 {
+        self.wide_subs[&self.wide_root(env)]
     }
 
     #[inline(always)]

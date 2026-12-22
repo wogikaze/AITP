@@ -174,14 +174,16 @@ const _: () = assert!(std::mem::size_of::<Binding>() == 20);
 impl Binding {
     const SLOT_MASK: u32 = (1 << 28) - 1;
     const PARENT_MASK: u32 = (1 << 27) - 1;
-    pub(super) const MAX_SUBS: u32 = (1 << 13) - 1;
+    /// Substitutions from this number on are looked up at the root row
+    /// (`Heap::wide_sub`), and rows below it only say so.
+    pub(super) const WIDE_SUB: u32 = (1 << 13) - 1;
 
     #[inline(always)]
     fn new(slot: V, parent: Env, anc1: Env, anc3: Env, sub: u32) -> Self {
         debug_assert!(slot <= Self::SLOT_MASK);
         debug_assert!(parent <= Self::PARENT_MASK);
         debug_assert!(anc3 <= Self::PARENT_MASK);
-        debug_assert!(sub <= Self::MAX_SUBS);
+        debug_assert!(sub <= Self::WIDE_SUB);
         Self {
             slot_sub: slot | ((sub & 0xF) << 28),
             parent_sub: parent | (((sub >> 4) & 0x1F) << 27),
@@ -206,8 +208,9 @@ impl Binding {
         self.anc3_sub & Self::PARENT_MASK
     }
 
+    /// The number of the row's substitution, or `WIDE_SUB` if it is not below.
     #[inline(always)]
-    fn sub(self) -> u32 {
+    fn sub_tag(self) -> u32 {
         (self.slot_sub >> 28)
             | (((self.parent_sub >> 27) & 0x1F) << 4)
             | ((self.anc3_sub >> 27) << 9)
@@ -431,8 +434,8 @@ impl SubCache {
 
     #[inline(always)]
     fn pack_key(a: u32, sub: u32) -> u64 {
-        debug_assert!(sub <= Binding::MAX_SUBS);
-        (u64::from(a) << 18) | u64::from(sub) | (1u64 << 63)
+        debug_assert!(sub < 1 << 31);
+        (u64::from(a) << 31) | u64::from(sub) | (1u64 << 63)
     }
 
     #[inline(always)]
@@ -2853,9 +2856,16 @@ impl Kernel {
     #[inline(always)]
     fn h_row(&self, env: Env) -> &Binding {
         debug_assert!(self.hc.heap.valid_row(env));
-        // SAFETY: rows are only made by `h_push` and `h_root_of`, which
+        // SAFETY: rows are only made by `h_push` and `h_root`, which
         // publish them written.
         unsafe { &*self.hc.env.add(env as usize) }
+    }
+
+    /// The number of the universe substitution of `env`.
+    #[inline(always)]
+    fn h_sub(&self, env: Env) -> u32 {
+        let sub = self.h_row(env).sub_tag();
+        if sub == Binding::WIDE_SUB { self.hc.heap.wide_sub(env) } else { sub }
     }
 
     /// A local of type `domain` that does not occur in `top`: the same one
@@ -3052,15 +3062,8 @@ impl Kernel {
     }
 
     #[inline(always)]
-    fn h_root_of(&mut self, sub: u32) -> Env {
-        if sub == 0 {
-            return 0;
-        }
-        let env = self.hc.heap.root(sub);
-        if env >= heap::HARD_ROWS0 {
-            self.h_hit_hard_limit();
-        }
-        env
+    fn h_root_row(&self, env: Env) -> Env {
+        self.hc.heap.root_row(env, self.h_row(env).sub_tag())
     }
 
     #[inline(always)]
@@ -3116,7 +3119,7 @@ impl Kernel {
                 let top_val = merge(p_top, x_top);
                 *env_top1.add((id - heap::TIER1_ROW) as usize) = top_val;
             }
-            let b = Binding::new(x, env, anc1, anc3, parent.sub());
+            let b = Binding::new(x, env, anc1, anc3, parent.sub_tag());
             rows.add(id as usize).write(b);
             if x == PLACEHOLDER {
                 parent.pad = id;
@@ -3147,8 +3150,7 @@ impl Kernel {
             if env == 0 || (meta & crate::arena::interner::UNIV_PARAM_BIT) == 0 {
                 return 0;
             }
-            let sub = self.h_row(env).sub();
-            self.h_root_of(sub)
+            self.h_root_row(env)
         } else if mask & 1 == 0 {
             self.h_push(env, PLACEHOLDER)
         } else {
@@ -3410,18 +3412,10 @@ impl Kernel {
         if needs < 2 && !open {
             return Ok(Scope(b.raw(), 0));
         }
-        let (top_slot, top_sub) = {
-            let row = *self.h_row(env);
-            (row.slot(), row.sub())
-        };
-        if top_slot == 0 {
+        if self.h_row(env).slot() == 0 {
             return Ok(Scope(b.raw(), if open { env } else { 0 }));
         }
-        let scope = if open && top_sub != 0 {
-            self.h_root_of(top_sub)
-        } else {
-            0
-        };
+        let scope = if open { self.h_root_row(env) } else { 0 };
         if needs < 2 {
             return Ok(Scope(b.raw(), scope));
         }
@@ -3672,8 +3666,7 @@ impl Kernel {
         let mask = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
         if mask == 0 {
             let env = if (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0 && base_env != 0 {
-                let sub = self.h_row(base_env).sub();
-                self.h_root_of(sub)
+                self.h_root_row(base_env)
             } else {
                 0
             };
@@ -3685,8 +3678,7 @@ impl Kernel {
                 let tz = mask.trailing_zeros() as usize;
                 let mut key = if (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0 && base_env != 0
                 {
-                    let sub = self.h_row(base_env).sub();
-                    self.h_root_of(sub)
+                    self.h_root_row(base_env)
                 } else {
                     0
                 };
@@ -3764,8 +3756,7 @@ impl Kernel {
         let mask = meta & crate::arena::interner::BVAR_MASK_ALL_BITS;
         if mask == 0 {
             let env = if (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0 && base_env != 0 {
-                let sub = self.h_row(base_env).sub();
-                self.h_root_of(sub)
+                self.h_root_row(base_env)
             } else {
                 0
             };
@@ -3777,8 +3768,7 @@ impl Kernel {
                 let tz = mask.trailing_zeros() as usize;
                 let mut key = if (meta & crate::arena::interner::UNIV_PARAM_BIT) != 0 && base_env != 0
                 {
-                    let sub = self.h_row(base_env).sub();
-                    self.h_root_of(sub)
+                    self.h_root_row(base_env)
                 } else {
                     0
                 };
@@ -3906,7 +3896,7 @@ impl Kernel {
         } else if meta & crate::arena::interner::UNIV_PARAM_BIT == 0 {
             0
         } else {
-            (*self.h_row(env)).sub()
+            self.h_sub(env)
         };
         if let Some(cached) = self.hc.eval.get(e.raw(), key) {
             hc_count!(Counter::EvalHit);
@@ -3966,7 +3956,7 @@ impl Kernel {
     fn h_eval_head_open(&mut self, f: ExprId, word: u64, env: Env) -> R<(V, bool)> {
         if let Some((n, ls)) = crate::arena::packed::as_const(word) {
             let key = if ls.has_param() {
-                (*self.h_row(env)).sub()
+                self.h_sub(env)
             } else {
                 0
             };
@@ -4224,12 +4214,15 @@ impl Kernel {
                     if self.fast_const(n).is_none() {
                         stop!();
                     }
-                    let sub = (*self.h_row(env)).sub();
-                    let ls = self.h_levels(ls, sub)?;
+                    let ls = if ls.has_param() {
+                        self.h_levels(ls, self.h_sub(env))?
+                    } else {
+                        ls
+                    };
                     self.h_v_const(n, ls)
                 }
                 Node::Sort(u) => {
-                    let sub = (*self.h_row(env)).sub();
+                    let sub = self.h_sub(env);
                     let u = if sub == 0 { u } else { self.h_univ(u, sub)? };
                     self.h_v_sort(u)
                 }

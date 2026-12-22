@@ -380,7 +380,7 @@ impl Kernel {
             }
         }
         if let Some(sort) = structure_sort {
-            let sub = (*self.h_row(root)).sub();
+            let sub = self.h_sub(root);
             let u = self.h_univ(sort, sub)?;
             if self.h_zero(u)? {
                 return Ok(t);
