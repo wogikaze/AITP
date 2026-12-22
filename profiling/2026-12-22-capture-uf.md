@@ -139,3 +139,12 @@ overall; eval misses (36 M) and type misses (17.8 M) are where the volume is,
 and the low wh / delta hit rates mean unfolding results are rarely reused.
 Next measurement: per-miss-kind instruction cost (eval of App / Lam / Pi /
 Const; type of App vs Lam) to see which kind a cheaper path could cover.
+
+## Hottest instruction sites (init, 1 worker, `perf record -e instructions:u`, non-PGO)
+
+The profile is flat. The top site is `h_eval_with_args+795` at 2.2 %, then
+`h_reg+177` at 2.2 % (hash-cons probe), `h_reg3+119` 1.4 %, `h_infer_here+4168`
+1.0 %, `h_capture_mask32+1086` 1.0 %; everything else is below 1 %. No single
+loop or probe accounts for the gap to hyperlean, which confirms that the
+remaining cost is the number of operations (36 M eval misses, 17.8 M type
+misses on cedar), not the cost of one of them.
