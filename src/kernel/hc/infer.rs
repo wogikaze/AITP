@@ -182,40 +182,7 @@ impl Kernel {
                     }
                     ty
                 }
-                Lam(d, s) => {
-                    let prev = self.hc.checked_binders.get(v);
-                    hc_count!(if prev != 0 {
-                        Counter::CheckedBindersHit
-                    } else {
-                        Counter::CheckedBindersMiss
-                    });
-                    if prev != 0 && self.h_eq(prev, t)? {
-                        return Ok(());
-                    }
-                    let (e, r) = self.h_pi(t)?;
-                    if d != e {
-                        self.h_sort(d)?;
-                        if !self.h_eq(d, e)? {
-                            stop!();
-                        }
-                    }
-                    let x = if s.0 & ABS == 0
-                        && r.0 & ABS == 0
-                        && (self.arena.meta_of(expr(s.0)) & 1) == 0
-                        && (self.arena.meta_of(expr(r.0)) & 1) == 0
-                    {
-                        PLACEHOLDER
-                    } else {
-                        self.h_eigen(d, merge(self.h_top(v), self.h_top(t)))
-                    };
-                    let rhs = self.h_inst(s, x)?;
-                    let out = self.h_inst(r, x)?;
-                    self.h_start()?;
-                    self.h_check(rhs, out)?;
-                    self.h_finish();
-                    self.hc.checked_binders.insert(v, t);
-                    return Ok(());
-                }
+                Lam(d, s) => return self.h_check_lambda(v, t, d, s),
                 Let(d, x, b) => {
                     let prev = self.hc.checked_binders.get(v);
                     hc_count!(if prev != 0 {
@@ -240,6 +207,65 @@ impl Kernel {
         if !self.h_eq(ty, t)? {
             stop!();
         }
+        Ok(())
+    }
+
+    /// Check the lambda `v`, `fun (_ : d) => s`, and those directly below it
+    /// against `t`. Only the outermost is remembered: the others are met
+    /// again through it.
+    #[inline(always)]
+    fn h_check_lambda(&mut self, v: V, t: V, d: V, s: Scope) -> R<()> {
+        let (outer, outer_ty) = (v, t);
+        let (mut v, mut t, mut d, mut s) = (v, t, d, s);
+        loop {
+            let prev = self.hc.checked_binders.get(v);
+            hc_count!(if prev != 0 {
+                Counter::CheckedBindersHit
+            } else {
+                Counter::CheckedBindersMiss
+            });
+            if prev != 0 && self.h_eq(prev, t)? {
+                if v == outer {
+                    return Ok(());
+                }
+                break;
+            }
+            let (e, r) = self.h_pi(t)?;
+            if d != e {
+                self.h_sort(d)?;
+                if !self.h_eq(d, e)? {
+                    stop!();
+                }
+            }
+            let x = if s.0 & ABS == 0
+                && r.0 & ABS == 0
+                && (self.arena.meta_of(expr(s.0)) & 1) == 0
+                && (self.arena.meta_of(expr(r.0)) & 1) == 0
+            {
+                PLACEHOLDER
+            } else {
+                self.h_eigen(d, merge(self.h_top(v), self.h_top(t)))
+            };
+            v = self.h_inst(s, x)?;
+            t = self.h_inst(r, x)?;
+            self.h_start()?;
+            let known = self.h_memo_ty(v);
+            if known == t {
+                self.h_finish();
+                break;
+            }
+            if !matches!(known, 1..ABS)
+                && let Lam(d2, s2) = self.h_node(v)
+            {
+                (d, s) = (d2, s2);
+                self.h_finish();
+                continue;
+            }
+            self.h_check_miss(v, t, known)?;
+            self.h_finish();
+            break;
+        }
+        self.hc.checked_binders.insert(outer, outer_ty);
         Ok(())
     }
 
