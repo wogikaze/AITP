@@ -130,3 +130,36 @@ is 0.21 G of init). Same conditions as above, changes cumulative:
 MiB; std 30.10 -> 28.36 G (wall too noisy). 455 small tests: verdicts equal to
 the base. Open: the PGO build, and whether values built on fresh locals of a
 dummy type may stay in the memos (hyperlean switches memoization off instead).
+
+### PGO validation of `derive-fix` (merged as `7a17799`)
+
+Arena PGO build on `aitp-dev` (`scripts/arena-build.sh`, static non-PIE glibc,
+trained on `init.ndjson`), 8 threads, `scripts/quick-bench.sh`, 3 runs:
+
+| G instructions / wall / max RSS | retention `3028c65` | `derive-fix` |
+|---|---:|---:|
+| init | 15.24-15.27 / 0.83-0.84 s / 553-567 MB | 13.90-13.91 / 0.75-0.76 s / 491-502 MB |
+| con-leche | 34.59-34.94 / 1.81-1.88 s / 708-730 MB | 30.58-31.15 / 1.60-1.67 s / 633-681 MB |
+
+- -8.8 % init / -11 % con-leche instructions, -10 % / -12 % wall, -11 % / -8 %
+  RSS.
+- PGO training on init succeeded. con-leche 10/10 stable: the recursor-jump
+  guard removes the deep recursions; no Nat/Int skips are needed.
+- `cargo test`, `cargo test --features profile`, and the 442-test small arena
+  suite pass (194 accepted, 0 wrong, 0 declined).
+- Remaining gap to hyperlean: init 13.9 vs 11.65 G, con-leche 30.6 vs 25.22 G.
+
+### AITP `agrees` window (tried, dropped, branch `agrees` `c07659d`)
+
+Hyperlean's last-environment-per-node cache with mask agreement, added as a
+second-level cache after AITP's exact `(expr, env cut)` cache. PGO build, 8
+threads, 3 runs against `derive-fix`:
+
+| G instructions / wall / max RSS | `derive-fix` | `agrees` |
+|---|---:|---:|
+| init | 13.93-13.98 / 0.73-0.76 s / 504-511 MB | 14.68-14.73 / 0.74-0.77 s / 497-502 MB |
+| con-leche | 30.51-30.96 / 1.52-1.58 s / 612-666 MB | 31.67-32.06 / 1.60-1.64 s / 627-681 MB |
+
++5.3 % init / +3.5 % con-leche instructions. AITP's exact env-cut cache already
+captures the reuse; the extra lookup and agreement walk cost more than the
+hits.
