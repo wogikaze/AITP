@@ -8,6 +8,8 @@ use crate::kernel::natural::arithmetic::{self, NatOp, NatResult, NatValue};
 const THEOREM_UNFOLD_LIMIT: u32 = 1 << 12;
 /// Definitions unfolded in a row to find the constructor of one field.
 const FIELD_UNFOLD_LIMIT: u32 = 64;
+/// `let`s passed on the way to it.
+const FIELD_LETS: usize = 32;
 
 impl Kernel {
     /// Apply the source body `e` (under `env`) to arguments, passing over
@@ -106,7 +108,10 @@ impl Kernel {
         let v = match self.h_node(t) {
             Let(_, _, b) => self.h_core(b)?,
             Proj(n, i, x) => match self.h_read_field(x, i)? {
-                Some(field) => self.h_core(field)?,
+                Some((e, env)) => {
+                    let field = self.h_eval(e, env)?;
+                    self.h_core(field)?
+                }
                 None => self.h_reduce_proj(t, n, i, x)?,
             },
             App(..) => self.h_reduce_app(t)?,
@@ -175,14 +180,32 @@ impl Kernel {
         })
     }
 
-    /// Field `i` of the structure `x`, if unfolding `x` leads to a definition
-    /// that is a constructor application: the other fields are not evaluated,
-    /// as they would be for the weak head normal form of `x`.
-    fn h_read_field(&mut self, x: V, i: u32) -> R<Option<V>> {
+    /// Field `i` of the structure `x` as an expression and its environment,
+    /// if `x` unfolds to a constructor application. Neither the other fields
+    /// nor the structures that `x` is itself a field of are evaluated, as they
+    /// would be for the weak head normal form of `x`.
+    fn h_read_field(&mut self, x: V, i: u32) -> R<Option<(ExprId, Env)>> {
         let mut v = x;
         for _ in 0..FIELD_UNFOLD_LIMIT {
             if self.h_memo_wh(v) != 0 {
                 break;
+            }
+            if let Proj(_, j, y) = self.h_node(v)
+                && self.h_memo_core(v) == 0
+            {
+                self.h_start()?;
+                let inner = self.h_read_field(y, j)?;
+                self.h_finish();
+                if let Some((e, env)) = inner {
+                    if let Some(field) = self.h_field_of_source(e, env, 0, 0, i)? {
+                        return Ok(Some(field));
+                    }
+                    let w = self.h_eval(e, env)?;
+                    let w = self.h_core(w)?;
+                    self.h_set_core(v, w);
+                    v = w;
+                    continue;
+                }
             }
             v = self.h_core(v)?;
             let (head, start, n) = match self.h_node(v) {
@@ -205,25 +228,10 @@ impl Kernel {
                 bound += 1;
             }
             if bound == n {
-                let (mut f, mut len) = (body, 0);
-                while let Some((g, _)) = self.arena.app(f) {
-                    f = g;
-                    len += 1;
-                }
-                if len > 0
-                    && let Some((c, _)) = crate::arena::packed::as_const(self.arena.word(f))
-                    && let Some(c) = self.h_ctor(c)
-                    && len == c.params + c.fields
-                    && i < c.fields
-                {
-                    let mut f = body;
-                    for _ in 0..c.fields - 1 - i {
-                        f = self.arena.app(f).unwrap().0;
-                    }
-                    let field = self.arena.app(f).unwrap().1;
+                let root = self.h_root(params, us);
+                if let Some(field) = self.h_field_of_source(body, root, start, n, i)? {
                     hc_count!(Counter::Unfold);
-                    let root = self.h_root(params, us);
-                    return Ok(Some(self.h_eval_with_args_range(root, start, start + n, field)?));
+                    return Ok(Some(field));
                 }
             }
             let next = self.h_delta(v, "whnf")?;
@@ -233,6 +241,81 @@ impl Kernel {
             v = next;
         }
         Ok(None)
+    }
+
+    /// Field `i` of `body`, if that is a constructor application below any
+    /// number of `let`s, with its environment: `base`, the `n` arguments from
+    /// `start` on, and the values of the `let`s, as far as the field needs
+    /// them.
+    fn h_field_of_source(
+        &mut self,
+        mut body: ExprId,
+        base: Env,
+        start: usize,
+        n: usize,
+        i: u32,
+    ) -> R<Option<(ExprId, Env)>> {
+        use crate::arena::interner::{BVAR_MASK_ALL_BITS, BVAR_MASK_OVERFLOW, UNIV_PARAM_BIT};
+        let mut lets = [body; FIELD_LETS];
+        let mut depth = 0;
+        while depth < FIELD_LETS
+            && let Node::Let(_, x, b) = self.arena.get(body)
+        {
+            lets[depth] = x;
+            depth += 1;
+            body = b;
+        }
+        let (mut f, mut len) = (body, 0);
+        while let Some((g, _)) = self.arena.app(f) {
+            f = g;
+            len += 1;
+        }
+        let Some((c, _)) = crate::arena::packed::as_const(self.arena.word(f)) else {
+            return Ok(None);
+        };
+        let Some(c) = self.h_ctor(c) else { return Ok(None) };
+        if len == 0 || len != c.params + c.fields || i >= c.fields {
+            return Ok(None);
+        }
+        let mut f = body;
+        for _ in 0..c.fields - 1 - i {
+            f = self.arena.app(f).unwrap().0;
+        }
+        let e = self.arena.app(f).unwrap().1;
+        // The variables read, from the innermost binding outwards: all of
+        // them, if one is too deep for the mask.
+        let reads = |k: &Self, e: ExprId| {
+            let mask = k.arena.meta_of(e) & BVAR_MASK_ALL_BITS;
+            if mask & BVAR_MASK_OVERFLOW != 0 { u128::MAX } else { u128::from(mask) }
+        };
+        let mut needs = reads(self, e);
+        if needs == 0 && self.arena.meta_of(e) & UNIV_PARAM_BIT == 0 {
+            return Ok(Some((e, 0)));
+        }
+        let mut used = 0u32;
+        for (j, &x) in lets[..depth].iter().enumerate().rev() {
+            if needs & 1 != 0 {
+                used |= 1 << j;
+                needs = (needs >> 1) | reads(self, x);
+            } else {
+                needs >>= 1;
+            }
+        }
+        let mut env = base;
+        for j in 0..n {
+            let at = n - 1 - j;
+            let read = at >= 64 || needs >> at & 1 != 0;
+            // Nothing below the outermost variable that is read matters.
+            if read || env != base {
+                let x = if read { self.h_arg(start + j) } else { PLACEHOLDER };
+                env = self.h_push(env, x);
+            }
+        }
+        for (j, &x) in lets[..depth].iter().enumerate() {
+            let x = if used >> j & 1 != 0 { self.h_eval(x, env)? } else { PLACEHOLDER };
+            env = self.h_push(env, x);
+        }
+        Ok(Some((e, env)))
     }
 
     fn h_reduce_app(&mut self, t: V) -> R<V> {
