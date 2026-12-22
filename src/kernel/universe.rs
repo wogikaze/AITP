@@ -143,33 +143,21 @@ impl Maximum {
         }
     }
 
-    /// Drop the constant when a parameter term always reaches it: `p + k` is
-    /// at least `k + 1` for a parameter known to be positive (`p ∈ pos`), else `k`.
+    /// Drop the constant when a parameter term always reaches it.
     #[inline]
-    fn canonicalize(&mut self, pos: Option<&NameBuf>) {
-        if self.constant == 0 {
-            return;
-        }
-        let c = self.constant;
-        let subsumed = match pos {
-            Some(p) => self
-                .as_slice()
-                .iter()
-                .any(|&(name, offset)| c <= offset + usize::from(p.contains(name))),
-            None => self.as_slice().iter().any(|&(_, offset)| c <= offset),
-        };
-        if subsumed {
+    fn canonicalize(&mut self) {
+        if self.constant != 0 && self.as_slice().iter().any(|&(_, offset)| self.constant <= offset) {
             self.constant = 0;
         }
     }
 
     #[inline]
-    fn equals_canonical(&mut self, other: &mut Self, pos: Option<&NameBuf>) -> bool {
+    fn equals_canonical(&mut self, other: &mut Self) -> bool {
         if self.len != other.len {
             return false;
         }
-        self.canonicalize(pos);
-        other.canonicalize(pos);
+        self.canonicalize();
+        other.canonicalize();
         if self.constant != other.constant {
             return false;
         }
@@ -181,85 +169,12 @@ impl Maximum {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ZeroClass {
-    AlwaysZero,
-    NeverZero,
-    Unknown(Name),
-}
+/// Steps one comparison of levels with undecided `imax`es may take: the
+/// number of terms can be exponential in how deep they nest.
+const COMPARE_FUEL: usize = 1 << 24;
 
-/// Single-pass O(|tree|) scan finding an undecided parameter `p` on the right
-/// side of a live `Imax` under `(zero, pos)`. Returns `None` when every live
-/// `Imax` is already determined to be either `AlwaysZero` or `NeverZero`.
-fn scan_imax(level: Univ, zero: &NameBuf, pos: &NameBuf) -> (ZeroClass, Option<Name>) {
-    if !level.has_param() {
-        return (
-            if always_zero(level) {
-                ZeroClass::AlwaysZero
-            } else {
-                ZeroClass::NeverZero
-            },
-            None,
-        );
-    }
-    match level.node() {
-        LevelNode::Zero => (ZeroClass::AlwaysZero, None),
-        LevelNode::Param(name) => {
-            if zero.contains(name) {
-                (ZeroClass::AlwaysZero, None)
-            } else if pos.contains(name) {
-                (ZeroClass::NeverZero, None)
-            } else {
-                (ZeroClass::Unknown(name), None)
-            }
-        }
-        LevelNode::Succ(a) => {
-            let (_, guard) = scan_imax(a, zero, pos);
-            (ZeroClass::NeverZero, guard)
-        }
-        LevelNode::Max(a, b) => {
-            let (ca, ga) = scan_imax(a, zero, pos);
-            if ga.is_some() {
-                return (ZeroClass::NeverZero, ga);
-            }
-            let (cb, gb) = scan_imax(b, zero, pos);
-            if gb.is_some() {
-                return (ZeroClass::NeverZero, gb);
-            }
-            let cls = match (ca, cb) {
-                (ZeroClass::NeverZero, _) | (_, ZeroClass::NeverZero) => ZeroClass::NeverZero,
-                (ZeroClass::AlwaysZero, ZeroClass::AlwaysZero) => ZeroClass::AlwaysZero,
-                (ZeroClass::Unknown(p), _) | (_, ZeroClass::Unknown(p)) => ZeroClass::Unknown(p),
-            };
-            (cls, None)
-        }
-        LevelNode::Imax(a, b) => {
-            let (cb, gb) = scan_imax(b, zero, pos);
-            if gb.is_some() {
-                return (ZeroClass::NeverZero, gb);
-            }
-            match cb {
-                ZeroClass::AlwaysZero => (ZeroClass::AlwaysZero, None),
-                ZeroClass::Unknown(p) => (ZeroClass::Unknown(p), Some(p)),
-                ZeroClass::NeverZero => {
-                    let (_, ga) = scan_imax(a, zero, pos);
-                    (ZeroClass::NeverZero, ga)
-                }
-            }
-        }
-    }
-}
-
-/// Whether `level` is guaranteed 0 when all parameters in `zero` are 0.
-fn is_zero_under(level: Univ, zero: &NameBuf) -> bool {
-    match level.node() {
-        LevelNode::Zero => true,
-        LevelNode::Succ(_) => false,
-        LevelNode::Param(name) => zero.contains(name),
-        LevelNode::Max(a, b) => is_zero_under(a, zero) && is_zero_under(b, zero),
-        LevelNode::Imax(_, b) => is_zero_under(b, zero),
-    }
-}
+/// A value of a parameter larger than any offset in a level.
+const LARGE: u64 = 1 << 40;
 
 impl Kernel {
     pub(super) fn validate_level(&mut self, level: Univ, depth: usize) -> Result<()> {
@@ -298,12 +213,124 @@ impl Kernel {
         if self.accumulate_no_imax(a, 0, &mut ma, 0)? {
             let mut mb = Maximum::new();
             if self.accumulate_no_imax(b, 0, &mut mb, 0)? {
-                return Ok(ma.equals_canonical(&mut mb, None));
+                return Ok(ma.equals_canonical(&mut mb));
             }
         }
-        let mut zero = NameBuf::new();
-        let mut pos = NameBuf::new();
-        self.compare_levels(a, b, &mut zero, &mut pos, 0)
+        let fuel = self.fuel;
+        self.fuel = fuel.min(COMPARE_FUEL);
+        let mut positive = NameBuf::new();
+        let result = match self.level_below(a, 0, &mut positive, b, 0) {
+            Ok(true) => self.level_below(b, 0, &mut positive, a, 0),
+            result => result,
+        };
+        self.fuel += fuel - fuel.min(COMPARE_FUEL);
+        result
+    }
+
+    /// Whether `level + offset <= bound` whenever the parameters `positive`
+    /// are.
+    ///
+    /// `level + offset` is the maximum of terms `if S > 0 then p + k` and
+    /// `if S > 0 then k` for sets `S` of parameters: an `imax a b` is `b`
+    /// and, for each parameter that makes `b` positive, `a` under the
+    /// condition that it is. Levels grow with their parameters, so a
+    /// constant term is below `bound` for all values if it is where `S` is 1
+    /// and the rest 0. For `p + k`, `p` is 0 or large besides: where it is
+    /// large only a term `p + k'` of `bound` with `k <= k'` can be above it,
+    /// and that one is for all other `p > 0`.
+    fn level_below(
+        &mut self,
+        level: Univ,
+        offset: u64,
+        positive: &mut NameBuf,
+        bound: Univ,
+        depth: usize,
+    ) -> Result<bool> {
+        self.tick(depth)?;
+        match level.node() {
+            LevelNode::Zero => self.level_reaches(bound, positive, None, offset),
+            LevelNode::Param(name) => Ok((positive.contains(name)
+                || self.level_reaches(bound, positive, None, offset)?)
+                && self.level_reaches(bound, positive, Some(name), LARGE + offset)?),
+            LevelNode::Succ(a) => self.level_below(a, offset + 1, positive, bound, depth + 1),
+            LevelNode::Max(a, b) => Ok(self.level_below(a, offset, positive, bound, depth + 1)?
+                && self.level_below(b, offset, positive, bound, depth + 1)?),
+            LevelNode::Imax(a, b) => {
+                if !self.level_reaches(bound, positive, None, offset)?
+                    || !self.level_below(b, offset, positive, bound, depth + 1)?
+                {
+                    return Ok(false);
+                }
+                let mut when = Vec::new();
+                if self.positive_when(b, &mut when, depth + 1)? || when.iter().any(|&name| positive.contains(name)) {
+                    return self.level_below(a, offset, positive, bound, depth + 1);
+                }
+                when.sort_unstable_by_key(|name| name.raw());
+                when.dedup();
+                for name in when {
+                    positive.push(name);
+                    let below = self.level_below(a, offset, positive, bound, depth + 1);
+                    positive.pop();
+                    if !below? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Collect the parameters any of which makes `level` positive; `true` if
+    /// it is positive anyway.
+    fn positive_when(&mut self, level: Univ, out: &mut Vec<Name>, depth: usize) -> Result<bool> {
+        self.tick(depth)?;
+        Ok(match level.node() {
+            LevelNode::Zero => false,
+            LevelNode::Succ(_) => true,
+            LevelNode::Param(name) => {
+                out.push(name);
+                false
+            }
+            LevelNode::Max(a, b) => {
+                self.positive_when(a, out, depth + 1)? || self.positive_when(b, out, depth + 1)?
+            }
+            LevelNode::Imax(_, b) => self.positive_when(b, out, depth + 1)?,
+        })
+    }
+
+    fn level_reaches(
+        &mut self,
+        level: Univ,
+        positive: &NameBuf,
+        large: Option<Name>,
+        value: u64,
+    ) -> Result<bool> {
+        Ok(value == 0 || self.level_value(level, positive, large, 0)? >= value)
+    }
+
+    /// The value of `level` where the parameters `positive` are 1, `large`
+    /// is [`LARGE`] and the others are 0.
+    fn level_value(
+        &mut self,
+        level: Univ,
+        positive: &NameBuf,
+        large: Option<Name>,
+        depth: usize,
+    ) -> Result<u64> {
+        self.tick(depth)?;
+        Ok(match level.node() {
+            LevelNode::Zero => 0,
+            LevelNode::Param(name) if large == Some(name) => LARGE,
+            LevelNode::Param(name) => u64::from(positive.contains(name)),
+            LevelNode::Succ(a) => self.level_value(a, positive, large, depth + 1)? + 1,
+            LevelNode::Max(a, b) => self
+                .level_value(a, positive, large, depth + 1)?
+                .max(self.level_value(b, positive, large, depth + 1)?),
+            LevelNode::Imax(a, b) => match self.level_value(b, positive, large, depth + 1)? {
+                0 => 0,
+                b => b.max(self.level_value(a, positive, large, depth + 1)?),
+            },
+        })
     }
 
     /// Accumulate `level` into `out` if it has no undecided `Imax`; returns
@@ -345,84 +372,6 @@ impl Kernel {
             }
         }
     }
-
-    fn compare_levels(
-        &mut self,
-        a: Univ,
-        b: Univ,
-        zero: &mut NameBuf,
-        pos: &mut NameBuf,
-        depth: usize,
-    ) -> Result<bool> {
-        self.tick(depth)?;
-        let guard = scan_imax(a, zero, pos)
-            .1
-            .or_else(|| scan_imax(b, zero, pos).1);
-        let Some(name) = guard else {
-            let mut ma = Maximum::new();
-            let mut mb = Maximum::new();
-            self.accumulate_maximum(a, 0, zero, &mut ma, 0)?;
-            self.accumulate_maximum(b, 0, zero, &mut mb, 0)?;
-            return Ok(ma.equals_canonical(&mut mb, Some(pos)));
-        };
-        // Branch 1: `name >= 1` (`pos`) — collapses nested `imax` chains to `max` immediately.
-        pos.push(name);
-        let eq_pos = self.compare_levels(a, b, zero, pos, depth + 1)?;
-        pos.pop();
-        if !eq_pos {
-            return Ok(false);
-        }
-        // Branch 2: `name == 0` (`zero`) — collapses nested `imax` chains to `0` immediately.
-        zero.push(name);
-        let eq_zero = self.compare_levels(a, b, zero, pos, depth + 1);
-        zero.pop();
-        eq_zero
-    }
-
-    fn accumulate_maximum(
-        &mut self,
-        level: Univ,
-        offset: usize,
-        zero: &NameBuf,
-        out: &mut Maximum,
-        depth: usize,
-    ) -> Result<()> {
-        self.tick(depth)?;
-        match level.node() {
-            LevelNode::Zero => {
-                if offset > out.constant {
-                    out.constant = offset;
-                }
-            }
-            LevelNode::Param(name) => {
-                if zero.contains(name) {
-                    if offset > out.constant {
-                        out.constant = offset;
-                    }
-                } else {
-                    out.insert_param(name, offset);
-                }
-            }
-            LevelNode::Succ(a) => {
-                self.accumulate_maximum(a, offset + 1, zero, out, depth + 1)?;
-            }
-            LevelNode::Max(a, b) => {
-                self.accumulate_maximum(a, offset, zero, out, depth + 1)?;
-                self.accumulate_maximum(b, offset, zero, out, depth + 1)?;
-            }
-            LevelNode::Imax(a, b) => {
-                if is_zero_under(b, zero) {
-                    if offset > out.constant {
-                        out.constant = offset;
-                    }
-                } else {
-                    self.accumulate_maximum(a, offset, zero, out, depth + 1)?;
-                    self.accumulate_maximum(b, offset, zero, out, depth + 1)?;
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Whether a level is 0 for every value of its parameters.
@@ -442,5 +391,80 @@ fn never_zero(level: Univ) -> bool {
         LevelNode::Zero | LevelNode::Param(_) => false,
         LevelNode::Max(a, b) => never_zero(a) || never_zero(b),
         LevelNode::Imax(_, b) => never_zero(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The value of `level` where the parameters `names` are `values`.
+    fn value(level: Univ, names: &[Name], values: &[u64]) -> u64 {
+        match level.node() {
+            LevelNode::Zero => 0,
+            LevelNode::Param(name) => values[names.iter().position(|&n| n == name).unwrap()],
+            LevelNode::Succ(a) => value(a, names, values) + 1,
+            LevelNode::Max(a, b) => value(a, names, values).max(value(b, names, values)),
+            LevelNode::Imax(a, b) => match value(b, names, values) {
+                0 => 0,
+                b => b.max(value(a, names, values)),
+            },
+        }
+    }
+
+    #[test]
+    fn levels_are_equal_when_their_values_are() {
+        let names = [Name::new("u"), Name::new("v"), Name::new("w")];
+        let mut seed = 1u64;
+        let mut random = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut pool = vec![Univ::ZERO];
+        pool.extend(names.map(Univ::param));
+        while pool.len() < 200 {
+            let a = pool[random(pool.len() as u64) as usize];
+            let b = pool[random(pool.len() as u64) as usize];
+            let level = match random(4) {
+                0 => Univ::succ(a),
+                1 => Univ::max(a, b),
+                _ => Univ::imax(a, b),
+            };
+            // No offset is over 2: parameters over 3 behave like 3.
+            if value(level, &names, &[0; 3]) <= 2 && value(level, &names, &[3; 3]) <= 5 {
+                pool.push(level);
+            }
+        }
+        let table = |level| -> Vec<u64> {
+            (0..125u64).map(|i| value(level, &names, &[i % 5, i / 5 % 5, i / 25])).collect()
+        };
+        let tables: Vec<_> = pool.iter().map(|&level| table(level)).collect();
+        let mut kernel = Kernel::default();
+        kernel.refuel();
+        let mut equal = 0;
+        for i in 0..pool.len() {
+            for j in 0..i {
+                let expected = tables[i] == tables[j];
+                equal += usize::from(expected && pool[i] != pool[j]);
+                assert_eq!(kernel.level_eq(pool[i], pool[j]).unwrap(), expected);
+            }
+        }
+        assert!(equal > 30);
+    }
+
+    #[test]
+    fn comparing_nested_imaxes_gives_up() {
+        let param = |s: String| Univ::param(Name::new(&s));
+        let nest = |base: Univ, swap: bool| {
+            (0..40).fold(base, |level, i| {
+                let (a, b) = (param(format!("a{i}")), param(format!("b{i}")));
+                Univ::imax(level, if swap { Univ::max(b, a) } else { Univ::max(a, b) })
+            })
+        };
+        let mut kernel = Kernel::default();
+        kernel.fuel = 100_000;
+        let one = Univ::succ(Univ::ZERO);
+        let error = kernel.level_eq(nest(one, false), nest(one, true)).unwrap_err();
+        assert_eq!(error.message, "kernel resource limit exceeded");
     }
 }

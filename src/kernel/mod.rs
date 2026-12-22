@@ -307,6 +307,9 @@ pub struct Kernel {
     native_cache: HashMap<ExprId, ExprId>,
     fuel_limit: Option<usize>,
     locals: Vec<(ExprId, Option<ExprId>)>,
+    /// The limit the hash-consed checker ran into in this declaration: if it
+    /// stops, the declaration is not decided.
+    limit_hit: Option<Error>,
     /// Whether every local in a term is `let`-bound to a value whose locals
     /// are too (see `locals_let_bound`).
     let_bound_cache: HashMap<ExprId, bool>,
@@ -1094,6 +1097,7 @@ impl Kernel {
         self.params.set(&params);
         self.refuel();
         reset(&mut self.refuted_closed);
+        self.limit_hit = None;
         // The hash-consed checker decides all constant declarations
         // (safe, unsafe, and partial) without fallback.
         let accepted = self.hc_check(name, params, ty, value, theorem);
@@ -1103,6 +1107,8 @@ impl Kernel {
         }
         if accepted {
             Ok(())
+        } else if let Some(limit) = self.limit_hit.take() {
+            Err(limit)
         } else {
             Err(Error::kinded(
                 ErrKind::TypeMismatch,

@@ -501,7 +501,11 @@ impl Kernel {
             let Some(value) = self.resolve_theorem_value(&n).map_err(|_| Stop)? else {
                 break;
             };
-            if params.len() != us.len() || unfolded == THEOREM_UNFOLD_LIMIT {
+            if params.len() != us.len() {
+                stop!();
+            }
+            if unfolded == THEOREM_UNFOLD_LIMIT {
+                self.h_note_limit();
                 stop!();
             }
             let root = self.h_root(params, us);

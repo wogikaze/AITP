@@ -34,6 +34,11 @@ fn replay(verdict: &str, right: impl Fn(&Option<String>) -> bool) {
 }
 
 #[test]
+fn accepted() {
+    replay("accept", Option::is_none);
+}
+
+#[test]
 fn rejected() {
     replay("reject", is_reject);
 }

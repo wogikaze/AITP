@@ -22,6 +22,7 @@ use crate::arena::{
     lit::{ByteArrayLit, NatLit, StrLit},
     name::{Name, Params},
 };
+use crate::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[cfg(not(feature = "attribution"))]
@@ -2239,6 +2240,15 @@ impl Kernel {
     #[cold]
     fn h_hit_hard_limit(&mut self) {
         self.hc.budget = 0;
+        self.h_note_limit();
+    }
+
+    /// Note that the check gives up for lack of resources: unless it
+    /// succeeds in another way, the declaration is undecided, not wrong.
+    #[cold]
+    #[inline(never)]
+    fn h_note_limit(&mut self) {
+        self.limit_hit.get_or_insert_with(|| Error::new("kernel resource limit exceeded".into()));
     }
 
     #[inline]
@@ -2898,6 +2908,9 @@ impl Kernel {
                     "depth":self.hc.depth, "result":"stop",
                     "reason":if self.hc.steps >= self.hc.budget { "budget" } else { "depth" }
                 })););
+                if self.hc.depth >= DEPTH_LIMIT {
+                    self.h_note_limit();
+                }
                 stop!();
             }
             self.hc.depth += 1;
@@ -2972,7 +2985,13 @@ impl Kernel {
         if let Some(&r) = lookup!("univ_eq", UnivEqHit, UnivEqMiss, self.hc.univ_eq, &key) {
             return Ok(r);
         }
-        let r = self.level_eq(a, b).map_err(|_| Stop)?;
+        let r = match self.level_eq(a, b) {
+            Ok(r) => r,
+            Err(limit) => {
+                self.limit_hit.get_or_insert(limit);
+                stop!();
+            }
+        };
         self.hc.univ_eq.insert(key, r);
         Ok(r)
     }
