@@ -71,6 +71,7 @@ macro_rules! lookup {
 }
 
 mod eq;
+mod derive;
 mod heap;
 use heap::Heap;
 mod infer;
@@ -1151,6 +1152,8 @@ pub(super) struct Hc {
     overlay_floor: u32,
     free_budget: u32,
     free_stack: Vec<FreeFrame>,
+    /// Hot definition templates compiled after repeated unfolds.
+    derive: derive::DeriveState,
     eval: ValueCache,
     replaced: HashMap<(V, V, V), V>,
     equal0: EqualMap,
@@ -1269,6 +1272,7 @@ impl Hc {
             overlay_floor: u32::MAX,
             free_budget: 0,
             free_stack: Vec::new(),
+            derive: derive::DeriveState::new(),
             eval: ValueCache::new(),
             replaced: HashMap::default(),
             equal0: EqualMap::new(),
@@ -1344,6 +1348,7 @@ impl Hc {
         if self.univ_eq.capacity() > 32768 {
             self.univ_eq = HashMap::default();
         }
+        self.derive.clear();
     }
 
     /// Forget only Tier 1 (open) caches, preserving Tier 0 closed facts.
@@ -1390,6 +1395,7 @@ impl Hc {
     /// Clear `free` entries invalidated by an arena truncation to `floor`.
     #[inline]
     pub(super) fn clear_free_above(&mut self, floor: usize) {
+        self.derive.clear();
         if self.free_high > floor {
             if floor == 0 {
                 self.free.clear();
@@ -1419,6 +1425,7 @@ impl Hc {
             && self.heap.rows1 == heap::TIER1_ROW
         {
             self.eval.clear();
+            self.derive.clear();
             return;
         }
         CLEARS.fetch_add(1, Relaxed);
