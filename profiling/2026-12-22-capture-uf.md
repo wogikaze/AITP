@@ -113,3 +113,18 @@ the WHNF under fresh locals and only split on recursor majors, so reductions
 that depend on structure projections or other actual-argument values stay
 stuck and are left for the caller. The generic interpreter also bypasses the
 eval cache and lacks hyperlean's full direct-leaf/TCO paths.
+
+## Arena-style A/B against hyperlean (aitp-all, `301f722`, PGO build, same run)
+
+`scripts/gcp-bench.sh run` with `--checker aitp --checker hyperlean`:
+
+| test | aitp Ir / wall / RSS | hyperlean Ir / wall / RSS | Ir ratio |
+|---|---|---|---|
+| cedar | 40.13 G / 1.88 s / 693 MiB | 31.47 G / 10.29 s / 547 MiB | 1.28x |
+| con-leche | 38.03 G / 1.72 s / 735 MiB | 26.22 G / 7.19 s / 525 MiB | 1.45x |
+
+Instructions do not depend on the worker count (non-PGO, con-leche: 1 / 2 / 4 /
+8 workers = 40.2 / 40.7 / 41.2 / 39.5 G), so there is no parallel overhead to
+remove. The gap is engine work: evaluation (`h_eval_miss` self 15.7 % on
+cedar), conversion (`h_eq_after_miss` 39 % inclusive) and capture (`h_capture_mask32`
+6 %).
