@@ -140,6 +140,210 @@ impl Export {
     }
 }
 
+/// Places where a declaration may hold the level `l`.
+const PLACES: usize = 17;
+
+/// A declaration with parameters `params` that is well typed if and only if
+/// they declare the parameter `l`, which it holds in the given place.
+fn holds_level(place: usize, params: &[&str], parameter: &str, wrap: &str) -> Vec<u8> {
+    let mut e = Export::new();
+    let own: Vec<usize> = params.iter().map(|p| e.name(0, p)).collect();
+    let parameter = match params.iter().position(|&p| p == parameter) {
+        Some(i) => own[i],
+        None => e.name(0, parameter),
+    };
+    let u = e.name(0, "other");
+    let one = e.level(r#""succ":0"#);
+    let l = e.level(&format!(r#""param":{parameter}"#));
+    let l = match wrap {
+        "" => l,
+        // Equal to a level without the parameter.
+        "imax" => {
+            let zero = e.level(&format!(r#""imax":[{l},{one}]"#));
+            e.level(&format!(r#""max":[{zero},{one}]"#))
+        }
+        _ => e.level(&format!(r#""{wrap}":[{one},{l}]"#)),
+    };
+    let l1 = e.level(&format!(r#""succ":{l}"#));
+    let ul = e.level(&format!(r#""param":{u}"#));
+    let ul1 = e.level(&format!(r#""succ":{ul}"#));
+    let (prop, ty) = (e.sort(0), e.sort(one));
+    let (sort, sort1) = (e.sort(l), e.sort(l1));
+    let n = e.axiom("N", &[], ty);
+    let n = e.constant(n, &[]);
+    let z = e.axiom("z", &[], n);
+    let z = e.constant(z, &[]);
+    let p = e.axiom("P", &[], prop);
+    let p = e.constant(p, &[]);
+    let h = e.axiom("h", &[], p);
+    let h = e.constant(h, &[]);
+    // c.{u} : N, k.{u} : Sort (u + 1) → N, q : P → N, s.{u} : Sort (u + 1) → P
+    let c = e.axiom("c", &[u], n);
+    let c = e.constant(c, &[l]);
+    let sort_u1 = e.sort(ul1);
+    let k = e.pi(sort_u1, n);
+    let k = e.axiom("k", &[u], k);
+    let k = e.constant(k, &[l]);
+    let q = e.pi(p, n);
+    let q = e.axiom("q", &[], q);
+    let q = e.constant(q, &[]);
+    let s = e.pi(sort_u1, p);
+    let s = e.axiom("s", &[u], s);
+    let s = e.constant(s, &[l]);
+    let b0 = e.bvar(0);
+    let n_to_n = e.pi(n, n);
+    match place {
+        0 => e.axiom("d", &own, sort),
+        1 => e.def("d", &own, sort1, sort),
+        2 => {
+            let id = e.pi(sort, sort);
+            let id_value = e.lam(sort, b0);
+            e.def("d", &own, id, id_value)
+        }
+        3 => e.def("d", &own, n, c),
+        4 => {
+            let v = e.app(k, &[sort]);
+            e.def("d", &own, n, v)
+        }
+        // Dropped by reduction: an argument, a `let`, its type or its body.
+        5 => {
+            let f = e.lam(sort1, z);
+            let v = e.app(f, &[sort]);
+            e.def("d", &own, n, v)
+        }
+        6 => {
+            let v = e.let_(sort1, sort, z);
+            e.def("d", &own, n, v)
+        }
+        7 => {
+            let v = e.let_(n, c, z);
+            e.def("d", &own, n, v)
+        }
+        8 => {
+            let v = e.let_(n, z, c);
+            e.def("d", &own, n, v)
+        }
+        9 => {
+            let f = e.lam(n, c);
+            e.def("d", &own, n_to_n, f)
+        }
+        10 => {
+            let f = e.lam(n, b0);
+            let v = e.app(f, &[c]);
+            e.def("d", &own, n, v)
+        }
+        // In proofs.
+        11 => {
+            let v = e.app(s, &[sort]);
+            e.thm("d", &own, p, v)
+        }
+        12 => {
+            let v = e.let_(n, c, h);
+            e.thm("d", &own, p, v)
+        }
+        13 => {
+            let proof = e.app(s, &[sort]);
+            let v = e.app(q, &[proof]);
+            e.def("d", &own, n, v)
+        }
+        // In types only.
+        14 => {
+            let t = e.let_(n, c, n);
+            e.def("d", &own, t, z)
+        }
+        15 => {
+            let f = e.lam(n, n);
+            let t = e.app(f, &[c]);
+            e.axiom("d", &own, t)
+        }
+        16 => {
+            let f = e.lam(n, p);
+            let t = e.app(f, &[c]);
+            e.thm("d", &own, t, h)
+        }
+        _ => unreachable!(),
+    };
+    e.text.into_bytes()
+}
+
+#[test]
+fn undeclared_universe_parameters() {
+    for place in 0..PLACES {
+        for wrap in ["", "max", "imax"] {
+            for name in ["v", "_hc0"] {
+                let declared = check(holds_level(place, &["u", name], name, wrap));
+                assert_eq!(declared, None, "place {place}, {wrap} of declared {name}");
+                for params in [&[][..], &["u"], &["u", "w"]] {
+                    let error = check(holds_level(place, params, name, wrap));
+                    assert!(
+                        is_reject(&error),
+                        "place {place}, {wrap} of {name} undeclared in {params:?}: {error:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `inductive W (a : A) : Prop | mk : B → W a` where the sort at the given
+/// level is `A` or, if `field`, `B`, and the other one is `Prop`.
+fn inductive_with_level(params: &[&str], parameter: &str, field: bool) -> Vec<u8> {
+    let mut e = Export::new();
+    let own: Vec<usize> = params.iter().map(|p| e.name(0, p)).collect();
+    let parameter = match params.iter().position(|&p| p == parameter) {
+        Some(i) => own[i],
+        None => e.name(0, parameter),
+    };
+    let levels: Vec<usize> = own.iter().map(|p| e.level(&format!(r#""param":{p}"#))).collect();
+    let l = e.level(&format!(r#""param":{parameter}"#));
+    let (prop, sort) = (e.sort(0), e.sort(l));
+    let (a, b) = if field { (prop, sort) } else { (sort, prop) };
+    let w = e.name(0, "W");
+    let (mk, rec) = (e.name(w, "mk"), e.name(w, "rec"));
+    let (w_const, mk_const) = (e.constant(w, &levels), e.constant(mk, &levels));
+    let vars: Vec<usize> = (0..5).map(|i| e.bvar(i)).collect();
+    let w_type = e.pi(a, prop);
+    let w1 = e.app(w_const, &[vars[1]]);
+    let mk_type = e.pi(b, w1);
+    let mk_type = e.pi(a, mk_type);
+    // (a : A) (motive : W a → Prop) (mk : (b : B) → motive (mk a b)) (t : W a) : motive t
+    let w0 = e.app(w_const, &[vars[0]]);
+    let motive = e.pi(w0, prop);
+    let mk21 = e.app(mk_const, &[vars[2], vars[0]]);
+    let minor = e.app(vars[1], &[mk21]);
+    let minor = e.pi(b, minor);
+    let w2 = e.app(w_const, &[vars[2]]);
+    let result = e.app(vars[2], &[vars[0]]);
+    let rec_type = [w2, minor, motive, a].iter().fold(result, |body, &ty| e.pi(ty, body));
+    writeln!(
+        e.text,
+        concat!(
+            r#"{{"inductive":{{"ctors":[{{"cidx":0,"induct":{w},"isUnsafe":false,"levelParams":{own:?},"#,
+            r#""name":{mk},"numFields":1,"numParams":1,"type":{mk_type}}}],"#,
+            r#""recs":[{{"all":[{w}],"isUnsafe":false,"k":false,"levelParams":{own:?},"name":{rec},"#,
+            r#""numIndices":0,"numMinors":1,"numMotives":1,"numParams":1,"#,
+            r#""rules":[],"type":{rec_type}}}],"#,
+            r#""types":[{{"all":[{w}],"ctors":[{mk}],"hasEta":false,"hasLargeElim":false,"hasProjections":false,"isImpredicative":true,"isK":false,"isRec":false,"isUnsafe":false,"#,
+            r#""levelParams":{own:?},"name":{w},"numIndices":0,"numNested":0,"numParams":1,"type":{w_type}}}]}}}}"#
+        ),
+        own = own, w = w, mk = mk, rec = rec, rec_type = rec_type, w_type = w_type,
+        mk_type = mk_type
+    )
+    .unwrap();
+    e.text.into_bytes()
+}
+
+#[test]
+fn undeclared_universe_parameters_of_inductives() {
+    for field in [true, false] {
+        assert_eq!(check(inductive_with_level(&["v"], "v", field)), None, "field: {field}");
+        for params in [&[][..], &["u"]] {
+            let error = check(inductive_with_level(params, "v", field));
+            assert!(is_reject(&error), "undeclared in {params:?}, field: {field}: {error:?}");
+        }
+    }
+}
+
 /// A declaration that uses `w.{u} : Sort (u + 1) → N` at 10000 universe
 /// levels, each on `Sort` of the same level, except that one use takes
 /// another level's.

@@ -1098,6 +1098,16 @@ impl Kernel {
         self.refuel();
         reset(&mut self.refuted_closed);
         self.limit_hit = None;
+        // A declaration without universe parameters can name none.
+        if params.is_empty()
+            && (self.arena.has_univ_param(ty)
+                || value.is_some_and(|value| self.arena.has_univ_param(value)))
+        {
+            return Err(Error::kinded(
+                ErrKind::UndeclaredUniverseParameter,
+                format!("undeclared universe parameter in {}", name.as_str()),
+            ));
+        }
         // The hash-consed checker decides all constant declarations
         // (safe, unsafe, and partial) without fallback.
         let accepted = self.hc_check(name, params, ty, value, theorem);

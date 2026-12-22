@@ -912,6 +912,7 @@ impl Kernel {
                 stop!();
             }
         }
+        // Lean does not compute numbers over its limit either.
         let Ok(r) = arithmetic::compute(op, &x.to_biguint(), &y.to_biguint()) else {
             stop!()
         };

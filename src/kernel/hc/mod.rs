@@ -20,7 +20,7 @@ use crate::arena::{
     expr::{ExprId, Node},
     level::{LevelNode, Levels, Univ},
     lit::{ByteArrayLit, NatLit, StrLit},
-    name::{Name, Params},
+    name::{Name, Params, RESERVED},
 };
 use crate::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -3036,8 +3036,7 @@ impl Kernel {
             return levels;
         }
         while self.hc.canon.len() < n {
-            let s = format!("_hc{}", self.hc.canon.len());
-            let name = Name::new(&format!("s{}:{s}", s.len()));
+            let name = Name::new(&format!("{RESERVED}{}", self.hc.canon.len()));
             self.hc.canon.push(Univ::param(name));
         }
         if n > 16 {
@@ -3061,6 +3060,7 @@ impl Kernel {
         env
     }
 
+    /// The root row of `env`: its universe substitution without variables.
     #[inline(always)]
     fn h_root_row(&self, env: Env) -> Env {
         self.hc.heap.root_row(env, self.h_row(env).sub_tag())
@@ -4222,8 +4222,7 @@ impl Kernel {
                     self.h_v_const(n, ls)
                 }
                 Node::Sort(u) => {
-                    let sub = self.h_sub(env);
-                    let u = if sub == 0 { u } else { self.h_univ(u, sub)? };
+                    let u = if u.has_param() { self.h_univ(u, self.h_sub(env))? } else { u };
                     self.h_v_sort(u)
                 }
                 Node::Lam(d, b) => {

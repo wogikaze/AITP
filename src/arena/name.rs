@@ -10,6 +10,11 @@ thread_local! {
         const { std::cell::Cell::new((std::ptr::null(), 0)) };
 }
 
+/// Starts the names the kernel makes up, and none of the input's: a
+/// hierarchical name starts with the tag of a component, and the custom
+/// format may not use it.
+pub(crate) const RESERVED: char = '\0';
+
 /// A declaration or universe parameter name, interned per thread in a bump slab.
 /// Copying and comparing names is as cheap as for an integer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,7 +93,11 @@ impl std::fmt::Display for Name {
 
 impl<'de> Deserialize<'de> for Name {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self::from)
+        let name = String::deserialize(deserializer)?;
+        if name.starts_with(RESERVED) {
+            return Err(serde::de::Error::custom("reserved name"));
+        }
+        Ok(Self::from(name))
     }
 }
 
