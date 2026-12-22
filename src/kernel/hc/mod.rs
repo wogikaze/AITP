@@ -358,7 +358,10 @@ pub(super) fn app_hash_t1(f: V, xs: &[V]) -> (u32, bool) {
     use std::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64};
     let len = xs.len();
     let mut p = xs.as_ptr();
-    let mut h = u64::from(f);
+    // A CRC step sees only `state ^ data`: starting from a bare `f` gives
+    // `f a` the hash of every `g b` with `f ^ a == g ^ b`, which consecutive
+    // ids hit all the time.
+    let mut h = u64::from(f.wrapping_mul(0x9e37_79b1));
     let mut any_t1 = u64::from(f);
     unsafe {
         if len >= 2 {
