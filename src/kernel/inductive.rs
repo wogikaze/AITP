@@ -472,6 +472,14 @@ impl Kernel {
             rec_name,
             Recursor {
                 rules: reductions,
+                direct_rules: super::recursor::direct_rules(
+                    &self.arena,
+                    &rec.rules,
+                    rec_name,
+                    p,
+                    1,
+                    m,
+                ),
                 structure,
                 structure_sort,
                 major_sort_check: false,
@@ -574,6 +582,14 @@ impl Kernel {
             rec_name,
             Recursor {
                 rules: reductions,
+                direct_rules: super::recursor::direct_rules(
+                    &self.arena,
+                    &rec.rules,
+                    rec_name,
+                    p,
+                    1,
+                    m,
+                ),
                 structure,
                 structure_sort,
                 major_sort_check: false,
@@ -1233,7 +1249,9 @@ impl Kernel {
             Levels::from_univs(&rec_levels),
         ));
         let mut reductions = Vec::new();
-        for (i, (ctor, (name, rhs, fields))) in constructors.iter().zip(rec.rules).enumerate() {
+        for (i, (ctor, &(name, rhs, fields))) in
+            constructors.iter().zip(rec.rules.iter()).enumerate()
+        {
             if name != ctor.name || fields != ctor.fields.len() {
                 return Err(Error::new("invalid recursor constructor or field count".into()));
             }
@@ -1337,6 +1355,14 @@ impl Kernel {
             rec_name,
             Recursor {
                 rules: reductions,
+                direct_rules: super::recursor::direct_rules(
+                    &self.arena,
+                    &rec.rules,
+                    rec_name,
+                    p,
+                    1,
+                    m,
+                ),
                 structure,
                 structure_sort,
                 major_sort_check: false,

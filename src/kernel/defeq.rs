@@ -703,6 +703,7 @@ pub(super) fn constructor_fixture(k: &mut Kernel, depth: usize) -> ConstructorFi
             structure,
             structure_sort: None,
             major_sort_check: false,
+            direct_rules: Vec::new(),
             num_minors: rules.len(),
             rules,
             params: Vec::new(),

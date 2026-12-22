@@ -521,6 +521,7 @@ impl Kernel {
                     structure,
                     structure_sort: None,
                     major_sort_check: structure.is_some() && !self.format_v32,
+                    direct_rules: Vec::new(),
                     rules,
                     params: rec_params.clone(),
                     num_params: p,

@@ -34,6 +34,111 @@ pub(super) struct Recursor {
     /// True if any constructor has recursive arguments (e.g. `Nat`, `List`).
     pub is_recursive: bool,
     pub k_indices: Option<Vec<ExprId>>,
+    /// For each computation rule, a direct minor application when the rule
+    /// body has no dependent recursive-field binders/indices.
+    pub direct_rules: Vec<Option<DirectRule>>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DirectRule {
+    /// Argument index of the minor premise in the recursor application.
+    pub minor_idx: u32,
+    /// Constructor field indices whose induction hypotheses are appended to
+    /// the minor's field arguments, in order.
+    pub rec_fields: Vec<u32>,
+}
+
+/// Recognize computation rules whose RHS is exactly
+/// `minor fields... (rec prefix field)...`. Other rules return `None`.
+pub(super) fn direct_rules(
+    arena: &crate::arena::interner::Arena,
+    rules: &[(Name, ExprId, usize)],
+    rec_name: Name,
+    num_params: usize,
+    num_motives: usize,
+    num_minors: usize,
+) -> Vec<Option<DirectRule>> {
+    rules
+        .iter()
+        .map(|&(_, rhs, fields)| {
+            direct_rule(arena, rhs, rec_name, num_params, num_motives, num_minors, fields)
+        })
+        .collect()
+}
+
+fn direct_rule(
+    arena: &crate::arena::interner::Arena,
+    rhs: ExprId,
+    rec_name: Name,
+    num_params: usize,
+    num_motives: usize,
+    num_minors: usize,
+    fields: usize,
+) -> Option<DirectRule> {
+    let prefix_len = num_params + num_motives + num_minors;
+    let total_binders = prefix_len + fields;
+    let mut body = rhs;
+    for _ in 0..total_binders {
+        let Node::Lam(_, b) = arena.get(body) else {
+            return None;
+        };
+        body = b;
+    }
+    let mut args = Vec::new();
+    let mut head = body;
+    while let Node::App(f, a) = arena.get(head) {
+        args.push(a);
+        head = f;
+    }
+    let Node::Bvar(bv) = arena.get(head) else {
+        return None;
+    };
+    if bv < fields || bv >= fields + num_minors {
+        return None;
+    }
+    let ctor = num_minors + fields - 1 - bv;
+    let minor_idx = num_params + num_motives + ctor;
+    if args.len() < fields {
+        return None;
+    }
+    for (i, &arg) in args[..fields].iter().enumerate() {
+        let expected = fields - 1 - i;
+        if !matches!(arena.get(arg), Node::Bvar(b) if b == expected) {
+            return None;
+        }
+    }
+    let mut rec_fields = Vec::new();
+    for &arg in &args[fields..] {
+        let mut call_args = Vec::new();
+        let mut call_head = arg;
+        while let Node::App(f, a) = arena.get(call_head) {
+            call_args.push(a);
+            call_head = f;
+        }
+        if !matches!(arena.get(call_head), Node::Const(n, _) if n == rec_name)
+            || call_args.len() != prefix_len + 1
+        {
+            return None;
+        }
+        let Node::Bvar(field_bvar) = arena.get(call_args[0]) else {
+            return None;
+        };
+        if field_bvar >= fields {
+            return None;
+        }
+        for j in 0..prefix_len {
+            let expected = total_binders - j - 1;
+            let idx = 1 + (prefix_len - 1 - j);
+            if !matches!(arena.get(call_args[idx]), Node::Bvar(b) if b == expected) {
+                return None;
+            }
+        }
+        rec_fields.push((fields - 1 - field_bvar) as u32);
+    }
+    Some(DirectRule {
+        minor_idx: minor_idx as u32,
+        rec_fields,
+    })
 }
 
 impl Kernel {

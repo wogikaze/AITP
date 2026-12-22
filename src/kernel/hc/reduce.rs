@@ -1,6 +1,7 @@
 //! Weak-head reduction: beta, iota, quotients, delta and literals.
 
 use super::*;
+use crate::kernel::recursor::DirectRule;
 use crate::kernel::natural::arithmetic::{self, NatOp, NatResult, NatValue};
 
 /// Theorems unfolded in a row to expose a recursor's major premise.
@@ -402,21 +403,54 @@ impl Kernel {
             return Ok(None);
         };
         let rec = &self.recursors[&name];
-        let Some((rhs, arity)) = rec
-            .rules
-            .iter()
-            .find(|(n, _, _)| *n == k)
-            .map(|&(_, rhs, arity)| (rhs, arity))
-        else {
+        let Some(rule_idx) = rec.rules.iter().position(|(n, _, _)| *n == k) else {
             return Ok(None);
         };
+        let (rhs, arity) = {
+            let r = &rec.rules[rule_idx];
+            (r.1, r.2)
+        };
+        let direct = rec.direct_rules.get(rule_idx).and_then(|d| d.as_ref()).cloned();
         let fields = self.h_args_of(major);
         let fields = fields.as_slice();
         if fields.len() != arity + constructor_params {
             return Ok(Some(t));
         }
+        if let Some(direct) = direct {
+            return self
+                .h_apply_direct_rule(t, xs, before, pos, &fields[constructor_params..], &direct)
+                .map(Some);
+        }
         self.h_apply_rule(rhs, root, &xs[..before], &fields[constructor_params..], &xs[pos + 1..])
             .map(Some)
+    }
+
+    fn h_apply_direct_rule(
+        &mut self,
+        t: V,
+        xs: &[V],
+        before: usize,
+        pos: usize,
+        fields: &[V],
+        rule: &DirectRule,
+    ) -> R<V> {
+        hc_count!(Counter::Iota);
+        let rec_head = self.h_head(t);
+        let mut minor_args = Args::new();
+        for &f in fields {
+            minor_args.push(f);
+        }
+        for &fi in &rule.rec_fields {
+            let field_val = fields[fi as usize];
+            let mut ih_args = Args::from_slice(&xs[..before]);
+            ih_args.push(field_val);
+            let ih = self.h_apps(rec_head, ih_args.as_slice());
+            minor_args.push(ih);
+        }
+        let minor = xs[rule.minor_idx as usize];
+        let applied = self.h_apps(minor, minor_args.as_slice());
+        let result = self.h_apps(applied, &xs[pos + 1..]);
+        self.h_core(result)
     }
 
     /// Unfold the theorem at the head of a weak head normal form, and the
