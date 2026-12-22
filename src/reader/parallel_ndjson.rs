@@ -769,15 +769,24 @@ unsafe fn parse_u32_hot(base: *const u8, pos: &mut usize) -> Option<u32> {
     let w = unsafe { (base.add(p) as *const u64).read_unaligned() }.to_le();
     let d = w.wrapping_sub(0x3030_3030_3030_3030);
     let not_digit = (d | d.wrapping_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
-    let n = (not_digit.trailing_zeros() >> 3) as usize;
-    if n == 0 || ((d & 0xFF) == 0 && n > 1) {
+    let first = d as u8;
+    if not_digit != 0 {
+        // The first other byte's top bit, `8 * digits + 7`.
+        let at = not_digit.trailing_zeros();
+        if first.wrapping_sub(1) > 8 {
+            if first != 0 || at != 15 {
+                return None;
+            }
+            *pos = p + 1;
+            return Some(0);
+        }
+        *pos = p + (at >> 3) as usize;
+        return Some(eight_digits(d << (71 - at)));
+    }
+    if first == 0 {
         return None;
     }
-    let mut val = eight_digits(d << ((8 - n) << 3));
-    if n < 8 {
-        *pos = p + n;
-        return Some(val);
-    }
+    let mut val = eight_digits(d);
     let mut i = p + 8;
     let d8 = unsafe { *base.add(i) }.wrapping_sub(b'0');
     if d8 <= 9 {
@@ -799,13 +808,18 @@ unsafe fn skip_u32_hot(base: *const u8, pos: &mut usize) -> bool {
     let w = unsafe { (base.add(p) as *const u64).read_unaligned() }.to_le();
     let d = w.wrapping_sub(0x3030_3030_3030_3030);
     let not_digit = (d | d.wrapping_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
-    let n = (not_digit.trailing_zeros() >> 3) as usize;
-    if n == 0 || ((d & 0xFF) == 0 && n > 1) {
-        return false;
-    }
-    if n < 8 {
-        *pos = p + n;
+    let first = d as u8;
+    if not_digit != 0 {
+        // As in `parse_u32_hot`.
+        let at = not_digit.trailing_zeros();
+        if first.wrapping_sub(1) > 8 && (first != 0 || at != 15) {
+            return false;
+        }
+        *pos = p + (at >> 3) as usize;
         return true;
+    }
+    if first == 0 {
+        return false;
     }
     let mut i = p + 8;
     if unsafe { *base.add(i) }.wrapping_sub(b'0') <= 9 {
@@ -862,20 +876,19 @@ unsafe fn skip_binder_info_hot(base: *const u8, pos: &mut usize) -> bool {
 /// instead of running SWAR decimal parsing on every line.
 struct IdAscii {
     val: u32,
+    /// Steps until the last digit needs a carry.
+    left: u32,
     bytes: u64,
     mask: u64,
+    /// One in the last digit.
+    unit: u64,
     len: usize,
 }
 
 impl IdAscii {
     #[inline(always)]
     fn new(v: u32) -> Self {
-        let mut s = Self {
-            val: 0,
-            bytes: 0,
-            mask: 0,
-            len: 0,
-        };
+        let mut s = Self { val: 0, left: 0, bytes: 0, mask: 0, unit: 0, len: 0 };
         s.set(v);
         s
     }
@@ -884,7 +897,8 @@ impl IdAscii {
     fn set(&mut self, v: u32) {
         self.val = v;
         if v >= 100_000_000 {
-            self.len = 0;
+            // No text matches, and none is counted up.
+            *self = Self { val: v, left: u32::MAX, bytes: u64::MAX, mask: 0, unit: 0, len: 0 };
             return;
         }
         let mut buf = [0u8; 8];
@@ -901,6 +915,8 @@ impl IdAscii {
         buf[..n].reverse();
         self.bytes = u64::from_le_bytes(buf);
         self.mask = if n == 8 { u64::MAX } else { (1u64 << (n * 8)) - 1 };
+        self.unit = 1u64 << ((n - 1) * 8);
+        self.left = 10 - v % 10;
         self.len = n;
     }
 
@@ -920,25 +936,29 @@ impl IdAscii {
     #[inline(always)]
     fn bump(&mut self) {
         self.val += 1;
+        self.bytes = self.bytes.wrapping_add(self.unit);
+        self.left -= 1;
+        if self.left == 0 {
+            self.carry();
+        }
+    }
+
+    /// Carry the ten that the last digit has reached.
+    #[inline(never)]
+    fn carry(&mut self) {
         if self.len == 0 {
+            self.left = u32::MAX;
             return;
         }
+        self.left = 10;
         let mut shift = (self.len - 1) * 8;
-        let last = ((self.bytes >> shift) & 0xFF) as u8;
-        if last < b'9' {
-            self.bytes += 1u64 << shift;
-            return;
-        }
-        // Carry across trailing '9' digits in registers without integer division.
-        self.bytes -= 9u64 << shift;
         while shift > 0 {
+            self.bytes -= 10u64 << shift;
             shift -= 8;
-            let d = ((self.bytes >> shift) & 0xFF) as u8;
-            if d < b'9' {
-                self.bytes += 1u64 << shift;
+            self.bytes += 1u64 << shift;
+            if (self.bytes >> shift) & 0xFF <= u64::from(b'9') {
                 return;
             }
-            self.bytes -= 9u64 << shift;
         }
         // Rolled over a power of 10 (e.g. 999_999 -> 1_000_000).
         self.set(self.val);
@@ -946,9 +966,6 @@ impl IdAscii {
 
     #[inline(always)]
     unsafe fn matches(&self, base: *const u8, pos: usize) -> bool {
-        if self.len == 0 {
-            return false;
-        }
         let w = unsafe { (base.add(pos) as *const u64).read_unaligned() }.to_le();
         (w & self.mask) == self.bytes
     }
@@ -3913,6 +3930,56 @@ mod tests {
         }
         #[cfg(target_arch = "x86_64")]
         assert!(taken > 80, "{taken}");
+    }
+
+    #[test]
+    fn hot_numbers_match_std() {
+        let read = |text: &str, after: &str| {
+            let line = format!("{text}{after}{}", " ".repeat(32));
+            let mut pos = 0;
+            let number = unsafe { parse_u32_hot(line.as_ptr(), &mut pos) }.map(|n| (n, pos));
+            let mut skipped = 0;
+            let skips = unsafe { skip_u32_hot(line.as_ptr(), &mut skipped) };
+            if number.is_some() || text.len() < 10 {
+                assert_eq!(skips.then_some(skipped), number.map(|(_, end)| end), "{text}");
+            }
+            number
+        };
+        let numbers = (0..10).flat_map(|k| {
+            let ten = 10u64.pow(k);
+            [ten - 1, ten, ten + 1, 7 * ten, 123_456_789 % ten, 9_876_543_210 % ten]
+        });
+        for n in numbers.chain([u64::from(u32::MAX), u64::from(u32::MAX) + 1, 9_999_999_999]) {
+            let text = n.to_string();
+            let want = u32::try_from(n).ok().map(|n| (n, text.len()));
+            for after in [",", "}", "]", "\n", "/", ":"] {
+                assert_eq!(read(&text, after), want, "{text}{after}");
+                assert_eq!(read(&format!("0{text}"), after), None, "0{text}{after}");
+            }
+        }
+        for text in ["", "-1", "x", "/", ":"] {
+            assert_eq!(read(text, ","), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn id_text_counts_up() {
+        let check = |id: &IdAscii, n: u32| {
+            assert_eq!(id.val, n);
+            for (m, same) in [(n, true), (n + 1, false), (n / 10, false)] {
+                let line = format!("{m}}}{}", " ".repeat(8));
+                let hit = unsafe { id.matches(line.as_ptr(), 0) } && line.as_bytes()[id.len] == b'}';
+                assert_eq!(hit, (same || m == n) && n < 100_000_000, "{m} for {n}");
+            }
+        };
+        for start in [0, 95, 8_990, 999_985, 9_999_990, 99_999_970] {
+            let mut id = IdAscii::new(start);
+            for n in start..start + 2_000 {
+                check(&id, n);
+                check(&IdAscii::new(n), n);
+                id.bump();
+            }
+        }
     }
 
     #[test]
