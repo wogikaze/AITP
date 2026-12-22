@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::kernel::literal::{NAT_SUCC, NAT_ZERO};
-use std::collections::{HashMap, HashSet};
+use crate::hash::HashMap;
 
 const HOT_BITS: u32 = 9;
 const HOT_SIZE: usize = 1 << HOT_BITS;
@@ -492,8 +492,8 @@ impl Kernel {
         let ops_start = builder.ops.len() as u32;
         let args_base = builder.op_args.len() as u32;
         let mut ctx = CompileCtx {
-            val_map: HashMap::new(),
-            env_map: HashMap::new(),
+            val_map: HashMap::default(),
+            env_map: HashMap::default(),
             slots: slot_ids,
             ops: Vec::new(),
             op_args: Vec::new(),
@@ -769,14 +769,22 @@ impl Kernel {
         let dst = match node {
             Val::App(f, _, len) => {
                 let head = self.h_compile_val(f, ctx, depth + 1)?;
-                let args: Vec<V> = self.h_slice(v).to_vec();
-                let mut regs = Vec::with_capacity(args.len());
-                for a in args {
-                    regs.push(self.h_compile_val(a, ctx, depth + 1)?);
+                let len = len as usize;
+                let mut inline = [0u8; 16];
+                let mut spill = Vec::new();
+                let regs: &mut [u8] = if len <= inline.len() {
+                    &mut inline[..len]
+                } else {
+                    spill.resize(len, 0);
+                    &mut spill
+                };
+                for i in 0..len {
+                    let a = self.h_slice(v)[i];
+                    regs[i] = self.h_compile_val(a, ctx, depth + 1)?;
                 }
                 let dst = ctx.vreg()?;
                 let args_start = ctx.op_args.len() as u32;
-                for r in regs {
+                for &r in regs.iter() {
                     ctx.op_args.push(r);
                 }
                 ctx.ops.push(TemplateOp::App {
@@ -863,17 +871,22 @@ impl Kernel {
     /// Whether `v` contains no local variables or binder scopes.  Closed
     /// values can be precomputed once in the template.
     fn h_val_closed(&self, v: V) -> bool {
-        let mut stack = vec![v];
-        let mut seen = HashSet::new();
-        let mut count = 0usize;
-        while let Some(x) = stack.pop() {
-            if !seen.insert(x) {
+        let mut stack = [0u32; MAX_CLOSED_NODES];
+        let mut seen = [0u32; MAX_CLOSED_NODES];
+        let mut sp = 1usize;
+        let mut sn = 0usize;
+        stack[0] = v;
+        while sp > 0 {
+            sp -= 1;
+            let x = stack[sp];
+            if seen[..sn].contains(&x) {
                 continue;
             }
-            count += 1;
-            if count > MAX_CLOSED_NODES {
+            if sn >= MAX_CLOSED_NODES {
                 return false;
             }
+            seen[sn] = x;
+            sn += 1;
             match self.h_node(x) {
                 Val::Local(..) => return false,
                 Val::Const(..)
@@ -882,16 +895,34 @@ impl Kernel {
                 | Val::Str(..)
                 | Val::ByteArray(..) => {}
                 Val::App(f, _, _) => {
-                    stack.push(f);
+                    if sp >= MAX_CLOSED_NODES {
+                        return false;
+                    }
+                    stack[sp] = f;
+                    sp += 1;
                     for &a in self.h_slice(x) {
-                        stack.push(a);
+                        if sp >= MAX_CLOSED_NODES {
+                            return false;
+                        }
+                        stack[sp] = a;
+                        sp += 1;
                     }
                 }
-                Val::Proj(_, _, y) => stack.push(y),
+                Val::Proj(_, _, y) => {
+                    if sp >= MAX_CLOSED_NODES {
+                        return false;
+                    }
+                    stack[sp] = y;
+                    sp += 1;
+                }
                 Val::Let(a, b, c) => {
-                    stack.push(a);
-                    stack.push(b);
-                    stack.push(c);
+                    if sp + 3 > MAX_CLOSED_NODES {
+                        return false;
+                    }
+                    stack[sp] = a;
+                    stack[sp + 1] = b;
+                    stack[sp + 2] = c;
+                    sp += 3;
                 }
                 Val::Pi(..) | Val::Lam(..) => return false,
             }
@@ -925,8 +956,9 @@ impl Kernel {
         }
         hc_count!(Counter::DeriveFires);
         let result = (|| -> R<Option<V>> {
-            let mut env_slots = Vec::with_capacity(arity + 16);
-            env_slots.extend_from_slice(&xs[..arity]);
+            let mut env_slots = [0u32; MAX_SLOTS];
+            let mut slot_len = arity;
+            env_slots[..arity].copy_from_slice(&xs[..arity]);
             let mut node_idx = rule.root;
             loop {
                 let node = *rule.nodes.get(node_idx as usize).ok_or(Stop)?;
@@ -1018,19 +1050,26 @@ impl Kernel {
                         let w = self.h_whnf(env_slots[slot as usize])?;
                         let branches = &rule.branches[branch_start as usize
                             ..branch_start as usize + branch_len as usize];
-                        let mut chosen = None;
+                        let mut chosen: Option<DeriveBranch> = None;
+                        let mut nat_succ = false;
+                        let mut nat_pred = 0u32;
+                        let mut app_args_len = 0usize;
                         match self.h_node(w) {
                             Val::Nat(n) => {
-                                let (target, args) = if n.is_zero() {
-                                    (NAT_ZERO, Vec::new())
+                                let (target, nargs) = if n.is_zero() {
+                                    (NAT_ZERO, 0usize)
                                 } else {
-                                    (NAT_SUCC, vec![self.h_v(Val::Nat(n.pred()))])
+                                    (NAT_SUCC, 1usize)
                                 };
                                 for &br in branches {
                                     if br.ctor.as_str() == target
-                                        && br.nargs as usize == args.len()
+                                        && br.nargs as usize == nargs
                                     {
-                                        chosen = Some((br, args));
+                                        chosen = Some(br);
+                                        if nargs == 1 {
+                                            nat_succ = true;
+                                            nat_pred = self.h_v(Val::Nat(n.pred()));
+                                        }
                                         break;
                                     }
                                 }
@@ -1038,13 +1077,14 @@ impl Kernel {
                             Val::App(..) => {
                                 let head = self.h_head(w);
                                 if let Val::Const(ctor, levels) = self.h_node(head) {
-                                    let args: Vec<V> = self.h_slice(w).to_vec();
+                                    let nargs = self.h_slice(w).len();
                                     for &br in branches {
                                         if br.ctor == ctor
-                                            && br.nargs as usize == args.len()
+                                            && br.nargs as usize == nargs
                                             && br.levels.raw() == levels.raw()
                                         {
-                                            chosen = Some((br, args));
+                                            chosen = Some(br);
+                                            app_args_len = nargs;
                                             break;
                                         }
                                     }
@@ -1052,10 +1092,23 @@ impl Kernel {
                             }
                             _ => {}
                         }
-                        let Some((br, args)) = chosen else {
+                        let Some(br) = chosen else {
                             return Ok(None);
                         };
-                        env_slots.extend_from_slice(&args);
+                        if nat_succ {
+                            if slot_len >= MAX_SLOTS {
+                                return Ok(None);
+                            }
+                            env_slots[slot_len] = nat_pred;
+                            slot_len += 1;
+                        } else if app_args_len != 0 {
+                            let args = self.h_slice(w);
+                            if slot_len + args.len() > MAX_SLOTS {
+                                return Ok(None);
+                            }
+                            env_slots[slot_len..slot_len + args.len()].copy_from_slice(args);
+                            slot_len += args.len();
+                        }
                         node_idx = br.node;
                     }
                 }
