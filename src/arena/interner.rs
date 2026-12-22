@@ -2828,7 +2828,8 @@ impl Arena {
                 continue;
             }
             steps += 1;
-            if steps > 16 && !seen.insert((x, y)) {
+            // Small comparisons cost less than remembering their pairs.
+            if steps > 256 && !seen.insert((x, y)) {
                 continue;
             }
             match (&self.get(x), &self.get(y)) {
