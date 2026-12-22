@@ -74,6 +74,12 @@ enum TemplateOp {
         args_start: u32,
         args_len: u16,
     },
+    ConstApp {
+        dst: u8,
+        head: V,
+        args_start: u32,
+        args_len: u16,
+    },
     Proj {
         dst: u8,
         src: u8,
@@ -528,6 +534,17 @@ impl Kernel {
                     args_start: args_start + args_base,
                     args_len,
                 },
+                TemplateOp::ConstApp {
+                    dst,
+                    head,
+                    args_start,
+                    args_len,
+                } => TemplateOp::ConstApp {
+                    dst,
+                    head,
+                    args_start: args_start + args_base,
+                    args_len,
+                },
                 other => other,
             };
             builder.ops.push(op);
@@ -768,7 +785,13 @@ impl Kernel {
         let node = self.h_node(v);
         let dst = match node {
             Val::App(f, _, len) => {
-                let head = self.h_compile_val(f, ctx, depth + 1)?;
+                let head_is_const =
+                    matches!(self.h_node(f), Val::Const(..)) && (f & heap::TIER1_VAL) == 0;
+                let head = if head_is_const {
+                    0
+                } else {
+                    self.h_compile_val(f, ctx, depth + 1)?
+                };
                 let len = len as usize;
                 let mut inline = [0u8; 16];
                 let mut spill = Vec::new();
@@ -787,12 +810,21 @@ impl Kernel {
                 for &r in regs.iter() {
                     ctx.op_args.push(r);
                 }
-                ctx.ops.push(TemplateOp::App {
-                    dst,
-                    head,
-                    args_start,
-                    args_len: len as u16,
-                });
+                if head_is_const {
+                    ctx.ops.push(TemplateOp::ConstApp {
+                        dst,
+                        head: f,
+                        args_start,
+                        args_len: len as u16,
+                    });
+                } else {
+                    ctx.ops.push(TemplateOp::App {
+                        dst,
+                        head,
+                        args_start,
+                        args_len: len as u16,
+                    });
+                }
                 dst
             }
             Val::Proj(name, idx, x) => {
@@ -930,6 +962,37 @@ impl Kernel {
         true
     }
 
+    /// Reduce a template projection when its source is already a constructor.
+    fn h_template_proj(&mut self, name: Name, idx: u32, src: V) -> V {
+        let field = if let Val::App(..) = self.h_node(src) {
+            let head = self.h_head(src);
+            if let Val::Const(k, _) = self.h_node(head) {
+                if let Some(c) = self.h_ctor(k) {
+                    let total = (c.params + c.fields) as usize;
+                    let at = (c.params + idx) as usize;
+                    if c.induct == name
+                        && self.h_slice(src).len() == total
+                        && at < total
+                    {
+                        Some(self.h_slice(src)[at])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match field {
+            Some(f) => f,
+            None => self.h_v(Val::Proj(name, idx, src)),
+        }
+    }
+
     fn h_fire_derive_rule(&mut self, rule_idx: usize, xs: &[V]) -> R<Option<V>> {
         let Some(rule) = self
             .hc
@@ -995,10 +1058,22 @@ impl Kernel {
                                     vregs[dst as usize] =
                                         self.h_apps(vregs[head as usize], args.as_slice());
                                 }
+                                TemplateOp::ConstApp {
+                                    dst,
+                                    head,
+                                    args_start,
+                                    args_len,
+                                } => {
+                                    let mut args = Args::new();
+                                    for i in 0..args_len as usize {
+                                        let r = rule.op_args[args_start as usize + i] as usize;
+                                        args.push(vregs[r]);
+                                    }
+                                    vregs[dst as usize] = self.h_apps(head, args.as_slice());
+                                }
                                 TemplateOp::Proj { dst, src, name, idx } => {
-                                    let v =
-                                        self.h_v(Val::Proj(name, idx, vregs[src as usize]));
-                                    vregs[dst as usize] = self.h_core(v)?;
+                                    vregs[dst as usize] =
+                                        self.h_template_proj(name, idx, vregs[src as usize]);
                                 }
                                 TemplateOp::Let {
                                     dst,
