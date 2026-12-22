@@ -27,21 +27,26 @@ pub(super) const VERIFIED_UINT8_OF_NAT: u32 = 1u32 << 18;
 impl Kernel {
     pub(crate) fn lower_nat_literal(&mut self, decimal: &str) -> Result<ExprId> {
         let bytes = decimal.as_bytes();
-        if !bytes.is_empty() && bytes.len() <= 18 {
+        if bytes.is_empty()
+            || bytes[0] == b'_'
+            || bytes[bytes.len() - 1] == b'_'
+            || bytes
+                .iter()
+                .any(|&b| !(b.is_ascii_digit() || b == b'_'))
+            || !bytes.iter().any(u8::is_ascii_digit)
+        {
+            return Err(Error::new("invalid natural literal".into()));
+        }
+        let underscore = bytes.contains(&b'_');
+        if !underscore && bytes.len() <= 18 {
             let mut value = 0u64;
-            let mut ok = true;
             for &b in bytes {
-                if !b.is_ascii_digit() {
-                    ok = false;
-                    break;
-                }
                 value = value * 10 + u64::from(b - b'0');
             }
-            if ok {
-                return Ok(self.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(value))));
-            }
+            return Ok(self.intern(Node::Nat(crate::arena::lit::NatLit::from_u64(value))));
         }
-        let value = BigUint::parse_bytes(bytes, 10)
+        let digits: Vec<u8> = bytes.iter().copied().filter(|&b| b != b'_').collect();
+        let value = BigUint::parse_bytes(&digits, 10)
             .ok_or_else(|| Error::new("invalid natural literal".into()))?;
         self.nat(value)
     }

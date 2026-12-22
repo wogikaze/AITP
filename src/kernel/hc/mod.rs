@@ -154,16 +154,20 @@ const SIDE: u32 = ABS;
 
 /// Compact 20-byte environment row with 1-, 2-, and 4-step ancestor jumps
 /// (`top` is always 0 for Tier 0 and stored in `Heap::env_top1` for Tier 1):
-/// - `slot_sub`: `slot (26 bits) | sub_lo (6 bits)`
-/// - `parent_sub`: `parent (25 bits) | sub_hi (7 bits)`
-/// - `anc1`: 2nd ancestor (`parent.parent()`)
-/// - `anc3`: 4th ancestor (`anc1.anc1`)
+/// - `slot_sub`: `slot (28 bits) | sub[0..4)`
+/// - `parent_sub`: `parent (27 bits) | sub[4..9)`
+/// - `anc1_sub`: `anc1 (27 bits) | sub[14..19)`
+/// - `anc3_sub`: `anc3 (27 bits) | sub[9..14)`
 /// - `pad`: child row whose slot is `PLACEHOLDER` (0 if none yet)
+///
+/// Substitution ids use 19 bits in total (the top bits of the four row ids),
+/// so one declaration may instantiate a definition at up to 524287 distinct
+/// universe levels before the heap needs renewing.
 #[derive(Clone, Copy)]
 struct Binding {
     slot_sub: u32,
     parent_sub: u32,
-    anc1: Env,
+    anc1_sub: u32,
     anc3_sub: u32,
     pad: Env,
 }
@@ -173,18 +177,19 @@ const _: () = assert!(std::mem::size_of::<Binding>() == 20);
 impl Binding {
     const SLOT_MASK: u32 = (1 << 28) - 1;
     const PARENT_MASK: u32 = (1 << 27) - 1;
-    pub(super) const MAX_SUBS: u32 = (1 << 13) - 1;
+    pub(super) const MAX_SUBS: u32 = (1 << 19) - 1;
 
     #[inline(always)]
     fn new(slot: V, parent: Env, anc1: Env, anc3: Env, sub: u32) -> Self {
         debug_assert!(slot <= Self::SLOT_MASK);
         debug_assert!(parent <= Self::PARENT_MASK);
+        debug_assert!(anc1 <= Self::PARENT_MASK);
         debug_assert!(anc3 <= Self::PARENT_MASK);
         debug_assert!(sub <= Self::MAX_SUBS);
         Self {
             slot_sub: slot | ((sub & 0xF) << 28),
             parent_sub: parent | (((sub >> 4) & 0x1F) << 27),
-            anc1,
+            anc1_sub: anc1 | (((sub >> 14) & 0x1F) << 27),
             anc3_sub: anc3 | ((sub >> 9) << 27),
             pad: 0,
         }
@@ -201,6 +206,11 @@ impl Binding {
     }
 
     #[inline(always)]
+    fn anc1(self) -> Env {
+        self.anc1_sub & Self::PARENT_MASK
+    }
+
+    #[inline(always)]
     fn anc3(self) -> Env {
         self.anc3_sub & Self::PARENT_MASK
     }
@@ -209,7 +219,8 @@ impl Binding {
     fn sub(self) -> u32 {
         (self.slot_sub >> 28)
             | (((self.parent_sub >> 27) & 0x1F) << 4)
-            | ((self.anc3_sub >> 27) << 9)
+            | (((self.anc3_sub >> 27) & 0x1F) << 9)
+            | ((self.anc1_sub >> 27) << 14)
     }
 
     #[inline(always)]
@@ -1225,6 +1236,9 @@ pub(super) struct Hc {
     /// The visibility limit the evaluation cache's entries were checked
     /// under.
     eval_limit: u32,
+    /// A kernel error (resource or recursion limit) that stopped a check and
+    /// must be reported as undecided rather than as a type mismatch.
+    pub(super) resource_error: Option<String>,
 }
 
 // SAFETY: the raw pointers point into `heap`'s `Slab`s, which `Hc` uniquely
@@ -1338,6 +1352,7 @@ impl Hc {
             #[cfg(any(feature = "profile", feature = "attribution"))]
             depth: 0,
             eval_limit: 0,
+            resource_error: None,
         }
     }
 
@@ -1524,6 +1539,7 @@ impl Kernel {
         value: Option<ExprId>,
         theorem: bool,
     ) -> bool {
+        self.hc.resource_error = None;
         self.hc_begin();
         let result = self.hc_declaration(params, ty, value, theorem);
         self.hc_end(name, result)
@@ -2972,7 +2988,15 @@ impl Kernel {
         if let Some(&r) = lookup!("univ_eq", UnivEqHit, UnivEqMiss, self.hc.univ_eq, &key) {
             return Ok(r);
         }
-        let r = self.level_eq(a, b).map_err(|_| Stop)?;
+        let r = match self.level_eq(a, b) {
+            Ok(r) => r,
+            Err(err) => {
+                if err.message.contains("resource limit") || err.message.contains("recursion limit") {
+                    self.hc.resource_error = Some(err.message);
+                }
+                return Err(Stop);
+            }
+        };
         self.hc.univ_eq.insert(key, r);
         Ok(r)
     }
@@ -3082,7 +3106,7 @@ impl Kernel {
         unsafe {
             let parent = &mut *rows.add(env as usize);
             let anc1 = parent.parent();
-            let anc3 = (*rows.add(anc1 as usize)).anc1;
+            let anc3 = (*rows.add(anc1 as usize)).anc1();
             if T1 {
                 let p_top = if (env & heap::TIER1_ROW) == 0 {
                     0
@@ -3153,7 +3177,7 @@ impl Kernel {
             n -= 4;
         }
         if n >= 2 {
-            env = (*self.h_row(env)).anc1;
+            env = (*self.h_row(env)).anc1();
             n -= 2;
         }
         if n == 1 {
@@ -3179,7 +3203,7 @@ impl Kernel {
             if row.slot() == 0 {
                 stop!();
             }
-            env = row.anc1;
+            env = row.anc1();
             n -= 2;
         }
         if n == 1 {
@@ -4211,7 +4235,10 @@ impl Kernel {
                 }
                 Node::Sort(u) => {
                     let sub = (*self.h_row(env)).sub();
-                    let u = if sub == 0 { u } else { self.h_univ(u, sub)? };
+                    // With no substitution (`sub == 0`) the declaration binds
+                    // no universe parameters, so any parameter left in `u` is
+                    // undeclared; `h_univ` rejects it like a bad `Const`.
+                    let u = self.h_univ(u, sub)?;
                     self.h_v_sort(u)
                 }
                 Node::Lam(d, b) => {

@@ -777,6 +777,7 @@ pub(crate) struct RawSimpleInductive {
     pub(crate) rec_k: bool,
     pub(crate) rec_rules: Vec<(u32, u32, usize)>,
     pub(crate) flags: Option<InductiveFlags>,
+    pub(crate) is_unsafe: bool,
     pub(crate) prechecked: Option<(Univ, bool, bool)>,
 }
 
@@ -793,7 +794,9 @@ pub(crate) fn precheck_simple_inductive_ro(
 ) -> Option<(Univ, bool, bool)> {
     let p = raw.num_params;
     let n = raw.num_indices;
-    if p > 1024 || n > 1024 {
+    // Unsafe inductives are verified on the loading thread, where their names
+    // can be marked unsafe before any other declaration is checked.
+    if raw.is_unsafe {
         return None;
     }
     let m = raw.constructors.len();
@@ -994,6 +997,7 @@ pub(crate) fn register_raw_simple_inductive(
             rules: rec_rules,
         }],
         flags: raw.flags,
+        is_unsafe: raw.is_unsafe,
     };
     let (r, used_pre) = if let Some((level, any_recursive, k_empty)) = raw.prechecked
         && rec_name.as_str().strip_prefix(ind_name.as_str()) == Some("s3:rec")

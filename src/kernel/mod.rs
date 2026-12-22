@@ -1103,6 +1103,8 @@ impl Kernel {
         }
         if accepted {
             Ok(())
+        } else if let Some(message) = self.hc.resource_error.take() {
+            Err(Error::new(message))
         } else {
             Err(Error::kinded(
                 ErrKind::TypeMismatch,
@@ -1581,6 +1583,21 @@ impl Kernel {
             (fc.flags & FLAG_INDUCTIVE) != 0 && (fc.flags & FLAG_HAS_VALUE) == 0
         } else {
             false
+        }
+    }
+
+    /// Mark the names of an unsafe inductive (its type, constructors and
+    /// recursors) so that safe declarations may not refer to them.
+    pub(super) fn mark_unsafe_names(&mut self, names: impl IntoIterator<Item = Name>) {
+        let names: Vec<Name> = names.into_iter().collect();
+        {
+            let set = Arc::make_mut(&mut self.unsafe_constants);
+            for &name in &names {
+                set.insert(name);
+            }
+        }
+        for name in names {
+            self.sync_fast_const(name);
         }
     }
 

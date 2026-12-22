@@ -9,6 +9,8 @@
 //! and must match the exported ones exactly.
 use std::sync::Arc;
 
+use crate::hash::HashSet;
+
 use super::{
     Kernel,
     inductive::{InductiveFlags, InductiveInfo, SimpleInductive, SimpleRecursor},
@@ -78,12 +80,27 @@ impl Kernel {
         #[cfg(feature = "attribution")]
         let span = types.first().and_then(|(d, _)| crate::attribution::begin(
             self.line, d.name.as_str(), "inductive_block", "inductive", self));
+        let is_unsafe = types.first().is_some_and(|(decl, _)| decl.is_unsafe);
+        let unsafe_names = if is_unsafe {
+            let mut names = Vec::new();
+            for (decl, _) in &types {
+                names.push(decl.name);
+                names.extend(decl.constructors.iter().map(|(n, _, _)| *n));
+            }
+            names.extend(recs.iter().map(|rec| rec.name));
+            Some(names)
+        } else {
+            None
+        };
         let res = self.check_inductive_block_inner(types, recs);
         #[cfg(feature = "attribution")]
         if let Some(span) = span {
             span.finish(if res.is_ok() { "ok" } else { "error" }, self.checkpoint(), || self.profile_tables());
         }
         self.arena.end_temp_index(temp_idx);
+        if res.is_ok() && let Some(names) = unsafe_names {
+            self.mark_unsafe_names(names);
+        }
         res
     }
 
@@ -108,12 +125,15 @@ impl Kernel {
         }
         let p = types[0].0.num_params;
         let universe_params = types[0].0.params.clone();
-        if p > 64
-            || types.iter().any(|(ty, _)| {
-                ty.num_params != p || ty.params != universe_params || ty.num_indices > 64
-            })
-        {
+        if types.iter().any(|(ty, _)| {
+            ty.num_params != p || ty.params != universe_params
+        }) {
             return Err(Error::new("invalid inductive block parameters".into()));
+        }
+        if types.iter().any(|(ty, _)| ty.is_unsafe != types[0].0.is_unsafe) {
+            return Err(Error::new(
+                "mutually defined inductive types must agree on isUnsafe".into(),
+            ));
         }
         let block_flags: Option<InductiveFlags> = types[0].0.flags;
         if let Some(bf) = block_flags {
@@ -177,7 +197,7 @@ impl Kernel {
         let mut families = Vec::new();
         for (decl, _) in &types {
             let n = decl.num_indices;
-            let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
+            let (domains, sort) = self.type_telescope(decl.ty, p, n)?;
             self.check_parameters(&domains[..p], &parameters)?;
             let Node::Sort(sort) = self.arena.get(sort) else {
                 return Err(Error::new("invalid inductive result sort".into()));
@@ -645,6 +665,59 @@ impl Kernel {
         Ok(Some(forward.split_off(split)))
     }
 
+    /// Whether the raw field expression contains a nested occurrence whose
+    /// container head is syntactically `container` and whose parameters
+    /// mention the block. Lean's nested-inductive elimination only rewrites
+    /// syntactic inductive applications; a container exposed only by
+    /// unfolding a definition is not a nested occurrence (it is a
+    /// non-positive occurrence for the positivity checker).
+    fn has_syntactic_nested(
+        &mut self,
+        expr: ExprId,
+        container: Name,
+        names: &[Name],
+    ) -> Result<bool> {
+        let mut todo = vec![expr];
+        let mut seen = HashSet::default();
+        while let Some(e) = todo.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            match self.arena.get(e) {
+                Node::App(..) => {
+                    let (head, args) = self.spine(e, 0)?;
+                    if let Node::Const(n, _) = self.arena.get(head)
+                        && n == container
+                    {
+                        for &arg in &args {
+                            if self.mentions_any(arg, names)? {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    let mut cur = e;
+                    while let Node::App(f, a) = self.arena.get(cur) {
+                        todo.push(a);
+                        cur = f;
+                    }
+                    todo.push(cur);
+                }
+                Node::Lam(a, b) | Node::Pi(a, b) => {
+                    todo.push(a);
+                    todo.push(b);
+                }
+                Node::Let(a, b, c) => {
+                    todo.push(a);
+                    todo.push(b);
+                    todo.push(c);
+                }
+                Node::Proj(_, _, a) => todo.push(a),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
     /// Classify field `index` of a constructor: not recursive, an occurrence
     /// of a family of the block, or a new nested occurrence.
     fn classify_field(
@@ -701,6 +774,11 @@ impl Kernel {
         if names.contains(&container) {
             return Err(Error::new(
                 "non-uniform parameters in a recursive occurrence".into(),
+            ));
+        }
+        if !self.has_syntactic_nested(domain, container, names)? {
+            return Err(Error::new(
+                "non valid nested occurrence (container head is hidden by a definition)".into(),
             ));
         }
         let (k, n) = {
