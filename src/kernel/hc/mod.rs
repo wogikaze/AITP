@@ -1395,7 +1395,6 @@ impl Hc {
     /// Clear `free` entries invalidated by an arena truncation to `floor`.
     #[inline]
     pub(super) fn clear_free_above(&mut self, floor: usize) {
-        self.derive.clear();
         if self.free_high > floor {
             if floor == 0 {
                 self.free.clear();
