@@ -81,3 +81,52 @@ Share = hyperlean's Ir on init (self unless marked incl.).
 3. Union-find prototype, to measure it.
 4. Retention, once 1–3 show what is left: it costs RSS and wall.
 5. Derived rules.
+
+## Ablations (2026-12-22, `d80337d`)
+
+hyperlean `289b6049` with one mechanism switched off at a time (all verdicts
+unchanged except where noted), aitp `3028c65`; both without PGO, x86-64-v3,
+1 thread, `instructions:u` on aitp-dev, aitp at the same 1.55 M retention.
+
+| G instructions | init | std | cedar | con-leche |
+|---|---:|---:|---:|---:|
+| aitp | 15.33 | 28.23 | 40.06 | 34.93 |
+| hyperlean | 13.03 | 24.28 | 33.96 | 28.06 |
+| no derived rules | 16.02 | 28.14 | 38.72 | 34.25 |
+| no environment-agreement hit (exact env only) | 16.46 | 32.16 | 41.92 | 39.57 |
+| no closure trimming | 16.54 | 28.96 | 39.46 | 33.00 |
+| unused arguments evaluated and kept | 14.20 | 26.84 | 37.35 | 31.04 |
+| no structural pre-comparison | 13.22 | 24.55 | 34.10 | 28.06 |
+| no quick non-proof test | 13.20 | 24.55 | 34.37 | 28.32 |
+| iota through the rule RHS | 13.14 | 24.49 | 34.32 | 28.43 |
+| no unions from reductions | 13.06 | 24.40 | 34.01 | 28.55 |
+
+- Without derived rules hyperlean needs as much as aitp (-3..+5 %): they are
+  the gap. The other large rows are things aitp already does in its own way.
+- Within the rules, structure splits, self tail calls, 4 split levels and leaf
+  rules are worth <= 2 % each; threshold 32 instead of 256 is 2-4 %. Compiling
+  without firing costs 1-2 %.
+- hyperlean runs with `-j 1` in the arena. With `-j 8` and 800 K values per
+  worker it needs 14.58 G on init and 30.55 G on con-leche (+12 % / +9 %).
+  aitp from 1 thread at 1.55 M to 8 at 800 K: init 17.16 G (+12 %), con-leche
+  39.38 G (+13 %).
+
+## Why the port failed, and the fix (branch `derive-fix`)
+
+The port (`derive-wip`) was not slow because templates are slow (`h_fire_derive_rule`
+is 0.21 G of init). Same conditions as above, changes cumulative:
+
+| G instructions | init | std | cedar | con-leche |
+|---|---:|---:|---:|---:|
+| base `3028c65` | 15.33 | 28.23 | 40.06 | 34.93 |
+| `derive-wip` | 20.03 | 32.19 | 43.04 | 40.66 |
+| no `rollback_tier1` after each compiled rule | 18.47 | 30.32 | 41.34 | 35.26 |
+| conversion ignores rules that jump into a recursor | 15.02 | 27.66 | 40.00 | 33.00 |
+| rule table 512 -> 16 K entries (direct-mapped) | 14.40 | 27.00 | 39.25 | 32.26 |
+| threshold 256 -> 32 | 13.71 | 26.45 | 38.18 | 31.37 |
+
+8 threads, 3 runs, medians, still without PGO: init 17.16 -> 15.73 G, 0.80 ->
+0.73 s, 556 -> 495 MiB; con-leche 39.08 -> 34.88 G, 1.74 -> 1.56 s, 712 -> 637
+MiB; std 30.10 -> 28.36 G (wall too noisy). 455 small tests: verdicts equal to
+the base. Open: the PGO build, and whether values built on fresh locals of a
+dummy type may stay in the memos (hyperlean switches memoization off instead).

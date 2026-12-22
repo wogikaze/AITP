@@ -83,6 +83,9 @@ hyperlean (cedar 30.5 G, con-leche 25.2 G). `scripts/heap-sweep.sh` runs it.
 
 ## Derived rules (ported, measured, not kept)
 
+Correction: the causes given here (template compilation and interpretation) are
+wrong; see "Why the port failed" in `2026-12-22-hyperlean-vs-aitp.md`.
+
 On top of `3028c65` (retention), a hyperlean-style derived-rules port was
 built on the `derive-wip` branch: fresh-local body evaluation, recursor-major
 decision-tree splits, a 512-entry hot table, threshold 256, `FxHash` compiler
