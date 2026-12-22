@@ -452,7 +452,7 @@ impl Kernel {
         if n != m {
             return Ok(false);
         }
-        if f != g {
+        if f != g && self.hc.heap.uf_find(f) != self.hc.heap.uf_find(g) {
             match (self.h_node(f), self.h_node(g)) {
                 (Const(k, u), Const(l, v)) if k == l && self.h_same_levels(u, v)? => {}
                 (Proj(k, i, x), Proj(l, j, y)) if k == l && i == j && self.h_eq(x, y)? => {}
