@@ -871,20 +871,21 @@ struct FreeCache {
     shift: u32,
     wide_keys: Vec<[u32; 2]>,
     wide_vals: Vec<[u128; 2]>,
+    wide_shift: u32,
 }
 
 impl FreeCache {
-    const WIDE_BITS: u32 = 15; // 32,768 sets × 2 ways = 65,536 entries (1.25 MiB, lazy)
-    const WIDE_SHIFT: u32 = 32 - Self::WIDE_BITS;
     const SENTINEL_BIT: u64 = 1u64 << 63;
 
-    fn new(sets_bits: u32) -> Self {
+    /// `2^sets_bits` sets, and `2^wide_bits` for wide masks (40 bytes each).
+    fn new(sets_bits: u32, wide_bits: u32) -> Self {
         Self {
             keys: Vec::new(),
             vals: Vec::new(),
             shift: 32 - sets_bits,
             wide_keys: Vec::new(),
             wide_vals: Vec::new(),
+            wide_shift: 32 - wide_bits,
         }
     }
 
@@ -894,8 +895,8 @@ impl FreeCache {
     }
 
     #[inline(always)]
-    fn wide_idx(raw: u32) -> usize {
-        (raw.wrapping_mul(0x9e37_79b1) >> Self::WIDE_SHIFT) as usize
+    fn wide_idx(&self, raw: u32) -> usize {
+        (raw.wrapping_mul(0x9e37_79b1) >> self.wide_shift) as usize
     }
 
     #[inline(always)]
@@ -921,8 +922,8 @@ impl FreeCache {
             }
         }
         if !self.wide_keys.is_empty() {
-            let i = Self::wide_idx(raw);
-            // SAFETY: `i < 1 << WIDE_BITS == wide_keys.len() == wide_vals.len()`.
+            let i = self.wide_idx(raw);
+            // SAFETY: `i < 1 << (32 - wide_shift) == wide_keys.len() == wide_vals.len()`.
             let ks = unsafe { *self.wide_keys.get_unchecked(i) };
             if ks[0] == raw {
                 return Some(unsafe { self.wide_vals.get_unchecked(i)[0] });
@@ -965,11 +966,12 @@ impl FreeCache {
             return;
         }
         if self.wide_keys.is_empty() {
-            self.wide_keys = zeroed_table(1 << Self::WIDE_BITS);
-            self.wide_vals = zeroed_table(1 << Self::WIDE_BITS);
+            let sets = 1usize << (32 - self.wide_shift);
+            self.wide_keys = zeroed_table(sets);
+            self.wide_vals = zeroed_table(sets);
         }
-        let i = Self::wide_idx(raw);
-        // SAFETY: `i < 1 << WIDE_BITS == wide_keys.len() == wide_vals.len()`.
+        let i = self.wide_idx(raw);
+        // SAFETY: `i < 1 << (32 - wide_shift) == wide_keys.len() == wide_vals.len()`.
         unsafe {
             let ks = self.wide_keys.get_unchecked_mut(i);
             let vs = self.wide_vals.get_unchecked_mut(i);
@@ -1318,7 +1320,9 @@ impl Hc {
             env: heap.env.ptr(),
             env_top1: heap.env_top1.ptr(),
             heap,
-            free: FreeCache::new(free_bits),
+            // Many workers have small heaps, where a big table for the few
+            // wide masks saves nothing (10 MiB with 8).
+            free: FreeCache::new(free_bits, if limit <= 140_000 { 12 } else { 15 }),
             free_high: 0,
             overlay_floor: u32::MAX,
             free_budget: 0,
