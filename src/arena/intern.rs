@@ -507,7 +507,9 @@ impl<S: Copy + Eq + Hash> SharedLayer<S> {
                 Box::from_raw(zeros as *mut [std::sync::atomic::AtomicPtr<S>])
             },
             inner: std::sync::Mutex::new(LayerInner {
-                ids: HashMap::default(),
+                // Growing to this size step by step costs more than all
+                // the insertions; unused, it is not touched.
+                ids: HashMap::with_capacity_and_hasher(1 << 10, Default::default()),
                 len: 0,
             }),
         }

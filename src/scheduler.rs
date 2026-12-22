@@ -648,6 +648,7 @@ fn check_parallel_inner(
     // often generated more than once) are not checked again.
     let find_repeated = |tasks: &[Task]| -> Vec<bool> {
         let mut seen = crate::hash::HashSet::default();
+        seen.reserve(tasks.len());
         tasks
             .iter()
             .map(|task| match task.kind {
