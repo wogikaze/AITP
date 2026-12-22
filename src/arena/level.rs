@@ -290,52 +290,55 @@ thread_local! {
         const { std::cell::Cell::new((std::ptr::null(), 0)) };
 }
 
-/// A `succ`, `max` or `imax` made before: operands (`b` is zero for `succ`),
-/// operator (never zero) and raw result.
-#[derive(Clone, Copy)]
+/// A `succ`, `max` or `imax` made before: the raw operands, `b` zero for
+/// `succ` alone, and the result's index, with [`PARAM_BIT`] for `imax`. `a` is
+/// zero in an empty entry only.
+#[derive(Clone, Copy, PartialEq)]
 struct Made {
     a: u32,
     b: u32,
-    op: u32,
-    level: u32,
+    index: u32,
 }
 
-const OP_SUCC: u32 = 1;
-const OP_MAX: u32 = 2;
-const OP_IMAX: u32 = 3;
 const MADE_BITS: u32 = 11;
+const NONE_MADE: Made = Made { a: 0, b: 0, index: 0 };
 
 thread_local! {
     /// The levels this thread made last, by operator and operands, in front
     /// of the tables: a check makes the sorts of the same few binders over
     /// and over. Emptied with the tables, whose numbers the entries hold.
-    static MADE: [std::cell::Cell<Made>; 1 << MADE_BITS] = const {
-        [const { std::cell::Cell::new(Made { a: 0, b: 0, op: 0, level: 0 }) }; 1 << MADE_BITS]
-    };
+    static MADE: [std::cell::Cell<Made>; 1 << MADE_BITS] =
+        const { [const { std::cell::Cell::new(NONE_MADE) }; 1 << MADE_BITS] };
 }
 
 fn forget_made() {
     MADE.with(|made| {
         for entry in made {
-            entry.set(Made { a: 0, b: 0, op: 0, level: 0 });
+            // Most threads make no level: leave their pages untouched.
+            if entry.get() != NONE_MADE {
+                entry.set(NONE_MADE);
+            }
         }
     });
 }
 
-/// The level `node`, which applies `op` to levels of raw values `a` and `b`.
+/// The level `node`: `imax`, or else `max` or `succ`, of levels of raw values
+/// `a` and `b` (zero for `succ`, never for the others).
 #[inline]
-fn make(op: u32, a: u32, b: u32, node: LevelNode) -> Univ {
-    let key = (u64::from(a) << 32 | u64::from(b)).wrapping_add(u64::from(op));
+fn make(imax: bool, a: u32, b: u32, node: LevelNode) -> Univ {
+    let op = u32::from(imax) << 31;
+    let key = (u64::from(a) << 32 | u64::from(b)) ^ u64::from(op);
     let at = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - MADE_BITS)) as usize;
+    debug_assert!(a != 0);
     MADE.with(|made| {
         let entry = made[at].get();
-        if entry.a == a && entry.b == b && entry.op == op {
-            return Univ(entry.level);
+        let param = (a | b) & PARAM_BIT;
+        if entry.a == a && entry.b == b && entry.index & PARAM_BIT == op {
+            return Univ(entry.index & INDEX_MASK | param);
         }
-        let id = LEVEL_NODES.with(|t| t.borrow_mut().intern(node));
-        let level = id | ((a | b) & PARAM_BIT);
-        made[at].set(Made { a, b, op, level });
-        Univ(level)
+        let index = LEVEL_NODES.with(|t| t.borrow_mut().intern(node));
+        made[at].set(Made { a, b, index: index | op });
+        Univ(index | param)
     })
 }
 
@@ -398,7 +401,7 @@ impl Univ {
         if a == Self::ZERO {
             return Self::ONE;
         }
-        make(OP_SUCC, a.0, 0, LevelNode::Succ(a))
+        make(false, a.0, 0, LevelNode::Succ(a))
     }
 
     #[inline]
@@ -415,7 +418,7 @@ impl Univ {
         } else if a.is_zero() {
             b
         } else {
-            make(OP_MAX, a.0, b.0, LevelNode::Max(a, b))
+            make(false, a.0, b.0, LevelNode::Max(a, b))
         }
     }
 
@@ -427,7 +430,7 @@ impl Univ {
         } else if a == b || a.is_zero() {
             b
         } else {
-            make(OP_IMAX, a.0, b.0, LevelNode::Imax(a, b))
+            make(true, a.0, b.0, LevelNode::Imax(a, b))
         }
     }
 
