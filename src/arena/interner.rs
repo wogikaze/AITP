@@ -22,8 +22,8 @@ unsafe extern "C" {
 
 /// Minimum expression count for splitting the arena into RAM-resident
 /// persistent expressions and disk-backed evictable proof-only expressions.
-/// Below this threshold the entire arena fits comfortably in anonymous THP RAM
-/// within the RSS budget, avoiding compaction and `O_TMPFILE` page-fault costs.
+/// Below this threshold the entire arena stays in anonymous memory, which saves
+/// the time of the split. One worker never splits it, see [`ONE_WORKER`].
 /// Set `AITP_COMPACT_FORCE=1` (used in one PGO training pass) to exercise the
 /// compacted path from 1M nodes.
 pub(crate) fn compact_min_nodes() -> usize {
@@ -34,7 +34,7 @@ pub(crate) fn compact_min_nodes() -> usize {
         } else if one_worker() {
             usize::MAX
         } else {
-            8_000_000
+            4_000_000
         }
     })
 }
@@ -52,9 +52,11 @@ fn one_worker() -> bool {
     ONE_WORKER.load(Ordering::Relaxed)
 }
 
-/// Number of nodes from which the arena is kept in a temporary file.
+/// Number of nodes from which the loader keeps the arena in a temporary file.
+/// An arena that will be split may still be loaded into memory if it is small:
+/// the split frees it before the heaps of the workers fill up.
 fn file_min_nodes() -> usize {
-    if one_worker() { ONE_WORKER_FILE_NODES } else { compact_min_nodes() }
+    if one_worker() { ONE_WORKER_FILE_NODES } else { compact_min_nodes().max(8_000_000) }
 }
 
 /// Tell [`compact_min_nodes`] the number of workers, before its first use.

@@ -1087,9 +1087,7 @@ const SOLO_SMALL_HEAP: u32 = 40_900;
 const SOLO_SMALL_OPEN: u32 = 52_000;
 
 /// Scale the per-worker heap limit with the input's expression count and
-/// worker count unless `AITP_HC_HEAP` overrides it. At 6–8 workers, capping
-/// per-worker heaps to 180k–220k keeps working sets inside L3 cache (improving
-/// wall time) while staying well below the RSS budget.
+/// worker count unless `AITP_HC_HEAP` overrides it.
 pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
     heap_limit_override().unwrap_or_else(|| {
         if threads == 1 && (20_000..100_000).contains(&arena_nodes) {
@@ -1108,15 +1106,12 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
             // (cedar, init, std, con-leche) at the same wall time for 50-90 MiB.
             1_550_000
         } else if threads >= 6 {
-            // Against 200,000: 1.5-3 % fewer instructions (init, std, cedar,
-            // con-leche) for 16-38 % more RSS. 800,000 saves nothing more.
-            if arena_nodes < 16_000_000 {
-                560_000
-            } else if arena_nodes < 32_000_000 {
-                340_000
-            } else {
-                230_000
-            }
+            // The heaps of 8 workers are most of the memory. Keeping less of
+            // them costs instructions but no time, since more of it stays in
+            // the caches: against 560,000, 140,000 runs 4-6 % more
+            // instructions (std, cedar, con-leche) in the same time and
+            // 120-180 MiB less. Below 100,000 the time grows as well.
+            if arena_nodes < 8_000_000 { 100_000 } else { 140_000 }
         } else if arena_nodes < 8_000_000 {
             202_000
         } else if arena_nodes < 13_500_000 {
