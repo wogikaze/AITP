@@ -1089,14 +1089,10 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
         } else if arena_nodes < 1_000_000 {
             160_000
         } else if threads >= 6 {
-            if arena_nodes < 8_000_000 {
-                380_000
-            } else if arena_nodes < 11_000_000 {
-                140_000
-            } else if arena_nodes < 13_500_000 {
-                140_000
-            } else if arena_nodes < 16_000_000 {
-                160_000
+            // Longer retention saves 10-13 % of the instructions (init, std,
+            // cedar, con-leche) for 5 % wall and about 2x RSS.
+            if arena_nodes < 16_000_000 {
+                800_000
             } else if arena_nodes < 32_000_000 {
                 340_000
             } else {

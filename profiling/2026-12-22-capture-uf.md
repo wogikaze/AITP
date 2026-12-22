@@ -70,3 +70,13 @@ about 7 % better on con-leche; RSS is still well below the other checkers.
 - `FastConst` head-class skip in `h_ctor`/`h_literal_eta`: init 17.185 G
   (+41 M over 17.144 G); `h_literal_eta` self +27 M, `h_core_inner` +42 M.
 - Speculation failure cache not worth it on Init: 559 K calls, 528 K true.
+
+## Retention (aitp-all, non-PGO, 8 threads, instructions:u / wall / RSS)
+
+`AITP_HC_HEAP` sweep on `cfa25b4`, default vs 800 K: init 18.33 G → 17.64 G
+(wall 0.73 → 0.74 s), std 34.57 → 30.86 G (1.18 → 1.24 s), cedar 47.50 →
+42.92 G (1.72 → 1.77 s), con-leche 47.68 → 41.56 G (1.64 → 1.73 s). RSS 1.5-2x.
+navier-stokes-euler and cslib gain 1 % for +4 % wall: unchanged. 1.6 M gains
+only 0.5 % more. The default for ≥ 6 workers below 16 M nodes is now 800 K
+(init 17.65, std 30.92, cedar 42.93, con-leche 41.58 G). Still above
+hyperlean (cedar 30.5 G, con-leche 25.2 G). `scripts/heap-sweep.sh` runs it.

@@ -76,6 +76,8 @@ equal 1.3 M / 1.8 M, heap clears 21.
 | loader file slab striped over 4 MiB O_TMPFILEs (one inode lock each) | 0.725 (head 0.742) | 1.200 (1.228) | 4.02 (4.07), sys −0.55 s | 10.57 (10.71), sys −1.5 s | load 1.175 → 1.006 s (patch+ind 0.22 → 0.073 s), RSS unchanged: committed |
 | `MADV_POPULATE_WRITE` on a proof's metadata pages (≥ 2048 nodes) before its lazy fill (8 runs each, 2 sets) | 0.708 (0.687) | 1.167 (1.170) | 4.18 (4.27) | 11.03 (11.31), sys −0.5 s | the remaining `wp_page_copy` (0.5 CPU-s) was the per-task fill during checking: committed |
 | dynamic block scheduling for `classify_fast_consts` | | | 18 ms (same) | 44 ms (42 ms) | no gain: dropped |
+| `MADV_HUGEPAGE` on hc heap slabs (3 runs) | 0.793 (none 0.743) | 1.253 (1.200) | 4.54 (4.40) | 11.76 (11.69) | slower, RSS +70 MB: dropped |
+| `MADV_HUGEPAGE` on hash tables ≥ 4 MiB (8 runs) | 0.742 (0.740) | 1.200 (1.200) | 4.51 (4.54) | 11.87 (11.89) | within noise: dropped |
 
 ### fast_eval open disproof (3330141)
 
@@ -190,6 +192,14 @@ decls 0.14 s (serial registration in file order). THP on the VM is `madvise`, `u
 The mathlib CPU timeline (0.25 s samples, 8 vCPU) shows ~1 core busy at
 1.0 s and 1.8 s and all 8 cores only from 2.07 s; the remaining 9 s is
 parallel checking.
+
+## Checking phase by wall clock (mathlib, cpu-clock, samples after 2 s)
+
+No spinning or waiting: `h_eval_miss` 26.0 %, `h_evaluate` 12.5 %,
+`h_infer_here` 9.3 %, `h_eq_after_miss` 9.2 %, `h_eval_const_miss` 5.3 %
+(1.8 % of instructions: memory-bound), `h_core_inner` 4.8 %, `h_reg*` 8.5 %,
+`LevelListTable::find` 0.9 %. Evaluation is a larger share of time than of
+instructions (38.5 % vs 33.5 %).
 
 ## callgrind, init, 1 thread (c4-standard-8, PGO build without target-cpu=native)
 
