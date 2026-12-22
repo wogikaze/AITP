@@ -315,6 +315,32 @@ fn replay_depth_is_bounded() {
     assert_eq!(store.value(chain[0], &arena), Ok(expected));
 }
 
+/// Replaying a long chain of large numbers leaves only the last of them.
+#[test]
+fn a_replay_drops_what_it_used() {
+    let arena = Arena::default();
+    let mut store = NatStore::new(Config { bytes: 4096, ..Config::default() });
+    let shift = store.small(8_000);
+    let mut current = store.small(u64::MAX);
+    let mut expected = BigUint::from(u64::MAX);
+    let mut chain = Vec::new();
+    for _ in 0..24 {
+        current = match store.compute(NatOp::Shl, current, shift, &arena) {
+            Ok(NatOutcome::Nat(id)) => id,
+            other => panic!("{other:?}"),
+        };
+        expected <<= 8_000u32;
+        chain.push((current, expected.clone()));
+    }
+    let largest = 24 * 8_000 / 8;
+    for (id, expected) in chain.iter().rev().chain(&chain) {
+        let before = store.held_bytes();
+        store.ensure(*id, &arena).unwrap();
+        assert!(store.held_bytes() <= before + largest + 4096 + largest / 8);
+        assert_eq!(store.value(*id, &arena).as_ref(), Ok(expected));
+    }
+}
+
 #[test]
 fn small_numbers_are_inline_and_canonical() {
     let arena = Arena::default();

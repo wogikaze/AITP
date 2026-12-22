@@ -253,6 +253,12 @@ impl NatStore {
             + self.by_hash.capacity() * 16
     }
 
+    /// Bytes of the large numbers whose digits are there.
+    #[cfg(test)]
+    pub fn held_bytes(&self) -> usize {
+        self.normal.bytes + self.pow.bytes
+    }
+
     /// The number of entries (numbers not held in their identifier).
     #[cfg(test)]
     pub fn len(&self) -> usize {
@@ -482,10 +488,21 @@ impl NatStore {
     /// Make a number's digits available, computing it again if it was
     /// evicted.
     pub fn ensure(&mut self, id: NatId, _arena: &Arena) -> Result<(), NatError> {
-        self.ensure_at(id, 0)
+        // Numbers replayed only for the next one are dropped again, which
+        // may replay one twice: that stops after this many.
+        let mut frugal = 1024;
+        match self.ensure_at(id, 0, &mut frugal) {
+            // What was dropped may have made a later replay deeper.
+            Err(NatError::ReplayDepth) => self.ensure_at(id, 0, &mut 0),
+            result => result,
+        }
     }
 
-    fn ensure_at(&mut self, id: NatId, depth: u32) -> Result<(), NatError> {
+    fn is_evicted(&self, id: NatId) -> bool {
+        id.entry().is_some_and(|index| matches!(self.entries[index].lit, Lit::Evicted(_)))
+    }
+
+    fn ensure_at(&mut self, id: NatId, depth: u32, frugal: &mut u32) -> Result<(), NatError> {
         let Some(index) = id.entry() else {
             return Ok(());
         };
@@ -496,9 +513,18 @@ impl NatStore {
         if depth >= self.config.replay_depth {
             return Err(NatError::ReplayDepth);
         }
-        self.ensure_at(recipe.left, depth + 1)?;
-        self.ensure_at(recipe.right, depth + 1)?;
+        let replayed = [recipe.left, recipe.right].map(|operand| self.is_evicted(operand));
+        self.ensure_at(recipe.left, depth + 1, frugal)?;
+        self.ensure_at(recipe.right, depth + 1, frugal)?;
         let value = self.compute_ids(recipe.op, recipe.left, recipe.right)?;
+        if *frugal > 0 && self.normal.bytes + self.pow.bytes > self.config.bytes {
+            *frugal -= 1;
+            for (operand, replayed) in [recipe.left, recipe.right].into_iter().zip(replayed) {
+                if replayed {
+                    self.evict(operand);
+                }
+            }
+        }
         match value {
             Computed::Small(small) => {
                 self.entries[index].lit = Lit::Small(small);
@@ -632,6 +658,35 @@ impl NatStore {
         Ok(same)
     }
 
+    /// Drop the digits of a large computed number, if they are there.
+    fn evict(&mut self, id: NatId) {
+        let Some(index) = id.entry() else { return };
+        let Entry { lit: Lit::Computed { .. }, pool, .. } = self.entries[index] else { return };
+        let Some(state) = self.pool(pool) else { return };
+        let Some(position) = state.resident.iter().rposition(|&at| at as usize == index) else {
+            return;
+        };
+        self.evict_at(pool, position);
+    }
+
+    /// Drop the digits of the number at `position` of the pool's residents.
+    fn evict_at(&mut self, pool: Pool, position: usize) {
+        let state = self.pool(pool).expect("a pool with residents");
+        let index = state.resident.swap_remove(position);
+        let entry = &mut self.entries[index as usize];
+        let Lit::Computed { recipe, .. } = entry.lit else {
+            unreachable!("a resident number has its digits");
+        };
+        let old = std::mem::replace(&mut entry.lit, Lit::Evicted(recipe));
+        let Lit::Computed { limbs, .. } = old else {
+            unreachable!();
+        };
+        let bytes = size_of_limbs(&limbs);
+        return_buf(&mut self.free_bufs, limbs);
+        self.pool(pool).expect("a pool with residents").bytes -= bytes;
+        self.stats.evictions += 1;
+    }
+
     /// Evict the least recently used numbers past the budgets, except `keep`.
     fn trim(&mut self, keep: Option<NatId>) {
         let config = self.config;
@@ -658,24 +713,11 @@ impl NatStore {
                         Lit::Computed { touched, .. } => touched,
                         _ => 0,
                     })
-                    .map(|(position, &index)| (position, index));
-                let Some((position, index)) = oldest else {
+                    .map(|(position, _)| position);
+                let Some(position) = oldest else {
                     break;
                 };
-                let entry = &mut self.entries[index as usize];
-                let Lit::Computed { recipe, .. } = entry.lit else {
-                    unreachable!("a resident number has its digits");
-                };
-                let old = std::mem::replace(&mut entry.lit, Lit::Evicted(recipe));
-                let Lit::Computed { limbs, .. } = old else {
-                    unreachable!();
-                };
-                let bytes = size_of_limbs(&limbs);
-                return_buf(&mut self.free_bufs, limbs);
-                let state = self.pool(pool).unwrap();
-                state.resident.swap_remove(position);
-                state.bytes -= bytes;
-                self.stats.evictions += 1;
+                self.evict_at(pool, position);
             }
         }
     }
