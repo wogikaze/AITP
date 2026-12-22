@@ -9,6 +9,11 @@ pub(super) const SPECULATION_MIN: u64 = 2048;
 /// `perf/args-before-unfold-tree` in Θ(n) while dovetailing bounds wasted work
 /// on chains like `perf/discarded-argument-chain` to O(unfold_work)).
 const SPECULATION_MAX: u64 = 1 << 24;
+/// Steps a congruence comparison may take while the tokens for a full
+/// speculation are still being earned. Unfolding instead can be endless:
+/// `(x + a) % 2^64 = (y + b) % 2^64` counts to `2^64` once `Nat.mod` opens,
+/// although the arguments agree within a few steps.
+const PROBE_SPECULATION: u64 = 128;
 /// Steps a speculative projection-struct or projection-wrapper comparison may
 /// take before falling back to projecting the field (`perf/proj-lazy-struct`).
 const PROJ_SPECULATION: u64 = 128;
@@ -219,6 +224,7 @@ impl Kernel {
         // non-speculative step so wasted work is bounded by O(unfold work)
         // on chains while trees reach Θ(n) and succeed once).
         let use_dovetail = congr && !is_proj_wrapper;
+        let mut probe = false;
         let step_cap = if use_dovetail {
             let earned = self
                 .hc
@@ -231,14 +237,19 @@ impl Kernel {
                 .spec_tokens
                 .saturating_add(earned)
                 .min(SPECULATION_MAX);
-            if self.hc.spec_tokens < self.hc.spec_threshold {
+            probe = self.hc.spec_tokens < self.hc.spec_threshold;
+            if !probe {
+                self.hc.spec_threshold
+            } else if self.hc.spec_tokens >= PROBE_SPECULATION {
+                PROBE_SPECULATION
+            } else {
                 return Ok(None);
             }
-            self.hc.spec_threshold
         } else {
             PROJ_SPECULATION
         };
-        self.hc.budget = (self.hc.steps + step_cap).min(STEP_LIMIT);
+        let start = self.hc.steps;
+        self.hc.budget = (start + step_cap).min(STEP_LIMIT);
         self.hc.speculating = true;
         let r = if congr {
             self.h_eq_args(a, b)
@@ -255,7 +266,10 @@ impl Kernel {
         }
         if use_dovetail {
             self.hc.spec_last_step = self.hc.steps;
-            if expired {
+            if probe {
+                // Paid from the tokens; the threshold only follows full ones.
+                self.hc.spec_tokens = self.hc.spec_tokens.saturating_sub(self.hc.steps - start);
+            } else if expired {
                 self.hc.spec_tokens = 0;
                 self.hc.spec_threshold =
                     self.hc.spec_threshold.saturating_mul(2).min(SPECULATION_MAX);
