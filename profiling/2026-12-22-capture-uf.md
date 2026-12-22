@@ -50,6 +50,19 @@ Profile counters (`--features profile`, con-leche, 1 thread):
 
 Small arena suite (`run-arena.py`, 442 tests): 0 wrong, 0 declined.
 
+## VM A/B (`aitp-dev`, arena PGO build, static non-PIE glibc)
+
+Interleaved 5 runs each of `f1ceed0` (`base`) and `cfa25b4` (`cfa`):
+
+| test | base wall | cfa wall | base RSS | cfa RSS |
+|---|---:|---:|---:|---:|
+| init | 0.68–0.71 s | 0.68 s | 420 MB | 456 MB |
+| con-leche | 1.67–1.74 s | 1.57–1.59 s | 320 MB | 369 MB |
+
+`arena-interleaved.py` single runs: init 17.31 G -> 17.08 G instructions,
+con-leche 48.99 G -> 43.57 G instructions. Wall is unchanged on init and
+about 7 % better on con-leche; RSS is still well below the other checkers.
+
 ## Tried and dropped
 
 - Recursive trim memo: init 17.451 G (+56 M), con-leche trim hit rate 21 %.
