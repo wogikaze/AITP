@@ -258,6 +258,31 @@ impl Task {
     }
 }
 
+/// The universe parameters in scope: a few names, looked through one by one,
+/// or many, kept in order.
+#[derive(Default)]
+struct ParamSet(Vec<Name>);
+
+impl ParamSet {
+    const FEW: usize = 16;
+
+    fn set(&mut self, params: &[Name]) {
+        self.0.clear();
+        self.0.extend_from_slice(params);
+        if params.len() > Self::FEW {
+            self.0.sort_unstable_by_key(|name| name.raw());
+        }
+    }
+
+    fn contains(&self, name: Name) -> bool {
+        if self.0.len() > Self::FEW {
+            self.0.binary_search_by_key(&name.raw(), |name| name.raw()).is_ok()
+        } else {
+            self.0.contains(&name)
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Kernel {
     unsafe_constants: Arc<HashSet<Name>>,
@@ -269,7 +294,7 @@ pub struct Kernel {
     env_len: usize,
     fast_consts: Option<Arc<[FastConst]>>,
     local_fast: Vec<FastConst>,
-    params: HashSet<Name>,
+    params: ParamSet,
     fuel: usize,
     erase_decidable: bool,
     erased_whnf_cache: HashMap<ExprId, ExprId>,
@@ -529,7 +554,7 @@ impl Kernel {
         let params = params.into();
         self.check_new_name(name, &params)?;
         if skip_checks() {
-            self.params = params.iter().cloned().collect();
+            self.params.set(&params);
             self.refuel();
         } else {
             #[cfg(feature = "attribution")]
@@ -1064,8 +1089,7 @@ impl Kernel {
         #[cfg(feature = "profile")]
         let decl_start = crate::profiler::is_enabled().then(std::time::Instant::now);
         crate::profile_span!("check_decl");
-        self.params.clear();
-        self.params.extend(params.iter().copied());
+        self.params.set(params);
         self.refuel();
         reset(&mut self.refuted_closed);
         // The hash-consed checker decides all constant declarations
@@ -1744,7 +1768,7 @@ impl Kernel {
             let saved_params = std::mem::take(&mut self.params);
             let saved_session = self.session;
             self.session = false;
-            self.params.extend(constant.params.iter().copied());
+            self.params.set(&constant.params);
             let mut flags = Vec::with_capacity(fields_n);
             let mut ctx = parameters.to_vec();
             for &field in fields {

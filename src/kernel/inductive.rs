@@ -686,8 +686,7 @@ impl Kernel {
     /// thread (constants and metadata were already registered during loading).
     pub(super) fn verify_simple_inductive(&mut self, decl: &SimpleInductive) -> Result<()> {
         let _frame = crate::diag::enter(crate::diag::Phase::Inductive, decl.ty.raw(), 0);
-        self.params.clear();
-        self.params.extend(decl.params.iter().copied());
+        self.params.set(&decl.params);
         self.refuel();
         self.clear_working_state();
         self.eval_fuel = self.fuel;

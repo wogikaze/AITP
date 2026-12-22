@@ -2037,8 +2037,11 @@ impl Kernel {
         let table = self.fast_consts.as_deref().unwrap_or(&self.local_fast);
         let mut todo: Vec<ExprId> = roots.collect();
         let mut seen = crate::hash::HashSet::default();
+        let mut steps = 0usize;
         while let Some(e) = todo.pop() {
-            if !seen.insert(e) {
+            // A few nodes are looked at again for less than remembering them.
+            steps += 1;
+            if steps > 256 && !seen.insert(e) {
                 continue;
             }
             match self.arena.get(e) {

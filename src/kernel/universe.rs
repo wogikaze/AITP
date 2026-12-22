@@ -268,7 +268,7 @@ impl Kernel {
         }
         self.tick(depth)?;
         match level.node() {
-            LevelNode::Param(name) if !self.params.contains(&name) => Err(Error::kinded(
+            LevelNode::Param(name) if !self.params.contains(name) => Err(Error::kinded(
                 ErrKind::UndeclaredUniverseParameter,
                 format!("undeclared universe parameter {}", name.as_str()),
             )),
