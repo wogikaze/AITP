@@ -149,11 +149,11 @@ rm -rf "$work/raw"
 for run in $(seq "${PGO_REPEAT:-3}"); do
     # Train passes 1..2 with compacted/file-backed eviction + Tier-0/1 resets
     # enabled (matching `cslib`/`nse`, which dominate wall time), and pass 3
-    # with the uncompacted anonymous-THP fast path (matching `init`/`std`/`cedar`/`con-leche`).
+    # with one worker, which leaves the arena whole.
     if (( run <= 2 )); then
         AITP_COMPACT_FORCE=1 AITP_HC_HEAP=190000 LLVM_PROFILE_FILE="$work/raw/$run-%p-%m.profraw" "$dest/$host/release/aitp" "$input" >/dev/null || [[ $? == 1 ]]
     else
-        AITP_COMPACT_FORCE=0 LLVM_PROFILE_FILE="$work/raw/$run-%p-%m.profraw" "$dest/$host/release/aitp" "$input" >/dev/null || [[ $? == 1 ]]
+        AITP_THREADS=1 LLVM_PROFILE_FILE="$work/raw/$run-%p-%m.profraw" "$dest/$host/release/aitp" "$input" >/dev/null || [[ $? == 1 ]]
     fi
 done
 # Also train the single-threaded small-file reader + literal/eta/proj paths
