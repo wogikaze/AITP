@@ -2732,6 +2732,9 @@ impl Kernel {
     }
 
     pub(super) fn h_set_core(&mut self, v: V, c: V) {
+        if v != c {
+            self.hc.heap.uf_union(v, c);
+        }
         if (v & heap::TIER1_VAL) != 0 || (c & heap::TIER1_VAL) == 0 {
             let m = self.m_mut(v);
             if m.core & !SIDE == 0 {
