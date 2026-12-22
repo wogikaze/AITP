@@ -279,6 +279,7 @@ impl Kernel {
                         &mut families,
                         expected_families,
                         root,
+                        level,
                         outer_impredicative,
                     )?
                     else {
@@ -655,6 +656,7 @@ impl Kernel {
         families: &mut Vec<Family>,
         expected_families: usize,
         root: Name,
+        level: Univ,
         outer_impredicative: bool,
     ) -> Result<Option<RecursiveField>> {
         let mut reduced = self.whnf(domain, 0)?;
@@ -759,6 +761,7 @@ impl Kernel {
                 j_template,
                 recursor,
                 names,
+                level,
                 outer_impredicative,
             )?);
             if j_name == container {
@@ -778,11 +781,14 @@ impl Kernel {
 
     /// The family of a nested occurrence: the container's constructors with
     /// the container's parameters instantiated to the occurrence's arguments.
+    /// It is one more type of the block, so it must live in the block's
+    /// universe `level`.
     fn specialize_container(
         &mut self,
         template: ExprId,
         recursor: Name,
         block_names: &[Name],
+        level: Univ,
         outer_impredicative: bool,
     ) -> Result<Family> {
         let (head, mut args) = self.spine(template, 0)?;
@@ -831,7 +837,15 @@ impl Kernel {
             Ok(ty)
         };
         let ty = instantiate(self, name)?;
-        let (index_domains, _) = self.telescope(ty, n)?;
+        let (index_domains, sort) = self.type_telescope(ty, n)?;
+        let Node::Sort(sort) = self.arena.get(sort) else {
+            return Err(Error::new("invalid nested container result sort".into()));
+        };
+        if !self.level_eq(level, sort)? {
+            return Err(Error::new(
+                "mutually inductive types must live in the same universe".into(),
+            ));
+        }
         for &dom in &index_domains {
             if self.mentions_any(dom, block_names)? {
                 return Err(Error::new(
