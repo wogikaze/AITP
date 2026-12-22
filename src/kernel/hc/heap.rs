@@ -538,11 +538,14 @@ impl Heap {
         let (init_val0, init_row0, init_val1, init_row1, sub_cache_bits) = if soft0 <= 32_768 {
             (512, 512, 512, 512, 7u32)
         } else {
+            // Small inputs may stay below the limits: let their environment
+            // indexes grow.
+            let rows = if soft0 <= 64_000 { 2 } else { 1 };
             (
                 ((soft0 as usize) * 8 / 5 + 1).next_power_of_two().max(16384),
-                ((soft0 as usize) + 1).next_power_of_two().max(16384),
+                ((soft0 as usize) / rows + 1).next_power_of_two().max(16384),
                 ((soft1 as usize) * 8 / 5 + 1).next_power_of_two().max(16384),
-                ((soft1 as usize) * 4 / 3 + 1).next_power_of_two().max(16384),
+                ((soft1 as usize) * 4 / 3 / rows + 1).next_power_of_two().max(16384),
                 SUB_CACHE_BITS,
             )
         };

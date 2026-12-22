@@ -1080,9 +1080,11 @@ fn heap_limit_override() -> Option<usize> {
     })
 }
 
-/// Values, and as many open ones (`open_limit_for`), that a lone worker keeps on a
-/// small input: the whole of init-prelude fits.
-const SOLO_SMALL_HEAP: u32 = 100_000;
+/// Closed and open values that a lone worker keeps on a small input: the
+/// whole of init-prelude just fits, in index tables that are no larger than
+/// it needs.
+const SOLO_SMALL_HEAP: u32 = 40_900;
+const SOLO_SMALL_OPEN: u32 = 52_000;
 
 /// Scale the per-worker heap limit with the input's expression count and
 /// worker count unless `AITP_HC_HEAP` overrides it. At 6–8 workers, capping
@@ -1094,7 +1096,9 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
             // Below this the bigger tables cost more than they save.
             SOLO_SMALL_HEAP as usize
         } else if arena_nodes < 100_000 {
-            24_000
+            // Several workers share the few declarations: their tables, not
+            // the work, are most of the memory.
+            if threads > 1 { 8_000 } else { 24_000 }
         } else if arena_nodes < 500_000 {
             64_000
         } else if arena_nodes < 1_000_000 {
@@ -1134,7 +1138,7 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
 /// 96,000, for at most 1 % more instructions.
 pub(super) fn open_limit_for(limit: u32, threads: usize) -> u32 {
     if threads == 1 && limit == SOLO_SMALL_HEAP {
-        return limit;
+        return SOLO_SMALL_OPEN;
     }
     let most = if threads >= 6 {
         50_000
@@ -1311,7 +1315,7 @@ impl Hc {
             overlay_floor: u32::MAX,
             free_budget: 0,
             free_stack: Vec::new(),
-            derive: derive::DeriveState::new(),
+            derive: derive::DeriveState::new(limit),
             eval: ValueCache::new(),
             replaced: HashMap::default(),
             equal0: EqualMap::new(),

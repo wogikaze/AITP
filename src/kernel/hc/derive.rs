@@ -10,9 +10,6 @@ use super::*;
 use crate::kernel::literal::{NAT_SUCC, NAT_ZERO};
 use crate::hash::HashMap;
 
-const HOT_BITS: u32 = 14;
-const HOT_SIZE: usize = 1 << HOT_BITS;
-const HOT_SHIFT: u32 = 64 - HOT_BITS;
 const HOT_NEVER: u32 = 1;
 const HOT_THRESHOLD: u32 = 32;
 const HOT_COUNT_LIMIT: u32 = HOT_THRESHOLD + 1;
@@ -41,15 +38,20 @@ struct HotEntry {
 
 pub(super) struct DeriveState {
     hot: Vec<HotEntry>,
+    /// `64 - log2(hot.len())`.
+    hot_shift: u32,
     rules: Vec<Option<DeriveRule>>,
     generation: u64,
     pub(super) deriving: bool,
 }
 
 impl DeriveState {
-    pub(super) fn new() -> Self {
+    /// The state for a heap that keeps `limit` closed values.
+    pub(super) fn new(limit: u32) -> Self {
+        let bits = if limit <= 64_000 { 10 } else { 14 };
         Self {
-            hot: vec![HotEntry::default(); HOT_SIZE],
+            hot: vec![HotEntry::default(); 1 << bits],
+            hot_shift: 64 - bits,
             rules: Vec::new(),
             generation: 0,
             deriving: false,
@@ -193,9 +195,9 @@ impl CompileCtx<'_> {
 }
 
 #[inline(always)]
-fn hot_index(name: u32, levels: u32) -> usize {
+fn hot_index(name: u32, levels: u32, shift: u32) -> usize {
     let key = (u64::from(name) << 32) | u64::from(levels);
-    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> HOT_SHIFT) as usize
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize
 }
 
 impl Kernel {
@@ -210,7 +212,7 @@ impl Kernel {
         xs: &[V],
         jump: bool,
     ) -> R<Option<V>> {
-        let idx = hot_index(name.raw(), levels.raw());
+        let idx = hot_index(name.raw(), levels.raw(), self.hc.derive.hot_shift);
         let entry = self.hc.derive.hot[idx];
         let state = if entry.state != 0
             && entry.name == name.raw()
