@@ -469,10 +469,19 @@ pub(crate) fn adopt<T: ?Sized + Eq + Hash + 'static>(
 // ---------------------------------------------------------------------------
 // Tables shared by every thread over a frozen base
 
-/// Entries per chunk of a [`SharedLayer`].
+/// The first chunk of a [`SharedLayer`] has 2^12 entries.
 const LAYER_CHUNK_BITS: u32 = 12;
-/// Chunks of a [`SharedLayer`]: room for 2^26 entries.
-const LAYER_CHUNKS: usize = 1 << 14;
+/// Chunks of a [`SharedLayer`], each twice the one before: room for more than
+/// 2^26 entries.
+const LAYER_CHUNKS: usize = 15;
+
+/// The chunk of entry `index` of a [`SharedLayer`] and its place there.
+#[inline(always)]
+fn layer_place(index: usize) -> (usize, usize) {
+    let at = index + (1 << LAYER_CHUNK_BITS);
+    let top = at.ilog2();
+    ((top - LAYER_CHUNK_BITS) as usize, at - (1 << top))
+}
 
 /// The entries every thread adds over a frozen table, so that a handle
 /// one thread makes means the same to all: a value of the hash-consed
@@ -480,7 +489,7 @@ const LAYER_CHUNKS: usize = 1 << 14;
 /// lock; adding an entry does.
 pub(crate) struct SharedLayer<S> {
     base_len: u32,
-    chunks: Box<[std::sync::atomic::AtomicPtr<S>]>,
+    chunks: [std::sync::atomic::AtomicPtr<S>; LAYER_CHUNKS],
     inner: std::sync::Mutex<LayerInner<S>>,
 }
 
@@ -498,14 +507,7 @@ impl<S: Copy + Eq + Hash> SharedLayer<S> {
     pub(crate) fn new(base_len: u32) -> Self {
         Self {
             base_len,
-            // Memory allocated zeroed is not touched before its chunks are
-            // used.
-            // SAFETY: an `AtomicPtr` has the layout of a `usize`, and zero is
-            // the null pointer.
-            chunks: unsafe {
-                let zeros = Box::into_raw(vec![0usize; LAYER_CHUNKS].into_boxed_slice());
-                Box::from_raw(zeros as *mut [std::sync::atomic::AtomicPtr<S>])
-            },
+            chunks: [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; LAYER_CHUNKS],
             inner: std::sync::Mutex::new(LayerInner {
                 // Growing to this size step by step costs more than all
                 // the insertions; unused, it is not touched.
@@ -537,19 +539,18 @@ impl<S: Copy + Eq + Hash> SharedLayer<S> {
         if let Some(&id) = inner.ids.get(probe) {
             return (id, false);
         }
-        let index = inner.len as usize;
-        let chunk = index >> LAYER_CHUNK_BITS;
+        let (chunk, place) = layer_place(inner.len as usize);
         assert!(chunk < LAYER_CHUNKS, "shared table overflow");
         let mut ptr = self.chunks[chunk].load(std::sync::atomic::Ordering::Acquire);
         if ptr.is_null() {
             let fresh: Box<[std::mem::MaybeUninit<S>]> =
-                Box::new_uninit_slice(1 << LAYER_CHUNK_BITS);
+                Box::new_uninit_slice(1 << (LAYER_CHUNK_BITS as usize + chunk));
             ptr = Box::leak(fresh).as_mut_ptr().cast::<S>();
             self.chunks[chunk].store(ptr, std::sync::atomic::Ordering::Release);
         }
         let value = make();
         // SAFETY: the slot is inside the chunk and no handle to it exists yet.
-        unsafe { ptr.add(index & ((1 << LAYER_CHUNK_BITS) - 1)).write(value) };
+        unsafe { ptr.add(place).write(value) };
         let id = self.base_len + inner.len;
         inner.len += 1;
         inner.ids.insert(value, id);
@@ -560,11 +561,34 @@ impl<S: Copy + Eq + Hash> SharedLayer<S> {
     /// The entry of a handle this layer gave out.
     #[inline]
     pub(crate) fn get(&self, id: u32) -> S {
-        let index = (id - self.base_len) as usize;
-        let ptr = self.chunks[index >> LAYER_CHUNK_BITS].load(std::sync::atomic::Ordering::Acquire);
+        let (chunk, place) = layer_place((id - self.base_len) as usize);
+        let ptr = self.chunks[chunk].load(std::sync::atomic::Ordering::Acquire);
         debug_assert!(!ptr.is_null());
         // SAFETY: `id` was given out after its entry was written, and the
         // handle reached this thread through a synchronizing publication.
-        unsafe { *ptr.add(index & ((1 << LAYER_CHUNK_BITS) - 1)) }
+        unsafe { *ptr.add(place) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_layer_keeps_every_entry() {
+        assert_eq!(layer_place(0), (0, 0));
+        assert_eq!(layer_place(4095), (0, 4095));
+        assert_eq!(layer_place(4096), (1, 0));
+        assert_eq!(layer_place(12_287), (1, 8191));
+        assert_eq!(layer_place(12_288), (2, 0));
+        assert!(layer_place(1 << 26).0 < LAYER_CHUNKS);
+        let layer = SharedLayer::<u64>::new(100);
+        for n in 0..40_000u64 {
+            assert_eq!(layer.intern_new(&(n * 7), || n * 7), (100 + n as u32, true));
+        }
+        for n in 0..40_000u64 {
+            assert_eq!(layer.intern_new(&(n * 7), || unreachable!()), (100 + n as u32, false));
+            assert_eq!(layer.get(100 + n as u32), n * 7);
+        }
     }
 }
