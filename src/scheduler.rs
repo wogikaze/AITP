@@ -943,8 +943,13 @@ fn check_parallel_inner(
                         #[cfg(feature = "attribution")]
                         crate::attribution::worker(worker);
                         let default_chunk = if use_sliding {
-                            let min_chunk = if tasks.len() < 10_000 { 16 } else { 64 };
-                            (tasks.len() / (worker_count * 24)).clamp(min_chunk, 768)
+                            // Every switch to a distant run repeats work that the
+                            // worker before it had cached, so runs are long.
+                            if tasks.len() < 10_000 {
+                                (tasks.len() / (worker_count * 24)).clamp(16, 768)
+                            } else {
+                                (tasks.len() / (worker_count * 6)).clamp(64, 1024)
+                            }
                         } else {
                             16
                         };
