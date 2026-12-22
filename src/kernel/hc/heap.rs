@@ -185,14 +185,7 @@ impl SideMap {
     pub(super) fn insert(&mut self, key: u32, word: u32) -> bool {
         debug_assert!(key != 0);
         if (self.len + 1) * 8 >= self.entries.len() * 5 {
-            let size = (self.entries.len() * 2).max(256);
-            let old = std::mem::replace(&mut self.entries, super::zeroed_table(size));
-            self.len = 0;
-            for e in old {
-                if e != 0 {
-                    self.insert((e >> 32) as u32, e as u32);
-                }
-            }
+            self.grow();
         }
         let mask = self.entries.len() - 1;
         let mut at = self.slot(key);
@@ -213,6 +206,23 @@ impl SideMap {
                 return true;
             }
             at = (at + 1) & mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let size = (self.entries.len() * 2).max(256);
+        let old = std::mem::replace(&mut self.entries, super::zeroed_table(size));
+        let mask = size - 1;
+        for e in old {
+            if e != 0 {
+                let mut at = self.slot((e >> 32) as u32);
+                while self.entries[at] != 0 {
+                    at = (at + 1) & mask;
+                }
+                self.entries[at] = e;
+            }
         }
     }
 
