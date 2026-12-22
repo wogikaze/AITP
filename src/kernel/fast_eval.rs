@@ -340,10 +340,9 @@ struct Compiler {
     /// and compiling it again on every evaluation would soon fill the IR.
     strings: HashMap<Box<str>, IrId>,
     opt_cache: HashMap<IrId, IrId>,
-    /// Capture depth (`highest_bvar + 1`) for each IR node.
+    /// Capture depth (`highest_bvar + 1`) for each IR node. Exact: a
+    /// variable too deep for it is compiled to `Stuck` (`push_ir`).
     ir_capture: Vec<u16>,
-    // `Bvar(u16::MAX)` needs one more slot than `ir_capture` can represent.
-    capture_overflow: bool,
     analysis: Vec<IrAnalysis>,
     /// Cached `(depth_plus_1, free_bvar_mask)` per `IrId` for `extract_closed_key`.
     ir_free: Vec<(u16, u64)>,
@@ -388,7 +387,6 @@ impl Compiler {
             strings: HashMap::default(),
             opt_cache: HashMap::default(),
             ir_capture: Vec::with_capacity(1024),
-            capture_overflow: false,
             analysis: Vec::with_capacity(1024),
             ir_free: Vec::with_capacity(1024),
             resolving_depth: 0,
@@ -561,11 +559,10 @@ impl Compiler {
             Ir::Bool(false) => return self.bool_false_ir,
             Ir::Stuck => return self.stuck_ir,
             _ if self.ir.len() >= self.ir_limit => return self.stuck_ir,
+            // Its capture depth would not fit.
+            Ir::Bvar(u16::MAX) | Ir::EtaWrap { outer_var: u16::MAX, .. } => return self.stuck_ir,
             Ir::SmallNat(_) | Ir::Nat(_) | Ir::Const(_) | Ir::Local(_) => 0,
-            Ir::Bvar(idx) => {
-                self.capture_overflow |= idx == u16::MAX;
-                idx.saturating_add(1)
-            }
+            Ir::Bvar(idx) => idx + 1,
             Ir::App {
                 head,
                 args_start,
@@ -617,7 +614,7 @@ impl Compiler {
             Ir::Native2 { a, b, .. } => {
                 self.ir_capture[a.0 as usize].max(self.ir_capture[b.0 as usize])
             }
-            Ir::EtaWrap { outer_var, .. } => outer_var.saturating_add(1),
+            Ir::EtaWrap { outer_var, .. } => outer_var + 1,
         };
         self.push_ir_raw(node, cap)
     }
@@ -720,7 +717,7 @@ impl Compiler {
     fn used_params(&self, ir: IrId, arity: u16) -> u64 {
         fn walk(c: &Compiler, id: IrId, arity: u32, depth: u32, mask: &mut u64) {
             // All variables below this node are bound by inner binders.
-            if !c.capture_overflow && u32::from(c.ir_capture[id.0 as usize]) <= depth {
+            if u32::from(c.ir_capture[id.0 as usize]) <= depth {
                 return;
             }
             match c.ir[id.0 as usize] {
@@ -1489,6 +1486,7 @@ impl Compiler {
                         u16::try_from(info.fields),
                         u16::try_from(idx),
                     )
+                    && num_params.checked_add(num_fields).is_some()
                 {
                     let ctor_def = self.intern_def(info.ctor);
                     let target_ir = self.compile_expr(kernel, nats, target);
@@ -2769,6 +2767,10 @@ impl Compiler {
                 self.defs[def_id as usize] = DefKind::Stuck;
                 return;
             };
+            if num_params.checked_add(num_fields).is_none() {
+                self.defs[def_id as usize] = DefKind::Stuck;
+                return;
+            }
             let proof_mask = if !self.keep_proof_fields {
                 kernel.fast_proof_mask(name, num_params as usize, num_fields as usize)
             } else {
@@ -7425,13 +7427,28 @@ mod tests {
     #[test]
     fn used_params_preserves_free_variables_under_binders() {
         let mut c = Compiler::new();
-        for arity in [2, u16::MAX] {
+        for arity in [2, u16::MAX - 1] {
             let local = c.push_ir(Ir::Bvar(arity - 1));
             let free = c.push_ir(Ir::Bvar(arity));
             let body = c.push_app(local, &[free]);
             let lam = c.push_ir(Ir::Lam { arity, body, capture: 0 });
             assert_eq!(c.used_params(lam, 3), 0b100);
         }
+    }
+
+    #[test]
+    fn captures_are_exact_at_the_deepest_index() {
+        let mut c = Compiler::new();
+        assert!(matches!(c.push_ir(Ir::Bvar(u16::MAX)).0, id if id == c.stuck_ir.0));
+        // `Bvar(65534)` under one more binder than `body` has: its free
+        // variable is the binder's, not a variable of the closure.
+        let body = c.push_ir(Ir::Bvar(u16::MAX - 1));
+        assert_eq!(c.ir_capture[body.0 as usize], u16::MAX);
+        assert_eq!(c.free_bvars(body, u16::MAX), 0);
+        assert_eq!(c.free_bvars(body, u16::MAX - 1), 1);
+        assert_eq!(c.free_bvars(body, u16::MAX), 0);
+        // Shifting it past the last index gives up.
+        assert_eq!(c.shift_ir(body, 0, 1), c.stuck_ir);
     }
 
     #[test]
