@@ -2106,8 +2106,8 @@ impl Arena {
                 let limit = (self.metas.bulk_chunks * CHUNK).min(self.metas.len);
                 let e_ie = end_ie.min(limit);
                 if e_ie > s_ie {
-                    let lo = ((s_ie - base_ie) * 4).next_multiple_of(4096);
-                    let hi = ((e_ie - base_ie) * 4) & !4095;
+                    let lo = ((s_ie - base_ie) * 8).next_multiple_of(4096);
+                    let hi = ((e_ie - base_ie) * 8) & !4095;
                     let q_bytes = s.bytes.saturating_sub(s.file_offset);
                     if hi > lo && hi <= q_bytes {
                         unsafe {
