@@ -1089,6 +1089,10 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
             64_000
         } else if arena_nodes < 1_000_000 {
             160_000
+        } else if threads == 1 && arena_nodes < 16_000_000 {
+            // One worker pays for its heap once: 3-7 % fewer instructions
+            // (cedar, init, std, con-leche) at the same wall time for 50-90 MiB.
+            1_550_000
         } else if threads >= 6 {
             // Longer retention saves 10-13 % of the instructions (init, std,
             // cedar, con-leche) for 5 % wall and about 2x RSS.
