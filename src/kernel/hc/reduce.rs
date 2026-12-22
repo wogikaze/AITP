@@ -536,10 +536,16 @@ impl Kernel {
         hc_count!(Counter::Unfold);
         observe!(attr::hist("unfold", || n.as_str()););
         if !self.hc.derive.deriving
-            && !self.hc.speculating
             && !args.as_slice().is_empty()
             && let Some(r) =
-                self.h_try_derived_delta(n, us, value, root, args.as_slice())?
+                self.h_try_derived_delta(
+                    n,
+                    us,
+                    value,
+                    root,
+                    args.as_slice(),
+                    !self.hc.speculating,
+                )?
         {
             self.h_set_delta(t, r);
             return Ok(r);

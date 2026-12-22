@@ -19,11 +19,11 @@ const HOT_COUNT_LIMIT: u32 = HOT_THRESHOLD + 1;
 const HOT_RULE_BASE: u32 = 1024;
 const MAX_DERIVE_RULES: usize = 4096;
 const MAX_ARITY: usize = 16;
-const MAX_SPLITS: u32 = 4;
-const MAX_NODES: usize = 64;
-const MAX_CTORS: usize = 8;
+const MAX_SPLITS: u32 = 2;
+const MAX_NODES: usize = 32;
+const MAX_CTORS: usize = 4;
 const MAX_SLOTS: usize = 60;
-const DERIVE_BUDGET: u64 = 1 << 15;
+const DERIVE_BUDGET: u64 = 1 << 12;
 const MAX_VREGS: u16 = 255;
 const MAX_EREGS: u16 = 128;
 const MAX_OPS: usize = 256;
@@ -208,6 +208,7 @@ impl Kernel {
         value: ExprId,
         root: Env,
         xs: &[V],
+        allow_derive: bool,
     ) -> R<Option<V>> {
         let idx = hot_index(name.raw(), levels.raw());
         let entry = self.hc.derive.hot[idx];
@@ -233,6 +234,9 @@ impl Kernel {
                     rule_idx, name, levels, value, root, xs,
                 );
             }
+            return Ok(None);
+        }
+        if !allow_derive {
             return Ok(None);
         }
         if state == HOT_NEVER {
