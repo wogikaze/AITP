@@ -1107,7 +1107,10 @@ impl Kernel {
         })();
         self.h_finish();
         if let Ok(yes) = res {
-            self.hc.unit_like.insert(orig, yes);
+            // Reduction stops early in derivations (`h_delta`).
+            if yes || !self.hc.derive.deriving {
+                self.hc.unit_like.insert(orig, yes);
+            }
         }
         res
     }

@@ -1316,6 +1316,9 @@ impl Hc {
 
     #[inline(always)]
     fn equal_insert(&mut self, lo: V, hi: V, yes: bool) {
+        if self.derive.deriving && !yes {
+            return; // Reduction stops early in derivations (`h_delta`).
+        }
         if (hi & heap::TIER1_VAL) != 0 {
             self.equal1.insert(lo, hi, yes);
         } else {
@@ -2717,6 +2720,9 @@ impl Kernel {
         if v != r {
             self.hc.heap.uf_union(v, r);
         }
+        if self.hc.derive.deriving && (v & heap::TIER1_VAL) != 0 {
+            return; // Reduction stops early in derivations (`h_delta`).
+        }
         if (v & heap::TIER1_VAL) != 0 {
             if self.hc.heap.wh1.insert(v, r) {
                 self.m_mut(v).core |= SIDE;
@@ -2736,6 +2742,9 @@ impl Kernel {
     pub(super) fn h_set_core(&mut self, v: V, c: V) {
         if v != c {
             self.hc.heap.uf_union(v, c);
+        }
+        if self.hc.derive.deriving && (v & heap::TIER1_VAL) != 0 {
+            return; // Reduction stops early in derivations (`h_delta`).
         }
         if (v & heap::TIER1_VAL) != 0 || (c & heap::TIER1_VAL) == 0 {
             let m = self.m_mut(v);

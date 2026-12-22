@@ -289,7 +289,8 @@ impl Kernel {
                 let mut all_eq = true;
                 for (offset, &index) in k_indices.iter().take(ni).enumerate() {
                     let expected = self.h_eval(index, env)?;
-                    if !self.h_eq(expected, xs[before + offset])? {
+                    let actual = xs[before + offset];
+                    if self.h_unless_opaque(|k| k.h_eq(expected, actual))? != Some(true) {
                         all_eq = false;
                         break;
                     }
@@ -312,8 +313,16 @@ impl Kernel {
             match self.h_proof_class(major_arg) {
                 Some(is_proof) => is_proof,
                 None => {
-                    let ty = self.h_known_type(major_arg)?;
-                    !matches!(self.h_node(ty), Sort(_)) && self.h_prop(ty)?
+                    let proof = self.h_unless_opaque(|k| {
+                        let ty = k.h_known_type(major_arg)?;
+                        Ok(!matches!(k.h_node(ty), Sort(_)) && k.h_prop(ty)?)
+                    })?;
+                    match proof {
+                        Some(proof) => proof,
+                        None if self.recursors[&name].major_sort_check => return Ok(t),
+                        // `structure_sort` below still excludes propositions.
+                        None => false,
+                    }
                 }
             }
         } else {
@@ -382,6 +391,25 @@ impl Kernel {
             fields.push(self.h_v(Proj(structure, i as u32, major)));
         }
         self.h_apply_rule(rhs, root, &xs[..before], fields.as_slice(), &xs[pos + 1..])
+    }
+
+    /// Run `f`; `None` when it fails on the opaque type of a parameter of the
+    /// rule being derived (`h_compile_derive_rule`). Outside derivations, and
+    /// when the steps run out, the failure is passed on.
+    fn h_unless_opaque<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<Option<T>> {
+        #[cfg(any(feature = "profile", feature = "attribution"))]
+        let depth = self.hc.depth;
+        match f(self) {
+            Ok(r) => Ok(Some(r)),
+            Err(_) if self.hc.derive.deriving && self.hc.steps < self.hc.budget => {
+                #[cfg(any(feature = "profile", feature = "attribution"))]
+                {
+                    self.hc.depth = depth;
+                }
+                Ok(None)
+            }
+            Err(stop) => Err(stop),
+        }
     }
 
     /// Iota reduction when `major` is a constructor application: the
@@ -494,7 +522,20 @@ impl Kernel {
         let Const(n, _) = self.h_node(self.h_head(t)) else {
             return None;
         };
+        if self.h_held(t, n) {
+            return None;
+        }
         self.h_unfoldable(n).map(|(_, _, h)| h)
+    }
+
+    /// Whether `t`, an application of `n`, stays folded while a rule is
+    /// derived: a rule must keep `Nat.div x y`, as its arguments may be
+    /// literals where it fires and the definition's body counts in unary.
+    #[inline(always)]
+    fn h_held(&self, t: V, n: Name) -> bool {
+        self.hc.derive.deriving
+            && (t & heap::TIER1_VAL) != 0
+            && self.fast_const(n).is_some_and(|fc| fc.native_op.is_some())
     }
 
     #[inline]
@@ -531,11 +572,16 @@ impl Kernel {
         if params.len() != us.len() {
             stop!();
         }
+        if self.h_held(t, n) {
+            return Ok(t);
+        }
+        let native = self.fast_const(n).is_some_and(|fc| fc.native_op.is_some());
         let root = self.h_root(params, us);
         let args = self.h_args_of(t);
         hc_count!(Counter::Unfold);
         observe!(attr::hist("unfold", || n.as_str()););
-        if !self.hc.derive.deriving
+        if !native
+            && !self.hc.derive.deriving
             && !args.as_slice().is_empty()
             && let Some(r) =
                 self.h_try_derived_delta(
@@ -544,9 +590,11 @@ impl Kernel {
                     value,
                     root,
                     args.as_slice(),
-                    !self.hc.speculating,
+                    jump,
                 )?
         {
+            // Conversion unfolds by height; a rule that jumps into a recursor
+            // skips the heights between, so only `whnf` takes it.
             let to_rec = matches!(self.h_node(self.h_head(r)), Const(m, _) if self.recursors.contains_key(&m));
             if !to_rec {
                 self.h_set_delta(t, r);

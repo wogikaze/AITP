@@ -19,11 +19,11 @@ const HOT_COUNT_LIMIT: u32 = HOT_THRESHOLD + 1;
 const HOT_RULE_BASE: u32 = 1024;
 const MAX_DERIVE_RULES: usize = 4096;
 const MAX_ARITY: usize = 16;
-const MAX_SPLITS: u32 = 2;
-const MAX_NODES: usize = 32;
-const MAX_CTORS: usize = 4;
+const MAX_SPLITS: u32 = 4;
+const MAX_NODES: usize = 64;
+const MAX_CTORS: usize = 32;
 const MAX_SLOTS: usize = 60;
-const DERIVE_BUDGET: u64 = 1 << 12;
+const DERIVE_BUDGET: u64 = 1 << 15;
 const MAX_VREGS: u16 = 255;
 const MAX_EREGS: u16 = 128;
 const MAX_OPS: usize = 256;
@@ -208,7 +208,7 @@ impl Kernel {
         value: ExprId,
         root: Env,
         xs: &[V],
-        allow_derive: bool,
+        jump: bool,
     ) -> R<Option<V>> {
         let idx = hot_index(name.raw(), levels.raw());
         let entry = self.hc.derive.hot[idx];
@@ -231,15 +231,20 @@ impl Kernel {
                 && xs.len() >= rule.arity as usize
             {
                 return self.h_fire_derived_checked(
-                    rule_idx, name, levels, value, root, xs,
+                    rule_idx, name, levels, value, root, xs, jump,
                 );
             }
             return Ok(None);
         }
-        if !allow_derive {
+        if state == HOT_NEVER {
             return Ok(None);
         }
-        if state == HOT_NEVER {
+        if state == 0 && self.h_inside_native(name) {
+            self.hc.derive.hot[idx] = HotEntry {
+                name: name.raw(),
+                levels: levels.raw(),
+                state: HOT_NEVER,
+            };
             return Ok(None);
         }
         if state == 0 {
@@ -270,7 +275,7 @@ impl Kernel {
                 .unwrap_or(0);
             if xs.len() >= arity {
                 return self.h_fire_derived_checked(
-                    rule_idx, name, levels, value, root, xs,
+                    rule_idx, name, levels, value, root, xs, jump,
                 );
             }
         } else {
@@ -278,6 +283,26 @@ impl Kernel {
             self.hc.derive.hot[idx].state = HOT_NEVER;
         }
         Ok(None)
+    }
+
+    /// Whether `name` is an auxiliary definition of a native `Nat` operation
+    /// (`Nat.add._f`, `Nat.ble.match_1`): these count in unary, and rules let
+    /// a speculation count much further before its steps run out.
+    fn h_inside_native(&self, name: Name) -> bool {
+        const NAT: &str = "s3:Nats";
+        let full = name.as_str();
+        let Some((digits, rest)) = full.strip_prefix(NAT).and_then(|r| r.split_once(':')) else {
+            return false;
+        };
+        let Ok(len) = digits.parse::<usize>() else {
+            return false;
+        };
+        let end = full.len() - rest.len() + len;
+        rest.len() > len
+            && full.is_char_boundary(end)
+            && self
+                .fast_const(Name::new(&full[..end]))
+                .is_some_and(|fc| fc.native_op.is_some())
     }
 
     fn h_fire_derived_checked(
@@ -288,8 +313,9 @@ impl Kernel {
         value: ExprId,
         root: Env,
         xs: &[V],
+        jump: bool,
     ) -> R<Option<V>> {
-        let fired = self.h_fire_derive_rule(rule_idx, xs)?;
+        let fired = self.h_fire_derive_rule(rule_idx, xs, jump)?;
         if !CHECK_DERIVED {
             return Ok(fired);
         }
@@ -406,7 +432,11 @@ impl Kernel {
         #[cfg(any(feature = "profile", feature = "attribution"))]
         let saved_depth = self.hc.depth;
 
-        let dummy_ty = self.h_v_sort(Univ::ZERO);
+        // Parameters have an opaque type of which nothing can be inferred: it is
+        // a local whose own type is a literal. A real type here (`Prop`, say)
+        // makes terms proofs that are none, and equal by proof irrelevance.
+        let not_a_sort = self.h_v(Val::Nat(NatLit::from_u64(0)));
+        let dummy_ty = self.h_local(not_a_sort);
 
         let mut slots = Vec::with_capacity(arity + 16);
         let mut slot_ids = Vec::with_capacity(arity + 16);
@@ -431,8 +461,12 @@ impl Kernel {
             ops: Vec::new(),
             op_args: Vec::new(),
         };
-        let limit = (self.hc.steps + DERIVE_BUDGET).min(saved_budget);
-        self.hc.budget = limit;
+        // Not charged to a speculation that happens to be running: it would
+        // stop short, and the failure is remembered. Each rule is tried once.
+        let saved_steps = self.hc.steps;
+        self.hc.budget = (saved_steps + DERIVE_BUDGET).min(STEP_LIMIT);
+        // No nested speculation: it would lift the budget.
+        self.hc.speculating = true;
         self.hc.derive.deriving = true;
         let res = self.h_explore_derive(
             value,
@@ -445,7 +479,11 @@ impl Kernel {
             0,
         );
 
-        self.hc.budget = saved_budget;
+        // Zero marks the heap as full (`h_hit_hard_limit`).
+        if self.hc.budget != 0 {
+            self.hc.budget = saved_budget;
+            self.hc.steps = saved_steps;
+        }
         self.hc.derive.deriving = saved_deriving;
         self.hc.speculating = saved_spec;
         self.hc.spec_tokens = saved_tokens;
@@ -847,7 +885,8 @@ impl Kernel {
             }
             Val::Pi(d, s) | Val::Lam(d, s) => {
                 let pi = matches!(node, Val::Pi(..));
-                if s.0 & ABS != 0 {
+                // Rules outlive a worker's arena overlay.
+                if s.0 & ABS != 0 || s.0 > self.hc.overlay_floor {
                     return None;
                 }
                 let dom = self.h_compile_val(d, ctx, depth + 1)?;
@@ -992,7 +1031,7 @@ impl Kernel {
         }
     }
 
-    fn h_fire_derive_rule(&mut self, rule_idx: usize, xs: &[V]) -> R<Option<V>> {
+    fn h_fire_derive_rule(&mut self, rule_idx: usize, xs: &[V], jump: bool) -> R<Option<V>> {
         let Some(rule) = self
             .hc
             .derive
@@ -1031,6 +1070,16 @@ impl Kernel {
                         out,
                     } => {
                         if ops_len == 0 {
+                            return Ok(None);
+                        }
+                        // Conversion does not take a jump into a recursor
+                        // (`h_delta_inner`): do not build one for it.
+                        if !jump
+                            && let Some(&TemplateOp::ConstApp { head, .. }) =
+                                rule.ops.get(ops_start as usize + ops_len as usize - 1)
+                            && let Val::Const(n, _) = self.h_node(head)
+                            && self.recursors.contains_key(&n)
+                        {
                             return Ok(None);
                         }
                         let mut vregs = [0u32; 256];
