@@ -2392,7 +2392,10 @@ impl Arena {
         let local_len = self.local_len();
         let indexed = local_len.saturating_sub(self.temp_start);
         if (indexed + 1) * 4 > self.slots.len() * 3 {
-            self.rebuild((self.slots.len() * 2).max(1 << 12));
+            // Most inductives make some fifty nodes; a table that outgrows
+            // that is soon a large one.
+            let len = self.slots.len();
+            self.rebuild(if len < 1 << 12 { (len * 4).max(1 << 8) } else { len * 2 });
         }
         let (at, found) = self.find_hashed(&node, hash);
         if let Some(id) = found {
@@ -2969,7 +2972,8 @@ impl Arena {
     pub fn truncate(&mut self, size: usize) {
         let size = size.checked_sub(self.base_len).expect("cannot truncate a shared base");
         if self.base.is_some() {
-            if self.unindexed || self.slots.is_empty() {
+            let none_indexed = size <= self.temp_start && self.reserved == 0;
+            if self.unindexed || self.slots.is_empty() || none_indexed {
                 self.overlay_nodes.truncate(size);
                 self.overlay_metas.truncate(size);
                 self.temp_start = self.temp_start.min(size);
