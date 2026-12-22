@@ -22,6 +22,9 @@ const MAX_VREGS: u16 = 255;
 const MAX_EREGS: u16 = 64;
 const MAX_OPS: usize = 4096;
 const MAX_CLOSED_NODES: usize = 256;
+const MAX_COMPILE_DEPTH: u16 = 64;
+const FIRE_DERIVED: bool = true;
+const CHECK_DERIVED: bool = false;
 
 #[derive(Clone, Copy, Default)]
 struct HotEntry {
@@ -32,7 +35,8 @@ struct HotEntry {
 
 pub(super) struct DeriveState {
     hot: Vec<HotEntry>,
-    rules: Vec<DeriveRule>,
+    rules: Vec<Option<DeriveRule>>,
+    generation: u64,
     pub(super) deriving: bool,
 }
 
@@ -41,6 +45,7 @@ impl DeriveState {
         Self {
             hot: vec![HotEntry::default(); HOT_SIZE],
             rules: Vec::new(),
+            generation: 0,
             deriving: false,
         }
     }
@@ -48,11 +53,12 @@ impl DeriveState {
     pub(super) fn clear(&mut self) {
         self.hot.fill(HotEntry::default());
         self.rules.clear();
+        self.generation = self.generation.wrapping_add(1);
         self.deriving = false;
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TemplateOp {
     Const { dst: u8, val: V },
     Slot { dst: u8, slot: u8 },
@@ -92,22 +98,12 @@ enum TemplateOp {
     },
 }
 
+#[derive(Debug)]
 struct DeriveRule {
     arity: u8,
     ops: Vec<TemplateOp>,
     op_args: Vec<u8>,
     out: u8,
-}
-
-impl DeriveRule {
-    fn empty() -> Self {
-        Self {
-            arity: 0,
-            ops: Vec::new(),
-            op_args: Vec::new(),
-            out: 0,
-        }
-    }
 }
 
 struct CompileCtx<'a> {
@@ -169,10 +165,17 @@ impl Kernel {
         };
         if state >= HOT_RULE_BASE {
             let rule_idx = (state - HOT_RULE_BASE) as usize;
-            if let Some(rule) = self.hc.derive.rules.get(rule_idx)
+            if let Some(rule) = self
+                .hc
+                .derive
+                .rules
+                .get(rule_idx)
+                .and_then(|r| r.as_ref())
                 && xs.len() >= rule.arity as usize
             {
-                return self.h_fire_derive_rule(rule_idx, xs);
+                return self.h_fire_derived_checked(
+                    rule_idx, name, levels, value, root, xs,
+                );
             }
             return Ok(None);
         }
@@ -196,15 +199,126 @@ impl Kernel {
             return Ok(None);
         }
         if let Some(rule_idx) = self.h_compile_derive_rule(value, root) {
+            if !FIRE_DERIVED {
+                self.hc.derive.hot[idx].state = HOT_NEVER;
+                return Ok(None);
+            }
             self.hc.derive.hot[idx].state = HOT_RULE_BASE + rule_idx as u32;
-            let arity = self.hc.derive.rules[rule_idx].arity as usize;
+            let arity = self.hc.derive.rules[rule_idx]
+                .as_ref()
+                .map(|r| r.arity as usize)
+                .unwrap_or(0);
             if xs.len() >= arity {
-                return self.h_fire_derive_rule(rule_idx, xs);
+                return self.h_fire_derived_checked(
+                    rule_idx, name, levels, value, root, xs,
+                );
             }
         } else {
+            hc_count!(Counter::DeriveFail);
             self.hc.derive.hot[idx].state = HOT_NEVER;
         }
         Ok(None)
+    }
+
+    fn h_fire_derived_checked(
+        &mut self,
+        rule_idx: usize,
+        name: Name,
+        levels: Levels,
+        value: ExprId,
+        root: Env,
+        xs: &[V],
+    ) -> R<Option<V>> {
+        let fired = self.h_fire_derive_rule(rule_idx, xs)?;
+        if !CHECK_DERIVED {
+            return Ok(fired);
+        }
+        let Some(fired) = fired else {
+            return Ok(None);
+        };
+        let saved_deriving = self.hc.derive.deriving;
+        self.hc.derive.deriving = true;
+        let normal = self.h_apply_source(value, root, xs);
+        let normal = match normal {
+            Ok(n) => self.h_whnf(n),
+            Err(err) => Err(err),
+        };
+        let fired_whnf = self.h_whnf(fired);
+        self.hc.derive.deriving = saved_deriving;
+        let (fired_whnf, normal) = match (fired_whnf, normal) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => return Ok(Some(fired)),
+        };
+        if fired_whnf != normal {
+            let saved_deriving = self.hc.derive.deriving;
+            self.hc.derive.deriving = true;
+            let eq = self.h_eq(fired_whnf, normal);
+            self.hc.derive.deriving = saved_deriving;
+            if let Ok(false) = eq {
+                let rule = self.hc.derive.rules[rule_idx].as_ref();
+                let fired_show = self.h_show(fired_whnf, 6);
+                let normal_show = self.h_show(normal, 6);
+                let expr_show = self.h_expr_show(value, 10);
+                panic!(
+                    "derive mismatch rule={} name={} levels={} value={} nargs={} fired={} normal={}\nrule={:?}\nexpr={}\nfired={}\nnormal={}",
+                    rule_idx,
+                    name.as_str(),
+                    levels.raw(),
+                    value.raw(),
+                    xs.len(),
+                    fired_whnf,
+                    normal,
+                    rule,
+                    expr_show,
+                    fired_show,
+                    normal_show
+                );
+            }
+        }
+        Ok(Some(fired_whnf))
+    }
+
+    fn h_expr_show(&self, e: ExprId, depth: u8) -> String {
+        if depth == 0 {
+            return format!("#{}", e.raw());
+        }
+        match self.arena.get(e) {
+            Node::Bvar(i) => format!("x{i}"),
+            Node::Local(i) => format!("l{i}"),
+            Node::Const(n, _) => n.as_str().to_string(),
+            Node::App(f, a) => format!(
+                "({} {})",
+                self.h_expr_show(f, depth - 1),
+                self.h_expr_show(a, depth - 1)
+            ),
+            Node::Lam(d, b) => format!(
+                "(λ {} {})",
+                self.h_expr_show(d, depth - 1),
+                self.h_expr_show(b, depth - 1)
+            ),
+            Node::Pi(d, b) => format!(
+                "(∀ {} {})",
+                self.h_expr_show(d, depth - 1),
+                self.h_expr_show(b, depth - 1)
+            ),
+            Node::Let(t, v, b) => format!(
+                "(let {} {} {})",
+                self.h_expr_show(t, depth - 1),
+                self.h_expr_show(v, depth - 1),
+                self.h_expr_show(b, depth - 1)
+            ),
+            Node::Proj(n, i, x) => format!(
+                "{}.{} {}",
+                n.as_str(),
+                i,
+                self.h_expr_show(x, depth - 1)
+            ),
+            Node::Sort(_) => "Sort".to_string(),
+            Node::Nat(_) => "Nat".to_string(),
+            Node::String(_) => "Str".to_string(),
+            Node::ByteArray(_) => "BA".to_string(),
+            Node::ErasedProof => "Erased".to_string(),
+        }
     }
 
     /// Evaluate `value` (a definition body) on fresh locals and compile it.
@@ -275,7 +389,8 @@ impl Kernel {
         self.hc.rollback_tier1(v1_mark, a1_mark, r1_mark);
         let rule = rule?;
         let rule_idx = self.hc.derive.rules.len();
-        self.hc.derive.rules.push(rule);
+        self.hc.derive.rules.push(Some(rule));
+        hc_count!(Counter::DeriveRules);
         Some(rule_idx)
     }
 
@@ -294,7 +409,7 @@ impl Kernel {
             nvregs: 0,
             neregs: 0,
         };
-        let out = self.h_compile_val(v, &mut ctx)?;
+        let out = self.h_compile_val(v, &mut ctx, 0)?;
         if ctx.ops.len() > MAX_OPS {
             return None;
         }
@@ -306,7 +421,10 @@ impl Kernel {
         })
     }
 
-    fn h_compile_val(&mut self, v: V, ctx: &mut CompileCtx) -> Option<u8> {
+    fn h_compile_val(&mut self, v: V, ctx: &mut CompileCtx, depth: u16) -> Option<u8> {
+        if depth > MAX_COMPILE_DEPTH {
+            return None;
+        }
         if let Some(&reg) = ctx.val_map.get(&v) {
             return Some(reg);
         }
@@ -329,11 +447,11 @@ impl Kernel {
         let node = self.h_node(v);
         let dst = match node {
             Val::App(f, _, len) => {
-                let head = self.h_compile_val(f, ctx)?;
+                let head = self.h_compile_val(f, ctx, depth + 1)?;
                 let args: Vec<V> = self.h_slice(v).to_vec();
                 let mut regs = Vec::with_capacity(args.len());
                 for a in args {
-                    regs.push(self.h_compile_val(a, ctx)?);
+                    regs.push(self.h_compile_val(a, ctx, depth + 1)?);
                 }
                 let dst = ctx.vreg()?;
                 let args_start = ctx.op_args.len() as u32;
@@ -349,15 +467,15 @@ impl Kernel {
                 dst
             }
             Val::Proj(name, idx, x) => {
-                let src = self.h_compile_val(x, ctx)?;
+                let src = self.h_compile_val(x, ctx, depth + 1)?;
                 let dst = ctx.vreg()?;
                 ctx.ops.push(TemplateOp::Proj { dst, src, name, idx });
                 dst
             }
             Val::Let(ty, val, body) => {
-                let ty_r = self.h_compile_val(ty, ctx)?;
-                let val_r = self.h_compile_val(val, ctx)?;
-                let body_r = self.h_compile_val(body, ctx)?;
+                let ty_r = self.h_compile_val(ty, ctx, depth + 1)?;
+                let val_r = self.h_compile_val(val, ctx, depth + 1)?;
+                let body_r = self.h_compile_val(body, ctx, depth + 1)?;
                 let dst = ctx.vreg()?;
                 ctx.ops.push(TemplateOp::Let {
                     dst,
@@ -372,8 +490,8 @@ impl Kernel {
                 if s.0 & ABS != 0 {
                     return None;
                 }
-                let dom = self.h_compile_val(d, ctx)?;
-                let env = self.h_compile_env(s.1, ctx)?;
+                let dom = self.h_compile_val(d, ctx, depth + 1)?;
+                let env = self.h_compile_env(s.1, ctx, depth + 1)?;
                 let dst = ctx.vreg()?;
                 ctx.ops.push(TemplateOp::Binder {
                     dst,
@@ -390,7 +508,10 @@ impl Kernel {
         Some(dst)
     }
 
-    fn h_compile_env(&mut self, env: Env, ctx: &mut CompileCtx) -> Option<u8> {
+    fn h_compile_env(&mut self, env: Env, ctx: &mut CompileCtx, depth: u16) -> Option<u8> {
+        if depth > MAX_COMPILE_DEPTH {
+            return None;
+        }
         if let Some(&reg) = ctx.env_map.get(&env) {
             return Some(reg);
         }
@@ -406,8 +527,8 @@ impl Kernel {
         }
         let tail = row.parent();
         let slot = row.slot();
-        let tail_reg = self.h_compile_env(tail, ctx)?;
-        let head_reg = self.h_compile_val(slot, ctx)?;
+        let tail_reg = self.h_compile_env(tail, ctx, depth + 1)?;
+        let head_reg = self.h_compile_val(slot, ctx, depth + 1)?;
         let dst = ctx.ereg()?;
         ctx.ops.push(TemplateOp::PushEnv {
             dst,
@@ -458,69 +579,97 @@ impl Kernel {
     }
 
     fn h_fire_derive_rule(&mut self, rule_idx: usize, xs: &[V]) -> R<Option<V>> {
-        let Some(rule) = self.hc.derive.rules.get(rule_idx) else {
+        let Some(rule) = self
+            .hc
+            .derive
+            .rules
+            .get_mut(rule_idx)
+            .and_then(|r| r.take())
+        else {
             return Ok(None);
         };
+        let generation = self.hc.derive.generation;
         let arity = rule.arity as usize;
         if xs.len() < arity {
+            if let Some(slot) = self.hc.derive.rules.get_mut(rule_idx) {
+                *slot = Some(rule);
+            }
             return Ok(None);
         }
-        self.h_start()?;
-        let rule = std::mem::replace(&mut self.hc.derive.rules[rule_idx], DeriveRule::empty());
+        if let Err(err) = self.h_start() {
+            if let Some(slot) = self.hc.derive.rules.get_mut(rule_idx) {
+                *slot = Some(rule);
+            }
+            return Err(err);
+        }
+        hc_count!(Counter::DeriveFires);
         let mut vregs = [0u32; 256];
         let mut eregs = [0u32; 64];
-        for &op in &rule.ops {
-            match op {
-                TemplateOp::Const { dst, val } => vregs[dst as usize] = val,
-                TemplateOp::Slot { dst, slot } => vregs[dst as usize] = xs[slot as usize],
-                TemplateOp::App {
-                    dst,
-                    head,
-                    args_start,
-                    args_len,
-                } => {
-                    let mut args = Args::new();
-                    for i in 0..args_len as usize {
-                        let r = rule.op_args[args_start as usize + i] as usize;
-                        args.push(vregs[r]);
+        let ops_result = (|| -> R<()> {
+            for &op in &rule.ops {
+                match op {
+                    TemplateOp::Const { dst, val } => vregs[dst as usize] = val,
+                    TemplateOp::Slot { dst, slot } => vregs[dst as usize] = xs[slot as usize],
+                    TemplateOp::App {
+                        dst,
+                        head,
+                        args_start,
+                        args_len,
+                    } => {
+                        let mut args = Args::new();
+                        for i in 0..args_len as usize {
+                            let r = rule.op_args[args_start as usize + i] as usize;
+                            args.push(vregs[r]);
+                        }
+                        vregs[dst as usize] = self.h_apps(vregs[head as usize], args.as_slice());
                     }
-                    vregs[dst as usize] = self.h_apps(vregs[head as usize], args.as_slice());
-                }
-                TemplateOp::Proj { dst, src, name, idx } => {
-                    vregs[dst as usize] = self.h_v(Val::Proj(name, idx, vregs[src as usize]));
-                }
-                TemplateOp::Let {
-                    dst,
-                    ty,
-                    val,
-                    body,
-                } => {
-                    vregs[dst as usize] = self.h_v(Val::Let(
-                        vregs[ty as usize],
-                        vregs[val as usize],
-                        vregs[body as usize],
-                    ));
-                }
-                TemplateOp::Binder {
-                    dst,
-                    pi,
-                    dom,
-                    expr,
-                    env,
-                } => {
-                    let scope = Scope(expr, eregs[env as usize]);
-                    let dom_v = vregs[dom as usize];
-                    vregs[dst as usize] = self.h_v(if pi {
-                        Val::Pi(dom_v, scope)
-                    } else {
-                        Val::Lam(dom_v, scope)
-                    });
-                }
-                TemplateOp::ConstEnv { dst, env } => eregs[dst as usize] = env,
-                TemplateOp::PushEnv { dst, tail, head } => {
-                    eregs[dst as usize] = self.h_push(eregs[tail as usize], vregs[head as usize]);
+                    TemplateOp::Proj { dst, src, name, idx } => {
+                        let v = self.h_v(Val::Proj(name, idx, vregs[src as usize]));
+                        vregs[dst as usize] = self.h_core(v)?;
+                    }
+                    TemplateOp::Let {
+                        dst,
+                        ty,
+                        val,
+                        body,
+                    } => {
+                        vregs[dst as usize] = self.h_v(Val::Let(
+                            vregs[ty as usize],
+                            vregs[val as usize],
+                            vregs[body as usize],
+                        ));
+                    }
+                    TemplateOp::Binder {
+                        dst,
+                        pi,
+                        dom,
+                        expr,
+                        env,
+                    } => {
+                        let scope = Scope(expr, eregs[env as usize]);
+                        let dom_v = vregs[dom as usize];
+                        vregs[dst as usize] = self.h_v(if pi {
+                            Val::Pi(dom_v, scope)
+                        } else {
+                            Val::Lam(dom_v, scope)
+                        });
+                    }
+                    TemplateOp::ConstEnv { dst, env } => eregs[dst as usize] = env,
+                    TemplateOp::PushEnv { dst, tail, head } => {
+                        eregs[dst as usize] =
+                            self.h_push(eregs[tail as usize], vregs[head as usize]);
+                    }
                 }
             }
+            Ok(())
+        })();
+        if let Err(err) = ops_result {
+            if self.hc.derive.generation == generation
+                && let Some(slot) = self.hc.derive.rules.get_mut(rule_idx)
+            {
+                *slot = Some(rule);
+            }
+            return Err(err);
         }
         let out = vregs[rule.out as usize];
         let result = if xs.len() > arity {
@@ -528,7 +677,11 @@ impl Kernel {
         } else {
             out
         };
-        self.hc.derive.rules[rule_idx] = rule;
+        if self.hc.derive.generation == generation
+            && let Some(slot) = self.hc.derive.rules.get_mut(rule_idx)
+        {
+            *slot = Some(rule);
+        }
         self.h_finish();
         Ok(Some(result))
     }

@@ -10,7 +10,7 @@ const THEOREM_UNFOLD_LIMIT: u32 = 1 << 12;
 impl Kernel {
     /// Apply the source body `e` (under `env`) to arguments, passing over
     /// its leading binders without building closures or unused environment rows.
-    fn h_apply_source(&mut self, mut e: ExprId, env: Env, args: &[V]) -> R<V> {
+    pub(super) fn h_apply_source(&mut self, mut e: ExprId, env: Env, args: &[V]) -> R<V> {
         let mut i = 0;
         while i < args.len() {
             let Some((_, body)) = self.arena.lam(e) else {
@@ -536,6 +536,8 @@ impl Kernel {
         hc_count!(Counter::Unfold);
         observe!(attr::hist("unfold", || n.as_str()););
         if !self.hc.derive.deriving
+            && !self.hc.speculating
+            && !args.as_slice().is_empty()
             && let Some(r) =
                 self.h_try_derived_delta(n, us, value, root, args.as_slice())?
         {
