@@ -1094,10 +1094,10 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
             // (cedar, init, std, con-leche) at the same wall time for 50-90 MiB.
             1_550_000
         } else if threads >= 6 {
-            // Longer retention saves 10-13 % of the instructions (init, std,
-            // cedar, con-leche) for 5 % wall and about 2x RSS.
+            // Against 200,000: 1.5-3 % fewer instructions (init, std, cedar,
+            // con-leche) for 16-38 % more RSS. 800,000 saves nothing more.
             if arena_nodes < 16_000_000 {
-                800_000
+                560_000
             } else if arena_nodes < 32_000_000 {
                 340_000
             } else {
@@ -1115,6 +1115,21 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
             415_000
         }
     })
+}
+
+/// The most open values a heap of `limit` values keeps, with `threads`
+/// workers. They are replaced all the time, so they are what has to fit the
+/// L2 cache, and from 6 workers on two share the L2 of a core: init, std,
+/// cedar and con-leche ran 2-4 % faster on 8 workers with 50,000 than with
+/// 96,000, for at most 1 % more instructions.
+pub(super) const fn open_limit_for(limit: u32, threads: usize) -> u32 {
+    if threads >= 6 {
+        50_000
+    } else if limit >= 480_000 {
+        96_000
+    } else {
+        76_000
+    }
 }
 
 #[inline(always)]
@@ -1247,8 +1262,14 @@ impl Hc {
         Self::with_limit(32_768)
     }
 
+    /// A heap of `limit` values, for the only checking thread or one of few.
     pub(super) fn with_limit(limit: u32) -> Self {
-        let heap = Heap::new(limit);
+        Self::with_limits(limit, open_limit_for(limit, 1))
+    }
+
+    /// A heap that keeps `limit` closed and `open` open values.
+    pub(super) fn with_limits(limit: u32, open: u32) -> Self {
+        let heap = Heap::new(limit, open);
         let free_bits = if limit <= 32_768 {
             9
         } else if limit <= 64_000 {

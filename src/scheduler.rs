@@ -634,36 +634,19 @@ fn check_parallel_inner(
     crate::profile_span!("parallel_check");
     use std::sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     };
     #[cfg(feature = "attribution")]
     kernel.profile_reader();
     if tasks.is_empty() {
         return None;
     }
-    let seed = {
-        crate::profile_span!("scheduler_seed");
-        kernel.compact_arena(&mut tasks);
-        let seed = kernel.seed(threads);
-        kernel.release_hc();
-        seed
-    };
-    // Tasks stay in file order: the hash-consed checker keeps its heap while
-    // the visibility limit only moves forward, and nearby declarations share
-    // the most.
-    let order: Vec<usize> = (0..tasks.len()).collect();
-    let use_sliding = true;
-    let eager_metas = (seed.evict_start_ie() == 0 && !seed.arena_is_file_backed())
-        || seed.arena_nodes() < 2_000_000;
-    let parts: Mutex<Vec<std::ops::Range<usize>>> = Mutex::new(Vec::new());
-    let next_pos = AtomicUsize::new(0);
-    let worker_ids = AtomicUsize::new(0);
     // A declaration identical to an earlier one (kind, universe parameters,
     // type and value) is well typed if that one is, as the environment only
     // grows; if that one fails, it is the earlier failure and decides the
     // verdict. Such repeats (Lean's `_proof_N` and matcher auxiliaries are
     // often generated more than once) are not checked again.
-    let repeated: Vec<bool> = {
+    let find_repeated = |tasks: &[Task]| -> Vec<bool> {
         let mut seen = crate::hash::HashSet::default();
         tasks
             .iter()
@@ -678,6 +661,34 @@ fn check_parallel_inner(
             })
             .collect()
     };
+    let (seed, repeated) = {
+        crate::profile_span!("scheduler_seed");
+        kernel.compact_arena(&mut tasks);
+        let mut freeze = || {
+            let seed = kernel.seed(threads);
+            kernel.release_hc();
+            seed
+        };
+        if threads > 1 && tasks.len() >= 10_000 {
+            std::thread::scope(|scope| {
+                let repeated = scope.spawn(|| find_repeated(&tasks));
+                let seed = freeze();
+                (seed, repeated.join().expect("finding repeated declarations"))
+            })
+        } else {
+            (freeze(), find_repeated(&tasks))
+        }
+    };
+    // Tasks stay in file order: the hash-consed checker keeps its heap while
+    // the visibility limit only moves forward, and nearby declarations share
+    // the most.
+    let order: Vec<usize> = (0..tasks.len()).collect();
+    let use_sliding = true;
+    let eager_metas = (seed.evict_start_ie() == 0 && !seed.arena_is_file_backed())
+        || seed.arena_nodes() < 2_000_000;
+    let parts: Mutex<Vec<std::ops::Range<usize>>> = Mutex::new(Vec::new());
+    let next_pos = AtomicUsize::new(0);
+    let worker_ids = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     // Lock-free earliest failing original task index (`usize::MAX` = none).
     let first_fail_idx = AtomicUsize::new(usize::MAX);
@@ -893,6 +904,57 @@ fn check_parallel_inner(
             malloc_trim(0);
         }
     }
+    // What each worker still holds of the run it claimed, as `start << 32 | end`.
+    // Once no run is left to claim, an idle worker takes the later half of the
+    // longest: a single declaration can take most of a second, and the rest of
+    // its run would wait for it.
+    let held: Vec<AtomicU64> = (0..worker_count).map(|_| AtomicU64::new(0)).collect();
+    let pack = |start: usize, end: usize| (start as u64) << 32 | end as u64;
+    let unpack = |run: u64| ((run >> 32) as usize, run as u32 as usize);
+    let next_held = |worker: usize| -> Option<usize> {
+        let mut run = held[worker].load(Relaxed);
+        loop {
+            let (start, end) = unpack(run);
+            if start >= end {
+                return None;
+            }
+            match held[worker].compare_exchange_weak(run, pack(start + 1, end), Relaxed, Relaxed) {
+                Ok(_) => return Some(start),
+                Err(now) => run = now,
+            }
+        }
+    };
+    let steal = |worker: usize| -> bool {
+        // Shorter runs end before a thief has warmed up.
+        const MIN_LEFT: usize = 32;
+        loop {
+            let (left, victim, run) = held
+                .iter()
+                .enumerate()
+                .map(|(victim, slot)| {
+                    let run = slot.load(Relaxed);
+                    let (start, end) = unpack(run);
+                    (end.saturating_sub(start), victim, run)
+                })
+                .max()
+                .expect("at least one worker");
+            if left < MIN_LEFT {
+                return false;
+            }
+            let (start, end) = unpack(run);
+            let mid = start + left / 2;
+            if held[victim]
+                .compare_exchange(run, pack(start, mid), Relaxed, Relaxed)
+                .is_ok()
+            {
+                use std::sync::atomic::Ordering::Release;
+                active_lo[worker].store(active_lo[victim].load(Relaxed), Release);
+                active_hi[worker].store(active_hi[victim].load(Relaxed), Release);
+                held[worker].store(pack(mid, end), Relaxed);
+                return true;
+            }
+        }
+    };
     let next_slice = AtomicUsize::new(0);
     let finished = (Mutex::new(0usize), std::sync::Condvar::new());
     let panicked = std::sync::atomic::AtomicBool::new(false);
@@ -954,7 +1016,6 @@ fn check_parallel_inner(
                             16
                         };
                         let chunk = if force { 1 } else { default_chunk };
-                        let mut claimed = 0..0;
                         let mut local_done = 0usize;
                         let cost = crate::declcost::enabled().then(crate::declcost::Counter::new);
                         let mut costs = Vec::new();
@@ -962,30 +1023,43 @@ fn check_parallel_inner(
                             if panicked.load(Relaxed) {
                                 break;
                             }
-                            if claimed.is_empty() {
+                            let mut stolen = false;
+                            let next = next_held(worker).or_else(|| {
                                 if local_done > 0 {
                                     done.fetch_add(local_done, Relaxed);
                                     local_done = 0;
                                 }
                                 #[cfg(feature = "attribution")]
                                 let claim_time = std::time::Instant::now();
-                                claimed = claim(worker, chunk).unwrap_or(0..0);
+                                let claimed = claim(worker, chunk).unwrap_or(0..0);
+                                held[worker].store(pack(claimed.start, claimed.end), Relaxed);
                                 #[cfg(feature = "attribution")]
                                 crate::attribution::claimed(claimed.len(), claim_time.elapsed().as_nanos() as u64);
-                            }
-                            let Some(pos) = claimed.next() else {
+                                if claimed.is_empty() {
+                                    stolen = steal(worker);
+                                }
+                                next_held(worker)
+                            });
+                            let Some(pos) = next else {
+                                // Others may have taken all it stole.
+                                if stolen {
+                                    continue;
+                                }
                                 break;
                             };
                             let index = order[pos];
                             // A fresh kernel now and then frees what the old
-                            // one accumulated (caches, interned levels).
+                            // one accumulated (caches, interned levels). What
+                            // is stolen comes before declarations this worker
+                            // has checked, so it starts from nothing, not even
+                            // the values that a renewal keeps.
                             since_renewal += 1;
                             let renewal = if tasks.len() > 200_000 {
                                 LARGE_RENEWAL
                             } else {
                                 RENEWAL
                             };
-                            if since_renewal > renewal {
+                            if since_renewal > renewal || stolen {
                                 since_renewal = 0;
                                 #[cfg(feature = "attribution")]
                                 if let Some(old) = kernel.as_ref() {
@@ -994,7 +1068,13 @@ fn check_parallel_inner(
                                         "before":old.profile_tables()
                                     }));
                                 }
-                                let storage = kernel.take().map(|mut k| k.take_hc_storage());
+                                let old = kernel.take();
+                                let storage = if stolen {
+                                    drop(old);
+                                    None
+                                } else {
+                                    old.map(|mut k| k.take_hc_storage())
+                                };
                                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                                 {
                                     static TRIM_TICK: std::sync::atomic::AtomicUsize =
@@ -1070,6 +1150,8 @@ fn check_parallel_inner(
             }
         }
     });
+    // A declaration nobody took must not pass for a checked one.
+    assert_eq!(done.load(Relaxed), tasks.len(), "declarations lost by the scheduler");
     // Retry with the full recursion limit, on a thread with a full stack.
     let mut retry = retry.into_inner().unwrap();
     retry.sort_unstable();

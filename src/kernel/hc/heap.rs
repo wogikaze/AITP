@@ -532,9 +532,8 @@ pub(super) struct Heap {
 }
 
 impl Heap {
-    pub(super) fn new(soft: u32) -> Self {
+    pub(super) fn new(soft: u32, soft1_cap: u32) -> Self {
         let soft0 = soft.max(1024);
-        let soft1_cap = if soft0 >= 480_000 { 96_000 } else { 76_000 };
         let soft1 = (soft0 / 4).clamp(1024, soft1_cap);
         let (init_val0, init_row0, init_val1, init_row1, sub_cache_bits) = if soft0 <= 32_768 {
             (512, 512, 512, 512, 7u32)

@@ -140,6 +140,7 @@ impl FastConst {
 pub struct Seed {
     /// Per-worker soft value limit for the hash-consed heap.
     heap_limit: u32,
+    open_limit: u32,
     arena: Arc<Arena>,
     tables: crate::arena::SharedTables,
     env_len: usize,
@@ -2118,6 +2119,7 @@ impl Kernel {
         }
         Seed {
             heap_limit,
+            open_limit: hc::open_limit_for(heap_limit, threads),
             arena,
             tables: crate::arena::SharedTables::freeze(),
             env_len,
@@ -2177,7 +2179,7 @@ impl Kernel {
     pub fn from_seed(seed: &Seed, recursion_limit: Option<usize>) -> Self {
         seed.tables.adopt();
         let session_start = seed.arena.checkpoint();
-        let mut hc = hc::Hc::with_limit(seed.heap_limit);
+        let mut hc = hc::Hc::with_limits(seed.heap_limit, seed.open_limit);
         hc.set_overlay_floor(session_start);
         Self {
             session: session_nodes() > 0,
