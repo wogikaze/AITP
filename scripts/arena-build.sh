@@ -13,6 +13,8 @@
 # RUSTFLAGS (default -Ctarget-cpu=native, as the arena builds and runs on one
 # machine, and -Crelocation-model=static: a non-PIE binary skips the startup
 # self-relocation that faults in its data segment) apply to both builds.
+# TARGET_CPU (e.g. emeraldrapids, the C4 VM) replaces native in the final build
+# only: the training binary has to run here, the shipped one does not.
 # PGO_REPEAT (default 3) trains on the input that many times. ARENA_DIR names the arena checkout whose
 # nixpkgs supplies static glibc, when the build does not run inside one.
 # Needs llvm-profdata of rustc's LLVM: the arena's nix shell has it, rustup
@@ -120,6 +122,9 @@ if [[ ${1:-} == --attribution || ${1:-} == --stacks ]]; then
 else
     export CARGO_PROFILE_RELEASE_STRIP=true
 fi
+# The C compiler whose glibc was picked above, whatever ~/.cargo/config.toml says.
+linker_var=${host^^}
+export "CARGO_TARGET_${linker_var//-/_}_LINKER=cc"
 build=(cargo build "${features[@]}" --release --locked --bin aitp --target "$host" --target-dir "$dest")
 
 input=${1:-}
@@ -159,6 +164,10 @@ for fix in "$root"/tests/spec-diff/fixtures/accept/{Literal,Eta,ProjQuot}*.ndjso
 done
 "$profdata" merge -o "$work/aitp.profdata" "$work/raw"/*.profraw
 
+if [[ -n ${TARGET_CPU:-} ]]; then
+    [[ $RUSTFLAGS == *-Ctarget-cpu=native* ]] || { echo "arena-build: TARGET_CPU needs -Ctarget-cpu=native in RUSTFLAGS" >&2; exit 1; }
+    export RUSTFLAGS=${RUSTFLAGS/-Ctarget-cpu=native/-Ctarget-cpu=$TARGET_CPU}
+fi
 RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$work/aitp.profdata" "${build[@]}" 2> >(tee "$work/build.log" >&2)
 \cp -f "$dest/$host/release/aitp" "$dest/aitp"
 # The profile comes from this source, so no function may lose its counts.

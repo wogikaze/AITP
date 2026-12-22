@@ -16,5 +16,6 @@ python3 scripts/run-arena.py target/arena --no-large --skip 'bad/perf/ite-taken-
 ## 計測
 
 - wall / 最大 RSS は `/usr/bin/time -v` で複数回計測する。
+- 開発時の VM 計測・A/B 比較は `scripts/quick-bench.sh` を使い、ビルド済みバイナリを送って既存の NDJSON で回す。`scripts/gcp-bench.sh` は CI 用 VM イメージの保守（`setup`/`bake`）と最終の Arena 条件比較のみに使う。
 - Arena / PR CI は `scripts/arena-build.sh`（nix rustc、ホストターゲット、Init で毎回 PGO 学習）。通常の release ビルドは musl・PGO なし。同一条件でのみ比較する。
 - `AITP_PROFILE` (SIGPROF) 使用時は、必ず `RUSTFLAGS="-C force-frame-pointers=yes"` と別の `--target-dir` でビルドする。
