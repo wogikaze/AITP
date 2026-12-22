@@ -1116,6 +1116,63 @@ impl CompactRemap {
         idx.min(self.n) - self.rank1(idx)
     }
 
+    /// Copy the old nodes `start..start + len` at `src` to their new places
+    /// in `dst`, renumbering their children.
+    ///
+    /// # Safety
+    /// `start` is a multiple of 64, `src` holds `len` nodes whose children
+    /// are below `self.n`, and `dst` has room for every new index.
+    unsafe fn copy_nodes(
+        &self,
+        start: usize,
+        len: usize,
+        src: *const u64,
+        dst: *mut u64,
+        old_wide: &WideStore,
+        new_wide: &WideStore,
+    ) {
+        const ID_MASK: u64 = (1 << 31) - 1;
+        debug_assert_eq!(start & 63, 0);
+        let mut next_p = self.cum[start >> 6] as usize;
+        let mut next_q = self.p_aligned as usize + (start - next_p);
+        let map_id = |id: ExprId| -> ExprId { self.map_id(id) };
+        let mut off = 0;
+        while off < len {
+            // Which of the next 64 nodes are persistent.
+            let mut kept = self.bits[(start + off) >> 6];
+            let stop = (off + 64).min(len);
+            while off < stop {
+                let bit = (kept & 1) as usize;
+                kept >>= 1;
+                let at = if bit != 0 { next_p } else { next_q };
+                next_p += bit;
+                next_q += 1 - bit;
+                // SAFETY: by the contract above.
+                let word = unsafe { *src.add(off) };
+                off += 1;
+                let new_word = if (word >> 62) < 3 {
+                    let a = self.map_raw(((word >> 31) & ID_MASK) as usize - 1);
+                    let b = self.map_raw((word & ID_MASK) as usize - 1);
+                    (word & (3 << 62)) | (u64::from(a) << 31) | u64::from(b)
+                } else if super::packed::is_wide(word) {
+                    let mapped = match unpack(word, old_wide) {
+                        Node::Let(a, b, c) => Node::Let(map_id(a), map_id(b), map_id(c)),
+                        Node::Proj(nm, k, x) => Node::Proj(nm, k, map_id(x)),
+                        Node::App(a, b) => Node::App(map_id(a), map_id(b)),
+                        Node::Lam(a, b) => Node::Lam(map_id(a), map_id(b)),
+                        Node::Pi(a, b) => Node::Pi(map_id(a), map_id(b)),
+                        other => other,
+                    };
+                    pack(mapped).unwrap_or_else(|| new_wide.push(mapped, at))
+                } else {
+                    word
+                };
+                // SAFETY: by the contract above.
+                unsafe { dst.add(at).write(new_word) };
+            }
+        }
+    }
+
     /// Map a 0-based old expression index to its 1-based new raw `ExprId`.
     #[inline(always)]
     pub(crate) fn map_raw(&self, idx: usize) -> u32 {
@@ -1126,11 +1183,10 @@ impl CompactRemap {
         let word = unsafe { *self.bits.get_unchecked(w) };
         let base = unsafe { *self.cum.get_unchecked(w) };
         let rank1 = base + (word & ((1u64 << bit) - 1)).count_ones();
-        if ((word >> bit) & 1) != 0 {
-            rank1 + 1
-        } else {
-            self.p_aligned + (idx as u32 - rank1) + 1
-        }
+        // Both are cheap and the choice is unpredictable: let it be a move.
+        let kept = rank1 + 1;
+        let moved = self.p_aligned + (idx as u32 - rank1) + 1;
+        if ((word >> bit) & 1) != 0 { kept } else { moved }
     }
 
     /// Map an old `ExprId` to its remapped `ExprId`.
@@ -1855,9 +1911,6 @@ impl Arena {
             if workers <= 1 {
                 let mut old_evict = 0usize;
                 let mut q_evict = 0usize;
-                let map_id = |id: ExprId| -> ExprId { remap_ref.map_id(id) };
-                let bits_ptr = remap_ref.bits.as_ptr();
-                let cum_ptr = remap_ref.cum.as_ptr();
                 for w in 0..num_waves {
                     let s_lo = w * wave_subs;
                     let s_hi = (s_lo + wave_subs).min(total_subs);
@@ -1867,44 +1920,13 @@ impl Arena {
                         let c = s_start >> CHUNK_BITS;
                         let c_off = s_start & (CHUNK - 1);
                         let src = unsafe { src_ptrs[c].add(c_off) };
-                        let mut next_p = unsafe { *cum_ptr.add(s_start >> 6) } as usize;
-                        let mut next_q = p_aligned + (s_start - next_p);
-                        for off in 0..s_len {
-                            let bword = unsafe { *bits_ptr.add((s_start + off) >> 6) };
-                            let dst = if ((bword >> (off & 63)) & 1) != 0 {
-                                let d = next_p;
-                                next_p += 1;
-                                d
-                            } else {
-                                let d = next_q;
-                                next_q += 1;
-                                d
-                            };
-                            let word = unsafe { *src.add(off) };
-                            let tag = word >> 62;
-                            let new_word = if tag < 3 {
-                                let a_old = ((word >> 31) & ID_MASK) as usize - 1;
-                                let b_old = (word & ID_MASK) as usize - 1;
-                                let a_new = u64::from(remap_ref.map_raw(a_old));
-                                let b_new = u64::from(remap_ref.map_raw(b_old));
-                                (tag << 62) | (a_new << 31) | b_new
-                            } else if super::packed::is_wide(word) {
-                                let mapped = match unpack(word, old_wide) {
-                                    Node::Let(a, b, c) => Node::Let(map_id(a), map_id(b), map_id(c)),
-                                    Node::Proj(nm, k, x) => Node::Proj(nm, k, map_id(x)),
-                                    Node::App(a, b) => Node::App(map_id(a), map_id(b)),
-                                    Node::Lam(a, b) => Node::Lam(map_id(a), map_id(b)),
-                                    Node::Pi(a, b) => Node::Pi(map_id(a), map_id(b)),
-                                    other => other,
-                                };
-                                pack(mapped).unwrap_or_else(|| new_wide_ref.push(mapped, dst))
-                            } else {
-                                word
-                            };
-                            unsafe {
-                                dst_nodes_base.add(dst).write(new_word);
-                            }
-                        }
+                        // SAFETY: `src` holds `s_len` nodes, and every
+                        // destination is written once.
+                        unsafe {
+                            remap_ref.copy_nodes(
+                                s_start, s_len, src, dst_nodes_base, old_wide, new_wide_ref,
+                            )
+                        };
                     }
                     evict_wave((s_hi << SUB_BITS).min(n), &mut old_evict, &mut q_evict);
                 }
@@ -1922,9 +1944,6 @@ impl Arena {
                         let evict_wave = &evict_wave;
                         scope.spawn(move || {
                             let dst_base = dst_addr as *mut u64;
-                            let map_id = |id: ExprId| -> ExprId { remap_ref.map_id(id) };
-                            let bits_ptr = remap_ref.bits.as_ptr();
-                            let cum_ptr = remap_ref.cum.as_ptr();
                             let mut old_evict = 0usize;
                             let mut q_evict = 0usize;
                             for w in 0..num_waves {
@@ -1943,49 +1962,13 @@ impl Arena {
                                     let src = unsafe {
                                         (*(src_ptrs_addr as *const *const u64).add(c)).add(c_off)
                                     };
-                                    let mut next_p = unsafe { *cum_ptr.add(s_start >> 6) } as usize;
-                                    let mut next_q = p_aligned + (s_start - next_p);
-                                    for off in 0..s_len {
-                                        let bword = unsafe { *bits_ptr.add((s_start + off) >> 6) };
-                                        let dst = if ((bword >> (off & 63)) & 1) != 0 {
-                                            let d = next_p;
-                                            next_p += 1;
-                                            d
-                                        } else {
-                                            let d = next_q;
-                                            next_q += 1;
-                                            d
-                                        };
-                                        let word = unsafe { *src.add(off) };
-                                        let tag = word >> 62;
-                                        let new_word = if tag < 3 {
-                                            let a_old = ((word >> 31) & ID_MASK) as usize - 1;
-                                            let b_old = (word & ID_MASK) as usize - 1;
-                                            let a_new = u64::from(remap_ref.map_raw(a_old));
-                                            let b_new = u64::from(remap_ref.map_raw(b_old));
-                                            (tag << 62) | (a_new << 31) | b_new
-                                        } else if super::packed::is_wide(word) {
-                                            let mapped = match unpack(word, old_wide) {
-                                                Node::Let(a, b, c) => {
-                                                    Node::Let(map_id(a), map_id(b), map_id(c))
-                                                }
-                                                Node::Proj(nm, k, x) => {
-                                                    Node::Proj(nm, k, map_id(x))
-                                                }
-                                                Node::App(a, b) => Node::App(map_id(a), map_id(b)),
-                                                Node::Lam(a, b) => Node::Lam(map_id(a), map_id(b)),
-                                                Node::Pi(a, b) => Node::Pi(map_id(a), map_id(b)),
-                                                other => other,
-                                            };
-                                            pack(mapped)
-                                                .unwrap_or_else(|| new_wide_ref.push(mapped, dst))
-                                        } else {
-                                            word
-                                        };
-                                        unsafe {
-                                            dst_base.add(dst).write(new_word);
-                                        }
-                                    }
+                                    // SAFETY: as in the serial loop; threads
+                                    // take disjoint tiles.
+                                    unsafe {
+                                        remap_ref.copy_nodes(
+                                            s_start, s_len, src, dst_base, old_wide, new_wide_ref,
+                                        )
+                                    };
                                 }
                                 barrier.wait();
                                 if tid == 0 {
