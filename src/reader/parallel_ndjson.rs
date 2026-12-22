@@ -1418,6 +1418,81 @@ unsafe fn try_parse_name_hot(
     }
 }
 
+/// A constant, `{"const":{"name":<n>,"us":[<u>,...]},"ie":<id>}` with at most
+/// four levels, on a line of its own; as [`try_parse_name_hot`].
+#[inline(always)]
+unsafe fn try_parse_const_hot(
+    base: *const u8,
+    pos: &mut usize,
+    cursor: &mut ArenaSeqCursor,
+    id_ascii: &IdAscii,
+    out: &mut ChunkScanResult,
+) -> std::result::Result<bool, ()> {
+    debug_assert_eq!(id_ascii.val as usize, cursor.index());
+    let read = |p: usize| unsafe { (base.add(p) as *const u64).read_unaligned() };
+    let start = *pos;
+    if read(start) != u64::from_ne_bytes(*b"{\"const\"")
+        || read(start + 8) != u64::from_ne_bytes(*b":{\"name\"")
+        || unsafe { *base.add(start + 16) } != b':'
+    {
+        return Ok(false);
+    }
+    // From here on at most 5 numbers of 10 bytes and 27 other bytes are
+    // passed before the last read of 8.
+    let mut p = start + 17;
+    let Some(name) = (unsafe { parse_u32_hot(base, &mut p) }) else { return Ok(false) };
+    if read(p) & 0x00FF_FFFF_FFFF_FFFF != u64::from_ne_bytes(*b",\"us\":[\0") {
+        return Ok(false);
+    }
+    p += 7;
+    let us_start = out.us_pool.len();
+    let mut us = [0u32; 4];
+    let mut count = 0;
+    if unsafe { *base.add(p) } != b']' {
+        loop {
+            if count == us.len() {
+                return Ok(false);
+            }
+            let Some(u) = (unsafe { parse_u32_hot(base, &mut p) }) else { return Ok(false) };
+            us[count] = u;
+            count += 1;
+            match unsafe { *base.add(p) } {
+                b',' => p += 1,
+                b']' => break,
+                _ => return Ok(false),
+            }
+        }
+    }
+    if read(p) != u64::from_ne_bytes(*b"]},\"ie\":") {
+        return Ok(false);
+    }
+    p += 8;
+    if !unsafe { id_ascii.matches(base, p) } {
+        return Ok(false);
+    }
+    p += id_ascii.len;
+    if unsafe { (base.add(p) as *const u16).read_unaligned() } != u16::from_ne_bytes(*b"}\n") {
+        return Ok(false);
+    }
+    let id = id_ascii.val;
+    let us_off = u32::try_from(us_start).map_err(|_| ())?;
+    push_ie_direct!(cursor, id, Node::ErasedProof);
+    out.us_pool.extend_from_slice(&us);
+    out.us_pool.truncate(us_start + count);
+    out.patches.push(NodePatch {
+        ie: id,
+        kind: PatchKind::Const {
+            name,
+            us_off,
+            us_len: count as u16,
+            in_lim: out.in_cursor,
+            il_lim: if out.first_il.is_some() { out.last_il + 1 } else { 0 },
+        },
+    });
+    *pos = p + 2;
+    Ok(true)
+}
+
 /// Out-of-line warm handler for the remaining ~11.8% lines (`in`, `const`,
 /// `thm`, `def`, `proj`, `sort`, `letE`, and general fallback). Marked
 /// `#[inline(never)]` so its state never causes register spills in the 88.2%
@@ -2180,6 +2255,14 @@ fn scan_slice_direct(
                     try_parse_name_hot(base, &mut pos, raw_names, worker_id, name_bytes, out)
                 } {
                     Ok(true) => continue,
+                    Err(()) => return false,
+                    Ok(false) => {}
+                }
+                match unsafe { try_parse_const_hot(base, &mut pos, cursor, &id_ascii, out) } {
+                    Ok(true) => {
+                        id_ascii.bump();
+                        continue;
+                    }
                     Err(()) => return false,
                     Ok(false) => {}
                 }
@@ -3858,6 +3941,28 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    fn empty_result() -> ChunkScanResult {
+        ChunkScanResult {
+            ok: true,
+            line_start: 0,
+            line_count: 0,
+            start_line: 0,
+            start_ie: 0,
+            start_in: 7,
+            start_il: 0,
+            in_cursor: 7,
+            in_end: 9,
+            first_il: None,
+            last_il: 0,
+            patches: Vec::new(),
+            us_pool: Vec::new(),
+            str_bytes: Vec::new(),
+            levels: Vec::new(),
+            decls: Vec::new(),
+            decl_lp_pool: Vec::new(),
+        }
+    }
+
     /// The fast path of name records gives what the general one gives.
     #[test]
     fn name_records_are_read_alike() {
@@ -3877,25 +3982,6 @@ mod tests {
         }
         records.push(r#"{"in":7,"str":{"pre":3,"str":"x"},"x":1}"#.into());
         records.push(r#"{"ie":7,"sort":3}"#.into());
-        let result = || ChunkScanResult {
-            ok: true,
-            line_start: 0,
-            line_count: 0,
-            start_line: 0,
-            start_ie: 0,
-            start_in: 7,
-            start_il: 0,
-            in_cursor: 7,
-            in_end: 9,
-            first_il: None,
-            last_il: 0,
-            patches: Vec::new(),
-            us_pool: Vec::new(),
-            str_bytes: Vec::new(),
-            levels: Vec::new(),
-            decls: Vec::new(),
-            decl_lp_pool: Vec::new(),
-        };
         let nodes = crate::arena::interner::TempNodeSlab::new(1);
         let mut taken = 0;
         for record in records {
@@ -3903,7 +3989,7 @@ mod tests {
             let (buf, end) = (line.as_bytes(), record.len() + 1);
             let run = |fast: bool| {
                 let names = RawNameSlab::alloc(9).unwrap();
-                let (mut pos, mut bytes, mut out) = (0, b"before".to_vec(), result());
+                let (mut pos, mut bytes, mut out) = (0, b"before".to_vec(), empty_result());
                 let done = if fast {
                     unsafe { try_parse_name_hot(buf.as_ptr(), &mut pos, &names, 5, &mut bytes, &mut out) }
                 } else {
@@ -3930,6 +4016,65 @@ mod tests {
         }
         #[cfg(target_arch = "x86_64")]
         assert!(taken > 80, "{taken}");
+    }
+
+    /// The fast path of constants gives what the general one gives.
+    #[test]
+    fn constant_records_are_read_alike() {
+        let mut records = Vec::new();
+        for us in ["", "0", "5,6", "1,2,3,4", "4294967295,1234567890,99999999,1", "1,2,3,4,5"] {
+            for id in ["7", "8", "6", "07", "71"] {
+                records.push(format!(r#"{{"const":{{"name":3,"us":[{us}]}},"ie":{id}}}"#));
+            }
+        }
+        for us in [",", "1,", "01", "1 ", "4294967296"] {
+            records.push(format!(r#"{{"const":{{"name":3,"us":[{us}]}},"ie":7}}"#));
+        }
+        for name in ["0", "4294967295", "4294967296", "x", ""] {
+            records.push(format!(r#"{{"const":{{"name":{name},"us":[1]}},"ie":7}}"#));
+        }
+        records.push(r#"{"const":{"name":3,"us":[1]},"ie":7} "#.into());
+        let nodes = TempNodeSlab::new(9);
+        let mut taken = 0;
+        for record in records {
+            let line = format!("{record}\n{}", " ".repeat(200));
+            let (buf, end) = (line.as_bytes(), record.len() + 1);
+            let run = |fast: bool| {
+                let names = RawNameSlab::alloc(9).unwrap();
+                let mut cursor = nodes.writer().seq_cursor(7, 9);
+                let (mut pos, mut out) = (0, empty_result());
+                out.us_pool.push(9);
+                let done = if fast {
+                    let id = IdAscii::new(7);
+                    unsafe { try_parse_const_hot(buf.as_ptr(), &mut pos, &mut cursor, &id, &mut out) }
+                } else {
+                    let (pool, bytes) = (&mut Vec::new(), &mut Vec::new());
+                    parse_non_pure_streaming(
+                        buf, &mut pos, end, 0, pool, &mut cursor, &names, 5, bytes, &mut out,
+                    )
+                    .map(|()| true)
+                };
+                let patches: Vec<_> = out
+                    .patches
+                    .iter()
+                    .map(|p| match p.kind {
+                        PatchKind::Const { name, us_off, us_len, in_lim, il_lim } => {
+                            (p.ie, name, us_off, us_len, in_lim, il_lim)
+                        }
+                        _ => panic!("no constant"),
+                    })
+                    .collect();
+                (done, pos, cursor.index(), patches, out.us_pool)
+            };
+            let fast = run(true);
+            if fast.0 == Ok(false) {
+                assert!(fast.3.is_empty() && fast.4 == [9], "{record}");
+            } else {
+                taken += 1;
+                assert_eq!(fast, run(false), "{record}");
+            }
+        }
+        assert_eq!(taken, 7);
     }
 
     #[test]
