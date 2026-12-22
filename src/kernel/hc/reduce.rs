@@ -6,6 +6,8 @@ use crate::kernel::natural::arithmetic::{self, NatOp, NatResult, NatValue};
 
 /// Theorems unfolded in a row to expose a recursor's major premise.
 const THEOREM_UNFOLD_LIMIT: u32 = 1 << 12;
+/// Definitions unfolded in a row to find the constructor of one field.
+const FIELD_UNFOLD_LIMIT: u32 = 64;
 
 impl Kernel {
     /// Apply the source body `e` (under `env`) to arguments, passing over
@@ -103,68 +105,134 @@ impl Kernel {
         self.h_start()?;
         let v = match self.h_node(t) {
             Let(_, _, b) => self.h_core(b)?,
-            Proj(n, i, x) => {
-                let a = self.h_whnf(x)?;
-                if self.format_v32 {
-                    let names = self.hc_names();
-                    match self.h_node(a) {
-                        Str(s) => {
-                            if n == names.string
-                                && i == 0
-                                && self.fast_const(names.byte_array).is_some()
-                            {
-                                hc_count!(Counter::Proj);
-                                self.h_v(ByteArray(ByteArrayLit::new(s.as_str().as_bytes())))
-                            } else {
-                                t
-                            }
-                        }
-                        ByteArray(ba) => {
-                            if n == names.byte_array && i == 0 {
-                                hc_count!(Counter::Proj);
-                                let data = self.h_byte_array_data(ba)?;
-                                self.h_core(data)?
-                            } else {
-                                t
-                            }
-                        }
-                        _ => match self.h_node(self.h_head(a)) {
-                            Const(k, _) => match self.h_ctor(k) {
-                                Some(c) => {
-                                    let Some(&field) = self.h_slice(a).get((c.params + i) as usize) else {
-                                        stop!()
-                                    };
-                                    hc_count!(Counter::Proj);
-                                    self.h_core(field)?
-                                }
-                                None => t,
-                            },
-                            _ => t,
-                        },
-                    }
-                } else {
-                    let a = self.h_expand_literal(a)?;
-                    match self.h_node(self.h_head(a)) {
-                        Const(k, _) => match self.h_ctor(k) {
-                            Some(c) => {
-                                let Some(&field) = self.h_slice(a).get((c.params + i) as usize) else {
-                                    stop!()
-                                };
-                                hc_count!(Counter::Proj);
-                                self.h_core(field)?
-                            }
-                            None => t,
-                        },
-                        _ => t,
-                    }
-                }
-            }
+            Proj(n, i, x) => match self.h_read_field(x, i)? {
+                Some(field) => self.h_core(field)?,
+                None => self.h_reduce_proj(t, n, i, x)?,
+            },
             App(..) => self.h_reduce_app(t)?,
             _ => t,
         };
         self.h_finish();
         self.h_set_core(t, v);
         Ok(v)
+    }
+
+    /// Projection `t`, field `i` of `x`, from the weak head normal form of `x`.
+    fn h_reduce_proj(&mut self, t: V, n: Name, i: u32, x: V) -> R<V> {
+        let a = self.h_whnf(x)?;
+        Ok(if self.format_v32 {
+            let names = self.hc_names();
+            match self.h_node(a) {
+                Str(s) => {
+                    if n == names.string
+                        && i == 0
+                        && self.fast_const(names.byte_array).is_some()
+                    {
+                        hc_count!(Counter::Proj);
+                        self.h_v(ByteArray(ByteArrayLit::new(s.as_str().as_bytes())))
+                    } else {
+                        t
+                    }
+                }
+                ByteArray(ba) => {
+                    if n == names.byte_array && i == 0 {
+                        hc_count!(Counter::Proj);
+                        let data = self.h_byte_array_data(ba)?;
+                        self.h_core(data)?
+                    } else {
+                        t
+                    }
+                }
+                _ => match self.h_node(self.h_head(a)) {
+                    Const(k, _) => match self.h_ctor(k) {
+                        Some(c) => {
+                            let Some(&field) = self.h_slice(a).get((c.params + i) as usize) else {
+                                stop!()
+                            };
+                            hc_count!(Counter::Proj);
+                            self.h_core(field)?
+                        }
+                        None => t,
+                    },
+                    _ => t,
+                },
+            }
+        } else {
+            let a = self.h_expand_literal(a)?;
+            match self.h_node(self.h_head(a)) {
+                Const(k, _) => match self.h_ctor(k) {
+                    Some(c) => {
+                        let Some(&field) = self.h_slice(a).get((c.params + i) as usize) else {
+                            stop!()
+                        };
+                        hc_count!(Counter::Proj);
+                        self.h_core(field)?
+                    }
+                    None => t,
+                },
+                _ => t,
+            }
+        })
+    }
+
+    /// Field `i` of the structure `x`, if unfolding `x` leads to a definition
+    /// that is a constructor application: the other fields are not evaluated,
+    /// as they would be for the weak head normal form of `x`.
+    fn h_read_field(&mut self, x: V, i: u32) -> R<Option<V>> {
+        let mut v = x;
+        for _ in 0..FIELD_UNFOLD_LIMIT {
+            if self.h_memo_wh(v) != 0 {
+                break;
+            }
+            v = self.h_core(v)?;
+            let (head, start, n) = match self.h_node(v) {
+                App(f, start, n) => (f, start as usize, n as usize),
+                _ => (v, 0, 0),
+            };
+            let Const(k, us) = self.h_node(head) else { break };
+            let Some((value, params, _)) = self.h_unfoldable(k) else { break };
+            if params.len() != us.len()
+                || self.fast_const(k).is_none_or(|fc| fc.native_op.is_some())
+            {
+                break;
+            }
+            let mut body = value;
+            let mut bound = 0;
+            while bound < n
+                && let Some((_, b)) = self.arena.lam(body)
+            {
+                body = b;
+                bound += 1;
+            }
+            if bound == n {
+                let (mut f, mut len) = (body, 0);
+                while let Some((g, _)) = self.arena.app(f) {
+                    f = g;
+                    len += 1;
+                }
+                if len > 0
+                    && let Some((c, _)) = crate::arena::packed::as_const(self.arena.word(f))
+                    && let Some(c) = self.h_ctor(c)
+                    && len == c.params + c.fields
+                    && i < c.fields
+                {
+                    let mut f = body;
+                    for _ in 0..c.fields - 1 - i {
+                        f = self.arena.app(f).unwrap().0;
+                    }
+                    let field = self.arena.app(f).unwrap().1;
+                    hc_count!(Counter::Unfold);
+                    let root = self.h_root(params, us);
+                    return Ok(Some(self.h_eval_with_args_range(root, start, start + n, field)?));
+                }
+            }
+            let next = self.h_delta(v, "whnf")?;
+            if next == v {
+                break;
+            }
+            v = next;
+        }
+        Ok(None)
     }
 
     fn h_reduce_app(&mut self, t: V) -> R<V> {
