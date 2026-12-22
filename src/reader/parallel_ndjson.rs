@@ -1298,6 +1298,109 @@ fn try_parse_pure_expr(
     Ok(false)
 }
 
+/// A name record, `{"in":<id>,"str":{"pre":<p>,"str":"<text>"}}` or
+/// `{"in":<id>,"num":{"i":<n>,"pre":<p>}}`, on a line of its own. `Ok(false)`
+/// leaves every other shape, and text that is escaped, not ASCII or of 64 bytes
+/// and more, to [`parse_non_pure_streaming`]. Caller guarantees 128 readable
+/// bytes from `*pos`.
+#[inline(always)]
+#[cfg_attr(target_arch = "x86_64", allow(unused_unsafe))]
+unsafe fn try_parse_name_hot(
+    base: *const u8,
+    pos: &mut usize,
+    raw_names: &RawNameSlab,
+    worker_id: u32,
+    name_bytes: &mut Vec<u8>,
+    out: &mut ChunkScanResult,
+) -> std::result::Result<bool, ()> {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the text starts at most 48 bytes after `*pos`, as a number takes
+    // at most 10, and at most 64 of it are read: all within the 128 bytes.
+    unsafe {
+        use std::arch::x86_64::*;
+        const LOW6: u64 = 0x0000_FFFF_FFFF_FFFF;
+        let read = |p: usize| (base.add(p) as *const u64).read_unaligned();
+        let start = *pos;
+        if read(start) & LOW6 != u64::from_ne_bytes(*b"{\"in\":\0\0") {
+            return Ok(false);
+        }
+        let mut p = start + 6;
+        let Some(id) = parse_u32_hot(base, &mut p) else { return Ok(false) };
+        let kind = read(p);
+        if kind == u64::from_ne_bytes(*b",\"str\":{") {
+            if read(p + 6) != u64::from_ne_bytes(*b":{\"pre\":") {
+                return Ok(false);
+            }
+            p += 14;
+            let Some(pre) = parse_u32_hot(base, &mut p) else { return Ok(false) };
+            if read(p) != u64::from_ne_bytes(*b",\"str\":\"") {
+                return Ok(false);
+            }
+            p += 8;
+            name_bytes.reserve(64);
+            let off = name_bytes.len();
+            let to = name_bytes.as_mut_ptr().add(off);
+            let mut len = 0usize;
+            loop {
+                let text = _mm_loadu_si128(base.add(p + len) as *const __m128i);
+                _mm_storeu_si128(to.add(len) as *mut __m128i, text);
+                // Signed: bytes from 0x80 are below a space too.
+                let special = _mm_or_si128(
+                    _mm_cmplt_epi8(text, _mm_set1_epi8(0x20)),
+                    _mm_or_si128(
+                        _mm_cmpeq_epi8(text, _mm_set1_epi8(b'"' as i8)),
+                        _mm_cmpeq_epi8(text, _mm_set1_epi8(b'\\' as i8)),
+                    ),
+                );
+                let special = _mm_movemask_epi8(special) as u32;
+                if special != 0 {
+                    len += special.trailing_zeros() as usize;
+                    break;
+                }
+                len += 16;
+                if len == 64 {
+                    return Ok(false);
+                }
+            }
+            p += len;
+            if (base.add(p) as *const u32).read_unaligned() != u32::from_ne_bytes(*b"\"}}\n") {
+                return Ok(false);
+            }
+            let start = u32::try_from(off).map_err(|_| ())?;
+            push_in_direct!(raw_names, out, id, pre, start, len as u32, worker_id);
+            // Reserved and written above.
+            name_bytes.set_len(off + len);
+            *pos = p + 4;
+            return Ok(true);
+        }
+        if kind == u64::from_ne_bytes(*b",\"num\":{")
+            && (base.add(p + 8) as *const u32).read_unaligned() == u32::from_ne_bytes(*b"\"i\":")
+        {
+            p += 12;
+            let Some(num) = parse_u32_hot(base, &mut p) else { return Ok(false) };
+            if read(p) & 0x00FF_FFFF_FFFF_FFFF != u64::from_ne_bytes(*b",\"pre\":\0") {
+                return Ok(false);
+            }
+            p += 7;
+            let Some(pre) = parse_u32_hot(base, &mut p) else { return Ok(false) };
+            if (base.add(p) as *const u32).read_unaligned() & 0x00FF_FFFF
+                != u32::from_ne_bytes(*b"}}\n\0")
+            {
+                return Ok(false);
+            }
+            push_in_direct!(raw_names, out, id, pre, num, u32::MAX, 0);
+            *pos = p + 3;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (base, pos, raw_names, worker_id, name_bytes, out);
+        Ok(false)
+    }
+}
+
 /// Out-of-line warm handler for the remaining ~11.8% lines (`in`, `const`,
 /// `thm`, `def`, `proj`, `sort`, `letE`, and general fallback). Marked
 /// `#[inline(never)]` so its state never causes register spills in the 88.2%
@@ -2056,6 +2159,13 @@ fn scan_slice_direct(
             Ok(true) => continue,
             Err(()) => return false,
             Ok(false) => {
+                match unsafe {
+                    try_parse_name_hot(base, &mut pos, raw_names, worker_id, name_bytes, out)
+                } {
+                    Ok(true) => continue,
+                    Err(()) => return false,
+                    Ok(false) => {}
+                }
                 out.line_start = base_off + pos as u64;
                 if parse_non_pure_streaming(
                     buf,
@@ -3729,6 +3839,80 @@ mod tests {
         let res = load_parallel_file(&file, len, &mut kernel, 2).unwrap();
         assert!(res.is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    /// The fast path of name records gives what the general one gives.
+    #[test]
+    fn name_records_are_read_alike() {
+        let mut records = Vec::new();
+        for len in 0..70 {
+            records.push(format!(r#"{{"in":7,"str":{{"pre":3,"str":"{}"}}}}"#, "x".repeat(len)));
+        }
+        for text in ["a b", "\u{7f}", "\u{3b1}", "xxxxxxxxxxxxxxxxxxxx\u{3b1}", r"a\n", r#"\""#, "\u{1}"] {
+            records.push(format!(r#"{{"in":7,"str":{{"pre":0,"str":"{text}"}}}}"#));
+        }
+        for (id, pre) in [("7", "7"), ("8", "0"), ("6", "0"), ("07", "0"), ("7", "00"), ("7", "4294967296"), ("0", "0")] {
+            records.push(format!(r#"{{"in":{id},"str":{{"pre":{pre},"str":"x"}}}}"#));
+            for num in ["0", "12", "99999999", "123456789", "4294967295", "4294967296", "01"] {
+                records.push(format!(r#"{{"in":{id},"num":{{"i":{num},"pre":{pre}}}}}"#));
+                records.push(format!(r#"{{"in":7,"num":{{"i":{num},"pre":4}}}}"#));
+            }
+        }
+        records.push(r#"{"in":7,"str":{"pre":3,"str":"x"},"x":1}"#.into());
+        records.push(r#"{"ie":7,"sort":3}"#.into());
+        let result = || ChunkScanResult {
+            ok: true,
+            line_start: 0,
+            line_count: 0,
+            start_line: 0,
+            start_ie: 0,
+            start_in: 7,
+            start_il: 0,
+            in_cursor: 7,
+            in_end: 9,
+            first_il: None,
+            last_il: 0,
+            patches: Vec::new(),
+            us_pool: Vec::new(),
+            str_bytes: Vec::new(),
+            levels: Vec::new(),
+            decls: Vec::new(),
+            decl_lp_pool: Vec::new(),
+        };
+        let nodes = crate::arena::interner::TempNodeSlab::new(1);
+        let mut taken = 0;
+        for record in records {
+            let line = format!("{record}\n{}", " ".repeat(200));
+            let (buf, end) = (line.as_bytes(), record.len() + 1);
+            let run = |fast: bool| {
+                let names = RawNameSlab::alloc(9).unwrap();
+                let (mut pos, mut bytes, mut out) = (0, b"before".to_vec(), result());
+                let done = if fast {
+                    unsafe { try_parse_name_hot(buf.as_ptr(), &mut pos, &names, 5, &mut bytes, &mut out) }
+                } else {
+                    let mut cursor = nodes.writer().seq_cursor(0, 0);
+                    let (pool, bytes) = (&mut Vec::new(), &mut bytes);
+                    parse_non_pure_streaming(
+                        buf, &mut pos, end, 0, pool, &mut cursor, &names, 5, bytes, &mut out,
+                    )
+                    .map(|()| true)
+                };
+                let name = names.as_slice()[7];
+                let name = (name.parent, name.off_or_num, name.len, name.slab);
+                (done, pos, bytes, out.in_cursor, name)
+            };
+            let fast = run(true);
+            if fast.0 != Ok(false) {
+                taken += 1;
+                let general = run(false);
+                assert_eq!(fast.0, general.0, "{record}");
+                if fast.0.is_ok() {
+                    assert_eq!(fast, general, "{record}");
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        assert!(taken > 80, "{taken}");
     }
 
     #[test]
