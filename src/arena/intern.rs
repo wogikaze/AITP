@@ -498,9 +498,14 @@ impl<S: Copy + Eq + Hash> SharedLayer<S> {
     pub(crate) fn new(base_len: u32) -> Self {
         Self {
             base_len,
-            chunks: (0..LAYER_CHUNKS)
-                .map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
-                .collect(),
+            // Memory allocated zeroed is not touched before its chunks are
+            // used.
+            // SAFETY: an `AtomicPtr` has the layout of a `usize`, and zero is
+            // the null pointer.
+            chunks: unsafe {
+                let zeros = Box::into_raw(vec![0usize; LAYER_CHUNKS].into_boxed_slice());
+                Box::from_raw(zeros as *mut [std::sync::atomic::AtomicPtr<S>])
+            },
             inner: std::sync::Mutex::new(LayerInner {
                 ids: HashMap::default(),
                 len: 0,
@@ -514,9 +519,21 @@ impl<S: Copy + Eq + Hash> SharedLayer<S> {
     where
         S: std::borrow::Borrow<Q>,
     {
+        self.intern_new(probe, make).0
+    }
+
+    /// [`Self::intern`], and whether this call added the entry.
+    pub(crate) fn intern_new<Q: ?Sized + Eq + Hash>(
+        &self,
+        probe: &Q,
+        make: impl FnOnce() -> S,
+    ) -> (u32, bool)
+    where
+        S: std::borrow::Borrow<Q>,
+    {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = inner.ids.get(probe) {
-            return id;
+            return (id, false);
         }
         let index = inner.len as usize;
         let chunk = index >> LAYER_CHUNK_BITS;
@@ -535,7 +552,7 @@ impl<S: Copy + Eq + Hash> SharedLayer<S> {
         inner.len += 1;
         inner.ids.insert(value, id);
         crate::diag::count(crate::diag::Counter::LevelsCreated);
-        id
+        (id, true)
     }
 
     /// The entry of a handle this layer gave out.

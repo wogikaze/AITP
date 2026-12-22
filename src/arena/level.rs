@@ -111,9 +111,22 @@ impl LevelTable {
         self.base_len + self.nodes.len() as u32
     }
 
+    /// Whether an operand of `node` belongs to this layer: then `node` is
+    /// not in the base either, whose levels are built from its own.
+    #[inline]
+    fn has_layer_operand(&self, node: &LevelNode) -> bool {
+        let here = |u: &Univ| (u.0 & INDEX_MASK) >= self.base_len;
+        match node {
+            LevelNode::Zero | LevelNode::Param(_) => false,
+            LevelNode::Succ(a) => here(a),
+            LevelNode::Max(a, b) | LevelNode::Imax(a, b) => here(a) || here(b),
+        }
+    }
+
     #[inline]
     fn find(&self, node: &LevelNode) -> Option<u32> {
         if let Some(base) = &self.base
+            && !self.has_layer_operand(node)
             && let Some(id) = base.find(node)
         {
             return Some(id);
@@ -126,8 +139,12 @@ impl LevelTable {
             return id;
         }
         if let Some(shared) = &self.shared {
-            let id = shared.intern(&node, || node);
-            self.ids.insert(node, id);
+            let (id, new) = shared.intern_new(&node, || node);
+            // A level made here is remembered by the caller already; only
+            // one asked for again is worth an entry of this thread's own.
+            if !new {
+                self.ids.insert(node, id);
+            }
             return id;
         }
         crate::diag::count(crate::diag::Counter::LevelsCreated);
@@ -273,6 +290,55 @@ thread_local! {
         const { std::cell::Cell::new((std::ptr::null(), 0)) };
 }
 
+/// A `succ`, `max` or `imax` made before: operands (`b` is zero for `succ`),
+/// operator (never zero) and raw result.
+#[derive(Clone, Copy)]
+struct Made {
+    a: u32,
+    b: u32,
+    op: u32,
+    level: u32,
+}
+
+const OP_SUCC: u32 = 1;
+const OP_MAX: u32 = 2;
+const OP_IMAX: u32 = 3;
+const MADE_BITS: u32 = 9;
+
+thread_local! {
+    /// The levels this thread made last, by operator and operands, in front
+    /// of the tables: a check makes the sorts of the same few binders over
+    /// and over. Emptied with the tables, whose numbers the entries hold.
+    static MADE: [std::cell::Cell<Made>; 1 << MADE_BITS] = const {
+        [const { std::cell::Cell::new(Made { a: 0, b: 0, op: 0, level: 0 }) }; 1 << MADE_BITS]
+    };
+}
+
+fn forget_made() {
+    MADE.with(|made| {
+        for entry in made {
+            entry.set(Made { a: 0, b: 0, op: 0, level: 0 });
+        }
+    });
+}
+
+/// The level `node`, which applies `op` to levels of raw values `a` and `b`.
+#[inline]
+fn make(op: u32, a: u32, b: u32, node: LevelNode) -> Univ {
+    let key = (u64::from(a) << 32 | u64::from(b)).wrapping_add(u64::from(op));
+    let at = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - MADE_BITS)) as usize;
+    MADE.with(|made| {
+        let entry = made[at].get();
+        if entry.a == a && entry.b == b && entry.op == op {
+            return Univ(entry.level);
+        }
+        let id = LEVEL_NODES.with(|t| t.borrow_mut().intern(node));
+        let level = id | ((a | b) & PARAM_BIT);
+        made[at].set(Made { a, b, op, level });
+        Univ(level)
+    })
+}
+
 /// An interned universe level (4 bytes, `Copy`, `!needs_drop`).
 /// Bit 31 is set iff this level contains any `LevelNode::Param`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -332,8 +398,7 @@ impl Univ {
         if a == Self::ZERO {
             return Self::ONE;
         }
-        let id = LEVEL_NODES.with(|t| t.borrow_mut().intern(LevelNode::Succ(a)));
-        Self(id | (a.0 & PARAM_BIT))
+        make(OP_SUCC, a.0, 0, LevelNode::Succ(a))
     }
 
     #[inline]
@@ -350,8 +415,7 @@ impl Univ {
         } else if a.is_zero() {
             b
         } else {
-            let id = LEVEL_NODES.with(|t| t.borrow_mut().intern(LevelNode::Max(a, b)));
-            Self(id | ((a.0 | b.0) & PARAM_BIT))
+            make(OP_MAX, a.0, b.0, LevelNode::Max(a, b))
         }
     }
 
@@ -363,8 +427,7 @@ impl Univ {
         } else if a == b || a.is_zero() {
             b
         } else {
-            let id = LEVEL_NODES.with(|t| t.borrow_mut().intern(LevelNode::Imax(a, b)));
-            Self(id | ((a.0 | b.0) & PARAM_BIT))
+            make(OP_IMAX, a.0, b.0, LevelNode::Imax(a, b))
         }
     }
 
@@ -557,6 +620,7 @@ impl std::fmt::Debug for Levels {
 pub(crate) type FrozenLevels = (Arc<LevelTable>, Arc<LevelListTable>);
 
 pub(crate) fn freeze_levels() -> FrozenLevels {
+    forget_made();
     BASE_LEVEL_NODES.set((std::ptr::null(), 0));
     BASE_LEVEL_LISTS.set((std::ptr::null(), 0));
     let nodes = LEVEL_NODES.with(|t| {
@@ -603,6 +667,7 @@ pub(crate) fn freeze_levels() -> FrozenLevels {
 }
 
 pub(crate) fn adopt_levels((nodes, lists): FrozenLevels) {
+    forget_made();
     BASE_LEVEL_NODES.set((std::ptr::null(), 0));
     BASE_LEVEL_LISTS.set((std::ptr::null(), 0));
     let nodes_flat = if nodes.base.is_none() {
