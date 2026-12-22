@@ -31,18 +31,31 @@ pub(crate) fn compact_min_nodes() -> usize {
     *MIN.get_or_init(|| {
         if std::env::var("AITP_COMPACT_FORCE").is_ok_and(|v| v == "1") {
             1_000_000
-        } else if ONE_WORKER.load(Ordering::Relaxed) {
-            64_000_000
+        } else if one_worker() {
+            usize::MAX
         } else {
             8_000_000
         }
     })
 }
 
-/// Whether the export is loaded and checked with one worker. Its heap exists
-/// once, which leaves room for the whole arena of a larger input, and
-/// splitting that costs 5 % of the instructions.
+/// The size from which one worker keeps the arena in a temporary file.
+const ONE_WORKER_FILE_NODES: usize = 1_000_000;
+
+/// Whether the export is loaded and checked with one worker. Splitting the
+/// arena costs 5 % of the instructions, so one worker leaves it whole and in
+/// a file ([`file_slab`]): what lies behind the declaration being checked
+/// is evicted, and what is read again comes back with a page fault.
 static ONE_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn one_worker() -> bool {
+    ONE_WORKER.load(Ordering::Relaxed)
+}
+
+/// Number of nodes from which the arena is kept in a temporary file.
+fn file_min_nodes() -> usize {
+    if one_worker() { ONE_WORKER_FILE_NODES } else { compact_min_nodes() }
+}
 
 /// Tell [`compact_min_nodes`] the number of workers, before its first use.
 pub(crate) fn set_workers(workers: usize) {
@@ -467,6 +480,9 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
         }
         off += len;
     }
+    if one_worker() {
+        limit_fault_around(ptr.cast(), bytes);
+    }
     Some(BulkSlab {
         ptr: ptr as *mut u8,
         bytes,
@@ -474,6 +490,34 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
         evictable: true,
         file_offset: 0,
     })
+}
+
+/// Make the mappings of a file slab small. A read fault on a file page also
+/// maps the cached pages around it, up to 64 KiB but only inside the mapping:
+/// one node read behind the checking window would bring back 16 pages, which
+/// was over half of the resident arena. Adjacent blocks with different read
+/// advice stay separate mappings; the advice itself has no effect here, since
+/// the pages are in the page cache.
+#[cfg(target_os = "linux")]
+fn limit_fault_around(ptr: *mut u8, bytes: usize) {
+    const MADV_RANDOM: i32 = 1;
+    /// Mappings per slab: two slabs stay well below the kernel's default
+    /// limit of 65,530 for a process.
+    const MAX_MAPPINGS: usize = 14_000;
+    const FAULT_AROUND: usize = 64 << 10;
+    let block = bytes.div_ceil(MAX_MAPPINGS).next_multiple_of(4096).max(8192);
+    if block >= FAULT_AROUND {
+        return;
+    }
+    let mut off = 0;
+    while off < bytes {
+        // SAFETY: the range lies inside the slab, and the advice does not
+        // change what the pages hold.
+        unsafe {
+            let _ = madvise(ptr.add(off).cast(), block.min(bytes - off), MADV_RANDOM);
+        }
+        off += 2 * block;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1431,7 +1475,7 @@ impl Arena {
         assert!(self.unindexed && self.base.is_none());
         let start = self.nodes.len;
         self.nodes
-            .prepare_extend(add, start + add >= compact_min_nodes());
+            .prepare_extend(add, start + add >= file_min_nodes());
         let (evict_base, evict_bytes) = self.file_evict_window();
         let writer = ArenaNodeWriter {
             ptrs: self.nodes.ptrs.as_ptr(),

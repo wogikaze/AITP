@@ -832,7 +832,9 @@ fn check_parallel_inner(
                         busy[..n_busy].sort_unstable();
                         let (ref mut evicted_floor, ref mut sweep_count) = *evicted_floor;
                         *sweep_count = sweep_count.wrapping_add(1);
-                        let full_sweep = if arena_total >= 100_000_000 {
+                        // One worker's arena is not split: what it reads
+                        // again lies among the proofs behind it.
+                        let full_sweep = if arena_total >= 100_000_000 || worker_count == 1 {
                             (*sweep_count & 3) == 0
                         } else {
                             (*sweep_count & 7) == 0
