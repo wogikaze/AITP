@@ -3,16 +3,13 @@
 //!
 //! `serde_json::Value` allocates a `BTreeMap` node and a `String` per key:
 //! on small exports that was a fifth of all instructions. This one keeps an
-//! object as a vector of pairs with the keys of the export format borrowed
-//! from a table.
+//! object as a vector of pairs with the keys of the export format numbered.
 //!
 //! [`from_slice`] decodes plain records itself: objects without duplicate
 //! keys, arrays, unescaped ASCII strings, unsigned 64-bit integers, `true`,
 //! `false` and `null`. Any other input goes through `serde_json`, which
 //! decides whether it is JSON at all and what it means, so both paths give
 //! the value `serde_json` would.
-
-use std::borrow::Cow;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Value {
@@ -29,14 +26,25 @@ pub(crate) enum Value {
 
 static NULL: Value = Value::Null;
 
-/// An object key: borrowed when the export format names it.
+/// An object key: its place in [`KEYS`] when the export format names it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Key(Cow<'static, str>);
+pub(crate) enum Key {
+    Known(u8),
+    Other(Box<str>),
+}
 
 impl Key {
-    #[inline]
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        match self {
+            Key::Known(at) => KEYS[*at as usize],
+            Key::Other(name) => name,
+        }
+    }
+}
+
+impl From<String> for Key {
+    fn from(name: String) -> Self {
+        known(name.as_bytes()).map_or_else(|| Key::Other(name.into_boxed_str()), Key::Known)
     }
 }
 
@@ -49,7 +57,7 @@ impl PartialEq<str> for Key {
 
 impl std::fmt::Display for Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
@@ -62,9 +70,18 @@ impl Map {
         self.0.len()
     }
 
-    #[inline]
+    /// Inlined for the number of a constant `key` to be a constant too.
+    #[inline(always)]
     pub(crate) fn get(&self, key: &str) -> Option<&Value> {
-        self.0.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| v)
+        match known(key.as_bytes()) {
+            Some(at) => self.get_known(at),
+            None => self.0.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| v),
+        }
+    }
+
+    #[inline(never)]
+    fn get_known(&self, at: u8) -> Option<&Value> {
+        self.0.iter().find(|(k, _)| matches!(k, Key::Known(k) if *k == at)).map(|(_, v)| v)
     }
 
     #[inline]
@@ -119,7 +136,7 @@ impl Value {
     }
 
     /// The member `key` of an object.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn get(&self, key: &str) -> Option<&Value> {
         self.as_object()?.get(key)
     }
@@ -129,7 +146,7 @@ impl Value {
 impl std::ops::Index<&str> for Value {
     type Output = Value;
 
-    #[inline]
+    #[inline(always)]
     fn index(&self, key: &str) -> &Value {
         self.get(key).unwrap_or(&NULL)
     }
@@ -157,59 +174,104 @@ impl From<serde_json::Value> for Value {
             }
             serde_json::Value::Object(map) => Value::Object(Map(map
                 .into_iter()
-                .map(|(k, v)| (Key(key(k.as_bytes()).unwrap_or(Cow::Owned(k))), Value::from(v)))
+                .map(|(k, v)| (Key::from(k), Value::from(v)))
                 .collect())),
         }
     }
 }
 
-/// The keys of lean4export records, to borrow instead of allocating.
-#[inline]
-fn key(bytes: &[u8]) -> Option<Cow<'static, str>> {
-    Some(Cow::Borrowed(match bytes {
-        b"all" => "all",
-        b"axiom" => "axiom",
-        b"cidx" => "cidx",
-        b"ctor" => "ctor",
-        b"ctors" => "ctors",
-        b"def" => "def",
-        b"hasEta" => "hasEta",
-        b"hasLargeElim" => "hasLargeElim",
-        b"hasProjections" => "hasProjections",
-        b"hints" => "hints",
-        b"ie" => "ie",
-        b"il" => "il",
-        b"in" => "in",
-        b"induct" => "induct",
-        b"inductive" => "inductive",
-        b"isImpredicative" => "isImpredicative",
-        b"isK" => "isK",
-        b"isRec" => "isRec",
-        b"isReflexive" => "isReflexive",
-        b"isUnsafe" => "isUnsafe",
-        b"k" => "k",
-        b"kind" => "kind",
-        b"levelParams" => "levelParams",
-        b"name" => "name",
-        b"nfields" => "nfields",
-        b"numFields" => "numFields",
-        b"numIndices" => "numIndices",
-        b"numMinors" => "numMinors",
-        b"numMotives" => "numMotives",
-        b"numNested" => "numNested",
-        b"numParams" => "numParams",
-        b"opaque" => "opaque",
-        b"quot" => "quot",
-        b"recs" => "recs",
-        b"rhs" => "rhs",
-        b"rules" => "rules",
-        b"safety" => "safety",
-        b"thm" => "thm",
-        b"type" => "type",
-        b"types" => "types",
-        b"value" => "value",
+/// The keys of lean4export records.
+const KEYS: [&str; 41] = [
+    "all",
+    "axiom",
+    "cidx",
+    "ctor",
+    "ctors",
+    "def",
+    "hasEta",
+    "hasLargeElim",
+    "hasProjections",
+    "hints",
+    "ie",
+    "il",
+    "in",
+    "induct",
+    "inductive",
+    "isImpredicative",
+    "isK",
+    "isRec",
+    "isReflexive",
+    "isUnsafe",
+    "k",
+    "kind",
+    "levelParams",
+    "name",
+    "nfields",
+    "numFields",
+    "numIndices",
+    "numMinors",
+    "numMotives",
+    "numNested",
+    "numParams",
+    "opaque",
+    "quot",
+    "recs",
+    "rhs",
+    "rules",
+    "safety",
+    "thm",
+    "type",
+    "types",
+    "value",
+];
+
+/// The place of a key in [`KEYS`].
+#[inline(always)]
+fn known(name: &[u8]) -> Option<u8> {
+    Some(match name {
+        b"all" => 0,
+        b"axiom" => 1,
+        b"cidx" => 2,
+        b"ctor" => 3,
+        b"ctors" => 4,
+        b"def" => 5,
+        b"hasEta" => 6,
+        b"hasLargeElim" => 7,
+        b"hasProjections" => 8,
+        b"hints" => 9,
+        b"ie" => 10,
+        b"il" => 11,
+        b"in" => 12,
+        b"induct" => 13,
+        b"inductive" => 14,
+        b"isImpredicative" => 15,
+        b"isK" => 16,
+        b"isRec" => 17,
+        b"isReflexive" => 18,
+        b"isUnsafe" => 19,
+        b"k" => 20,
+        b"kind" => 21,
+        b"levelParams" => 22,
+        b"name" => 23,
+        b"nfields" => 24,
+        b"numFields" => 25,
+        b"numIndices" => 26,
+        b"numMinors" => 27,
+        b"numMotives" => 28,
+        b"numNested" => 29,
+        b"numParams" => 30,
+        b"opaque" => 31,
+        b"quot" => 32,
+        b"recs" => 33,
+        b"rhs" => 34,
+        b"rules" => 35,
+        b"safety" => 36,
+        b"thm" => 37,
+        b"type" => 38,
+        b"types" => 39,
+        b"value" => 40,
         _ => return None,
-    }))
+    })
 }
 
 struct Parser<'a> {
@@ -218,22 +280,47 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
-    #[inline]
+    #[inline(always)]
     fn space(&mut self) {
+        if self.bytes.get(self.at).is_some_and(|&b| b > b' ') {
+            return;
+        }
         while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.bytes.get(self.at) {
             self.at += 1;
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn eat(&mut self, byte: u8) -> Option<()> {
         (self.bytes.get(self.at) == Some(&byte)).then(|| self.at += 1)
     }
 
     /// The bytes of a string without escapes, control or non-ASCII bytes.
+    #[inline]
     fn string(&mut self) -> Option<&[u8]> {
         self.eat(b'"')?;
         let start = self.at;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(chunk) = self.bytes.get(start..start + 16) {
+            use std::arch::x86_64::*;
+            // SAFETY: SSE2 is part of x86-64, and `chunk` holds 16 bytes.
+            let (quote, special) = unsafe {
+                let v = _mm_loadu_si128(chunk.as_ptr().cast());
+                let is = |byte: u8| _mm_cmpeq_epi8(v, _mm_set1_epi8(byte as i8));
+                // Bytes from 0x80 are negative, so below 0x20 as well.
+                let low = _mm_cmplt_epi8(v, _mm_set1_epi8(0x20));
+                (
+                    _mm_movemask_epi8(is(b'"')) as u32,
+                    _mm_movemask_epi8(_mm_or_si128(low, is(b'\\'))) as u32,
+                )
+            };
+            // The first quote, with nothing special before it.
+            if quote != 0 && (special & (quote ^ (quote - 1))) == 0 {
+                let len = quote.trailing_zeros() as usize;
+                self.at = start + len + 1;
+                return Some(&chunk[..len]);
+            }
+        }
         loop {
             match *self.bytes.get(self.at)? {
                 b'"' => break,
@@ -252,27 +339,43 @@ impl Parser<'_> {
                     return None;
                 }
                 self.at += 1;
-                let mut members: Vec<(Key, Value)> = Vec::new();
                 self.space();
                 if self.eat(b'}').is_some() {
-                    return Some(Value::Object(Map(members)));
+                    return Some(Value::Object(Map(Vec::new())));
                 }
+                // An inductive block has one member, that three, its types,
+                // constructors and recursors 9 to 16, and the rules three.
+                let mut members: Vec<(Key, Value)> = Vec::with_capacity(match DEPTH - depth {
+                    0 => 1,
+                    1 | 5.. => 3,
+                    _ => 16,
+                });
+                let mut seen = 0u64;
                 loop {
                     self.space();
                     let name = self.string()?;
-                    if members.iter().any(|(k, _)| k.as_str().as_bytes() == name) {
-                        return None;
-                    }
-                    let name = match key(name) {
-                        Some(k) => k,
-                        // ASCII, by `string`.
-                        None => Cow::Owned(std::str::from_utf8(name).ok()?.to_owned()),
+                    let name = match known(name) {
+                        Some(at) => {
+                            if seen & (1 << at) != 0 {
+                                return None;
+                            }
+                            seen |= 1 << at;
+                            Key::Known(at)
+                        }
+                        None => {
+                            // ASCII, by `string`.
+                            let name = std::str::from_utf8(name).ok()?;
+                            if members.iter().any(|(k, _)| k.as_str() == name) {
+                                return None;
+                            }
+                            Key::Other(name.into())
+                        }
                     };
                     self.space();
                     self.eat(b':')?;
                     self.space();
                     let value = self.value(depth - 1)?;
-                    members.push((Key(name), value));
+                    members.push((name, value));
                     self.space();
                     if self.eat(b',').is_none() {
                         self.eat(b'}')?;
@@ -285,11 +388,11 @@ impl Parser<'_> {
                     return None;
                 }
                 self.at += 1;
-                let mut items = Vec::new();
                 self.space();
                 if self.eat(b']').is_some() {
-                    return Some(Value::Array(items));
+                    return Some(Value::Array(Vec::new()));
                 }
+                let mut items = Vec::with_capacity(2);
                 loop {
                     self.space();
                     items.push(self.value(depth - 1)?);
@@ -334,11 +437,13 @@ impl Parser<'_> {
     }
 }
 
+/// Nesting allowed, below the recursion limit of `serde_json` (128).
+const DEPTH: u32 = 64;
+
 fn plain(bytes: &[u8]) -> Option<Value> {
     let mut parser = Parser { bytes, at: 0 };
     parser.space();
-    // Below the recursion limit of `serde_json` (128).
-    let value = parser.value(64)?;
+    let value = parser.value(DEPTH)?;
     parser.space();
     (parser.at == bytes.len()).then_some(value)
 }
@@ -367,6 +472,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn keys_are_numbered_in_order() {
+        assert!(KEYS.len() <= 64);
+        for (at, key) in KEYS.iter().enumerate() {
+            assert_eq!(known(key.as_bytes()), Some(at as u8), "{key}");
+        }
+    }
+
     /// Both decoders agree, and the plain one takes what it should.
     #[test]
     fn agrees_with_serde_json() {
@@ -375,6 +488,9 @@ mod tests {
             r#" { "a" : [ 1 , 2 , { } , [ ] , null , true , false , "x y" ] , "ie" : 18446744073709551615 } "#,
             "0",
             r#""""#,
+            r#""fifteen letters""#,
+            r#"["exactly sixteen.", "a string longer than sixteen", "x", 7]"#,
+            r#"{"unknown":{"name":{"name":1,"other":2}},"name":"known"}"#,
         ];
         for text in plain_texts {
             let ours = plain(text.as_bytes()).expect(text);
@@ -383,6 +499,9 @@ mod tests {
         }
         let other_texts: &[&str] = &[
             r#"{"a":1,"a":2}"#,
+            r#"{"name":1,"name":2}"#,
+            r#"{"a":"\n padding to sixteen bytes"}"#,
+            "{\"a\":\"x\u{7f}\u{80} padding to sixteen\"}",
             r#"{"a":"\u0041"}"#,
             r#"{"a":"é"}"#,
             r#"{"a":-1}"#,
