@@ -870,6 +870,18 @@ impl Export {
                     return Ok(true);
                 }
                 "axiom" | "def" | "thm" | "opaque" => {
+                    // Like Lean's reader of this format; that of 3.1 took no
+                    // notice of other keys.
+                    if self.format_v32
+                        && tag == "axiom"
+                        && let Some((key, _)) = data.as_object().and_then(|data| {
+                            data.iter().find(|(key, _)| {
+                                !["name", "levelParams", "type", "isUnsafe"].contains(&key.as_str())
+                            })
+                        })
+                    {
+                        return Err(invalid(format!("unknown key `{key}` in an axiom")));
+                    }
                     let value = if tag == "axiom" {
                         None
                     } else {

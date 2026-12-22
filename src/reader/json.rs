@@ -9,7 +9,10 @@
 //! keys, arrays, unescaped ASCII strings, unsigned 64-bit integers, `true`,
 //! `false` and `null`. Any other input goes through `serde_json`, which
 //! decides whether it is JSON at all and what it means, so both paths give
-//! the value `serde_json` would.
+//! the value `serde_json` would, except that an object with a key twice is an
+//! error, as it is for Lean: readers differ in which of the two they take.
+
+use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Value {
@@ -162,21 +165,63 @@ impl std::ops::Index<usize> for Value {
     }
 }
 
-impl From<serde_json::Value> for Value {
-    fn from(value: serde_json::Value) -> Self {
-        match value {
-            serde_json::Value::Null => Value::Null,
-            serde_json::Value::Bool(b) => Value::Bool(b),
-            serde_json::Value::Number(n) => n.as_u64().map_or(Value::OtherNumber, Value::Number),
-            serde_json::Value::String(s) => Value::String(s),
-            serde_json::Value::Array(items) => {
-                Value::Array(items.into_iter().map(Value::from).collect())
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AnyValue;
+
+        impl<'de> Visitor<'de> for AnyValue {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
             }
-            serde_json::Value::Object(map) => Value::Object(Map(map
-                .into_iter()
-                .map(|(k, v)| (Key::from(k), Value::from(v)))
-                .collect())),
+
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
+                Ok(Value::Bool(b))
+            }
+
+            fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
+                Ok(Value::Number(n))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+                Ok(Value::OtherNumber)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+                Ok(Value::OtherNumber)
+            }
+
+            fn visit_str<E>(self, s: &str) -> Result<Value, E> {
+                Ok(Value::String(s.to_owned()))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Value::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let mut members = Vec::new();
+                let mut seen = crate::hash::HashSet::default();
+                while let Some(name) = map.next_key::<String>()? {
+                    if !seen.insert(name.clone()) {
+                        return Err(A::Error::custom(format_args!("duplicate key `{name}`")));
+                    }
+                    members.push((Key::from(name), map.next_value()?));
+                }
+                Ok(Value::Object(Map(members)))
+            }
         }
+
+        deserializer.deserialize_any(AnyValue)
     }
 }
 
@@ -448,11 +493,12 @@ fn plain(bytes: &[u8]) -> Option<Value> {
     (parser.at == bytes.len()).then_some(value)
 }
 
-/// The value of one JSON text, as `serde_json::from_slice` reads it.
+/// The value of one JSON text, as `serde_json::from_slice` reads it, or an
+/// error if an object in it has a key twice.
 pub(crate) fn from_slice(bytes: &[u8]) -> serde_json::Result<Value> {
     match plain(bytes) {
         Some(value) => Ok(value),
-        None => serde_json::from_slice::<serde_json::Value>(bytes).map(Value::from),
+        None => serde_json::from_slice(bytes),
     }
 }
 
@@ -470,6 +516,25 @@ mod tests {
             }
             other => other,
         }
+    }
+
+    /// What `serde_json` makes of a text, except for duplicate keys.
+    fn theirs(text: &str) -> Option<Value> {
+        fn convert(value: serde_json::Value) -> Value {
+            match value {
+                serde_json::Value::Null => Value::Null,
+                serde_json::Value::Bool(b) => Value::Bool(b),
+                serde_json::Value::Number(n) => n.as_u64().map_or(Value::OtherNumber, Value::Number),
+                serde_json::Value::String(s) => Value::String(s),
+                serde_json::Value::Array(items) => {
+                    Value::Array(items.into_iter().map(convert).collect())
+                }
+                serde_json::Value::Object(map) => Value::Object(Map(
+                    map.into_iter().map(|(k, v)| (Key::from(k), convert(v))).collect(),
+                )),
+            }
+        }
+        serde_json::from_str(text).ok().map(convert)
     }
 
     #[test]
@@ -494,13 +559,12 @@ mod tests {
         ];
         for text in plain_texts {
             let ours = plain(text.as_bytes()).expect(text);
-            let theirs: serde_json::Value = serde_json::from_str(text).expect(text);
-            assert_eq!(sorted(ours), Value::from(theirs), "{text}");
+            assert_eq!(Some(sorted(ours)), theirs(text), "{text}");
+            let general: Value = serde_json::from_str(text).expect(text);
+            assert_eq!(Some(sorted(general)), theirs(text), "{text}");
         }
         let other_texts: &[&str] = &[
-            r#"{"a":1,"a":2}"#,
-            r#"{"name":1,"name":2}"#,
-            r#"{"a":"\n padding to sixteen bytes"}"#,
+            r#"{"b":[{"c":-1}],"a":"\n padding to sixteen bytes"}"#,
             "{\"a\":\"x\u{7f}\u{80} padding to sixteen\"}",
             r#"{"a":"\u0041"}"#,
             r#"{"a":"é"}"#,
@@ -518,13 +582,24 @@ mod tests {
         ];
         for text in other_texts {
             assert!(plain(text.as_bytes()).is_none(), "{text}");
-            let theirs = serde_json::from_str::<serde_json::Value>(text).ok().map(Value::from);
-            assert_eq!(from_slice(text.as_bytes()).ok(), theirs, "{text}");
+            assert_eq!(from_slice(text.as_bytes()).ok().map(sorted), theirs(text), "{text}");
         }
-        let dup = from_slice(br#"{"a":1,"a":2}"#).unwrap();
-        assert_eq!(dup["a"].as_u64(), Some(2));
-        assert_eq!(dup.as_object().unwrap().len(), 1);
         assert!(from_slice(br#"{"a":-1}"#).unwrap()["a"].as_u64().is_none());
         assert!(from_slice(b"{}").unwrap()["missing"]["deeper"].as_u64().is_none());
+    }
+    #[test]
+    fn duplicate_keys_are_errors() {
+        for text in [
+            r#"{"a":1,"a":2}"#,
+            r#"{"a":1,"a":1}"#,
+            r#"{"name":1,"name":2}"#,
+            r#"{"a":1,"\u0061":2}"#,
+            r#"{"thm":{"name":1,"type":[{"b":0,"b":0}]}}"#,
+        ] {
+            assert!(theirs(text).is_some(), "{text}");
+            let error = from_slice(text.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains("duplicate key"), "{text}: {error}");
+        }
+        assert!(from_slice(br#"[{"a":1},{"a":{"a":2}}]"#).is_ok());
     }
 }
