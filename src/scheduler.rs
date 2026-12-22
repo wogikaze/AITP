@@ -683,7 +683,6 @@ fn check_parallel_inner(
     // Tasks stay in file order: the hash-consed checker keeps its heap while
     // the visibility limit only moves forward, and nearby declarations share
     // the most.
-    let order: Vec<usize> = (0..tasks.len()).collect();
     let use_sliding = true;
     let eager_metas = (seed.evict_start_ie() == 0 && !seed.arena_is_file_backed())
         || seed.arena_nodes() < 2_000_000;
@@ -732,6 +731,9 @@ fn check_parallel_inner(
     const EVICT_STEP_IE: usize = WAVE_ALIGN;
     let arena_total = seed.arena_nodes();
     let evict_start = seed.evict_start_ie().max(WAVE_ALIGN).min(arena_total);
+    // Half of the arena's bytes. Less than the 560 MiB makes mathlib read the
+    // same pages again and again: with 320 MiB it took 8 % longer.
+    let file_budget = (arena_total * 8).min(560 << 20);
     let max_claimed_ie = AtomicUsize::new(evict_start);
     let checked_since_evict = AtomicUsize::new(0);
     let evict_lock = Mutex::new((evict_start, 0u32));
@@ -742,7 +744,7 @@ fn check_parallel_inner(
     }
     if !use_sliding {
         *parts.lock().unwrap() = (0..worker_count)
-            .map(|w| order.len() * w / worker_count..order.len() * (w + 1) / worker_count)
+            .map(|w| tasks.len() * w / worker_count..tasks.len() * (w + 1) / worker_count)
             .collect();
     }
     let claim = |worker: usize, size: usize| -> Option<std::ops::Range<usize>> {
@@ -751,13 +753,13 @@ fn check_parallel_inner(
         if use_sliding {
             loop {
                 let cur = next_pos.load(Relaxed);
-                if cur >= order.len() {
+                if cur >= tasks.len() {
                     active_lo[worker].store(usize::MAX, Relaxed);
                     active_hi[worker].store(0, Relaxed);
                     return None;
                 }
-                let rem = order.len() - cur;
-                let small_file = order.len() < 10_000;
+                let rem = tasks.len() - cur;
+                let small_file = tasks.len() < 10_000;
                 let step = if small_file && rem <= worker_count * 128 {
                     1
                 } else if !small_file && rem <= worker_count * 4 {
@@ -775,8 +777,8 @@ fn check_parallel_inner(
                     .is_ok()
                 {
                     let mut max_proof_ie = 0usize;
-                    for &i in &order[cur..cur + step] {
-                        let m = tasks[i].max_expr_index();
+                    for task in &tasks[cur..cur + step] {
+                        let m = task.max_expr_index();
                         if m >= evict_start && m > max_proof_ie {
                             max_proof_ie = m;
                         }
@@ -814,8 +816,15 @@ fn check_parallel_inner(
                         active_hi[worker].store(0, std::sync::atomic::Ordering::Release);
                         0
                     };
-                    if delta > 0
-                        && checked_since_evict.fetch_add(delta, Relaxed) + delta >= EVICT_STEP_IE
+                    let due = delta > 0
+                        && checked_since_evict.fetch_add(delta, Relaxed) + delta >= EVICT_STEP_IE;
+                    // One worker's arena is not split: what it reads again
+                    // lies among the proofs behind it, and is evicted once
+                    // that is too much.
+                    let over = worker_count == 1
+                        && crate::arena::interner::resident_file_bytes()
+                            .map_or(due, |bytes| bytes > file_budget);
+                    if (due || over)
                         && let Ok(mut evicted_floor) = evict_lock.try_lock()
                     {
                         checked_since_evict.store(0, Relaxed);
@@ -833,9 +842,9 @@ fn check_parallel_inner(
                         busy[..n_busy].sort_unstable();
                         let (ref mut evicted_floor, ref mut sweep_count) = *evicted_floor;
                         *sweep_count = sweep_count.wrapping_add(1);
-                        // One worker's arena is not split: what it reads
-                        // again lies among the proofs behind it.
-                        let full_sweep = if arena_total >= 100_000_000 || worker_count == 1 {
+                        let full_sweep = if worker_count == 1 {
+                            over
+                        } else if arena_total >= 100_000_000 {
                             (*sweep_count & 3) == 0
                         } else {
                             (*sweep_count & 7) == 0
@@ -1012,6 +1021,9 @@ fn check_parallel_inner(
                             // worker before it had cached, so runs are long.
                             if tasks.len() < 10_000 {
                                 (tasks.len() / (worker_count * 24)).clamp(16, 768)
+                            } else if worker_count == 1 {
+                                // Often enough to look at `file_budget`.
+                                64
                             } else {
                                 (tasks.len() / (worker_count * 6)).clamp(64, 1024)
                             }
@@ -1050,7 +1062,7 @@ fn check_parallel_inner(
                                 }
                                 break;
                             };
-                            let index = order[pos];
+                            let index = pos;
                             // A fresh kernel now and then frees what the old
                             // one accumulated (caches, interned levels). What
                             // is stolen comes before declarations this worker

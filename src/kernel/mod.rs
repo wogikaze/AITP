@@ -780,7 +780,10 @@ impl Kernel {
         }
         let evict_start = self.arena.evict_start_ie();
         let defs = std::mem::take(&mut self.deferred_fast_defs);
-        for name in defs {
+        for (n, name) in defs.into_iter().enumerate() {
+            if n % 64 == 0 {
+                self.arena.trim_nodes();
+            }
             let idx = name.raw() as usize;
             let Some(val) = self.local_fast.get(idx).and_then(|fc| fc.value) else {
                 continue;
@@ -1492,6 +1495,9 @@ impl Kernel {
         let pass1 = |base: usize, chunk: &mut [FastConst]| -> Vec<(usize, crate::arena::level::Univ, u8)> {
             let mut pending = Vec::new();
             for (off, entry) in chunk.iter_mut().enumerate() {
+                if off % 64 == 0 {
+                    arena.trim_nodes();
+                }
                 let Some(ty) = skip(entry) else { continue };
                 let mut cur = ty;
                 let mut arity = 0usize;
@@ -1536,7 +1542,10 @@ impl Kernel {
         let table = &self.local_fast;
         let pass2 = |range: std::ops::Range<usize>| -> Vec<std::result::Result<u8, (crate::arena::level::Univ, u8)>> {
             let mut out = vec![Ok(0u8); range.len()];
-            for (slot, fc) in out.iter_mut().zip(&table[range]) {
+            for (n, (slot, fc)) in out.iter_mut().zip(&table[range]).enumerate() {
+                if n % 64 == 0 {
+                    arena.trim_nodes();
+                }
                 if fc.proof_class != 0 {
                     continue;
                 }

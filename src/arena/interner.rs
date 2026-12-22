@@ -406,6 +406,44 @@ fn is_real_disk_fs(dir: &std::path::Path) -> bool {
     ft != TMPFS_MAGIC && ft != RAMFS_MAGIC
 }
 
+/// An unnamed temporary file in `dir`, if that is a real disk filesystem.
+#[cfg(target_os = "linux")]
+fn unnamed_file(dir: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_TMPFILE: i32 = 0o20000000 | 0o200000;
+    if !is_real_disk_fs(dir) {
+        return None;
+    }
+    std::fs::OpenOptions::new().read(true).write(true).custom_flags(O_TMPFILE).open(dir).ok()
+}
+
+/// A directory for [`unnamed_file`].
+#[cfg(target_os = "linux")]
+fn unnamed_file_dir() -> Option<std::path::PathBuf> {
+    let tmp = std::env::temp_dir();
+    [tmp.as_path(), std::path::Path::new("/var/tmp"), std::path::Path::new(".")]
+        .into_iter()
+        .find(|dir| unnamed_file(dir).is_some())
+        .map(std::path::Path::to_path_buf)
+}
+
+/// Bytes of files resident in this process: the arena's slabs, mostly.
+pub(crate) fn resident_file_bytes() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileExt;
+        static STATM: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+        let file = STATM.get_or_init(|| std::fs::File::open("/proc/self/statm").ok()).as_ref()?;
+        let mut text = [0u8; 128];
+        let len = file.read_at(&mut text, 0).ok()?;
+        // size, resident, shared: the last counts file pages.
+        let pages = std::str::from_utf8(&text[..len]).ok()?.split(' ').nth(2)?;
+        Some(pages.parse::<usize>().ok()? * 4096)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// A slab in shared mappings of unnamed temporary files on a real disk
 /// filesystem. Completed expression ranges are dropped explicitly from RSS via
 /// `MADV_DONTNEED` after scanning, patching, and sliding-window checking; only
@@ -418,7 +456,6 @@ fn is_real_disk_fs(dir: &std::path::Path) -> bool {
 #[cfg(target_os = "linux")]
 fn file_slab(bytes: usize) -> Option<BulkSlab> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
     const PROT_NONE: i32 = 0;
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
@@ -427,24 +464,8 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
     const MAP_FIXED: i32 = 0x10;
     const MAP_ANONYMOUS: i32 = 0x20;
     const MAP_NORESERVE: i32 = 0x4000;
-    const O_TMPFILE: i32 = 0o20000000 | 0o200000;
     const FILE_STRIPE: usize = 4 << 20;
-    let open = |dir: &std::path::Path| {
-        if !is_real_disk_fs(dir) {
-            return None;
-        }
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(O_TMPFILE)
-            .open(dir)
-            .ok()
-    };
-    let tmp = std::env::temp_dir();
-    let dir = [tmp.as_path(), std::path::Path::new("/var/tmp"), std::path::Path::new(".")]
-        .into_iter()
-        .find(|d| open(d).is_some())?
-        .to_path_buf();
+    let dir = unnamed_file_dir()?;
     let ptr = unsafe {
         mmap(
             std::ptr::null_mut(),
@@ -461,7 +482,7 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
     let mut off = 0;
     while off < bytes {
         let len = FILE_STRIPE.min(bytes - off);
-        let mapped = open(&dir).and_then(|file| {
+        let mapped = unnamed_file(&dir).and_then(|file| {
             file.set_len(len as u64).ok()?;
             let fd = file.as_raw_fd();
             unsafe {
@@ -2112,6 +2133,19 @@ impl Arena {
             self.evict_start_ie = p_aligned;
             let old_garbage: Box<dyn std::any::Any + Send> = Box::new((old_nodes, old_metas, old_wide));
             Some((remap, p, p_aligned, old_garbage))
+        }
+    }
+
+    /// Drop the nodes read so far if an unsplit arena in a file has grown past
+    /// `SEED_RESIDENT`, for passes over all constants.
+    #[inline]
+    pub(crate) fn trim_nodes(&self) {
+        const SEED_RESIDENT: usize = 300 << 20;
+        if self.evict_start_ie == 0
+            && self.is_file_backed()
+            && resident_file_bytes().is_some_and(|bytes| bytes > SEED_RESIDENT)
+        {
+            self.evict_nodes_range(0, self.checkpoint());
         }
     }
 
