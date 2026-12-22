@@ -444,6 +444,84 @@ pub(crate) fn resident_file_bytes() -> Option<usize> {
     None
 }
 
+/// Pages that hold the same bytes in memory and in a temporary file.
+#[derive(Default)]
+pub(crate) struct FilePages(Vec<(usize, usize)>);
+
+impl FilePages {
+    /// Drop these pages from memory; they come back when read.
+    ///
+    /// # Safety
+    /// The buffers they were made from must be alive and never written since.
+    pub(crate) unsafe fn evict(&self) {
+        #[cfg(target_os = "linux")]
+        for &(at, len) in &self.0 {
+            const MADV_DONTNEED: i32 = 4;
+            // SAFETY: the pages are unchanged, so the file has their bytes.
+            unsafe {
+                let _ = madvise(at as *mut std::ffi::c_void, len, MADV_DONTNEED);
+            }
+        }
+    }
+}
+
+/// Back large buffers that are rarely read again by a temporary file, at the
+/// same addresses: their pages leave memory and come back when read. Buffers
+/// stay as they are if they are small or there is no such file.
+///
+/// # Safety
+/// Nothing may write to the buffers while they are alive. (Once freed, their
+/// pages can be written like any others: the mapping is private.)
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) unsafe fn move_to_file(buffers: &[*const [u8]]) -> FilePages {
+    use std::os::fd::AsRawFd;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 2;
+    const MAP_FIXED: i32 = 0x10;
+    let mut moved = FilePages::default();
+    if buffers.iter().map(|buffer| buffer.len()).sum::<usize>() < 1 << 20 {
+        return moved;
+    }
+    let Some(file) = unnamed_file_dir().and_then(|dir| unnamed_file(&dir)) else {
+        return moved;
+    };
+    let mut offset = 0;
+    for buffer in buffers {
+        // Whole pages only: the allocator's header shares the first one.
+        let first = buffer.cast::<u8>();
+        let start = first.align_offset(4096);
+        let len = buffer.len().saturating_sub(start) & !4095;
+        if len == 0 {
+            continue;
+        }
+        // SAFETY: `start + len` is inside the buffer.
+        let at = unsafe { first.add(start) }.cast_mut().cast::<std::ffi::c_void>();
+        let mut written = 0;
+        while written < len {
+            // SAFETY: as above; the kernel reads the pages, padding and all.
+            let n = unsafe {
+                libc::pwrite(file.as_raw_fd(), at.byte_add(written), len - written, offset + written as i64)
+            };
+            if n <= 0 {
+                return moved;
+            }
+            written += n as usize;
+        }
+        // SAFETY: the file holds exactly the bytes of these pages, and nobody
+        // writes them, so readers see the same bytes before and after. The
+        // mapping keeps the file alive once `file` is closed.
+        let got = unsafe {
+            mmap(at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, file.as_raw_fd(), offset)
+        };
+        // A failed `MAP_FIXED` may have removed the old pages.
+        assert!(got == at, "cannot map a temporary file");
+        moved.0.push((at as usize, len));
+        offset += len as i64;
+    }
+    moved
+}
+
 /// A slab in shared mappings of unnamed temporary files on a real disk
 /// filesystem. Completed expression ranges are dropped explicitly from RSS via
 /// `MADV_DONTNEED` after scanning, patching, and sliding-window checking; only
@@ -3238,6 +3316,24 @@ impl Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_buffer_in_a_file_keeps_its_bytes() {
+        let bytes = |salt: usize| -> Vec<u8> {
+            (0..(3 << 20) + 123).map(|n| (n * 31 / 7 + n / 4096 + salt) as u8).collect()
+        };
+        let buffers = [bytes(0), bytes(1), vec![7; 100]];
+        // SAFETY: the buffers are only read until they are freed.
+        let moved = unsafe {
+            move_to_file(&[&raw const buffers[0][..], &raw const buffers[1][..], &raw const buffers[2][..]])
+        };
+        for _ in 0..2 {
+            // SAFETY: as above.
+            unsafe { moved.evict() };
+            assert!(buffers[0] == bytes(0) && buffers[1] == bytes(1) && buffers[2] == [7; 100]);
+        }
+    }
 
     /// An unindexed arena of a pseudo-random DAG; metadata stays uncomputed.
     fn lazy_arena() -> Arena {

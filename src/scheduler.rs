@@ -680,6 +680,16 @@ fn check_parallel_inner(
             (freeze(), find_repeated(&tasks))
         }
     };
+    // SAFETY: tasks are only read from here on.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let task_pages = unsafe {
+        crate::arena::interner::move_to_file(&[std::ptr::slice_from_raw_parts(
+            tasks.as_ptr().cast(),
+            size_of_val(&tasks[..]),
+        )])
+    };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let task_pages = crate::arena::interner::FilePages::default();
     // Tasks stay in file order: the hash-consed checker keeps its heap while
     // the visibility limit only moves forward, and nearby declarations share
     // the most.
@@ -849,6 +859,11 @@ fn check_parallel_inner(
                         } else {
                             (*sweep_count & 7) == 0
                         };
+                        if *sweep_count % 32 == 0 {
+                            seed.evict_name_text();
+                            // SAFETY: `tasks` is alive and only read.
+                            unsafe { task_pages.evict() };
+                        }
                         let floor = if full_sweep { evict_start } else { *evicted_floor };
                         let safe_prefix = if n_busy > 0 {
                             busy[0].0.min(limit)

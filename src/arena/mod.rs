@@ -10,7 +10,7 @@ pub(crate) mod packed;
 /// can layer theirs over them and read the handles in shared expressions.
 #[derive(Clone)]
 pub struct SharedTables {
-    names: std::sync::Arc<intern::StrInterner>,
+    pub(crate) names: std::sync::Arc<intern::StrInterner>,
     params: std::sync::Arc<name::ParamListTable>,
     levels: level::FrozenLevels,
     lits: lit::FrozenLits,

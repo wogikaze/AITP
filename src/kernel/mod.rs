@@ -186,6 +186,11 @@ impl Seed {
         self.arena.is_file_backed()
     }
 
+    /// Drop the text of names that was read lately.
+    pub(crate) fn evict_name_text(&self) {
+        self.tables.names.evict_text();
+    }
+
     /// Evict completed expression nodes (when file-backed) and lazily-
     /// recomputable metadata pages in `[start_ie..end_ie)`.
     pub(crate) fn evict_arena_range(&self, start_ie: usize, end_ie: usize) {

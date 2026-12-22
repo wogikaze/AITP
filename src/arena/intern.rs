@@ -54,6 +54,8 @@ pub(crate) struct StrInterner {
     /// Owned immutable byte chunks backing every `&'static str` in `values`.
     chunks: Vec<Vec<u8>>,
     cur: Vec<u8>,
+    /// The pages of `chunks` and `values` that [`Self::text_to_file`] moved.
+    text_pages: super::interner::FilePages,
     /// On a frozen table: the entries every thread adds over it.
     layer: Option<Arc<SharedLayer<&'static str>>>,
     /// On a layer over such a table: where entries go (`shards` caches
@@ -76,6 +78,7 @@ impl StrInterner {
             values: Vec::new(),
             chunks: Vec::new(),
             cur: Vec::new(),
+            text_pages: Default::default(),
             layer: None,
             shared: None,
         }
@@ -90,6 +93,7 @@ impl StrInterner {
             values: Vec::new(),
             chunks: Vec::new(),
             cur: Vec::new(),
+            text_pages: Default::default(),
             layer: None,
         }
     }
@@ -119,6 +123,30 @@ impl StrInterner {
                 self.shards[str_shard(s)].insert(s, id);
             }
         }
+    }
+
+    /// Move the text of the names of a table to freeze out of memory:
+    /// checking compares their ids and reads the text of a few.
+    fn text_to_file(&mut self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let mut full: Vec<*const [u8]> =
+                self.chunks.iter().map(|chunk| &raw const chunk[..]).collect();
+            full.push(std::ptr::slice_from_raw_parts(
+                self.values.as_ptr().cast(),
+                std::mem::size_of_val(&self.values[..]),
+            ));
+            // SAFETY: only `cur` is ever written, never `chunks`, and a frozen
+            // table gets no more `values`.
+            self.text_pages = unsafe { super::interner::move_to_file(&full) };
+        }
+    }
+
+    /// Drop the text that was read since [`Self::text_to_file`].
+    pub(crate) fn evict_text(&self) {
+        // SAFETY: `chunks` and `values` live as long as `self`, which is
+        // frozen: nothing writes them.
+        unsafe { self.text_pages.evict() };
     }
 
     #[inline]
@@ -304,6 +332,7 @@ pub(crate) fn freeze_str(
         }
         let mut frozen = std::mem::replace(&mut *table, StrInterner::new());
         frozen.layer = Some(Arc::new(SharedLayer::new(frozen.len())));
+        frozen.text_to_file();
         let frozen = Arc::new(frozen);
         *table = StrInterner::overlay(frozen.clone());
         frozen
