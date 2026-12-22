@@ -21,3 +21,12 @@ Stages, each with `cargo test`, `run-arena.py` (0 wrong) and an aitp-all A/B:
 Soundness gate: every derived reduct is a value the plain path would also
 reach (same `h_whnf_core` result); check by running both on the small suite
 and comparing steps.
+
+## Outcome (added 2026-12-22 16:10)
+
+Superseded by `capture-uf.md` "Derived rules (ported, measured, not kept)": the
+port (branch `derive-wip`) was built and is slower on the PGO arena build:
+init 15.27 -> 18.3 G, con-leche 34.8 -> 39.5 G, wall +20 %. Do not restart it
+as planned above. With PGO the retention baseline is con-leche 34.8 G (vs.
+hyperlean 25.2 G): the remaining gap is 1.38x, not the 1.6x seen on the
+non-PGO VM binary.
