@@ -1139,6 +1139,12 @@ pub(super) fn open_limit_for(limit: u32, threads: usize) -> u32 {
     if threads == 1 && limit == SOLO_SMALL_HEAP {
         return SOLO_SMALL_OPEN;
     }
+    if threads == 1 && (400_000..1_000_000).contains(&limit) {
+        // One worker on 16M expressions or more (cslib, navier-stokes-euler,
+        // mathlib): 1.6-2.1 % fewer instructions than with 76,000 or 96,000,
+        // for 1-2 % more RSS.
+        return 200_000;
+    }
     let most = if threads >= 6 {
         50_000
     } else if limit >= 480_000 {
