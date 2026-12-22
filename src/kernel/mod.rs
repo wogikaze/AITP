@@ -2031,6 +2031,7 @@ impl Kernel {
     /// other threads: the arena and the name and level tables become shared
     /// bases (this kernel continues on layers over them).
     pub fn seed(&mut self, threads: usize) -> Seed {
+        self.arena.read_flat();
         self.finalize_fast_const_hints();
         self.classify_fast_consts();
         let mut arena = std::mem::take(&mut self.arena);

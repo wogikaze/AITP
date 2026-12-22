@@ -1443,6 +1443,22 @@ impl Arena {
         }
     }
 
+    /// Read this unlayered arena's own nodes the way an overlay reads its
+    /// base's, without a call per node. For the passes over all nodes once
+    /// loading is done: nothing may be appended or truncated afterwards.
+    pub(crate) fn read_flat(&mut self) {
+        debug_assert!(self.base.is_none());
+        let len = self.nodes.len.min(self.metas.len);
+        let flat_len = contiguous_prefix(&self.nodes.ptrs, len)
+            .min(contiguous_prefix(&self.metas.ptrs, len));
+        if flat_len > 0 {
+            self.base_flat = self.nodes.ptrs[0];
+            self.base_meta_flat = self.metas.ptrs[0];
+            self.base_wide = &*self.wide;
+            self.base_flat_len = flat_len;
+        }
+    }
+
     /// Number of nodes in the immutable shared base arena (0 if unlayered).
     #[inline]
     pub fn base_len(&self) -> usize {
@@ -2402,18 +2418,17 @@ impl Arena {
         ((a | b) & COMBINE_OR_MASK) | META_READY_BIT
     }
 
+    /// The metadata of a binder's body, seen from outside the binder.
     #[inline(always)]
     fn under_binder_meta(m: u64) -> u64 {
-        let overflow = m & BVAR_MASK_OVERFLOW;
-        let mut mask = (m & BVAR_MASK_ALL) >> 1;
-        if overflow != 0 {
-            // A deep bvar becomes shallower under each binder.  Keep a
-            // conservative low-mask bit at the top so it shifts down and
-            // eventually marks bvar 0 when the deep variable reaches the
-            // binder (as the old saturating `bv` field did).
-            mask |= 1u64 << (BVAR_MASK_BITS - 1);
-        }
-        mask | overflow | (m & (HAS_LOCAL_BIT | UNIV_PARAM_BIT)) | META_READY_BIT
+        // The overflow bit is next above the mask: it stays, and shifts into
+        // the mask's top bit as well. A deep bvar becomes shallower under
+        // each binder, so that conservative bit eventually marks bvar 0 when
+        // the deep variable reaches the binder.
+        const _: () = assert!(BVAR_MASK_OVERFLOW == BVAR_MASK_ALL + 1);
+        (m & BVAR_MASK_ALL_BITS) >> 1
+            | (m & (BVAR_MASK_OVERFLOW | HAS_LOCAL_BIT | UNIV_PARAM_BIT))
+            | META_READY_BIT
     }
 
     #[inline(always)]
@@ -2748,10 +2763,8 @@ impl Arena {
             let n_base = self.nodes.ptrs[0];
             let m_base = self.metas.ptrs[0];
             for idx in start..end {
+                // Computed before or not: a node's metadata never changes.
                 let slot = unsafe { &*m_base.add(idx) };
-                if (slot.load(Ordering::Relaxed) & META_READY_BIT) != 0 {
-                    continue;
-                }
                 let word = unsafe { *n_base.add(idx) };
                 let tag = word >> 62;
                 if tag < 3 {
@@ -2988,6 +3001,7 @@ impl Arena {
             }
             return;
         }
+        self.base_flat_len = 0;
         if self.unindexed || self.slots.is_empty() {
             self.nodes.truncate(size);
             self.wide.truncate(size);
