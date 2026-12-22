@@ -197,6 +197,28 @@ fn eq_u32_le(bytes: &[u8], off: usize, pat: &[u8; 4]) -> bool {
     a == b
 }
 
+/// The number whose eight decimal digits are the bytes of `x`, the first
+/// (lowest) byte the most significant.
+#[inline(always)]
+fn eight_digits(x: u64) -> u32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    // SAFETY: the target has SSSE3.
+    unsafe {
+        use std::arch::x86_64::*;
+        let x = _mm_cvtsi64_si128(x as i64);
+        let x = _mm_maddubs_epi16(x, _mm_set1_epi16(0x010A)); // pairs, up to 99
+        let x = _mm_madd_epi16(x, _mm_set1_epi32(0x0001_0064)); // fours, up to 9999
+        let x = _mm_packs_epi32(x, x);
+        _mm_cvtsi128_si32(_mm_madd_epi16(x, _mm_set1_epi32(0x0001_2710))) as u32
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+    {
+        let x = ((x & 0x0F00_0F00_0F00_0F00) >> 8) + ((x & 0x000F_000F_000F_000F) * 10);
+        let x = ((x & 0x00FF_0000_00FF_0000) >> 16) + ((x & 0x0000_00FF_0000_00FF) * 100);
+        ((x >> 32) + ((x & 0xFFFF) * 10000)) as u32
+    }
+}
+
 /// Branchless SWAR 8-byte decimal `u32` parser for hot streaming paths where
 /// the caller immediately validates a non-digit delimiter (`','`, `'}'`, `']'`, `'\n'`).
 #[inline(always)]
@@ -214,10 +236,7 @@ fn parse_u32_delim(bytes: &[u8], pos: &mut usize) -> Option<u32> {
         if (d & 0xFF) == 0 && n > 1 {
             return None;
         }
-        let mut x = d << ((8 - n) << 3);
-        x = ((x & 0x0F00_0F00_0F00_0F00) >> 8) + ((x & 0x000F_000F_000F_000F) * 10);
-        x = ((x & 0x00FF_0000_00FF_0000) >> 16) + ((x & 0x0000_00FF_0000_00FF) * 100);
-        let mut val = ((x >> 32) + ((x & 0xFFFF) * 10000)) as u32;
+        let mut val = eight_digits(d << ((8 - n) << 3));
         if n < 8 {
             *pos = p + n;
             return Some(val);
@@ -754,10 +773,7 @@ unsafe fn parse_u32_hot(base: *const u8, pos: &mut usize) -> Option<u32> {
     if n == 0 || ((d & 0xFF) == 0 && n > 1) {
         return None;
     }
-    let mut x = d << ((8 - n) << 3);
-    x = ((x & 0x0F00_0F00_0F00_0F00) >> 8) + ((x & 0x000F_000F_000F_000F) * 10);
-    x = ((x & 0x00FF_0000_00FF_0000) >> 16) + ((x & 0x0000_00FF_0000_00FF) * 100);
-    let mut val = ((x >> 32) + ((x & 0xFFFF) * 10000)) as u32;
+    let mut val = eight_digits(d << ((8 - n) << 3));
     if n < 8 {
         *pos = p + n;
         return Some(val);
@@ -3713,6 +3729,15 @@ mod tests {
         let res = load_parallel_file(&file, len, &mut kernel, 2).unwrap();
         assert!(res.is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn eight_digits_reads_every_place() {
+        for n in (0..100_000_000u32).step_by(98_765).chain([0, 1, 99_999_999, 12_345_678]) {
+            let text = format!("{n:08}");
+            let x = u64::from_le_bytes(text.as_bytes().try_into().unwrap());
+            assert_eq!(eight_digits(x - 0x3030_3030_3030_3030), n);
+        }
     }
 
     #[test]
