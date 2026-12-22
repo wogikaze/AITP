@@ -1102,7 +1102,7 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
             // the work, are most of the memory.
             if threads > 1 { 8_000 } else { 24_000 }
         } else if arena_nodes < 500_000 {
-            64_000
+            if threads >= 6 { 40_000 } else { 64_000 }
         } else if arena_nodes < 1_000_000 {
             160_000
         } else if threads == 1 && arena_nodes < 16_000_000 {
@@ -1112,10 +1112,10 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
         } else if threads >= 6 {
             // The heaps of 8 workers are most of the memory. Keeping less of
             // them costs instructions but no time, since more of it stays in
-            // the caches: against 560,000, 140,000 runs 4-6 % more
+            // the caches: against 560,000, 100,000 runs 5-8 % more
             // instructions (std, cedar, con-leche) in the same time and
-            // 120-180 MiB less. Below 100,000 the time grows as well.
-            if arena_nodes < 8_000_000 { 100_000 } else { 140_000 }
+            // 150-200 MiB less. Below that the time grows as well.
+            100_000
         } else if arena_nodes < 8_000_000 {
             202_000
         } else if arena_nodes < 13_500_000 {

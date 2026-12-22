@@ -35,8 +35,10 @@ const QUOT_MK: &str = "s4:Quots2:mk";
 const QUOT_LIFT: &str = "s4:Quots4:lift";
 const QUOT_IND: &str = "s4:Quots3:ind";
 
-/// Nursery GC trigger thresholds (~3.2 MiB nodes + ~1.6 MiB args per half-space).
-const GC_NODE_LIMIT: usize = 200_000;
+/// Nursery GC trigger thresholds (~1.6 MiB nodes + ~0.8 MiB args per half-space).
+/// Every worker has one: on reachability, twice as much saves 2 % of the
+/// instructions for 11 MiB.
+const GC_NODE_LIMIT: usize = 100_000;
 
 fn fast_eval_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
