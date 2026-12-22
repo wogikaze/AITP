@@ -535,6 +535,13 @@ impl Kernel {
         let args = self.h_args_of(t);
         hc_count!(Counter::Unfold);
         observe!(attr::hist("unfold", || n.as_str()););
+        if !self.hc.derive.deriving
+            && let Some(r) =
+                self.h_try_derived_delta(n, us, value, root, args.as_slice())?
+        {
+            self.h_set_delta(t, r);
+            return Ok(r);
+        }
         let r = self.h_apply_source(value, root, args.as_slice())?;
         self.h_set_delta(t, r);
         Ok(r)
