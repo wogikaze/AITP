@@ -4340,6 +4340,7 @@ fn check_susz_fast_inner(
             &slab_slices_main,
             &mut name_stack,
             &mut name_buf,
+            &mut (u32::MAX, 0),
         );
         let s = unsafe { std::str::from_utf8_unchecked(&name_buf) };
         let interned = Name::new(s);

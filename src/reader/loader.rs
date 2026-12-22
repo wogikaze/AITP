@@ -414,40 +414,61 @@ fn push_u64_ascii(buf: &mut Vec<u8>, mut n: u64) {
     buf.extend_from_slice(&tmp[i..]);
 }
 
+/// The text of name `in_id`, into `out_buf`. `prefix` is the name whose text
+/// `out_buf` starts with, and its length there: the names under one parent
+/// mostly follow each other, and then only the last part is written again.
+/// Start with `(u32::MAX, 0)`.
 pub(crate) fn format_raw_name(
     in_id: u32,
     raw_names: &[CompactRawName],
     name_slabs: &[&[u8]],
     stack: &mut Vec<u32>,
     out_buf: &mut Vec<u8>,
+    prefix: &mut (u32, usize),
 ) {
-    stack.clear();
-    let mut cur = in_id;
-    while cur != 0 {
-        stack.push(cur);
-        cur = raw_names[cur as usize].parent;
+    if in_id == 0 {
+        out_buf.clear();
+        *prefix = (0, 0);
+        return;
     }
-    out_buf.clear();
-    for &id in stack.iter().rev() {
-        let r = raw_names[id as usize];
-        if r.len == u32::MAX {
-            out_buf.push(b'n');
-            if r.slab == 0 {
-                push_u32_ascii(out_buf, r.off_or_num);
-            } else {
-                let full = u64::from(r.off_or_num) | (u64::from(r.slab) << 32);
-                push_u64_ascii(out_buf, full);
-            }
-            out_buf.push(b':');
-        } else {
-            let start = r.off_or_num as usize;
-            let end = start + r.len as usize;
-            let part = &name_slabs[r.slab as usize][start..end];
-            out_buf.push(b's');
-            push_u32_ascii(out_buf, r.len);
-            out_buf.push(b':');
-            out_buf.extend_from_slice(part);
+    let last = raw_names[in_id as usize];
+    if prefix.0 == last.parent {
+        out_buf.truncate(prefix.1);
+    } else {
+        stack.clear();
+        let mut cur = last.parent;
+        while cur != 0 {
+            stack.push(cur);
+            cur = raw_names[cur as usize].parent;
         }
+        out_buf.clear();
+        for &id in stack.iter().rev() {
+            push_name_part(raw_names[id as usize], name_slabs, out_buf);
+        }
+        *prefix = (last.parent, out_buf.len());
+    }
+    push_name_part(last, name_slabs, out_buf);
+}
+
+#[inline(always)]
+fn push_name_part(r: CompactRawName, name_slabs: &[&[u8]], out_buf: &mut Vec<u8>) {
+    if r.len == u32::MAX {
+        out_buf.push(b'n');
+        if r.slab == 0 {
+            push_u32_ascii(out_buf, r.off_or_num);
+        } else {
+            let full = u64::from(r.off_or_num) | (u64::from(r.slab) << 32);
+            push_u64_ascii(out_buf, full);
+        }
+        out_buf.push(b':');
+    } else {
+        let start = r.off_or_num as usize;
+        let end = start + r.len as usize;
+        let part = &name_slabs[r.slab as usize][start..end];
+        out_buf.push(b's');
+        push_u32_ascii(out_buf, r.len);
+        out_buf.push(b':');
+        out_buf.extend_from_slice(part);
     }
 }
 
@@ -485,6 +506,7 @@ pub(crate) fn resolve_names_parallel(
                 let mut cur: Vec<u8> = Vec::with_capacity(1 << 20);
                 let mut stack: Vec<u32> = Vec::with_capacity(16);
                 let mut buf: Vec<u8> = Vec::with_capacity(128);
+                let mut prefix = (u32::MAX, 0);
 
                 for id in start..end {
                     if needed[id].load(Ordering::Relaxed) == 0 {
@@ -493,7 +515,14 @@ pub(crate) fn resolve_names_parallel(
                     let s: &'static str = if id == 0 {
                         ""
                     } else {
-                        format_raw_name(id as u32, raw_names, name_slabs, &mut stack, &mut buf);
+                        format_raw_name(
+                            id as u32,
+                            raw_names,
+                            name_slabs,
+                            &mut stack,
+                            &mut buf,
+                            &mut prefix,
+                        );
                         let blen = buf.len();
                         if blen == 0 {
                             ""
