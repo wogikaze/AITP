@@ -855,8 +855,11 @@ pub(crate) fn precheck_simple_inductive_ro(
             seen.clear();
             stack.push(field);
             let mut found = false;
+            let mut steps = 0u32;
             while let Some(id) = stack.pop() {
-                if !seen.insert(id) {
+                steps += 1;
+                // Few nodes cost less to visit again than to remember.
+                if steps > 64 && !seen.insert(id) {
                     continue;
                 }
                 match arena.get(id) {

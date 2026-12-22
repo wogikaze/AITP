@@ -411,6 +411,8 @@ pub struct Kernel {
     /// Reusable scratch buffers for `mentions` DAG traversals (avoids per-field allocs).
     mentions_stack: Vec<ExprId>,
     mentions_seen: HashSet<ExprId>,
+    /// Empty between rewrites; kept for its memory.
+    rewrite_cache: HashMap<(ExprId, usize), ExprId>,
     /// Set while a closed native operation evaluates its operands.
     evaluating_operands: bool,
     eval_constructors: HashMap<Name, Option<(usize, usize, bool)>>,

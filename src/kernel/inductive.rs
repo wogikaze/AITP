@@ -168,8 +168,11 @@ impl Kernel {
         pending.push(root);
         let mut found = false;
         let mut err = None;
+        let mut steps = 0u32;
         while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
+            steps += 1;
+            // Few nodes cost less to visit again than to remember.
+            if steps > 64 && !seen.insert(id) {
                 continue;
             }
             if let Err(e) = self.tick(0) {

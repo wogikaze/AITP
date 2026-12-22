@@ -19,15 +19,15 @@ impl Kernel {
         change_levels: bool,
     ) -> Result<ExprId> {
         let _frame = crate::diag::enter(crate::diag::Phase::Subst, id.raw(), 0);
-        self.rewrite_cached(
-            id,
-            binders,
-            depth,
-            var,
-            level,
-            change_levels,
-            &mut crate::hash::HashMap::default(),
-        )
+        // `var` may rewrite another term meanwhile, with a table of its own.
+        let mut cache = std::mem::take(&mut self.rewrite_cache);
+        let result =
+            self.rewrite_cached(id, binders, depth, var, level, change_levels, &mut cache);
+        if cache.capacity() <= super::RESET_CAPACITY {
+            cache.clear();
+            self.rewrite_cache = cache;
+        }
+        result
     }
 
     fn rewrite_cached(

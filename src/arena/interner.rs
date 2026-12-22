@@ -2894,7 +2894,8 @@ impl Arena {
         if a == b {
             return true;
         }
-        let mut stack = vec![(a, b)];
+        let mut stack = Vec::with_capacity(16);
+        stack.push((a, b));
         let mut seen: crate::hash::HashSet<(ExprId, ExprId)> = crate::hash::HashSet::default();
         let mut steps = 0usize;
         while let Some((x, y)) = stack.pop() {
