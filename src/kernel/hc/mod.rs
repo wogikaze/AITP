@@ -864,7 +864,9 @@ impl EqualMap {
 /// 2-way set-associative persistent cache for `h_free_mask` (`ExprId -> u128`).
 /// Packs masks with `bvar < 63` and `u128::MAX` directly into `u64` slots
 /// (24 B/set instead of 40 B/set), and stores `bvar 63..126` masks in a
-/// lazily-allocated secondary 2-way `u128` cache (160 KiB) with no cap/leaks.
+/// lazily-allocated secondary 2-way `u128` cache. That one starts small, as
+/// most inputs have few wide masks, and grows when it loses too many: a lost
+/// mask is computed again, and one whose budget runs out is never kept.
 struct FreeCache {
     keys: Vec<[u32; 2]>,
     vals: Vec<[u64; 2]>,
@@ -872,12 +874,20 @@ struct FreeCache {
     wide_keys: Vec<[u32; 2]>,
     wide_vals: Vec<[u128; 2]>,
     wide_shift: u32,
+    /// Wide masks that had to make room for others.
+    wide_lost: u32,
 }
 
 impl FreeCache {
     const SENTINEL_BIT: u64 = 1u64 << 63;
+    /// Sets for wide masks (40 bytes each), at first and once grown.
+    const WIDE_BITS: u32 = 12;
+    const WIDE_BITS_GROWN: u32 = 15;
+    /// The lost masks after which the cache grows: a worker loses up to
+    /// 230,000 in Mathlib, where a bigger cache saves no time.
+    const WIDE_LOST_MAX: u32 = 1 << 20;
 
-    /// `2^sets_bits` sets, and `2^wide_bits` for wide masks (40 bytes each).
+    /// `2^sets_bits` sets, and `2^wide_bits` for wide masks.
     fn new(sets_bits: u32, wide_bits: u32) -> Self {
         Self {
             keys: Vec::new(),
@@ -886,6 +896,27 @@ impl FreeCache {
             wide_keys: Vec::new(),
             wide_vals: Vec::new(),
             wide_shift: 32 - wide_bits,
+            wide_lost: 0,
+        }
+    }
+
+    /// Move the wide masks to a table of `WIDE_BITS_GROWN`. Its index extends
+    /// the old one, so the two masks of an old set always find room.
+    #[cold]
+    fn grow_wide(&mut self) {
+        let sets = 1usize << Self::WIDE_BITS_GROWN;
+        let keys = std::mem::replace(&mut self.wide_keys, zeroed_table(sets));
+        let vals = std::mem::replace(&mut self.wide_vals, zeroed_table(sets));
+        self.wide_shift = 32 - Self::WIDE_BITS_GROWN;
+        for (ks, vs) in keys.iter().zip(&vals) {
+            for (&raw, &mask) in ks.iter().zip(vs) {
+                if raw != 0 {
+                    let i = self.wide_idx(raw);
+                    let w = usize::from(self.wide_keys[i][0] != 0);
+                    self.wide_keys[i][w] = raw;
+                    self.wide_vals[i][w] = mask;
+                }
+            }
         }
     }
 
@@ -970,6 +1001,9 @@ impl FreeCache {
             self.wide_keys = zeroed_table(sets);
             self.wide_vals = zeroed_table(sets);
         }
+        if self.wide_lost == Self::WIDE_LOST_MAX && self.wide_shift == 32 - Self::WIDE_BITS {
+            self.grow_wide();
+        }
         let i = self.wide_idx(raw);
         // SAFETY: `i < 1 << (32 - wide_shift) == wide_keys.len() == wide_vals.len()`.
         unsafe {
@@ -980,6 +1014,7 @@ impl FreeCache {
             } else if ks[1] == raw || ks[1] == 0 {
                 1
             } else {
+                self.wide_lost = self.wide_lost.saturating_add(1);
                 (raw.wrapping_mul(0x85eb_ca6b) >> 31) as usize
             };
             ks[w] = raw;
@@ -1321,8 +1356,11 @@ impl Hc {
             env_top1: heap.env_top1.ptr(),
             heap,
             // Many workers have small heaps, where a big table for the few
-            // wide masks saves nothing (10 MiB with 8).
-            free: FreeCache::new(free_bits, if limit <= 140_000 { 12 } else { 15 }),
+            // wide masks costs 10 MiB with 8.
+            free: FreeCache::new(
+                free_bits,
+                if limit <= 140_000 { FreeCache::WIDE_BITS } else { FreeCache::WIDE_BITS_GROWN },
+            ),
             free_high: 0,
             overlay_floor: u32::MAX,
             free_budget: 0,
@@ -4650,4 +4688,28 @@ fn imax(a: Univ, b: Univ) -> Univ {
         return max(a, b);
     }
     Univ::imax(a, b)
+}
+
+#[cfg(test)]
+mod free_cache_tests {
+    use super::FreeCache;
+
+    #[test]
+    fn growing_keeps_the_wide_masks() {
+        let mut cache = FreeCache::new(9, FreeCache::WIDE_BITS);
+        let mask = |raw: u32| (1u128 << 100) | u128::from(raw);
+        let n = 3 * FreeCache::WIDE_LOST_MAX;
+        let mut raw = 0;
+        while cache.wide_lost < FreeCache::WIDE_LOST_MAX {
+            raw += 1;
+            assert!(raw < n);
+            cache.put(raw, mask(raw));
+        }
+        let kept: Vec<u32> = (1..=raw).filter(|&r| cache.get(r).is_some()).collect();
+        assert_eq!(kept.len(), 2 << FreeCache::WIDE_BITS);
+        assert_eq!(cache.wide_keys.len(), 1 << FreeCache::WIDE_BITS);
+        cache.put(raw, mask(raw));
+        assert_eq!(cache.wide_keys.len(), 1 << FreeCache::WIDE_BITS_GROWN);
+        assert!(kept.iter().all(|&r| cache.get(r) == Some(mask(r))));
+    }
 }
