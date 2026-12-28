@@ -21,6 +21,7 @@ for b in $bins; do
     fi
 done
 gcloud compute ssh "$vm" --zone "$zone" --quiet --command "
+export LC_ALL=C
 trap 'rm -rf ~/$dir' EXIT
 chmod +x $dir/* 2>/dev/null
 for t in $tests; do
@@ -28,7 +29,14 @@ for t in $tests; do
   cat \$f >/dev/null
   for r in \$(seq $rep); do for c in ${cmds[*]}; do
     rc=0
-    perf stat -x, -e instructions:u -o $dir/ps /usr/bin/time -q -f '%e %M' -o $dir/tt ~/\${c#*=} \$f >/dev/null 2>&1 || rc=\$?
-    echo \$t \${c%%=*} \$rc \$(grep instructions $dir/ps | cut -d, -f1) \$(tail -1 $dir/tt)
+    perf stat -x, -e instructions:u -o $dir/ps /usr/bin/time -v -o $dir/tt ~/\${c#*=} \$f >/dev/null 2>&1 || rc=\$?
+    echo \$t \${c%%=*} \$rc \$(grep instructions $dir/ps | cut -d, -f1) \$(awk '
+      /Elapsed/ {
+        n = split(\$NF, t, /:/)
+        seconds = t[n] + 60*t[n-1] + (n == 3 ? 3600*t[1] : 0)
+      }
+      /Maximum resident/ { rss = \$NF }
+      END { printf \"%.2f %s\", seconds, rss }
+    ' $dir/tt)
   done; done
 done"
