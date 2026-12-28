@@ -4143,8 +4143,8 @@ impl Kernel {
     /// to the head, without collecting the spine first.
     #[inline(always)]
     fn h_eval_call(&mut self, f: ExprId, a: ExprId, env: Env) -> R<V> {
-        let last = self.h_eval_open(a, env)?;
         let w = self.arena.word(f);
+        let last = self.h_eval_open(a, env)?;
         let Some((f, a)) = crate::arena::packed::as_app(w) else {
             let (head, is_const) = self.h_eval_head_open(f, w, env)?;
             if !is_const && matches!(self.h_node(head), App(..)) {
@@ -4152,8 +4152,8 @@ impl Kernel {
             }
             return Ok(self.h_reg1(head, last));
         };
-        let b = self.h_eval_open(a, env)?;
         let w = self.arena.word(f);
+        let b = self.h_eval_open(a, env)?;
         let Some((f, a)) = crate::arena::packed::as_app(w) else {
             let (head, is_const) = self.h_eval_head_open(f, w, env)?;
             if !is_const && matches!(self.h_node(head), App(..)) {
@@ -4161,8 +4161,8 @@ impl Kernel {
             }
             return Ok(self.h_reg2(head, b, last));
         };
-        let c = self.h_eval_open(a, env)?;
         let w = self.arena.word(f);
+        let c = self.h_eval_open(a, env)?;
         let Some((f, a)) = crate::arena::packed::as_app(w) else {
             let (head, is_const) = self.h_eval_head_open(f, w, env)?;
             if !is_const && matches!(self.h_node(head), App(..)) {
@@ -4170,8 +4170,8 @@ impl Kernel {
             }
             return Ok(self.h_reg3(head, c, b, last));
         };
-        let d = self.h_eval_open(a, env)?;
         let w = self.arena.word(f);
+        let d = self.h_eval_open(a, env)?;
         let Some((mut f, mut a)) = crate::arena::packed::as_app(w) else {
             let (head, is_const) = self.h_eval_head_open(f, w, env)?;
             if !is_const && matches!(self.h_node(head), App(..)) {
@@ -4185,8 +4185,8 @@ impl Kernel {
         stack[17].write(c);
         stack[16].write(d);
         for at in (0..16).rev() {
-            stack[at].write(self.h_eval_open(a, env)?);
             let w = self.arena.word(f);
+            stack[at].write(self.h_eval_open(a, env)?);
             match crate::arena::packed::as_app(w) {
                 Some((g, x)) => (f, a) = (g, x),
                 None => {
