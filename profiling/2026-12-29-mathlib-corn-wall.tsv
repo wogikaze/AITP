@@ -132,3 +132,45 @@ threads1	cedar	new	0	6.40	6.05	0.41	300556	29.9	23.9	1.7
 threads1	cedar	648b4f2	0	6.64	6.25	0.45	298532	29.5	24.7	1.8
 threads1	cedar	new	0	6.29	5.92	0.42	300584	29.9	23.5	1.7
 threads1	cedar	648b4f2	0	6.36	5.96	0.44	298208	29.5	23.6	1.8
+value-key	mathlib	4fc4aef	0	8.03	59.33	3.30	694264	255.8	232.8	
+value-key	mathlib	one-variable-key	0	7.95	58.92	3.19	681508	259.5	231.8	
+value-key	mathlib	4fc4aef	0	8.02	59.54	3.19	711796	255.8	229.0	
+value-key	mathlib	one-variable-key	0	8.06	59.85	3.18	696648	259.6	230.4	
+value-key	mathlib	4fc4aef	0	8.03	59.66	3.15	696168	255.6	229.2	
+value-key	mathlib	one-variable-key	0	8.04	59.78	3.13	681768	259.5	229.8	
+value-key	mathlib	4fc4aef	0	8.00	59.45	3.09	701076	255.7	229.2	
+value-key	mathlib	one-variable-key	0	7.98	59.29	3.17	688212	259.6	228.8	
+value-key	mathlib	4fc4aef	0	7.83	58.07	3.13	699648	255.6	228.1	
+value-key	mathlib	one-variable-key	0	7.83	58.12	3.11	694788	259.5	230.4	
+value-key	std	4fc4aef	0	0.77	5.33	0.35	182432	25.4	21.1	
+value-key	std	one-variable-key	0	0.78	5.42	0.37	181724	25.7	21.4	
+value-key	std	4fc4aef	0	0.79	5.44	0.37	180468	25.4	21.0	
+value-key	std	one-variable-key	0	0.79	5.48	0.37	181344	25.7	21.1	
+value-key	std	4fc4aef	0	0.78	5.41	0.38	181320	25.5	20.9	
+value-key	std	one-variable-key	0	0.78	5.41	0.36	182032	25.7	20.8	
+value-key	std	4fc4aef	0	0.78	5.41	0.35	181672	25.4	20.8	
+value-key	std	one-variable-key	0	0.78	5.46	0.32	182664	25.7	20.8	
+value-key	cedar	4fc4aef	0	1.16	8.34	0.49	203280	37.3	32.1	
+value-key	cedar	one-variable-key	0	1.16	8.35	0.46	202800	37.5	32.1	
+value-key	cedar	4fc4aef	0	1.14	8.23	0.46	202380	37.4	32.4	
+value-key	cedar	one-variable-key	0	1.13	8.17	0.48	202872	37.3	32.2	
+value-key	cedar	4fc4aef	0	1.13	8.22	0.46	202016	37.4	32.2	
+value-key	cedar	one-variable-key	0	1.16	8.35	0.49	202904	37.5	32.2	
+value-key	cedar	4fc4aef	0	1.16	8.45	0.46	202872	37.4	32.5	
+value-key	cedar	one-variable-key	0	1.16	8.37	0.51	203588	37.5	32.3	
+value-key	con-leche	4fc4aef	0	1.01	6.71	0.43	276340	33.0	25.9	
+value-key	con-leche	one-variable-key	0	1.00	6.73	0.44	264828	32.8	26.0	
+value-key	con-leche	4fc4aef	0	1.01	6.73	0.43	267736	32.7	26.0	
+value-key	con-leche	one-variable-key	0	0.99	6.66	0.42	268792	32.8	26.1	
+value-key	con-leche	4fc4aef	0	0.98	6.57	0.43	262012	32.7	26.0	
+value-key	con-leche	one-variable-key	0	0.99	6.59	0.42	269992	32.8	26.0	
+value-key	con-leche	4fc4aef	0	0.99	6.58	0.42	268416	32.8	26.0	
+value-key	con-leche	one-variable-key	0	0.97	6.59	0.39	266212	32.7	25.9	
+value-key	cslib	4fc4aef	0	2.86	20.90	1.26	358856	92.9	82.2	
+value-key	cslib	one-variable-key	0	2.89	21.05	1.26	380848	94.1	82.9	
+value-key	cslib	4fc4aef	0	2.87	20.90	1.30	366356	92.8	82.4	
+value-key	cslib	one-variable-key	0	2.89	21.01	1.32	363780	94.1	82.9	
+value-key	cslib	4fc4aef	0	2.87	20.85	1.29	369476	93.0	82.3	
+value-key	cslib	one-variable-key	0	2.89	21.15	1.32	369892	94.2	82.8	
+value-key	cslib	4fc4aef	0	2.94	21.40	1.27	384068	93.1	82.2	
+value-key	cslib	one-variable-key	0	2.93	21.48	1.27	365772	94.2	82.6	
