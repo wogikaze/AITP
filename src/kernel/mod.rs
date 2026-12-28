@@ -430,6 +430,11 @@ pub struct Kernel {
     /// `compact_arena` to leave unreferenced leaf theorems/defs evictable).
     referenced_names: Option<Vec<u64>>,
     long_edge_bits: Option<Vec<u64>>,
+    /// Length of the compacted persistent range whose base metadata fill is
+    /// deferred to `seed` and overlapped with hint finalization.
+    pending_meta_fill: Option<usize>,
+    /// Background teardown of the pre-compaction slabs, joined before checking.
+    pending_drop: Option<std::thread::JoinHandle<()>>,
     quotients: Arc<HashSet<Name>>,
     /// Minimum arena watermark that must not be truncated (e.g. `k_indices`).
     pinned_nodes: usize,
@@ -779,18 +784,24 @@ impl Kernel {
     /// body scan was deferred during parallel loading (in declaration order so
     /// multi-hop `branch_arg`/`proj_arg` propagation stays exact). Runs after
     /// `compact_arena`, so every unfoldable body is already in hot RAM.
-    fn finalize_fast_const_hints(&mut self) {
-        if self.deferred_fast_defs.is_empty() {
+    fn finalize_fast_const_hints(
+        deferred_fast_defs: &mut Vec<Name>,
+        local_fast: &mut [FastConst],
+        arena: &Arena,
+        structures: &HashMap<Name, projection::Structure>,
+        recursors: &HashMap<Name, recursor::Recursor>,
+    ) {
+        if deferred_fast_defs.is_empty() {
             return;
         }
-        let evict_start = self.arena.evict_start_ie();
-        let defs = std::mem::take(&mut self.deferred_fast_defs);
+        let evict_start = arena.evict_start_ie();
+        let defs = std::mem::take(deferred_fast_defs);
         for (n, name) in defs.into_iter().enumerate() {
             if n % 64 == 0 {
-                self.arena.trim_nodes();
+                arena.trim_nodes();
             }
             let idx = name.raw() as usize;
-            let Some(val) = self.local_fast.get(idx).and_then(|fc| fc.value) else {
+            let Some(val) = local_fast.get(idx).and_then(|fc| fc.value) else {
                 continue;
             };
             if evict_start != 0 && (val.raw() as usize) > evict_start {
@@ -798,7 +809,7 @@ impl Kernel {
             }
             let mut body = val;
             let mut lam_count = 0usize;
-            while let Node::Lam(_, inner) = self.arena.get(body) {
+            while let Node::Lam(_, inner) = arena.get(body) {
                 body = inner;
                 lam_count += 1;
             }
@@ -808,9 +819,9 @@ impl Kernel {
             let mut proj_arg = 0u8;
             let mut branch_arg = 0u8;
             let mut branch_arity = 0u8;
-            match self.arena.get(body) {
-                Node::Proj(struct_name, _, inner) if self.arena.get(inner) == Node::Bvar(0) => {
-                    if self.structures.contains_key(&struct_name) {
+            match arena.get(body) {
+                Node::Proj(struct_name, _, inner) if arena.get(inner) == Node::Bvar(0) => {
+                    if structures.contains_key(&struct_name) {
                         proj_arg = lam_count as u8;
                     }
                 }
@@ -821,7 +832,7 @@ impl Kernel {
                         let mut args_rev = [cur; 16];
                         let mut argc = 0usize;
                         let mut head = cur;
-                        while let Node::App(fun, arg) = self.arena.get(head) {
+                        while let Node::App(fun, arg) = arena.get(head) {
                             if argc < args_rev.len() {
                                 args_rev[argc] = arg;
                             }
@@ -831,10 +842,10 @@ impl Kernel {
                         if argc > args_rev.len() {
                             break;
                         }
-                        let Node::Const(head_name, _) = self.arena.get(head) else {
+                        let Node::Const(head_name, _) = arena.get(head) else {
                             break;
                         };
-                        let scrut_idx = if let Some(rec) = self.recursors.get(&head_name)
+                        let scrut_idx = if let Some(rec) = recursors.get(&head_name)
                             && !rec.is_recursive
                             && rec.rules.len() >= 2
                         {
@@ -843,13 +854,13 @@ impl Kernel {
                                 + rec.num_minors
                                 + rec.num_indices;
                             (argc > major_at).then_some(major_at)
-                        } else if let Some(hfc) = self.local_fast.get(head_name.raw() as usize)
+                        } else if let Some(hfc) = local_fast.get(head_name.raw() as usize)
                             && hfc.branch_arg != 0
                             && argc >= hfc.branch_arity as usize
                         {
                             Some((hfc.branch_arg - 1) as usize)
                         } else if hop > 0
-                            && let Some(hfc) = self.local_fast.get(head_name.raw() as usize)
+                            && let Some(hfc) = local_fast.get(head_name.raw() as usize)
                             && hfc.proj_arg != 0
                             && argc >= hfc.proj_arg as usize
                         {
@@ -861,7 +872,7 @@ impl Kernel {
                             break;
                         };
                         cur = args_rev[argc - 1 - si];
-                        if let Node::Bvar(b) = self.arena.get(cur)
+                        if let Node::Bvar(b) = arena.get(cur)
                             && b < lam_count
                         {
                             matched_bvar = Some(b);
@@ -876,7 +887,7 @@ impl Kernel {
                 _ => {}
             }
             if proj_arg != 0 || branch_arg != 0 {
-                let fc = &mut self.local_fast[idx];
+                let fc = &mut local_fast[idx];
                 fc.proj_arg = proj_arg;
                 fc.branch_arg = branch_arg;
                 fc.branch_arity = branch_arity;
@@ -2038,11 +2049,16 @@ impl Kernel {
             return;
         };
         drop(roots);
-        std::thread::scope(|scope| {
-            // `old_garbage` has already been evicted via `MADV_DONTNEED`, so
-            // unmapping + closing its `O_TMPFILE` concurrently adds ~0 RSS and
-            // hides the kernel teardown behind table remap and metadata fill.
-            scope.spawn(move || drop(old_garbage));
+        // `old_garbage` has already been evicted via `MADV_DONTNEED`, so
+        // unmapping and closing its temporary files adds ~0 RSS and can run on
+        // a helper thread while tables are remapped and metadata is filled.
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("drop-old-arena".into())
+            .spawn(move || drop(old_garbage))
+        {
+            self.pending_drop = Some(handle);
+        }
+        {
             let map = |e: ExprId| -> ExprId { remap.map_id(e) };
             for fc in &mut self.local_fast {
                 if let Some(ty) = fc.ty.as_mut() {
@@ -2094,8 +2110,8 @@ impl Kernel {
                     .remap_main_exprs(&remap, self.arena.checkpoint() as u32);
             }
             drop(remap);
-            self.arena.fill_base_metas_parallel(0, p);
-        });
+            self.pending_meta_fill = Some(p);
+        }
     }
 
     /// Freeze everything read so far for checking deferred declarations on
@@ -2103,8 +2119,27 @@ impl Kernel {
     /// bases (this kernel continues on layers over them).
     pub fn seed(&mut self, threads: usize) -> Seed {
         self.arena.read_flat();
-        self.finalize_fast_const_hints();
+        let pending_fill = self.pending_meta_fill.take();
+        {
+            let Self { arena, local_fast, deferred_fast_defs, structures, recursors, .. } = self;
+            let arena_ref: &Arena = arena;
+            std::thread::scope(|scope| {
+                if let Some(p) = pending_fill {
+                    scope.spawn(move || arena_ref.fill_base_metas_parallel(0, p));
+                }
+                Self::finalize_fast_const_hints(
+                    deferred_fast_defs,
+                    local_fast,
+                    arena_ref,
+                    structures,
+                    recursors,
+                );
+            });
+        }
         self.classify_fast_consts();
+        if let Some(handle) = self.pending_drop.take() {
+            let _ = handle.join();
+        }
         let mut arena = std::mem::take(&mut self.arena);
         if arena.checkpoint() > 1 << 22 {
             arena.drop_index();

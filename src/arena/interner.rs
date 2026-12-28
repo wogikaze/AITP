@@ -332,7 +332,7 @@ impl BulkSlab {
         const MAP_ANONYMOUS: i32 = 0x20;
         const MAP_NORESERVE: i32 = 0x4000;
         const MADV_HUGEPAGE: i32 = 14;
-        const FILE_STRIPE: usize = 8 << 20;
+        const FILE_STRIPE: usize = 1 << 20;
         if p_bytes == 0 || q_bytes == 0 || (p_bytes & 4095) != 0 || (q_bytes & 4095) != 0 {
             return None;
         }
