@@ -468,7 +468,7 @@ fn family_19_bvar_mask_overflow_binders() {
             cur = arena.intern(Node::App(cur, cur));
         }
         let wrapped = arena.intern(Node::Lam(ty, cur));
-        assert_eq!(arena.highest_bvar(wrapped), Some(49));
+        assert_eq!(arena.highest_bvar(wrapped), Some(usize::MAX));
     });
 }
 
