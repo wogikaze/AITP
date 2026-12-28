@@ -6,7 +6,7 @@ impl Kernel {
     pub(super) fn hc_declaration(
         &mut self,
         params: Params,
-        ty: ExprId,
+        mut ty: ExprId,
         value: Option<ExprId>,
         theorem: bool,
     ) -> R<()> {
@@ -14,14 +14,39 @@ impl Kernel {
         // that they share values.
         let canon = self.h_canonical(params.len());
         let ctx = self.h_root(params, canon);
+        if let Some(mut rhs) = value {
+            let mut env = ctx;
+            let mut used = 0u32;
+            while let Some((da, ta)) = self.arena.pi(ty)
+                && let Some((db, rb)) = self.arena.lam(rhs)
+                && da == db
+            {
+                let dom = self.h_eval(da, env)?;
+                self.h_sort(dom)?;
+                let x = if (self.arena.meta_of(ta) & 1) == 0 && (self.arena.meta_of(rb) & 1) == 0 {
+                    PLACEHOLDER
+                } else {
+                    let x = self.h_eigen(dom, used);
+                    used = merge(used, self.h_top(x));
+                    x
+                };
+                env = self.h_push(env, x);
+                ty = ta;
+                rhs = rb;
+            }
+            let tyv = self.h_eval(ty, env)?;
+            let level = self.h_sort(tyv)?;
+            if theorem && !self.h_zero(level)? {
+                stop!();
+            }
+            let rhsv = self.h_eval(rhs, env)?;
+            self.h_check(rhsv, tyv)?;
+            return Ok(());
+        }
         let tyv = self.h_eval(ty, ctx)?;
         let level = self.h_sort(tyv)?;
         if theorem && !self.h_zero(level)? {
             stop!();
-        }
-        if let Some(value) = value {
-            let rhs = self.h_eval(value, ctx)?;
-            self.h_check(rhs, tyv)?;
         }
         Ok(())
     }
@@ -251,10 +276,12 @@ impl Kernel {
                         && let c = expr(r.0)
                         && let Some((e2, c2)) = self.arena.pi(c)
                     {
-                        let env = self.h_extend(r.1, x, c);
-                        let e = self.h_eval(e2, env)?;
-                        self.h_check_domain(d, e)?;
-                        r = Scope(c2.raw(), env);
+                        let r_env = self.h_extend(r.1, x, c);
+                        if !(d2 == e2 && env == r_env) {
+                            let e = self.h_eval(e2, r_env)?;
+                            self.h_check_domain(d, e)?;
+                        }
+                        r = Scope(c2.raw(), r_env);
                         if c2.raw() >= ABS {
                             stop!();
                         }
