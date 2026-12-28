@@ -84,6 +84,17 @@ pub(crate) fn wide_word(index: usize) -> u64 {
     other(WIDE, index as u64)
 }
 
+/// Set in the payload of a wide word whose node is only known once a file is
+/// read: bits 56..32 and 31..0 are its place in [`WideStore::pending`].
+const PENDING: u64 = 1 << (KIND_SHIFT - 1);
+
+/// The word of the node that `pending[chunk][index]` will hold.
+#[inline(always)]
+pub(crate) fn pending_word(chunk: u32, index: usize) -> u64 {
+    debug_assert!(chunk < 1 << 24 && index >> 32 == 0);
+    other(WIDE, PENDING | u64::from(chunk) << 32 | index as u64)
+}
+
 /// The word of a node that [`pack`] cannot pack: read the node instead.
 pub(crate) const UNPACKED: u64 = OTHER | WIDE << KIND_SHIFT | PAYLOAD;
 
@@ -177,6 +188,8 @@ const BUCKETS: usize = 40;
 pub(crate) struct WideStore {
     buckets: [AtomicPtr<(Node, u32)>; BUCKETS],
     len: AtomicUsize,
+    /// The words that [`pending_word`]s stand for.
+    pub(crate) pending: Vec<Vec<u64>>,
 }
 
 impl Default for WideStore {
@@ -184,6 +197,7 @@ impl Default for WideStore {
         Self {
             buckets: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             len: AtomicUsize::new(0),
+            pending: Vec::new(),
         }
     }
 }
@@ -214,8 +228,8 @@ impl WideStore {
         let (bucket, offset) = place(index);
         let mut ptr = self.buckets[bucket].load(Ordering::Acquire);
         if ptr.is_null() {
-            let fresh: Box<[(Node, u32)]> =
-                vec![(Node::ErasedProof, 0); bucket_len(bucket)].into_boxed_slice();
+            // Not filled: threads that lose the race would do so in vain.
+            let fresh = Box::<[(Node, u32)]>::new_uninit_slice(bucket_len(bucket));
             let fresh = Box::into_raw(fresh) as *mut (Node, u32);
             match self.buckets[bucket].compare_exchange(
                 std::ptr::null_mut(),
@@ -228,6 +242,7 @@ impl WideStore {
                     // SAFETY: `fresh` came from a boxed slice of this length
                     // that no one else has seen.
                     drop(unsafe {
+                        let fresh = fresh.cast::<std::mem::MaybeUninit<(Node, u32)>>();
                         Box::from_raw(std::ptr::slice_from_raw_parts_mut(fresh, bucket_len(bucket)))
                     });
                     ptr = other;
@@ -241,10 +256,23 @@ impl WideStore {
 
     #[inline(never)]
     pub(crate) fn get(&self, index: usize) -> Node {
+        if index as u64 & PENDING != 0 {
+            return unpack(self.settled(wide_word(index)), self);
+        }
         let (bucket, offset) = place(index);
         // SAFETY: a word names only a node pushed before it was stored, and
         // loading threads are joined before the nodes they wrote are read.
         unsafe { (*self.buckets[bucket].load(Ordering::Acquire).add(offset)).0 }
+    }
+
+    /// `word`, or the word it stands for if it is a [`pending_word`].
+    #[inline]
+    pub(crate) fn settled(&self, word: u64) -> u64 {
+        if is_wide(word) && word & PENDING != 0 {
+            self.pending[(word as usize >> 32) & ((1 << 24) - 1)][word as u32 as usize]
+        } else {
+            word
+        }
     }
 
     /// Give back the newest nodes of arena index `len` or more. Nodes the
@@ -268,7 +296,7 @@ impl WideStore {
 impl Drop for WideStore {
     fn drop(&mut self) {
         for (bucket, ptr) in self.buckets.iter_mut().enumerate() {
-            let ptr = *ptr.get_mut();
+            let ptr = ptr.get_mut().cast::<std::mem::MaybeUninit<(Node, u32)>>();
             if !ptr.is_null() {
                 // SAFETY: allocated in `push` as a boxed slice of this length.
                 drop(unsafe {
@@ -312,6 +340,15 @@ mod tests {
             .collect();
         for (&n, &w) in nodes.iter().zip(&words) {
             assert_eq!(unpack(w, &wide), n);
+        }
+        let mut wide = wide;
+        wide.pending = vec![vec![], words.clone()];
+        for (i, &n) in nodes.iter().enumerate() {
+            let w = pending_word(1, i);
+            assert!(is_wide(w));
+            assert_eq!(unpack(w, &wide), n);
+            assert_eq!(wide.settled(w), words[i]);
+            assert_eq!(wide.settled(words[i]), words[i]);
         }
         for i in 0..5000 {
             let n = Node::Let(e(i + 1), e(i + 2), e(i + 3));

@@ -188,6 +188,25 @@ fn mark_closure_parallel(
     });
 }
 
+/// Ask for huge pages where `slots`, about to be filled, cover them.
+pub(crate) fn advise_huge<T>(slots: &mut [std::mem::MaybeUninit<T>]) {
+    #[cfg(target_os = "linux")]
+    {
+        const HUGE_PAGE: usize = 2 << 20;
+        let start = slots.as_ptr() as usize;
+        let lo = start.next_multiple_of(HUGE_PAGE);
+        let hi = (start + size_of_val(slots)) & !(HUGE_PAGE - 1);
+        if hi > lo {
+            // SAFETY: whole pages of the slice; this is advice only.
+            unsafe {
+                libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_HUGEPAGE);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = slots;
+}
+
 /// Bring `slots[at]` into the caches, if there is one.
 #[inline(always)]
 pub(crate) fn prefetch_slot<T>(slots: &[T], at: usize) {
@@ -1117,11 +1136,23 @@ impl ArenaNodeWriter {
         #[cfg(not(target_os = "linux"))]
         let _ = (start_ie, end_ie);
     }
+    /// The word to store for `node` at `index`.
+    #[inline(always)]
+    pub(crate) fn word(&self, index: usize, node: Node) -> u64 {
+        // SAFETY: the store lives as long as the nodes written.
+        pack(node).unwrap_or_else(|| unsafe { (*self.wide).push(node, index) })
+    }
+
     /// Overwrite a single initialized node at `index`.
     #[inline(always)]
     pub(crate) unsafe fn write_one(&self, index: usize, node: Node) {
+        unsafe { self.write_word(index, self.word(index, node)) };
+    }
+
+    /// Overwrite a single initialized node at `index` by its [`Self::word`].
+    #[inline(always)]
+    pub(crate) unsafe fn write_word(&self, index: usize, word: u64) {
         debug_assert!(index < self.total_cap);
-        let word = pack(node).unwrap_or_else(|| unsafe { (*self.wide).push(node, index) });
         unsafe {
             let chunk = *self.ptrs.add(index >> CHUNK_BITS) as *mut u64;
             chunk.add(index & (CHUNK - 1)).write(word);
@@ -1318,6 +1349,21 @@ impl ArenaSeqCursor {
         }
         unsafe {
             self.cur.write(super::packed::pair_unchecked(tag, a, b));
+            self.cur = self.cur.add(1);
+        }
+        self.index += 1;
+    }
+
+    /// Write the word of the node to be known as `pending[chunk][at]`, or to
+    /// be overwritten, at the current sequential `index` and advance by 1.
+    #[inline(always)]
+    pub(crate) unsafe fn push_pending(&mut self, chunk: u32, at: usize) {
+        debug_assert!(self.index < self.end);
+        if self.cur == self.chunk_end {
+            self.advance_chunk();
+        }
+        unsafe {
+            self.cur.write(super::packed::pending_word(chunk, at));
             self.cur = self.cur.add(1);
         }
         self.index += 1;
@@ -2227,6 +2273,39 @@ impl Arena {
             evict_bytes,
             files: std::ptr::null(),
         }
+    }
+
+    /// Whether nodes can stay pending until [`Self::compact_persistent`]
+    /// moves them, which saves writing to the pages of a file twice.
+    pub(crate) fn can_defer(&self) -> bool {
+        self.is_unindexed_base()
+            && self.is_file_backed()
+            && file_slabs_enabled()
+            && self.nodes.len >= compact_min_nodes()
+    }
+
+    /// Set the words of the nodes pushed as pending.
+    pub(crate) fn set_pending(&mut self, words: Vec<Vec<u64>>) {
+        self.wide.pending = words;
+    }
+
+    /// Write the pending nodes to their places, if they were not moved.
+    pub(crate) fn settle(&mut self) {
+        if self.wide.pending.is_empty() {
+            return;
+        }
+        for i in 0..self.nodes.len {
+            let word = *self.nodes.get(i);
+            let settled = self.wide.settled(word);
+            if settled != word {
+                // SAFETY: a node of this arena, borrowed mutably.
+                unsafe {
+                    let chunk = self.nodes.ptrs[i >> CHUNK_BITS].cast_mut();
+                    chunk.add(i & (CHUNK - 1)).write(settled);
+                }
+            }
+        }
+        self.wide.pending = Vec::new();
     }
 
     /// First expression index belonging to the evictable file-backed slab.
@@ -3970,6 +4049,35 @@ mod tests {
         unpack(unsafe { *arena.nodes.ptrs[index >> CHUNK_BITS].add(index % CHUNK) }, &arena.wide)
     }
 
+    /// Make every third node pending; the words before.
+    #[cfg(target_os = "linux")]
+    fn postpone(arena: &mut Arena) -> Vec<u64> {
+        let words: Vec<u64> = (0..arena.nodes.len).map(|i| *arena.nodes.get(i)).collect();
+        let mut pending = vec![Vec::new(); 3];
+        for i in (0..words.len()).step_by(3) {
+            let chunk = i * 3 / words.len();
+            let word = super::super::packed::pending_word(chunk as u32, pending[chunk].len());
+            pending[chunk].push(words[i]);
+            // SAFETY: a node of this arena.
+            unsafe { arena.nodes.ptrs[i >> CHUNK_BITS].cast_mut().add(i % CHUNK).write(word) };
+        }
+        arena.set_pending(pending);
+        words
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_nodes_read_and_settle_as_themselves() {
+        let mut arena = large_arena(CHUNK + 77);
+        let nodes: Vec<Node> = (0..CHUNK + 77).map(|i| at(&arena, i)).collect();
+        let words = postpone(&mut arena);
+        assert!((0..nodes.len()).all(|i| at(&arena, i) == nodes[i]));
+        assert_ne!(*arena.nodes.get(3), words[3]);
+        arena.settle();
+        assert!((0..words.len()).all(|i| *arena.nodes.get(i) == words[i]));
+        assert!(arena.wide.pending.is_empty());
+    }
+
     /// Some roots, and all they reach.
     #[cfg(target_os = "linux")]
     fn closed_roots(arena: &Arena) -> (Vec<u64>, Vec<u64>) {
@@ -4008,6 +4116,7 @@ mod tests {
         let n = CHUNK * 4 + 77;
         let added = CHUNK + 5;
         let mut arena = large_arena(n);
+        postpone(&mut arena);
         let (_, closed) = closed_roots(&arena);
         for threads in [1, 4] {
             let first = arena.old_nodes();
@@ -4037,6 +4146,7 @@ mod tests {
                     node => node,
                 };
                 assert!(unpack(word, &moved.wide) == want, "node {i}");
+                assert_eq!(moved.wide.settled(word), word, "node {i}");
             }
         }
     }

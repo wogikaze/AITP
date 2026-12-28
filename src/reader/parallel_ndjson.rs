@@ -163,6 +163,8 @@ fn malformed() {
 }
 
 struct ChunkScanResult {
+    /// Its place among the chunks.
+    chunk: u32,
     ok: bool,
     /// Absolute file offset of the line being parsed by the non-pure paths.
     line_start: u64,
@@ -730,6 +732,19 @@ macro_rules! push_ie_direct {
         }
         unsafe {
             $cursor.push($node);
+        }
+    }};
+}
+
+/// Push a node that the next of `$out.patches` describes.
+macro_rules! push_pending_direct {
+    ($cursor:expr, $id:expr, $out:expr) => {{
+        let id: u32 = $id;
+        if (id as usize) != $cursor.index() || $cursor.index() >= $cursor.end() {
+            return Err(());
+        }
+        unsafe {
+            $cursor.push_pending($out.chunk, $out.patches.len());
         }
     }};
 }
@@ -1506,7 +1521,7 @@ unsafe fn try_parse_const_hot<const WIDE: bool>(
     }
     let id = id_ascii.val;
     let us_off = u32::try_from(us_start).map_err(|_| ())?;
-    push_ie_direct!(cursor, id, Node::ErasedProof);
+    push_pending_direct!(cursor, id, out);
     out.us_pool.extend_from_slice(&us);
     out.us_pool.truncate(us_start + count);
     out.patches.push(NodePatch {
@@ -1624,7 +1639,7 @@ fn parse_non_pure_streaming(
                                         return Err(());
                                     }
                                     let in_lim = out.in_cursor;
-                                    push_ie_direct!(cursor, id, Node::ErasedProof);
+                                    push_pending_direct!(cursor, id, out);
                                     out.patches.push(NodePatch {
                                         ie: id,
                                         kind: PatchKind::Proj {
@@ -1673,7 +1688,7 @@ fn parse_non_pure_streaming(
                                     } else {
                                         0
                                     };
-                                    push_ie_direct!(cursor, id, Node::ErasedProof);
+                                    push_pending_direct!(cursor, id, out);
                                     out.patches.push(NodePatch {
                                         ie: id,
                                         kind: PatchKind::Sort { lvl, il_lim },
@@ -1728,7 +1743,7 @@ fn parse_non_pure_streaming(
                         } else {
                             0
                         };
-                        push_ie_direct!(cursor, id, Node::ErasedProof);
+                        push_pending_direct!(cursor, id, out);
                         out.patches.push(NodePatch {
                             ie: id,
                             kind: PatchKind::Const {
@@ -1935,7 +1950,7 @@ fn parse_line_fallback(
             let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
             let slen = u32::try_from(s.len()).map_err(|_| ())?;
             out.str_bytes.extend_from_slice(s.as_bytes());
-            push_ie_direct!(cursor, id, Node::ErasedProof);
+            push_pending_direct!(cursor, id, out);
             out.patches.push(NodePatch {
                 ie: id,
                 kind: PatchKind::Str {
@@ -1954,7 +1969,7 @@ fn parse_line_fallback(
             let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
             let slen = u32::try_from(s.len()).map_err(|_| ())?;
             out.str_bytes.extend_from_slice(s.as_bytes());
-            push_ie_direct!(cursor, id, Node::ErasedProof);
+            push_pending_direct!(cursor, id, out);
             out.patches.push(NodePatch {
                 ie: id,
                 kind: PatchKind::ByteArray {
@@ -2084,7 +2099,7 @@ fn parse_line_fallback(
                 push_ie_direct!(cursor, id, Node::Bvar(n as usize));
             }
             ScannedExpr::Sort(lvl) => {
-                push_ie_direct!(cursor, id, Node::ErasedProof);
+                push_pending_direct!(cursor, id, out);
                 out.patches.push(NodePatch {
                     ie: id,
                     kind: PatchKind::Sort {
@@ -2100,7 +2115,7 @@ fn parse_line_fallback(
                 }
                 let us_off = u32::try_from(us_start).map_err(|_| ())?;
                 let us_len = u16::try_from(ulen).map_err(|_| ())?;
-                push_ie_direct!(cursor, id, Node::ErasedProof);
+                push_pending_direct!(cursor, id, out);
                 out.patches.push(NodePatch {
                     ie: id,
                     kind: PatchKind::Const {
@@ -2116,7 +2131,7 @@ fn parse_line_fallback(
                 if st >= id {
                     return Err(());
                 }
-                push_ie_direct!(cursor, id, Node::ErasedProof);
+                push_pending_direct!(cursor, id, out);
                 out.patches.push(NodePatch {
                     ie: id,
                     kind: PatchKind::Proj {
@@ -2147,7 +2162,7 @@ fn parse_line_fallback(
                 }
                 let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
                 out.str_bytes.extend_from_slice(digits);
-                push_ie_direct!(cursor, id, Node::ErasedProof);
+                push_pending_direct!(cursor, id, out);
                 out.patches.push(NodePatch {
                     ie: id,
                     kind: PatchKind::BigNat {
@@ -2160,7 +2175,7 @@ fn parse_line_fallback(
                 let sbytes = &line[off as usize..off as usize + slen as usize];
                 let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
                 out.str_bytes.extend_from_slice(sbytes);
-                push_ie_direct!(cursor, id, Node::ErasedProof);
+                push_pending_direct!(cursor, id, out);
                 out.patches.push(NodePatch {
                     ie: id,
                     kind: PatchKind::Str {
@@ -2173,7 +2188,7 @@ fn parse_line_fallback(
                 let sbytes = &line[off as usize..off as usize + slen as usize];
                 let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
                 out.str_bytes.extend_from_slice(sbytes);
-                push_ie_direct!(cursor, id, Node::ErasedProof);
+                push_pending_direct!(cursor, id, out);
                 out.patches.push(NodePatch {
                     ie: id,
                     kind: PatchKind::ByteArray {
@@ -2414,6 +2429,7 @@ fn scan_slice_direct(
 fn scan_chunk_direct(
     file: &File,
     mapped: Option<&MappedFile>,
+    chunk: u32,
     start: u64,
     end: u64,
     mut cursor: ArenaSeqCursor,
@@ -2425,6 +2441,7 @@ fn scan_chunk_direct(
     let chunk_bytes = (end - start) as usize;
     let ie_start = cursor.index() as u32;
     let mut out = ChunkScanResult {
+        chunk,
         ok: true,
         line_start: u64::MAX,
         line_count: 0,
@@ -2885,6 +2902,7 @@ fn load_parallel_file_with(
                     let res = scan_chunk_direct(
                         file,
                         mapped_ref,
+                        idx as u32,
                         bounds[idx],
                         bounds[idx + 1],
                         cursor,
@@ -3247,6 +3265,11 @@ fn load_parallel_file_with(
     let t3 = Instant::now();
 
     // Phase 3a: Patch all placeholder nodes (`Const`/`Sort`/`Proj` in parallel).
+    // In an arena that will be split, they stay placeholders that say where
+    // the node is, and the split replaces them.
+    let defer = temp.is_none() && kernel.can_defer_nodes();
+    let pending: Vec<std::sync::OnceLock<Vec<u64>>> =
+        all_chunks.iter().map(|_| std::sync::OnceLock::new()).collect();
     let writer = match &temp {
         Some(t) => t.writer(),
         None => kernel.patch_unindexed_writer(),
@@ -3310,6 +3333,7 @@ fn load_parallel_file_with(
             let ref_bits = &ref_bits;
             let long_edge_bits = long_edge_bits.as_slice();
             let next = &next;
+            let pending = &pending;
             scope.spawn(move || {
                 crate::sampler::register();
                 let mark_ref = |rn: Name| {
@@ -3329,7 +3353,18 @@ fn load_parallel_file_with(
                     let resolved = chunk_us_maps[idx].resolved.wait();
                     let m = &chunk_us_maps[idx];
                     let mut us_cursor = 0usize;
-                    for p in &c.patches {
+                    let mut words = vec![0u64; if defer { c.patches.len() } else { 0 }];
+                    let mut set = |at: usize, node: Node| {
+                        let index = c.patches[at].ie as usize;
+                        let word = writer.word(index, node);
+                        if defer {
+                            words[at] = word;
+                        } else {
+                            // SAFETY: each patch has its own node.
+                            unsafe { writer.write_word(index, word) };
+                        }
+                    };
+                    for (at, p) in c.patches.iter().enumerate() {
                         let node = match p.kind {
                             PatchKind::Const {
                                 name,
@@ -3374,14 +3409,14 @@ fn load_parallel_file_with(
                             | PatchKind::ByteArray { .. }
                             | PatchKind::BigNat { .. } => continue,
                         };
-                        unsafe {
-                            writer.write_one(p.ie as usize, node);
-                        }
+                        set(at, node);
                     }
                     for (&at, &node) in m.literals.iter().zip(&literals[idx]) {
-                        unsafe {
-                            writer.write_one(c.patches[at as usize].ie as usize, node);
-                        }
+                        set(at as usize, node);
+                    }
+                    if defer {
+                        let _ = pending[idx].set(words);
+                        continue;
                     }
                     const LOAD_PRELUDE_IE: usize = 524_288;
                     writer.evict_range(ie_starts[idx].max(LOAD_PRELUDE_IE), ie_starts[idx + 1]);
@@ -3417,6 +3452,11 @@ fn load_parallel_file_with(
             let _ = m.resolved.set(resolved);
         }
     });
+    if defer {
+        kernel.set_pending_nodes(
+            pending.into_iter().map(|w| w.into_inner().unwrap_or_default()).collect(),
+        );
+    }
     kernel.set_referenced_names(ref_bits.into_iter().map(|a| a.into_inner()).collect());
     if !long_edge_bits.is_empty() {
         kernel.set_long_edge_bits(long_edge_bits.into_iter().map(|a| a.into_inner()).collect());
@@ -4088,6 +4128,7 @@ mod tests {
 
     fn empty_result() -> ChunkScanResult {
         ChunkScanResult {
+            chunk: 0,
             ok: true,
             line_start: 0,
             line_count: 0,

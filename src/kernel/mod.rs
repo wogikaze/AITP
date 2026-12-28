@@ -168,19 +168,7 @@ pub struct Seed {
 fn shared_fast_consts(consts: Vec<FastConst>) -> Arc<[FastConst]> {
     let mut shared: Arc<[std::mem::MaybeUninit<FastConst>]> = Arc::new_uninit_slice(consts.len());
     let slots = Arc::get_mut(&mut shared).expect("not shared yet");
-    #[cfg(target_os = "linux")]
-    {
-        const HUGE_PAGE: usize = 2 << 20;
-        let start = slots.as_ptr() as usize;
-        let lo = start.next_multiple_of(HUGE_PAGE);
-        let hi = (start + size_of_val(slots)) & !(HUGE_PAGE - 1);
-        if hi > lo {
-            // SAFETY: whole pages of the new slice; this is advice only.
-            unsafe {
-                libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_HUGEPAGE);
-            }
-        }
-    }
+    crate::arena::interner::advise_huge(slots);
     for (slot, constant) in slots.iter_mut().zip(consts) {
         slot.write(constant);
     }
@@ -575,10 +563,10 @@ impl Kernel {
     pub(crate) fn reserve_local_fast(&mut self, max_name_id: usize) {
         if max_name_id > self.local_fast.len() {
             if self.local_fast.is_empty() {
-                self.local_fast = vec![FastConst::EMPTY; max_name_id];
-            } else {
-                self.local_fast.resize(max_name_id, FastConst::EMPTY);
+                self.local_fast.reserve_exact(max_name_id);
+                crate::arena::interner::advise_huge(self.local_fast.spare_capacity_mut());
             }
+            self.local_fast.resize(max_name_id, FastConst::EMPTY);
         }
         Arc::make_mut(&mut self.env).ensure_len(max_name_id);
         Arc::make_mut(&mut self.theorem_values).ensure_len(max_name_id);
@@ -1940,6 +1928,7 @@ impl Kernel {
     pub fn reserve_decls(&mut self, decls: usize) {
         Arc::make_mut(&mut self.env).reserve(decls);
         self.tasks.reserve(decls);
+        crate::arena::interner::advise_huge(self.tasks.spare_capacity_mut());
         Arc::make_mut(&mut self.theorem_values).reserve(decls / 2);
         Arc::make_mut(&mut self.heights).reserve(decls / 4);
     }
@@ -1990,6 +1979,14 @@ impl Kernel {
         self.closure = Some(unsafe { self.arena.start_closure(bits) });
     }
 
+    pub(crate) fn can_defer_nodes(&self) -> bool {
+        self.arena.can_defer()
+    }
+
+    pub(crate) fn set_pending_nodes(&mut self, words: Vec<Vec<u64>>) {
+        self.arena.set_pending(words);
+    }
+
     pub(crate) fn set_long_edge_bits(&mut self, bits: Vec<u64>) {
         self.long_edge_bits = Some(bits);
     }
@@ -2017,6 +2014,7 @@ impl Kernel {
         {
             self.referenced_names = None;
             self.long_edge_bits = None;
+            self.arena.settle();
             return;
         }
         // Drop redundant loader maps before allocating the remap table to keep
@@ -2133,6 +2131,7 @@ impl Kernel {
             self.arena.compact_persistent(&roots, pre_long_edges, closed)
         });
         let Some((remap, p, _p_aligned, old_garbage)) = compact_res else {
+            self.arena.settle();
             return;
         };
         drop(roots);

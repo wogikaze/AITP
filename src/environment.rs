@@ -39,10 +39,10 @@ impl Environment {
     pub(crate) fn ensure_len(&mut self, len: usize) {
         if self.slots.len() < len {
             if self.slots.is_empty() {
-                self.slots = vec![None; len];
-            } else {
-                self.slots.resize(len, None);
+                self.slots.reserve_exact(len);
+                crate::arena::interner::advise_huge(self.slots.spare_capacity_mut());
             }
+            self.slots.resize(len, None);
         }
     }
 
