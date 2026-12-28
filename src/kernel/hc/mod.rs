@@ -2348,7 +2348,11 @@ impl Kernel {
             matches!(unsafe { *val.add(j as usize) }, Local(i2, ty2) if i2 == i && ty2 == ty)
         }) {
             Ok(found) => found,
-            Err(pos) => self.h_v_new::<true>(Local(i, ty), hash, pos),
+            Err(pos) => {
+                let id = self.h_v_new::<true>(Local(i, ty), hash, pos);
+                self.h_set_ty(id, ty);
+                id
+            }
         }
     }
 
@@ -2425,11 +2429,12 @@ impl Kernel {
         let (val, top1, env_top1) = (self.hc.val, self.hc.top1, self.hc.env_top1);
         if T1 {
             let top = |v: V| -> u32 {
-                if (v & heap::TIER1_VAL) == 0 {
-                    0
+                let idx = if (v & heap::TIER1_VAL) != 0 {
+                    (v - heap::TIER1_VAL) + 1
                 } else {
-                    unsafe { *top1.add((v - heap::TIER1_VAL) as usize) }
-                }
+                    0
+                };
+                unsafe { *top1.add(idx as usize) }
             };
             let top_val = match t {
                 Local(i, ty) => merge(top(ty), mark(i)),
@@ -2439,17 +2444,20 @@ impl Kernel {
                     top(d),
                     if s.0 & ABS != 0 {
                         merge(top(s.1), top(s.0 & !ABS))
-                    } else if (s.1 & heap::TIER1_ROW) == 0 {
-                        0
                     } else {
-                        unsafe { *env_top1.add((s.1 - heap::TIER1_ROW) as usize) }
+                        let idx = if (s.1 & heap::TIER1_ROW) != 0 {
+                            (s.1 - heap::TIER1_ROW) + 1
+                        } else {
+                            0
+                        };
+                        unsafe { *env_top1.add(idx as usize) }
                     },
                 ),
                 Let(d, x, b) => merge(merge(top(d), top(x)), top(b)),
                 _ => 0,
             };
             unsafe {
-                *top1.add((id - heap::TIER1_VAL) as usize) = top_val;
+                *top1.add((id - heap::TIER1_VAL) as usize + 1) = top_val;
             }
         }
         // SAFETY: `id` was freshly allocated below slab capacity.
@@ -2718,11 +2726,12 @@ impl Kernel {
         let (val, top1, args) = (self.hc.val, self.hc.top1, self.hc.args);
         if T1 {
             let top = |v: V| -> u32 {
-                if (v & heap::TIER1_VAL) == 0 {
-                    0
+                let idx = if (v & heap::TIER1_VAL) != 0 {
+                    (v - heap::TIER1_VAL) + 1
                 } else {
-                    unsafe { *top1.add((v - heap::TIER1_VAL) as usize) }
-                }
+                    0
+                };
+                unsafe { *top1.add(idx as usize) }
             };
             let mut t = top(f);
             for (i, &x) in xs.iter().enumerate() {
@@ -2731,7 +2740,7 @@ impl Kernel {
                 unsafe { *args.add(start as usize + i) = x };
             }
             unsafe {
-                *top1.add((id - heap::TIER1_VAL) as usize) = t;
+                *top1.add((id - heap::TIER1_VAL) as usize + 1) = t;
             }
         } else {
             // SAFETY: as above. Few arguments are copied without a call.
@@ -2764,24 +2773,24 @@ impl Kernel {
 
     #[inline(always)]
     fn h_top(&self, v: V) -> u32 {
-        // Top is eager: 0 for all Tier 0 values without touching memory.
+        // Top is eager: slot 0 holds 0 for all Tier 0 values (branchless cmov).
         hc_count!(Counter::TopHit);
-        if (v & heap::TIER1_VAL) == 0 {
-            0
+        let idx = if (v & heap::TIER1_VAL) != 0 {
+            (v - heap::TIER1_VAL) + 1
         } else {
-            // SAFETY: Tier 1 value `v >= TIER1_VAL` has its `top` stored at `v - TIER1_VAL`.
-            unsafe { *self.hc.top1.add((v - heap::TIER1_VAL) as usize) }
-        }
+            0
+        };
+        unsafe { *self.hc.top1.add(idx as usize) }
     }
 
     #[inline(always)]
     fn h_row_top(&self, env: Env) -> u32 {
-        if (env & heap::TIER1_ROW) == 0 {
-            0
+        let idx = if (env & heap::TIER1_ROW) != 0 {
+            (env - heap::TIER1_ROW) + 1
         } else {
-            // SAFETY: Tier 1 row `env >= TIER1_ROW` has its `top` stored at `env - TIER1_ROW`.
-            unsafe { *self.hc.env_top1.add((env - heap::TIER1_ROW) as usize) }
-        }
+            0
+        };
+        unsafe { *self.hc.env_top1.add(idx as usize) }
     }
 
     /// The memoized type of `v` (0 if none; with `ABS`, for conversion
@@ -3154,18 +3163,18 @@ impl Kernel {
             let anc1 = parent.parent();
             let anc3 = (*rows.add(anc1 as usize)).anc1;
             if T1 {
-                let p_top = if (env & heap::TIER1_ROW) == 0 {
-                    0
+                let p_idx = if (env & heap::TIER1_ROW) != 0 {
+                    (env - heap::TIER1_ROW) + 1
                 } else {
-                    *env_top1.add((env - heap::TIER1_ROW) as usize)
-                };
-                let x_top = if (x & heap::TIER1_VAL) == 0 {
                     0
-                } else {
-                    *top1.add((x - heap::TIER1_VAL) as usize)
                 };
-                let top_val = merge(p_top, x_top);
-                *env_top1.add((id - heap::TIER1_ROW) as usize) = top_val;
+                let x_idx = if (x & heap::TIER1_VAL) != 0 {
+                    (x - heap::TIER1_VAL) + 1
+                } else {
+                    0
+                };
+                let top_val = merge(*env_top1.add(p_idx as usize), *top1.add(x_idx as usize));
+                *env_top1.add((id - heap::TIER1_ROW) as usize + 1) = top_val;
             }
             let b = Binding::new(x, env, anc1, anc3, parent.sub_tag());
             rows.add(id as usize).write(b);
@@ -3858,6 +3867,13 @@ impl Kernel {
         debug_assert!(env != 0);
         let meta = self.arena.meta_of(e);
         if (meta & crate::arena::interner::IS_BVAR_BIT) != 0 {
+            if (meta & 1) != 0 {
+                let v = self.h_row(env).slot();
+                if v != 0 {
+                    return Ok(v);
+                }
+                stop!();
+            }
             if (meta & crate::arena::interner::BVAR_MASK_OVERFLOW) == 0 {
                 let idx = (meta & crate::arena::interner::BVAR_MASK_ALL_BITS).trailing_zeros();
                 let v = self.h_row(self.h_outer(env, idx)).slot();
@@ -3959,51 +3975,11 @@ impl Kernel {
     }
 
     #[inline(always)]
-    fn h_eval_call_closed(&mut self, f: ExprId, a: ExprId) -> R<V> {
-        let last = self.h_eval_closed(a)?;
-        let w = self.arena.word(f);
-        let Some((f, a)) = crate::arena::packed::as_app(w) else {
-            let (head, is_const) = self.h_eval_head_closed(f, w)?;
-            if !is_const && matches!(self.h_node(head), App(..)) {
-                return Ok(self.h_apps0(head, &[last]));
-            }
-            return Ok(self.h_reg0_1(head, last));
-        };
-        let b = self.h_eval_closed(a)?;
-        let w = self.arena.word(f);
-        let Some((f, a)) = crate::arena::packed::as_app(w) else {
-            let (head, is_const) = self.h_eval_head_closed(f, w)?;
-            if !is_const && matches!(self.h_node(head), App(..)) {
-                return Ok(self.h_apps0(head, &[b, last]));
-            }
-            return Ok(self.h_reg0_2(head, b, last));
-        };
-        let c = self.h_eval_closed(a)?;
-        let w = self.arena.word(f);
-        let Some((f, a)) = crate::arena::packed::as_app(w) else {
-            let (head, is_const) = self.h_eval_head_closed(f, w)?;
-            if !is_const && matches!(self.h_node(head), App(..)) {
-                return Ok(self.h_apps0(head, &[c, b, last]));
-            }
-            return Ok(self.h_reg0_3(head, c, b, last));
-        };
-        let d = self.h_eval_closed(a)?;
-        let w = self.arena.word(f);
-        let Some((mut f, mut a)) = crate::arena::packed::as_app(w) else {
-            let (head, is_const) = self.h_eval_head_closed(f, w)?;
-            if !is_const && matches!(self.h_node(head), App(..)) {
-                return Ok(self.h_apps0(head, &[d, c, b, last]));
-            }
-            return Ok(self.h_reg0_4(head, d, c, b, last));
-        };
+    fn h_eval_call_closed(&mut self, mut f: ExprId, mut a: ExprId) -> R<V> {
         let mut stack = [std::mem::MaybeUninit::<V>::uninit(); 20];
-        stack[19].write(last);
-        stack[18].write(b);
-        stack[17].write(c);
-        stack[16].write(d);
-        for at in (0..16).rev() {
-            stack[at].write(self.h_eval_closed(a)?);
+        for at in (0..20).rev() {
             let w = self.arena.word(f);
+            stack[at].write(self.h_eval_closed(a)?);
             match crate::arena::packed::as_app(w) {
                 Some((g, x)) => (f, a) = (g, x),
                 None => {
@@ -4013,7 +3989,13 @@ impl Kernel {
                         std::slice::from_raw_parts(stack.as_ptr().add(at) as *const V, 20 - at)
                     };
                     return Ok(if is_const {
-                        self.h_reg0(head, slice)
+                        match slice {
+                            [x0] => self.h_reg0_1(head, *x0),
+                            [x0, x1] => self.h_reg0_2(head, *x0, *x1),
+                            [x0, x1, x2] => self.h_reg0_3(head, *x0, *x1, *x2),
+                            [x0, x1, x2, x3] => self.h_reg0_4(head, *x0, *x1, *x2, *x3),
+                            _ => self.h_reg0(head, slice),
+                        }
                     } else {
                         self.h_apps0(head, slice)
                     });
@@ -4076,49 +4058,9 @@ impl Kernel {
     /// `f` applied to its arguments under `env != 0`, from the last one back
     /// to the head, without collecting the spine first.
     #[inline(always)]
-    fn h_eval_call(&mut self, f: ExprId, a: ExprId, env: Env) -> R<V> {
-        let w = self.arena.word(f);
-        let last = self.h_eval_open(a, env)?;
-        let Some((f, a)) = crate::arena::packed::as_app(w) else {
-            let (head, is_const) = self.h_eval_head_open(f, w, env)?;
-            if !is_const && matches!(self.h_node(head), App(..)) {
-                return Ok(self.h_apps(head, &[last]));
-            }
-            return Ok(self.h_reg1(head, last));
-        };
-        let w = self.arena.word(f);
-        let b = self.h_eval_open(a, env)?;
-        let Some((f, a)) = crate::arena::packed::as_app(w) else {
-            let (head, is_const) = self.h_eval_head_open(f, w, env)?;
-            if !is_const && matches!(self.h_node(head), App(..)) {
-                return Ok(self.h_apps(head, &[b, last]));
-            }
-            return Ok(self.h_reg2(head, b, last));
-        };
-        let w = self.arena.word(f);
-        let c = self.h_eval_open(a, env)?;
-        let Some((f, a)) = crate::arena::packed::as_app(w) else {
-            let (head, is_const) = self.h_eval_head_open(f, w, env)?;
-            if !is_const && matches!(self.h_node(head), App(..)) {
-                return Ok(self.h_apps(head, &[c, b, last]));
-            }
-            return Ok(self.h_reg3(head, c, b, last));
-        };
-        let w = self.arena.word(f);
-        let d = self.h_eval_open(a, env)?;
-        let Some((mut f, mut a)) = crate::arena::packed::as_app(w) else {
-            let (head, is_const) = self.h_eval_head_open(f, w, env)?;
-            if !is_const && matches!(self.h_node(head), App(..)) {
-                return Ok(self.h_apps(head, &[d, c, b, last]));
-            }
-            return Ok(self.h_reg4(head, d, c, b, last));
-        };
+    fn h_eval_call(&mut self, mut f: ExprId, mut a: ExprId, env: Env) -> R<V> {
         let mut stack = [std::mem::MaybeUninit::<V>::uninit(); 20];
-        stack[19].write(last);
-        stack[18].write(b);
-        stack[17].write(c);
-        stack[16].write(d);
-        for at in (0..16).rev() {
+        for at in (0..20).rev() {
             let w = self.arena.word(f);
             stack[at].write(self.h_eval_open(a, env)?);
             match crate::arena::packed::as_app(w) {
@@ -4130,7 +4072,13 @@ impl Kernel {
                         std::slice::from_raw_parts(stack.as_ptr().add(at) as *const V, 20 - at)
                     };
                     return Ok(if is_const {
-                        self.h_reg(head, slice)
+                        match slice {
+                            [x0] => self.h_reg1(head, *x0),
+                            [x0, x1] => self.h_reg2(head, *x0, *x1),
+                            [x0, x1, x2] => self.h_reg3(head, *x0, *x1, *x2),
+                            [x0, x1, x2, x3] => self.h_reg4(head, *x0, *x1, *x2, *x3),
+                            _ => self.h_reg(head, slice),
+                        }
                     } else {
                         self.h_apps(head, slice)
                     });

@@ -573,10 +573,10 @@ impl Heap {
             val: Slab::new(MAX_VALS as usize),
             memo: Slab::new(MAX_VALS as usize),
             uf: Slab::new(MAX_VALS as usize),
-            top1: Slab::new(TIER1_VAL as usize),
+            top1: Slab::new(TIER1_VAL as usize + 1),
             args: Slab::new(MAX_ARGS as usize),
             env: Slab::new(MAX_ROWS as usize),
-            env_top1: Slab::new(TIER1_ROW as usize),
+            env_top1: Slab::new(TIER1_ROW as usize + 1),
             ids0: FlatIndex::new(init_val0),
             ids1: FlatIndex::new(init_val1),
             eids0: FlatRowIndex::new(init_row0),
@@ -749,11 +749,11 @@ impl Heap {
             if old_vals1 > keep_vals1 {
                 self.val.release_range(TIER1_VAL as usize + keep_vals1, old_vals1 - keep_vals1);
                 self.memo.release_range(TIER1_VAL as usize + keep_vals1, old_vals1 - keep_vals1);
-                self.top1.release_range(keep_vals1, old_vals1 - keep_vals1);
+                self.top1.release_range(keep_vals1, old_vals1 + 1 - keep_vals1);
             }
             if old_rows1 > keep_rows1 {
                 self.env.release_range(TIER1_ROW as usize + keep_rows1, old_rows1 - keep_rows1);
-                self.env_top1.release_range(keep_rows1, old_rows1 - keep_rows1);
+                self.env_top1.release_range(keep_rows1, old_rows1 + 1 - keep_rows1);
             }
             if old_args1 > keep_args1 {
                 self.args.release_range(TIER1_ARGS as usize + keep_args1, old_args1 - keep_args1);
@@ -853,8 +853,8 @@ impl Heap {
             let rel_t1 = keep_v1_cnt
                 .next_multiple_of(1024)
                 .max((self.soft1 as usize).next_multiple_of(1024));
-            if old_v1_cnt > rel_t1 {
-                self.top1.release_range(rel_t1, old_v1_cnt - rel_t1);
+            if old_v1_cnt + 1 > rel_t1 {
+                self.top1.release_range(rel_t1, old_v1_cnt + 1 - rel_t1);
             }
             // `Binding` is 20 B -> 1024 entries = 20 KiB (page-aligned).
             let rel_r = (r1_mark as usize).next_multiple_of(1024).max(warm_r1);
@@ -865,8 +865,8 @@ impl Heap {
             let rel_rt1 = keep_r1_cnt
                 .next_multiple_of(1024)
                 .max((self.soft1 as usize).next_multiple_of(1024));
-            if old_r1_cnt > rel_rt1 {
-                self.env_top1.release_range(rel_rt1, old_r1_cnt - rel_rt1);
+            if old_r1_cnt + 1 > rel_rt1 {
+                self.env_top1.release_range(rel_rt1, old_r1_cnt + 1 - rel_rt1);
             }
             // `args` is 4 B -> 1024 entries = 4 KiB.
             let rel_a = (a1_mark as usize).next_multiple_of(1024).max(warm_a1);

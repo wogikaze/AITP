@@ -588,7 +588,15 @@ impl Kernel {
                 (Nat(i), Nat(j)) => return Ok(nat_eq(i, j)),
                 (Str(i), Str(j)) => return Ok(i.as_str() == j.as_str()),
                 (ByteArray(i), ByteArray(j)) => return Ok(i == j || i.as_bytes() == j.as_bytes()),
-                (App(..), App(..)) => {
+                (App(f, ..), App(g, ..)) => {
+                    // An inductive type has no definition to unfold and is
+                    // never a native numeric op: skip `h_numeric_kind`.
+                    if f == g
+                        && !self.hc.speculating
+                        && matches!(self.h_node(f), Const(k, _) if self.is_inductive(k))
+                    {
+                        return self.h_eq_args(a, b);
+                    }
                     // `x + k` against `y + l`: compare offsets before comparing
                     // arguments or evaluating, so that equal bases need neither.
                     let ka = self.h_numeric_kind(a);
@@ -610,22 +618,11 @@ impl Kernel {
                             }
                         }
                     }
-                    let (App(f, ..), App(g, ..)) = (self.h_node(a), self.h_node(b)) else {
-                        unreachable!()
-                    };
-                    // An inductive type has no definition to unfold.
-                    if f == g {
-                        if !self.hc.speculating
-                            && matches!(self.h_node(f), Const(k, _) if self.is_inductive(k))
-                        {
-                            return self.h_eq_args(a, b);
-                        }
-                        if !matches!(self.h_node(f), Lam(..) | Let(..) | Local(..)) {
-                            match self.h_speculate(a, b, true)? {
-                                Some(true) => return Ok(true),
-                                Some(false) => congr_failed = true,
-                                None => {}
-                            }
+                    if f == g && !matches!(self.h_node(f), Lam(..) | Let(..) | Local(..)) {
+                        match self.h_speculate(a, b, true)? {
+                            Some(true) => return Ok(true),
+                            Some(false) => congr_failed = true,
+                            None => {}
                         }
                     }
                 }
