@@ -16,7 +16,6 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut std::ffi::c_void;
     fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
-    fn close(fd: i32) -> i32;
     fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
 }
 
@@ -277,15 +276,53 @@ impl BulkSlab {
         })
     }
 
+    /// Allocate ONE contiguous anonymous VMA `[0..bytes)` with 4 KiB evictable
+    /// pages (for lazily-recomputable metadata where `MADV_DONTNEED` drops
+    /// pages back to zero with zero disk/ext4 overhead).
+    #[cfg(target_os = "linux")]
+    fn alloc_evictable_anon(bytes: usize) -> Option<Self> {
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const MAP_PRIVATE: i32 = 2;
+        const MAP_ANONYMOUS: i32 = 0x20;
+        const MADV_NOHUGEPAGE: i32 = 15;
+        let aligned_bytes = (bytes + 4095) & !4095;
+        if aligned_bytes < (512 << 10) {
+            return None;
+        }
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                aligned_bytes,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr.is_null() || ptr as isize == -1 {
+            return None;
+        }
+        unsafe {
+            let _ = madvise(ptr, aligned_bytes, MADV_NOHUGEPAGE);
+        }
+        Some(Self {
+            ptr: ptr as *mut u8,
+            bytes: aligned_bytes,
+            file_backed: false,
+            evictable: true,
+            file_offset: 0,
+        })
+    }
+
     /// Allocate ONE contiguous virtual address range `[0..p_bytes + q_bytes)`
-    /// backed by anonymous THP RAM on `[0..p_bytes)` and a real-disk
-    /// `O_TMPFILE` `MAP_SHARED` mapping on `[p_bytes..p_bytes + q_bytes)`.
-    /// This gives zero-branch flat indexing across both regions while keeping
-    /// only `[p_bytes..)` evictable via `MADV_DONTNEED`.
+    /// backed by anonymous THP RAM on `[0..p_bytes)` and striped real-disk
+    /// `O_TMPFILE` `MAP_SHARED` mappings on `[p_bytes..p_bytes + q_bytes)`.
+    /// This gives zero-branch flat indexing across both regions while avoiding
+    /// single-inode lock contention during parallel compaction writes.
     #[cfg(target_os = "linux")]
     fn alloc_split(p_bytes: usize, q_bytes: usize) -> Option<Self> {
-        use std::os::fd::IntoRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::fd::AsRawFd;
         const PROT_NONE: i32 = 0;
         const PROT_READ: i32 = 1;
         const PROT_WRITE: i32 = 2;
@@ -295,31 +332,12 @@ impl BulkSlab {
         const MAP_ANONYMOUS: i32 = 0x20;
         const MAP_NORESERVE: i32 = 0x4000;
         const MADV_HUGEPAGE: i32 = 14;
-        const O_TMPFILE: i32 = 0o20000000 | 0o200000;
+        const FILE_STRIPE: usize = 8 << 20;
         if p_bytes == 0 || q_bytes == 0 || (p_bytes & 4095) != 0 || (q_bytes & 4095) != 0 {
             return None;
         }
         let total = p_bytes.checked_add(q_bytes)?;
-        let open = |dir: &std::path::Path| {
-            if !is_real_disk_fs(dir) {
-                return None;
-            }
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(O_TMPFILE)
-                .open(dir)
-                .ok()
-        };
-        let tmp = std::env::temp_dir();
-        let file = open(&tmp)
-            .or_else(|| open(std::path::Path::new("/var/tmp")))
-            .or_else(|| open(std::path::Path::new(".")))?;
-        file.set_len(q_bytes as u64).ok()?;
-        let fd = file.into_raw_fd();
-        unsafe {
-            let _ = libc::fallocate(fd, 0, 0, q_bytes as libc::off_t);
-        }
+        let dir = unnamed_file_dir()?;
         let base = unsafe {
             mmap(
                 std::ptr::null_mut(),
@@ -331,7 +349,6 @@ impl BulkSlab {
             )
         };
         if base.is_null() || base as isize == -1 {
-            unsafe { close(fd) };
             return None;
         }
         let p_ptr = unsafe {
@@ -346,7 +363,6 @@ impl BulkSlab {
         };
         if p_ptr != base {
             unsafe {
-                close(fd);
                 let _ = munmap(base, total);
             }
             return None;
@@ -356,23 +372,29 @@ impl BulkSlab {
                 let _ = madvise(base, p_bytes, MADV_HUGEPAGE);
             }
         }
-        let q_target = unsafe { (base as *mut u8).add(p_bytes) as *mut std::ffi::c_void };
-        let q_ptr = unsafe {
-            mmap(
-                q_target,
-                q_bytes,
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED | MAP_FIXED,
-                fd,
-                0,
-            )
-        };
-        unsafe { close(fd) };
-        if q_ptr != q_target {
-            unsafe {
-                let _ = munmap(base, total);
+        let q_base = unsafe { (base as *mut u8).add(p_bytes) };
+        let mut off = 0usize;
+        while off < q_bytes {
+            let len = FILE_STRIPE.min(q_bytes - off);
+            let mapped = unnamed_file(&dir).and_then(|file| {
+                file.set_len(len as u64).ok()?;
+                let fd = file.as_raw_fd();
+                unsafe {
+                    let _ = libc::fallocate(fd, 0, 0, len as libc::off_t);
+                }
+                let target = unsafe { q_base.add(off) as *mut std::ffi::c_void };
+                let got = unsafe {
+                    mmap(target, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0)
+                };
+                (got == target).then_some(())
+            });
+            if mapped.is_none() {
+                unsafe {
+                    let _ = munmap(base, total);
+                }
+                return None;
             }
-            return None;
+            off += len;
         }
         Some(Self {
             ptr: base as *mut u8,
@@ -1203,11 +1225,15 @@ impl ChunkedMeta {
         if needed_chunks > self.ptrs.len() {
             let add_chunks = needed_chunks - self.ptrs.len();
             if self.chunks.is_empty() && add_chunks >= 4 {
-                // File-backed `O_TMPFILE` `MAP_SHARED` for large `metas` slabs:
-                // `MADV_DONTNEED` drops pages from RSS *without* zeroing computed
-                // metadata, so cross-module child reads never re-walk the DAG.
+                // Evictable anonymous slab for uncomputed metadata: zero ext4
+                // overhead when compaction discards it, and `MADV_DONTNEED`
+                // drops pages back to zero for lazy recomputation otherwise.
                 let total_bytes = add_chunks * CHUNK * std::mem::size_of::<u32>();
-                if let Some(slab) = BulkSlab::alloc(total_bytes, true, true) {
+                #[cfg(target_os = "linux")]
+                let slab = BulkSlab::alloc_evictable_anon(total_bytes);
+                #[cfg(not(target_os = "linux"))]
+                let slab = BulkSlab::alloc(total_bytes, true, false);
+                if let Some(slab) = slab {
                     let base = slab.ptr as *const AtomicU32;
                     self.ptrs.reserve(add_chunks);
                     for c in 0..add_chunks {

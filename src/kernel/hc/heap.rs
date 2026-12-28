@@ -15,13 +15,13 @@ use std::alloc::Layout;
 use std::alloc::{alloc_zeroed, dealloc};
 use std::sync::atomic::AtomicU64;
 
-/// 28-bit value ID + 4-bit hash fingerprint packed into 4 bytes (`FlatIndex`).
-const VAL_ID_BITS: u32 = 28;
+/// 25-bit value ID + 7-bit hash fingerprint packed into 4 bytes (`FlatIndex`).
+const VAL_ID_BITS: u32 = 25;
 const VAL_ID_MASK: u32 = (1 << VAL_ID_BITS) - 1;
 const VAL_TAG_SHIFT: u32 = VAL_ID_BITS;
 
-/// 27-bit row ID + 5-bit hash fingerprint packed into 4 bytes (`FlatRowIndex`).
-const ROW_ID_BITS: u32 = 27;
+/// 24-bit row ID + 8-bit hash fingerprint packed into 4 bytes (`FlatRowIndex`).
+const ROW_ID_BITS: u32 = 24;
 const ROW_ID_MASK: u32 = (1 << ROW_ID_BITS) - 1;
 const ROW_TAG_SHIFT: u32 = ROW_ID_BITS;
 
