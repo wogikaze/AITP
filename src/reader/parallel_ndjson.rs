@@ -2879,8 +2879,9 @@ fn load_parallel_file_with(
                     if idx >= num_chunks {
                         break;
                     }
-                    let cursor =
+                    let mut cursor =
                         writer.seq_cursor_with_long_edges(ie_starts[idx], ie_starts[idx + 1], long_edge_arg);
+                    writer.buffer(&mut cursor);
                     let res = scan_chunk_direct(
                         file,
                         mapped_ref,
@@ -2959,13 +2960,17 @@ fn load_parallel_file_with(
     struct ChunkUsMap {
         patch_to_local: Vec<u32>,
         unique_slices: Vec<(u32, u16)>,
-        resolved: Vec<Levels>,
+        /// Set while other chunks are patched already.
+        resolved: std::sync::OnceLock<Vec<Levels>>,
+        /// The patches of literals.
+        literals: Vec<u32>,
     }
     let mut chunk_us_maps: Vec<ChunkUsMap> = (0..all_chunks.len())
         .map(|_| ChunkUsMap {
             patch_to_local: Vec::new(),
             unique_slices: Vec::new(),
-            resolved: Vec::new(),
+            resolved: std::sync::OnceLock::new(),
+            literals: Vec::new(),
         })
         .collect();
     let maps_ptr = chunk_us_maps.as_mut_ptr() as usize;
@@ -3000,7 +3005,8 @@ fn load_parallel_file_with(
                     seen.clear();
                     let mut p2l = Vec::new();
                     let mut uniq = Vec::new();
-                    for p in &c.patches {
+                    let mut literals = Vec::new();
+                    for (at, p) in c.patches.iter().enumerate() {
                         match p.kind {
                             PatchKind::Const {
                                 name,
@@ -3062,13 +3068,14 @@ fn load_parallel_file_with(
                             }
                             PatchKind::Str { .. }
                             | PatchKind::ByteArray { .. }
-                            | PatchKind::BigNat { .. } => {}
+                            | PatchKind::BigNat { .. } => literals.push(at as u32),
                         }
                     }
                     // SAFETY: each `idx` is claimed exclusively.
                     let slot = unsafe { &mut *(maps_ptr as *mut ChunkUsMap).add(idx) };
                     slot.patch_to_local = p2l;
                     slot.unique_slices = uniq;
+                    slot.literals = literals;
                     for l in &c.levels {
                         if let ScannedLevel::Param(n) = l.kind {
                             let in_l = if l.in_lim == 0 { c.start_in } else { l.in_lim };
@@ -3237,31 +3244,6 @@ fn load_parallel_file_with(
     }
     drop(used_single_backing);
 
-    let mut u_buf: Vec<Univ> = Vec::with_capacity(8);
-    let mut pair_cache: HashMap<(u32, u32), Levels> = HashMap::default();
-    for (c, m) in all_chunks.iter().zip(chunk_us_maps.iter_mut()) {
-        m.resolved.reserve(m.unique_slices.len());
-        for &(us_off, us_len) in &m.unique_slices {
-            if us_len == 2 {
-                let u0 = c.us_pool[us_off as usize];
-                let u1 = c.us_pool[us_off as usize + 1];
-                let lv = *pair_cache.entry((u0, u1)).or_insert_with(|| {
-                    Levels::from_univs(&[
-                        resolved_levels[u0 as usize],
-                        resolved_levels[u1 as usize],
-                    ])
-                });
-                m.resolved.push(lv);
-            } else {
-                u_buf.clear();
-                let slice = &c.us_pool[us_off as usize..us_off as usize + us_len as usize];
-                for &u in slice {
-                    u_buf.push(resolved_levels[u as usize]);
-                }
-                m.resolved.push(Levels::from_univs(&u_buf));
-            }
-        }
-    }
     let t3 = Instant::now();
 
     // Phase 3a: Patch all placeholder nodes (`Const`/`Sort`/`Proj` in parallel).
@@ -3269,18 +3251,18 @@ fn load_parallel_file_with(
         Some(t) => t.writer(),
         None => kernel.patch_unindexed_writer(),
     };
-    for c in &all_chunks {
-        for p in &c.patches {
-            match p.kind {
+    let mut literals: Vec<Vec<Node>> = Vec::with_capacity(all_chunks.len());
+    for (c, m) in all_chunks.iter().zip(&chunk_us_maps) {
+        let mut nodes = Vec::with_capacity(m.literals.len());
+        for &at in &m.literals {
+            nodes.push(match c.patches[at as usize].kind {
                 PatchKind::Str { off, len } => {
                     let s = unsafe {
                         std::str::from_utf8_unchecked(
                             &c.str_bytes[off as usize..off as usize + len as usize],
                         )
                     };
-                    unsafe {
-                        writer.write_one(p.ie as usize, Node::String(StrLit::new(s)));
-                    }
+                    Node::String(StrLit::new(s))
                 }
                 PatchKind::ByteArray { off, len } => {
                     let s = unsafe {
@@ -3291,9 +3273,7 @@ fn load_parallel_file_with(
                     let Some(lit) = ByteArrayLit::from_hex(s) else {
                         return Err(Error::new("malformed byteArrayVal literal".to_owned()));
                     };
-                    unsafe {
-                        writer.write_one(p.ie as usize, Node::ByteArray(lit));
-                    }
+                    Node::ByteArray(lit)
                 }
                 PatchKind::BigNat { off, len } => {
                     let s = unsafe {
@@ -3304,13 +3284,12 @@ fn load_parallel_file_with(
                     let Ok(big) = s.parse::<num_bigint::BigUint>() else {
                         return Ok(None);
                     };
-                    unsafe {
-                        writer.write_one(p.ie as usize, Node::Nat(NatLit::from_big(big)));
-                    }
+                    Node::Nat(NatLit::from_big(big))
                 }
-                _ => {}
-            }
+                _ => unreachable!("not a literal"),
+            });
         }
+        literals.push(nodes);
     }
     // Not the maximum over `resolved_names`: slots of unneeded names are
     // uninitialized, and garbage there sized this bitmap by up to 512 MiB.
@@ -3323,6 +3302,7 @@ fn load_parallel_file_with(
         for _ in 0..workers.min(all_chunks.len().max(1)) {
             let all_chunks = &all_chunks;
             let chunk_us_maps = &chunk_us_maps;
+            let literals = &literals;
             let resolved_names = &resolved_names;
             let resolved_levels = &resolved_levels;
             let single_levels = &single_levels;
@@ -3346,6 +3326,7 @@ fn load_parallel_file_with(
                         break;
                     }
                     let c = &all_chunks[idx];
+                    let resolved = chunk_us_maps[idx].resolved.wait();
                     let m = &chunk_us_maps[idx];
                     let mut us_cursor = 0usize;
                     for p in &c.patches {
@@ -3362,7 +3343,7 @@ fn load_parallel_file_with(
                                     _ => {
                                         let lid = m.patch_to_local[us_cursor] as usize;
                                         us_cursor += 1;
-                                        m.resolved[lid]
+                                        resolved[lid]
                                     }
                                 };
                                 let rn = resolved_names[name as usize];
@@ -3397,10 +3378,43 @@ fn load_parallel_file_with(
                             writer.write_one(p.ie as usize, node);
                         }
                     }
+                    for (&at, &node) in m.literals.iter().zip(&literals[idx]) {
+                        unsafe {
+                            writer.write_one(c.patches[at as usize].ie as usize, node);
+                        }
+                    }
                     const LOAD_PRELUDE_IE: usize = 524_288;
                     writer.evict_range(ie_starts[idx].max(LOAD_PRELUDE_IE), ie_starts[idx + 1]);
                 }
             });
+        }
+        // The levels of the constants with several, in the order of the file:
+        // workers wait for those of the chunk they patch.
+        let mut u_buf: Vec<Univ> = Vec::with_capacity(8);
+        let mut pair_cache: HashMap<(u32, u32), Levels> = HashMap::default();
+        for (c, m) in all_chunks.iter().zip(&chunk_us_maps) {
+            let mut resolved = Vec::with_capacity(m.unique_slices.len());
+            for &(us_off, us_len) in &m.unique_slices {
+                if us_len == 2 {
+                    let u0 = c.us_pool[us_off as usize];
+                    let u1 = c.us_pool[us_off as usize + 1];
+                    let lv = *pair_cache.entry((u0, u1)).or_insert_with(|| {
+                        Levels::from_univs(&[
+                            resolved_levels[u0 as usize],
+                            resolved_levels[u1 as usize],
+                        ])
+                    });
+                    resolved.push(lv);
+                } else {
+                    u_buf.clear();
+                    let slice = &c.us_pool[us_off as usize..us_off as usize + us_len as usize];
+                    for &u in slice {
+                        u_buf.push(resolved_levels[u as usize]);
+                    }
+                    resolved.push(Levels::from_univs(&u_buf));
+                }
+            }
+            let _ = m.resolved.set(resolved);
         }
     });
     kernel.set_referenced_names(ref_bits.into_iter().map(|a| a.into_inner()).collect());
@@ -3632,6 +3646,50 @@ fn load_parallel_file_with(
         }
     };
 
+    // The nodes that constants need are found at the same time.
+    if ndjson_ctx.is_none() {
+        kernel.start_closure(|referenced, root| {
+            let mut mark = |ie: u32| {
+                if let Some(e) = ExprId::from_raw(ie.wrapping_add(1)) {
+                    root(e);
+                }
+            };
+            let mut inductive = Vec::new();
+            for d in all_chunks.iter().flat_map(|c| &c.decls) {
+                match &d.payload {
+                    DeclPayload::Fast(ScannedDecl::Def { name, ty, val, height_meta, .. }) => {
+                        if referenced(resolved_names[*name as usize]) {
+                            mark(*ty);
+                            if height_meta >> 30 == 0 {
+                                mark(*val);
+                            }
+                        }
+                    }
+                    DeclPayload::Fast(
+                        ScannedDecl::Thm { name, ty, .. }
+                        | ScannedDecl::Axiom { name, ty, .. }
+                        | ScannedDecl::Opaque { name, ty, .. }
+                        | ScannedDecl::Quot { name, ty, .. },
+                    ) => {
+                        if referenced(resolved_names[*name as usize]) {
+                            mark(*ty);
+                        }
+                    }
+                    DeclPayload::SimpleInd(raw) => {
+                        mark(raw.ty);
+                        mark(raw.rec_ty);
+                        raw.constructors.iter().for_each(|c| mark(c.1));
+                        raw.rec_rules.iter().for_each(|r| mark(r.1));
+                    }
+                    DeclPayload::Inductive(v) => {
+                        ndjson_blocks::inductive_expr_refs(v, &mut inductive);
+                        inductive.drain(..).for_each(&mut mark);
+                    }
+                }
+            }
+        });
+    }
+
     // Phase 4: Register declarations in exact file order!
     kernel.reserve_decls(total_decls);
     kernel.reserve_local_fast(max_name_bound);
@@ -3646,7 +3704,18 @@ fn load_parallel_file_with(
     let diag_basic = diag::level() >= diag::BASIC;
 
     for c in &all_chunks {
-        for d in &c.decls {
+        for (at, d) in c.decls.iter().enumerate() {
+            // Names are numbered in no useful order: each table misses.
+            if let Some(DeclPayload::Fast(
+                ScannedDecl::Thm { name, .. }
+                | ScannedDecl::Def { name, .. }
+                | ScannedDecl::Axiom { name, .. }
+                | ScannedDecl::Opaque { name, .. }
+                | ScannedDecl::Quot { name, .. },
+            )) = c.decls.get(at + 12).map(|d| &d.payload)
+            {
+                kernel.prefetch_name(resolved_names[*name as usize]);
+            }
             let line_no = c.start_line + d.line_off + 1;
             let ie_l = if d.ie_lim == 0 { c.start_ie } else { d.ie_lim };
             let in_l = if d.in_lim == 0 { c.start_in } else { d.in_lim };
@@ -3851,6 +3920,8 @@ fn load_parallel_file_with(
             }
         }
     }
+    // Freeing the many small allocations takes a while.
+    std::thread::spawn(move || drop(all_chunks));
     diag::read_bytes(file_len as usize, cur_line as u64);
     drop(load_span);
     let t5 = Instant::now();

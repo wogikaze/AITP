@@ -699,16 +699,26 @@ fn check_parallel_inner(
             (freeze(), find_repeated(&tasks))
         }
     };
-    // SAFETY: tasks are only read from here on.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    let task_pages = unsafe {
-        crate::arena::interner::move_to_file(&[std::ptr::slice_from_raw_parts(
-            tasks.as_ptr().cast(),
-            size_of_val(&tasks[..]),
-        )])
+    // Moved to a file while the workers check: writing them takes a while.
+    let task_pages = std::sync::OnceLock::<crate::arena::interner::FilePages>::new();
+    let move_pages = || {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            // SAFETY: tasks are only read from here on.
+            let _ = task_pages.set(unsafe {
+                crate::arena::interner::move_to_file(&[std::ptr::slice_from_raw_parts(
+                    tasks.as_ptr().cast(),
+                    size_of_val(&tasks[..]),
+                )])
+            });
+            unsafe extern "C" {
+                fn malloc_trim(pad: usize) -> std::ffi::c_int;
+            }
+            unsafe {
+                malloc_trim(0);
+            }
+        }
     };
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-    let task_pages = crate::arena::interner::FilePages::default();
     // Tasks stay in file order: the hash-consed checker keeps its heap while
     // the visibility limit only moves forward, and nearby declarations share
     // the most.
@@ -757,7 +767,7 @@ fn check_parallel_inner(
     // proof) AND earlier cold pages re-faulted by cross-module unfolds.
     const WAVE_ALIGN: usize = 65_536;
     const EVICT_MARGIN_IE: usize = WAVE_ALIGN;
-    const EVICT_STEP_IE: usize = WAVE_ALIGN;
+    const EVICT_STEP_IE: usize = WAVE_ALIGN * 4;
     let arena_total = seed.arena_nodes();
     let evict_start = seed.evict_start_ie().max(WAVE_ALIGN).min(arena_total);
     // Half of the arena's bytes. Less than the 560 MiB makes mathlib read the
@@ -874,14 +884,16 @@ fn check_parallel_inner(
                         let full_sweep = if worker_count == 1 {
                             over
                         } else if arena_total >= 100_000_000 {
-                            (*sweep_count & 3) == 0
+                            (*sweep_count & 1) == 0
                         } else {
                             (*sweep_count & 7) == 0
                         };
                         if *sweep_count % 32 == 0 {
                             seed.evict_name_text();
-                            // SAFETY: `tasks` is alive and only read.
-                            unsafe { task_pages.evict() };
+                            if let Some(pages) = task_pages.get() {
+                                // SAFETY: `tasks` is alive and only read.
+                                unsafe { pages.evict() };
+                            }
                         }
                         let floor = if full_sweep { evict_start } else { *evicted_floor };
                         let safe_prefix = if n_busy > 0 {
@@ -941,15 +953,6 @@ fn check_parallel_inner(
         parts[worker] = end..part.end;
         Some(part.start..end)
     };
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> std::ffi::c_int;
-        }
-        unsafe {
-            malloc_trim(0);
-        }
-    }
     // What each worker still holds of the run it claimed, as `start << 32 | end`.
     // Once no run is left to claim, an idle worker takes the later half of the
     // longest: a single declaration can take most of a second, and the rest of
@@ -1181,6 +1184,10 @@ fn check_parallel_inner(
                     .expect("cannot start a checker thread")
             })
             .collect();
+        scope.spawn(|| {
+            seed.name_text_to_file();
+            move_pages();
+        });
         let (lock, cvar) = &finished;
         let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
         while *count < worker_count && !panicked.load(Relaxed) {

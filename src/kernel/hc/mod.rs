@@ -73,8 +73,10 @@ macro_rules! lookup {
 
 mod eq;
 mod derive;
+mod table;
 mod heap;
 use heap::Heap;
+use table::Table;
 mod infer;
 mod quote;
 mod reduce;
@@ -426,7 +428,7 @@ fn row_hash(slot: V, parent: Env) -> u32 {
 /// universe-substitution memos bounded instead of growing multi-MB hash tables
 /// per worker.
 struct SubCache {
-    slots: Box<[(u64, u32)]>,
+    slots: Table<(u64, u32)>,
     shift: u32,
     writes: usize,
     #[cfg(feature = "attribution")]
@@ -436,7 +438,7 @@ struct SubCache {
 impl SubCache {
     fn new(bits: u32) -> Self {
         Self {
-            slots: Box::new([]),
+            slots: Table::default(),
             shift: 64 - bits,
             writes: 0,
             #[cfg(feature = "attribution")]
@@ -466,7 +468,7 @@ impl SubCache {
     fn put(&mut self, a: u32, sub: u32, v: u32) {
         if self.slots.is_empty() {
             let cap = 1usize << (64 - self.shift);
-            self.slots = zeroed_table(cap).into_boxed_slice();
+            self.slots = Table::zeroed(cap);
         }
         let key = Self::pack_key(a, sub);
         let p = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize;
@@ -500,7 +502,7 @@ impl SubCache {
 struct ValueCache {
     #[cfg(feature = "attribution")]
     used: usize,
-    slots: Box<[(u64, V)]>,
+    slots: Table<(u64, V)>,
     /// `64 - log2(slots.len())`.
     shift: u32,
     /// Baseline `log2(slots.len())` set by `ready`; adaptive Tier-1 growth
@@ -520,7 +522,7 @@ impl ValueCache {
         Self {
             #[cfg(feature = "attribution")]
             used: 0,
-            slots: Box::new([]),
+            slots: Table::default(),
             shift: 64,
             base_bits: Self::MIN_BITS,
             dirty: false,
@@ -533,7 +535,11 @@ impl ValueCache {
     /// growth prevents locking `eval` to `MIN_BITS` slots from declaration #1.
     fn ready(&mut self, exprs: usize, soft: usize) {
         let cap = exprs.min(soft.saturating_mul(4));
-        let max_bits = Self::MAX_BITS;
+        let max_bits = if (64_001..=SMALL_TABLES as usize).contains(&soft) {
+            Self::MAX_BITS - 1
+        } else {
+            Self::MAX_BITS
+        };
         let bits = (cap / 4)
             .max(1)
             .next_power_of_two()
@@ -548,7 +554,7 @@ impl ValueCache {
 
     fn resize(&mut self, bits: u32) {
         let want = 1usize << bits;
-        let mut next: Box<[(u64, V)]> = zeroed_table(want).into_boxed_slice();
+        let mut next = Table::<(u64, V)>::zeroed(want);
         let shift = 64 - bits;
         if self.dirty {
             for &(k, v) in self.slots.iter() {
@@ -612,7 +618,7 @@ impl ValueCache {
         observe!(self.used = 0;);
         let base_want = 1usize << self.base_bits;
         if self.slots.len() > base_want {
-            self.slots = zeroed_table(base_want).into_boxed_slice();
+            self.slots = Table::zeroed(base_want);
             self.shift = 64 - self.base_bits;
             self.dirty = false;
             return;
@@ -635,7 +641,7 @@ impl ValueCache {
     fn clear_tier1_and_above(&mut self, floor: u32) {
         let base_want = 1usize << self.base_bits;
         if self.slots.len() > base_want {
-            let mut next: Box<[(u64, V)]> = zeroed_table(base_want).into_boxed_slice();
+            let mut next = Table::<(u64, V)>::zeroed(base_want);
             let shift = 64 - self.base_bits;
             let mut any_kept = false;
             if self.dirty {
@@ -684,7 +690,7 @@ impl ValueCache {
         let base_want = 1usize << self.base_bits;
         let shrink = (v1_mark - heap::TIER1_VAL) < (1 << 20) && self.slots.len() > base_want;
         if shrink {
-            let mut next: Box<[(u64, V)]> = zeroed_table(base_want).into_boxed_slice();
+            let mut next = Table::<(u64, V)>::zeroed(base_want);
             let shift = 64 - self.base_bits;
             let mut any_kept = false;
             if self.dirty {
@@ -720,7 +726,7 @@ impl ValueCache {
 /// Exact open-addressing map from ordered value pairs `(lo, hi)` to `bool`,
 /// packing `(lo << 32) | (hi << 1) | yes` into one 8-byte word (0 = empty).
 struct EqualMap {
-    entries: Vec<u64>,
+    entries: Table<u64>,
     len: usize,
     shift: u32,
 }
@@ -728,7 +734,7 @@ struct EqualMap {
 impl EqualMap {
     fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: Table::default(),
             len: 0,
             shift: 0,
         }
@@ -772,8 +778,8 @@ impl EqualMap {
         let cap = (self.entries.len() * 2).max(256);
         let shift = 64 - cap.trailing_zeros();
         let mask = cap - 1;
-        let mut next = zeroed_table(cap);
-        for &e in &self.entries {
+        let mut next = Table::zeroed(cap);
+        for &e in self.entries.iter() {
             if e == 0 {
                 continue;
             }
@@ -816,7 +822,7 @@ impl EqualMap {
 
     fn clear_or_shrink(&mut self, max_cap: usize) {
         if self.entries.len() > max_cap {
-            self.entries = Vec::new();
+            self.entries = Table::default();
             self.len = 0;
             self.shift = 0;
         } else if self.len != 0 {
@@ -832,13 +838,13 @@ impl EqualMap {
     fn retain_below(&mut self, v1_mark: V, max_idle_cap: usize) {
         if self.len == 0 {
             if self.entries.len() > max_idle_cap {
-                self.entries = Vec::new();
+                self.entries = Table::default();
                 self.shift = 0;
             }
             return;
         }
         let mut kept = 0usize;
-        for &e in &self.entries {
+        for &e in self.entries.iter() {
             if e != 0 {
                 let hi = (e as u32) >> 1;
                 if hi < v1_mark {
@@ -853,8 +859,8 @@ impl EqualMap {
         let cap = ((kept * 8 / 5) + 1).next_power_of_two().max(256);
         let shift = 64 - cap.trailing_zeros();
         let mask = cap - 1;
-        let mut next = zeroed_table(cap);
-        for &e in &self.entries {
+        let mut next = Table::zeroed(cap);
+        for &e in self.entries.iter() {
             if e != 0 {
                 let hi = (e as u32) >> 1;
                 if hi < v1_mark {
@@ -880,11 +886,11 @@ impl EqualMap {
 /// most inputs have few wide masks, and grows when it loses too many: a lost
 /// mask is computed again, and one whose budget runs out is never kept.
 struct FreeCache {
-    keys: Vec<[u32; 2]>,
-    vals: Vec<[u64; 2]>,
+    keys: Table<[u32; 2]>,
+    vals: Table<[u64; 2]>,
     shift: u32,
-    wide_keys: Vec<[u32; 2]>,
-    wide_vals: Vec<[u128; 2]>,
+    wide_keys: Table<[u32; 2]>,
+    wide_vals: Table<[u128; 2]>,
     wide_shift: u32,
     /// Wide masks that had to make room for others.
     wide_lost: u32,
@@ -902,11 +908,11 @@ impl FreeCache {
     /// `2^sets_bits` sets, and `2^wide_bits` for wide masks.
     fn new(sets_bits: u32, wide_bits: u32) -> Self {
         Self {
-            keys: Vec::new(),
-            vals: Vec::new(),
+            keys: Table::default(),
+            vals: Table::default(),
             shift: 32 - sets_bits,
-            wide_keys: Vec::new(),
-            wide_vals: Vec::new(),
+            wide_keys: Table::default(),
+            wide_vals: Table::default(),
             wide_shift: 32 - wide_bits,
             wide_lost: 0,
         }
@@ -917,10 +923,10 @@ impl FreeCache {
     #[cold]
     fn grow_wide(&mut self) {
         let sets = 1usize << Self::WIDE_BITS_GROWN;
-        let keys = std::mem::replace(&mut self.wide_keys, zeroed_table(sets));
-        let vals = std::mem::replace(&mut self.wide_vals, zeroed_table(sets));
+        let keys = std::mem::replace(&mut self.wide_keys, Table::zeroed(sets));
+        let vals = std::mem::replace(&mut self.wide_vals, Table::zeroed(sets));
         self.wide_shift = 32 - Self::WIDE_BITS_GROWN;
-        for (ks, vs) in keys.iter().zip(&vals) {
+        for (ks, vs) in keys.iter().zip(vals.iter()) {
             for (&raw, &mask) in ks.iter().zip(vs) {
                 if raw != 0 {
                     let i = self.wide_idx(raw);
@@ -988,8 +994,8 @@ impl FreeCache {
             };
             if self.keys.is_empty() {
                 let sets = 1usize << (32 - self.shift);
-                self.keys = zeroed_table(sets);
-                self.vals = zeroed_table(sets);
+                self.keys = Table::zeroed(sets);
+                self.vals = Table::zeroed(sets);
             }
             let i = self.idx(raw);
             // SAFETY: `i < 1 << (32 - shift) == keys.len() == vals.len()`.
@@ -1010,8 +1016,8 @@ impl FreeCache {
         }
         if self.wide_keys.is_empty() {
             let sets = 1usize << (32 - self.wide_shift);
-            self.wide_keys = zeroed_table(sets);
-            self.wide_vals = zeroed_table(sets);
+            self.wide_keys = Table::zeroed(sets);
+            self.wide_vals = Table::zeroed(sets);
         }
         if self.wide_lost == Self::WIDE_LOST_MAX && self.wide_shift == 32 - Self::WIDE_BITS {
             self.grow_wide();
@@ -1046,7 +1052,7 @@ impl FreeCache {
     /// Clear only entries with `ExprId::raw() > floor`, keeping base-arena
     /// free-variable masks intact across overlay session truncations.
     fn clear_above(&mut self, floor: u32) {
-        for ks in &mut self.keys {
+        for ks in self.keys.iter_mut() {
             if ks[0] > floor {
                 ks[0] = 0;
             }
@@ -1054,7 +1060,7 @@ impl FreeCache {
                 ks[1] = 0;
             }
         }
-        for ks in &mut self.wide_keys {
+        for ks in self.wide_keys.iter_mut() {
             if ks[0] > floor {
                 ks[0] = 0;
             }
@@ -1102,25 +1108,9 @@ fn step_report() -> u64 {
     })
 }
 
-/// A table of `n` zeros, written rather than allocated zeroed. Reading
-/// zeroed (untouched) memory maps the shared zero page, and the first write
-/// after it then copies the page and flushes every worker's TLB; writing
-/// the zeros first faults each page in once, without either.
-fn zeroed_table<T: Copy + Default>(n: usize) -> Vec<T> {
-    let mut v = vec![T::default(); n];
-    // Small tables (<= 64 KiB) stay lazily faulted so tiny inputs do not pay
-    // page faults and RSS for untouched slots; large multi-worker tables are
-    // pre-faulted once per page to avoid cross-core TLB shootdowns on CoW.
-    if n * std::mem::size_of::<T>() > 64 * 1024 {
-        let stride = (4096 / std::mem::size_of::<T>().max(1)).max(1);
-        let p = v.as_mut_ptr();
-        for i in (0..n).step_by(stride) {
-            // SAFETY: `i < n`, inside the allocation.
-            unsafe { std::ptr::write_volatile(p.add(i), T::default()) };
-        }
-    }
-    v
-}
+/// Up to this many closed values the caches are small: many workers then share
+/// little L2 cache each, and together the tables of one fit a [`Table`] pool.
+const SMALL_TABLES: u32 = 140_000;
 
 /// Explicit `AITP_HC_HEAP` override, if set.
 fn heap_limit_override() -> Option<usize> {
@@ -1164,7 +1154,7 @@ pub(super) fn heap_limit_for(arena_nodes: usize, threads: usize) -> usize {
             // the caches: against 560,000, 100,000 runs 5-8 % more
             // instructions (std, cedar, con-leche) in the same time and
             // 150-200 MiB less. Below that the time grows as well.
-            100_000
+            65_000
         } else if arena_nodes < 8_000_000 {
             202_000
         } else if arena_nodes < 13_500_000 {
@@ -1343,11 +1333,16 @@ impl Hc {
 
     /// A heap that keeps `limit` closed and `open` open values.
     pub(super) fn with_limits(limit: u32, open: u32) -> Self {
+        if limit > 64_000 {
+            table::use_pool();
+        }
         let heap = Heap::new(limit, open);
         let free_bits = if limit <= 32_768 {
             9
         } else if limit <= 64_000 {
             12
+        } else if limit <= SMALL_TABLES {
+            13
         } else {
             15
         };
@@ -1355,6 +1350,8 @@ impl Hc {
             8
         } else if limit <= 64_000 {
             10
+        } else if limit <= SMALL_TABLES {
+            12
         } else {
             14
         };
@@ -3242,18 +3239,15 @@ impl Kernel {
 
     #[inline(always)]
     fn h_outer(&self, mut env: Env, mut n: u32) -> Env {
-        while n >= 4 {
-            env = (*self.h_row(env)).anc3();
+        // Which of the last steps are taken is not predictable: read each row
+        // they may start from (any `env` has one) and choose.
+        while n >= 8 {
+            env = self.h_row(env).anc3();
             n -= 4;
         }
-        if n >= 2 {
-            env = (*self.h_row(env)).anc1;
-            n -= 2;
-        }
-        if n == 1 {
-            env = (*self.h_row(env)).parent();
-        }
-        env
+        env = std::hint::select_unpredictable(n & 4 != 0, self.h_row(env).anc3(), env);
+        env = std::hint::select_unpredictable(n & 2 != 0, self.h_row(env).anc1, env);
+        std::hint::select_unpredictable(n & 1 != 0, self.h_row(env).parent(), env)
     }
 
     #[inline(always)]
@@ -3920,7 +3914,7 @@ impl Kernel {
         self.h_eval_miss(e, env, key)
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn h_eval(&mut self, e: ExprId, env: Env) -> R<V> {
         if env == 0 {
             self.h_eval_closed(e)
@@ -3931,9 +3925,6 @@ impl Kernel {
 
     #[inline(never)]
     fn h_eval_const_miss(&mut self, e: ExprId, n: Name, ls: Levels, key: u32) -> R<V> {
-        if self.fast_const(n).is_none() {
-            stop!();
-        }
         let ls = if ls.has_param() {
             if key == 0 {
                 stop!();
@@ -3942,7 +3933,33 @@ impl Kernel {
         } else {
             ls
         };
-        let v = self.h_v_const(n, ls);
+        let hash = mix(n.raw() ^ 0x615b_e7ab, ls.raw());
+        let cells = self.hc.cells;
+        let found = self.hc.heap.ids0.find_or_slot(hash, |j| {
+            // SAFETY: indices from the index are valid values.
+            matches!(unsafe { (*cells.add(j as usize)).val }, Const(n2, ls2) if n2 == n && ls2 == ls)
+        });
+        let v = match found {
+            // Its type was computed, so it was visible under some limit this
+            // heap has served; none was higher than the present one.
+            Ok(found)
+                if self.m(found).ty != 0
+                    && self.order_limit.is_none_or(|limit| self.hc.heap.limit <= limit) =>
+            {
+                found
+            }
+            found => {
+                let Some(fc) = self.fast_const(n) else { stop!() };
+                // Its type is about to be read: fetch it meanwhile.
+                if let Some(ty) = fc.ty {
+                    self.arena.prefetch_term(ty);
+                }
+                match found {
+                    Ok(found) => found,
+                    Err(pos) => self.h_v_new::<false>(Const(n, ls), hash, pos),
+                }
+            }
+        };
         self.hc.eval.put(e.raw(), key, v);
         Ok(v)
     }
@@ -4553,10 +4570,74 @@ pub(super) fn univ_nonzero(u: Univ) -> bool {
     }
 }
 
-/// `max a b` with its operands in a fixed order, so that `max u v` and
-/// `max v u` are the same level, and with the simplifications that need
-/// no search. Constants applied at either level then are the same value,
-/// which congruence relies on.
+/// The operands of nested `max` and `succ`: levels that are neither, each with
+/// its greatest offset, and a literal.
+struct MaxTerms {
+    atoms: [(Univ, u32); Self::ATOMS],
+    len: usize,
+    literal: u32,
+    visits: usize,
+}
+
+impl MaxTerms {
+    const ATOMS: usize = 32;
+    const VISITS: usize = 256;
+
+    /// Add `u + offset`; `false` when there are too many operands.
+    fn add(&mut self, mut u: Univ, mut offset: u32) -> bool {
+        loop {
+            self.visits += 1;
+            if self.visits > Self::VISITS {
+                return false;
+            }
+            match u.node() {
+                LevelNode::Zero => {
+                    self.literal = self.literal.max(offset);
+                    return true;
+                }
+                LevelNode::Succ(a) => {
+                    offset += 1;
+                    u = a;
+                }
+                LevelNode::Max(a, b) => {
+                    if !self.add(a, offset) {
+                        return false;
+                    }
+                    u = b;
+                }
+                LevelNode::Param(_) | LevelNode::Imax(..) => break,
+            }
+        }
+        match self.atoms[..self.len].binary_search_by_key(&u.raw(), |t| t.0.raw()) {
+            Ok(i) => self.atoms[i].1 = self.atoms[i].1.max(offset),
+            Err(_) if self.len == Self::ATOMS => return false,
+            Err(i) => {
+                self.atoms.copy_within(i..self.len, i + 1);
+                self.atoms[i] = (u, offset);
+                self.len += 1;
+            }
+        }
+        true
+    }
+
+    fn level(&self) -> Univ {
+        let add = |u, n| (0..n).fold(u, |u, _| Univ::succ(u));
+        let atoms = &self.atoms[..self.len];
+        let Some(least) = atoms.iter().map(|t| t.1).min() else {
+            return add(Univ::ZERO, self.literal);
+        };
+        // An operand `u + n` is at least `n`.
+        let literal = atoms.iter().all(|t| t.1 < self.literal).then_some(self.literal);
+        let rest = literal.map_or(Univ::ZERO, |n| add(Univ::ZERO, n - least));
+        let max = atoms.iter().rev().fold(rest, |max, t| Univ::max(add(t.0, t.1 - least), max));
+        add(max, least)
+    }
+}
+
+/// `max a b` in a normal form up to associativity, commutativity, idempotence
+/// and offsets. Constants applied at levels that differ in these only (as
+/// `max u (max v w)` and `max v (max w u)`) then are the same value, which
+/// congruence relies on: if not, their definitions would be unfolded.
 fn max(a: Univ, b: Univ) -> Univ {
     if a.is_zero() || a == b {
         return b;
@@ -4564,26 +4645,33 @@ fn max(a: Univ, b: Univ) -> Univ {
     if b.is_zero() {
         return a;
     }
-    if let LevelNode::Succ(x) = a.node()
-        && x == b
-    {
-        return a;
-    }
-    if let LevelNode::Succ(x) = b.node()
-        && x == a
-    {
-        return b;
+    // The same few pairs come back under many substitutions.
+    crate::arena::level::made_max(a, b, || normal_max(a, b))
+}
+
+#[inline(never)]
+fn normal_max(a: Univ, b: Univ) -> Univ {
+    let mut terms = MaxTerms {
+        atoms: [(Univ::ZERO, 0); MaxTerms::ATOMS],
+        len: 0,
+        literal: 0,
+        visits: 0,
+    };
+    if terms.add(a, 0) && terms.add(b, 0) {
+        return terms.level();
     }
     if a.raw() < b.raw() { Univ::max(a, b) } else { Univ::max(b, a) }
 }
 
-/// `imax a b`, which is `max a b` when `b` is never zero.
+/// `imax a b`, which is `max a b` when `b` is never zero, and `b` when `a` is
+/// at most `b` or 1.
 fn imax(a: Univ, b: Univ) -> Univ {
-    if a.is_zero() || b.is_zero() || a == b {
+    if a.is_zero() || b.is_zero() || a == b || a == Univ::ONE {
         return b;
     }
-    if univ_nonzero(b) {
-        return max(a, b);
+    let max = max(a, b);
+    if max == b || univ_nonzero(b) {
+        return max;
     }
     Univ::imax(a, b)
 }
@@ -4609,5 +4697,63 @@ mod free_cache_tests {
         cache.put(raw, mask(raw));
         assert_eq!(cache.wide_keys.len(), 1 << FreeCache::WIDE_BITS_GROWN);
         assert!(kept.iter().all(|&r| cache.get(r) == Some(mask(r))));
+    }
+}
+
+#[cfg(test)]
+mod level_tests {
+    use super::{LevelNode, Name, Univ, imax, max};
+
+    fn value(u: Univ, params: &[(Name, u32)]) -> u32 {
+        match u.node() {
+            LevelNode::Zero => 0,
+            LevelNode::Succ(a) => value(a, params) + 1,
+            LevelNode::Max(a, b) => value(a, params).max(value(b, params)),
+            LevelNode::Imax(a, b) => match value(b, params) {
+                0 => 0,
+                b => b.max(value(a, params)),
+            },
+            LevelNode::Param(n) => params.iter().find(|p| p.0 == n).expect("a parameter").1,
+        }
+    }
+
+    #[test]
+    fn normal_forms_keep_the_value() {
+        let names = ["u", "v", "w"].map(Name::new);
+        let mut levels: Vec<Univ> = names.iter().map(|&n| Univ::param(n)).collect();
+        levels.extend([Univ::ZERO, Univ::ONE]);
+        let mut state = 1usize;
+        let mut next = |bound: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (state >> 33) % bound
+        };
+        let check = |made: Univ, plain: Univ| {
+            for i in 0..64u32 {
+                let params = [(names[0], i & 3), (names[1], i >> 2 & 3), (names[2], i >> 4)];
+                assert_eq!(value(made, &params), value(plain, &params));
+            }
+        };
+        for _ in 0..3000 {
+            let n = levels.len();
+            let (a, b) = (levels[next(n)], levels[next(n)]);
+            let (m, i) = (max(a, b), imax(a, b));
+            check(m, Univ::max(a, b));
+            check(i, Univ::imax(a, b));
+            if n < 60 {
+                levels.extend([Univ::succ(a), m, i]);
+            }
+        }
+    }
+
+    #[test]
+    fn equal_maxima_are_one_level() {
+        let [u, v, w] = ["u", "v", "w"].map(|n| Univ::param(Name::new(n)));
+        let s = Univ::succ;
+        assert_eq!(max(u, max(v, w)), max(max(w, u), v));
+        assert_eq!(max(s(u), max(u, v)), max(v, s(u)));
+        assert_eq!(max(s(u), s(v)), s(max(u, v)));
+        assert_eq!(max(Univ::ONE, s(u)), s(u));
+        assert_eq!(imax(Univ::ONE, u), u);
+        assert_eq!(imax(u, max(u, v)), max(v, u));
     }
 }

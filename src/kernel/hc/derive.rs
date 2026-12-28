@@ -48,7 +48,11 @@ pub(super) struct DeriveState {
 impl DeriveState {
     /// The state for a heap that keeps `limit` closed values.
     pub(super) fn new(limit: u32) -> Self {
-        let bits = if limit <= 64_000 { 10 } else { 14 };
+        let bits = match limit {
+            ..=64_000 => 10,
+            ..=super::SMALL_TABLES => 12,
+            _ => 14,
+        };
         Self {
             hot: vec![HotEntry::default(); 1 << bits],
             hot_shift: 64 - bits,

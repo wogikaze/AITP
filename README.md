@@ -39,17 +39,17 @@ python3 scripts/spec-diff.py --binary target/x86_64-unknown-linux-musl/release/a
 ## 性能
 
 [Lean Kernel Arena](https://arena.lean-lang.org/)（Lean 4.38.0-rc1）。
-2026-12-23 時点で小テスト 480 件（musl release）と大型 9 件に誤受理・誤拒否・判定保留はない。
+2026-12-29 時点で小テスト 491 件（musl release）と大型 9 件に誤受理・誤拒否・判定保留はない。
 性能は GCE `c4-standard-8`（`scripts/arena-build.sh` PGO、デフォルト設定）で 2 回以上計測した中央値。
 
 | データセット | 命令数 (`instructions:u`) | 時間 | 最大 RSS |
 |---|---:|---:|---:|
-| 大型 9 件合計 | 481.61 G | 19.44 s | 817.8 MiB |
-| reachability | 4.96 G | 0.20 s | 62.1 MiB |
-| init | 12.92 G | 0.50 s | 162.5 MiB |
-| std | 22.53 G | 0.89 s | 200.9 MiB |
-| cedar | 33.06 G | 1.34 s | 222.5 MiB |
-| con-leche | 27.27 G | 1.08 s | 289.4 MiB |
-| navier-stokes-euler | 57.14 G | 2.25 s | 338.1 MiB |
-| cslib | 85.90 G | 3.59 s | 405.5 MiB |
-| mathlib | 237.74 G | 9.57 s | 817.8 MiB |
+| 大型 9 件合計 | 531.30 G | 17.03 s | 677.5 MiB |
+| reachability | 5.10 G | 0.20 s | 53.8 MiB |
+| init | 14.40 G | 0.47 s | 146.2 MiB |
+| std | 25.45 G | 0.83 s | 177.7 MiB |
+| cedar | 37.30 G | 1.23 s | 196.4 MiB |
+| con-leche | 32.80 G | 1.09 s | 256.6 MiB |
+| navier-stokes-euler | 67.40 G | 2.09 s | 280.6 MiB |
+| cslib | 92.95 G | 3.08 s | 358.4 MiB |
+| mathlib | 255.80 G | 8.03 s | 677.5 MiB |

@@ -28,4 +28,5 @@ for a in "$@"; do
     *) args+=("$a") ;;
   esac
 done
-exec "$zig" cc --target=x86_64-linux-musl "${args[@]}"
+# Without optimisation zig turns UBSan on, whose runtime rustc does not link.
+exec "$zig" cc --target=x86_64-linux-musl -fno-sanitize=undefined "${args[@]}"

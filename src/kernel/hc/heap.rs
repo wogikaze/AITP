@@ -7,6 +7,7 @@
 //! `MADV_DONTNEED`.
 
 use super::{Binding, Cell, Env, Memo, V, Val};
+use super::table::Table;
 use crate::arena::level::Levels;
 use crate::arena::name::Params;
 use crate::hash::HashMap;
@@ -47,6 +48,8 @@ pub(super) const HARD_ROWS1: u32 = MAX_ROWS - (1 << 19);
 
 const SUB_CACHE_BITS: u32 = 10; // 1,024 entries × 16 B = 16 KiB
 
+const HUGE_PAGE: usize = 2 << 20;
+
 /// A fixed-capacity virtual table of zero-initialised entries. Memory beyond
 /// the entries written is reserved, not resident.
 pub(super) struct Slab<T> {
@@ -68,7 +71,7 @@ impl<T> Slab<T> {
             let p = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
-                    layout.size(),
+                    layout.size().next_multiple_of(4096) + HUGE_PAGE,
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                     -1,
@@ -76,7 +79,18 @@ impl<T> Slab<T> {
                 )
             };
             assert!(p != libc::MAP_FAILED, "cannot reserve the hc heap");
-            Self { ptr: p.cast(), cap }
+            // Huge pages need the start aligned: give back what lies around.
+            let before = (p as usize).next_multiple_of(HUGE_PAGE) - p as usize;
+            let size = layout.size().next_multiple_of(4096);
+            // SAFETY: parts of the mapping that nothing uses.
+            unsafe {
+                let ptr = p.cast::<u8>().add(before);
+                if before != 0 {
+                    libc::munmap(p, before);
+                }
+                libc::munmap(ptr.add(size).cast(), HUGE_PAGE - before);
+                Self { ptr: ptr.cast(), cap }
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -84,6 +98,16 @@ impl<T> Slab<T> {
             let ptr = unsafe { alloc_zeroed(layout) }.cast::<T>();
             assert!(!ptr.is_null(), "cannot reserve the hc heap");
             Self { ptr, cap }
+        }
+    }
+
+    /// Back the huge page that starts at entry `start` by one, if possible.
+    #[cfg(target_os = "linux")]
+    fn huge_page(&self, start: usize) {
+        debug_assert!((start * size_of::<T>()).is_multiple_of(HUGE_PAGE));
+        // SAFETY: within the reservation; this is advice only.
+        unsafe {
+            libc::madvise(self.ptr.add(start).cast(), HUGE_PAGE, libc::MADV_HUGEPAGE);
         }
     }
 
@@ -141,7 +165,7 @@ impl<T> Drop for Slab<T> {
 /// have. An entry is `key << 32 | word`; key 0 marks an empty slot.
 #[derive(Default)]
 pub(super) struct SideMap {
-    entries: Vec<u64>,
+    entries: Table<u64>,
     len: usize,
 }
 
@@ -203,9 +227,9 @@ impl SideMap {
     #[inline(never)]
     fn grow(&mut self) {
         let size = (self.entries.len() * 2).max(256);
-        let old = std::mem::replace(&mut self.entries, super::zeroed_table(size));
+        let old = std::mem::replace(&mut self.entries, Table::zeroed(size));
         let mask = size - 1;
-        for e in old {
+        for &e in old.iter() {
             if e != 0 {
                 let mut at = self.slot((e >> 32) as u32);
                 while self.entries[at] != 0 {
@@ -223,7 +247,7 @@ impl SideMap {
 
     pub(super) fn clear(&mut self, max_slots: usize) {
         if self.entries.len() > max_slots && max_slots >= 1024 {
-            self.entries = Vec::new();
+            self.entries = Table::default();
             self.len = 0;
         } else if self.len != 0 {
             self.entries.fill(0);
@@ -240,7 +264,7 @@ fn shift_for(slots: usize) -> u32 {
 /// Single-array linear-probing open-addressing index over values (`4 B/slot`).
 /// Pre-sized lazily to the heap's target capacity so `grow` rarely fires.
 pub(super) struct FlatIndex {
-    entries: Vec<u32>,
+    entries: Table<u32>,
     shift: u32,
     init_slots: usize,
 }
@@ -248,7 +272,7 @@ pub(super) struct FlatIndex {
 impl FlatIndex {
     fn new(init_slots: usize) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: Table::default(),
             shift: 0,
             init_slots: init_slots.next_power_of_two().max(512),
         }
@@ -258,7 +282,7 @@ impl FlatIndex {
     pub(super) fn ensure_table(&mut self) {
         if self.entries.is_empty() {
             let n = self.init_slots;
-            self.entries = super::zeroed_table(n);
+            self.entries = Table::zeroed(n);
             self.shift = shift_for(n);
         }
     }
@@ -291,10 +315,10 @@ impl FlatIndex {
         } else {
             self.entries.len() * 2
         };
-        let mut dest: Vec<u32> = super::zeroed_table(n);
+        let mut dest: Table<u32> = Table::zeroed(n);
         let shift = shift_for(n);
         let mask = n - 1;
-        for &slot in &self.entries {
+        for &slot in self.entries.iter() {
             if slot == 0 {
                 continue;
             }
@@ -336,7 +360,7 @@ impl FlatIndex {
 
     fn clear(&mut self) {
         if self.entries.len() > self.init_slots {
-            self.entries = super::zeroed_table(self.init_slots);
+            self.entries = Table::zeroed(self.init_slots);
             self.shift = shift_for(self.init_slots);
         } else if !self.entries.is_empty() {
             self.entries.fill(0);
@@ -346,7 +370,7 @@ impl FlatIndex {
     fn reset_to(&mut self, want_slots: usize) {
         let n = want_slots.next_power_of_two().max(self.init_slots);
         if self.entries.len() != n {
-            self.entries = super::zeroed_table(n);
+            self.entries = Table::zeroed(n);
             self.shift = shift_for(n);
         } else if !self.entries.is_empty() {
             self.entries.fill(0);
@@ -368,7 +392,7 @@ impl FlatIndex {
 /// (`4 B/slot`, 27-bit row ID + 5-bit hash fingerprint tag). Pre-sized lazily
 /// to avoid repeated rehashing.
 pub(super) struct FlatRowIndex {
-    entries: Vec<u32>,
+    entries: Table<u32>,
     len: u32,
     shift: u32,
     init_slots: usize,
@@ -377,7 +401,7 @@ pub(super) struct FlatRowIndex {
 impl FlatRowIndex {
     fn new(init_slots: usize) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: Table::default(),
             len: 0,
             shift: 0,
             init_slots: init_slots.next_power_of_two().max(512),
@@ -388,7 +412,7 @@ impl FlatRowIndex {
     pub(super) fn ensure_table(&mut self) {
         if self.entries.is_empty() {
             let n = self.init_slots;
-            self.entries = super::zeroed_table(n);
+            self.entries = Table::zeroed(n);
             self.shift = shift_for(n);
             self.len = 0;
         }
@@ -422,10 +446,10 @@ impl FlatRowIndex {
         } else {
             self.entries.len() * 2
         };
-        let mut dest: Vec<u32> = super::zeroed_table(n);
+        let mut dest: Table<u32> = Table::zeroed(n);
         let shift = shift_for(n);
         let mask = n - 1;
-        for &slot in &self.entries {
+        for &slot in self.entries.iter() {
             if slot == 0 {
                 continue;
             }
@@ -465,7 +489,7 @@ impl FlatRowIndex {
     fn clear(&mut self) {
         self.len = 0;
         if self.entries.len() > self.init_slots {
-            self.entries = super::zeroed_table(self.init_slots);
+            self.entries = Table::zeroed(self.init_slots);
             self.shift = shift_for(self.init_slots);
         } else if !self.entries.is_empty() {
             self.entries.fill(0);
@@ -476,7 +500,7 @@ impl FlatRowIndex {
         self.len = 0;
         let n = want_slots.next_power_of_two().max(self.init_slots);
         if self.entries.len() != n {
-            self.entries = super::zeroed_table(n);
+            self.entries = Table::zeroed(n);
             self.shift = shift_for(n);
         } else if !self.entries.is_empty() {
             self.entries.fill(0);
@@ -595,6 +619,14 @@ impl Heap {
     }
 
     fn init_base(&mut self) {
+        // The start of the closed values and rows is read at random all the
+        // time: a huge page each saves most of its TLB misses.
+        #[cfg(target_os = "linux")]
+        if self.generation == 0 && self.soft0 > 64_000 {
+            self.cells.huge_page(0);
+            self.env.huge_page(0);
+            self.cells.huge_page(TIER1_VAL as usize);
+        }
         // Value 0 marks an absent memo; value 1 is the interned `Sort 0`,
         // also the placeholder of unread environment slots. Row 0 is the
         // empty environment, substitution 0 the empty one.
@@ -721,15 +753,25 @@ impl Heap {
             || (self.rows1 - TIER1_ROW) > self.soft1 + (self.soft1 >> 2)
     }
 
+    /// Open values, rows and arguments whose pages stay mapped across resets.
+    /// Many declarations pass `soft1`, and faulting the pages in again costs
+    /// more than the few hundred KiB.
+    fn warm1(&self) -> (usize, usize, usize) {
+        let vals = self.soft1 as usize * 3;
+        (
+            vals.next_multiple_of(1024),
+            (vals * 7 / 5).next_multiple_of(1024),
+            (vals * 7).next_multiple_of(4096),
+        )
+    }
+
     /// Reset only Tier 1 (open values & open env rows) in place, keeping 100%
     /// of Tier 0 closed values, memos, types, WHNFs, and substitutions intact.
     pub(super) fn reset_tier1(&mut self) {
         let old_vals1 = (self.vals1 - TIER1_VAL) as usize;
         let old_rows1 = (self.rows1 - TIER1_ROW) as usize;
         let old_args1 = (self.args1_len - TIER1_ARGS) as usize;
-        let keep_vals1 = (self.soft1 as usize).next_multiple_of(1024);
-        let keep_rows1 = (self.soft1 as usize).next_multiple_of(1024);
-        let keep_args1 = (self.soft1 as usize * 2 + self.soft1 as usize / 2).next_multiple_of(4096);
+        let (keep_vals1, keep_rows1, keep_args1) = self.warm1();
         #[cfg(target_os = "linux")]
         {
             if old_vals1 > keep_vals1 {
@@ -811,12 +853,12 @@ impl Heap {
         let keep_r1_cnt = (r1_mark - TIER1_ROW) as usize;
         #[cfg(target_os = "linux")]
         {
-            // Keep `soft1` warm to avoid unnecessary page-fault churn, while
-            // immediately releasing giant transient spikes above `max(mark, soft1)`.
-            let warm_v1 = (TIER1_VAL as usize) + (self.soft1 as usize).next_multiple_of(1024);
-            let warm_r1 = (TIER1_ROW as usize) + (self.soft1 as usize).next_multiple_of(1024);
-            let warm_a1 = (TIER1_ARGS as usize)
-                + (self.soft1 as usize * 2 + self.soft1 as usize / 2).next_multiple_of(4096);
+            // Keep `warm1` to avoid unnecessary page-fault churn, while
+            // immediately releasing giant transient spikes above `max(mark, warm1)`.
+            let (warm_vals1, warm_rows1, warm_args1) = self.warm1();
+            let warm_v1 = (TIER1_VAL as usize) + warm_vals1;
+            let warm_r1 = (TIER1_ROW as usize) + warm_rows1;
+            let warm_a1 = (TIER1_ARGS as usize) + warm_args1;
 
             // `Cell` is 32 B -> 128 entries = 4 KiB.
             let rel_c = (v1_mark as usize).next_multiple_of(128).max(warm_v1);
@@ -824,9 +866,7 @@ impl Heap {
                 self.cells.release_range(rel_c, old_v1 - rel_c);
             }
             // `top1` is 4 B (0-based) -> 1024 entries = 4 KiB.
-            let rel_t1 = keep_v1_cnt
-                .next_multiple_of(1024)
-                .max((self.soft1 as usize).next_multiple_of(1024));
+            let rel_t1 = keep_v1_cnt.next_multiple_of(1024).max(warm_vals1);
             if old_v1_cnt + 1 > rel_t1 {
                 self.top1.release_range(rel_t1, old_v1_cnt + 1 - rel_t1);
             }
@@ -836,9 +876,7 @@ impl Heap {
                 self.env.release_range(rel_r, old_r1 - rel_r);
             }
             // `env_top1` is 4 B (0-based) -> 1024 entries = 4 KiB.
-            let rel_rt1 = keep_r1_cnt
-                .next_multiple_of(1024)
-                .max((self.soft1 as usize).next_multiple_of(1024));
+            let rel_rt1 = keep_r1_cnt.next_multiple_of(1024).max(warm_rows1);
             if old_r1_cnt + 1 > rel_rt1 {
                 self.env_top1.release_range(rel_rt1, old_r1_cnt + 1 - rel_rt1);
             }
@@ -894,9 +932,11 @@ impl Heap {
         let old_vals0 = self.vals0 as usize;
         let old_rows0 = self.rows0 as usize;
         let old_args0 = self.args0_len as usize;
-        let keep_vals0 = (self.soft0 as usize).next_multiple_of(1024);
-        let keep_rows0 = (self.soft0 as usize).next_multiple_of(1024);
-        let keep_args0 = (self.soft0 as usize * 2 + self.soft0 as usize / 2).next_multiple_of(4096);
+        // What a declaration adds after the limit was last looked at.
+        let k = self.soft0 as usize * 131 / 100;
+        let keep_vals0 = k.next_multiple_of(1024);
+        let keep_rows0 = k.next_multiple_of(1024);
+        let keep_args0 = (k * 4).next_multiple_of(4096);
         #[cfg(target_os = "linux")]
         {
             if old_vals0 > keep_vals0 {

@@ -69,11 +69,11 @@ fn compact_mark_threads() -> usize {
 }
 
 /// Close `bits` (one bit per node of the slab whose chunk base pointers start
-/// at `ptrs_addr`) under the child relation on `threads` threads. Every node
-/// set on entry is expanded by the thread that claims its block; every node
-/// set later is expanded by the thread whose `fetch_or` set it, so each node
-/// is expanded exactly once and the result is the same set as a serial pass.
-/// `evict` drops the pages of a node range once its block is done.
+/// at `ptrs_addr`) under the child relation on `threads` threads. Each sweeps
+/// blocks from the last node down and expands the nodes set there; one set
+/// behind the sweeps is expanded by the thread that sets it, so the result is
+/// the same set as that of a serial pass. `evict` drops the pages of a node
+/// range once its block is done.
 #[cfg(target_os = "linux")]
 fn mark_closure_parallel(
     bits: &mut [u64],
@@ -82,77 +82,150 @@ fn mark_closure_parallel(
     threads: usize,
     evict: &(dyn Fn(usize, usize) + Sync),
 ) {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
     const ID_MASK: u64 = (1 << 31) - 1;
     const BLOCK_WORDS: usize = CHUNK >> 6;
-    let init: Vec<u64> = bits.to_vec();
     // SAFETY: `AtomicU64` has the layout of `u64`, and `bits` is borrowed
     // mutably for the whole call, so these are the only accesses.
     let abits: &[AtomicU64] =
         unsafe { std::slice::from_raw_parts(bits.as_ptr().cast::<AtomicU64>(), bits.len()) };
-    let num_words = init.len();
+    let num_words = abits.len();
     let blocks = num_words.div_ceil(BLOCK_WORDS);
-    let next = AtomicUsize::new(0);
-    let init = init.as_slice();
+    // Blocks taken so far, from the last one down.
+    let taken = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
                 let ptrs = ptrs_addr as *const *const u64;
                 let mut stack: Vec<u32> = Vec::new();
-                let set = |idx: usize, stack: &mut Vec<u32>| {
-                    let w = &abits[idx >> 6];
+                // The marks of the block being swept, which others only
+                // see once it is done.
+                let mut own = vec![0u64; BLOCK_WORDS];
+                // Mark `idx`. The sweep of its block expands it if that is
+                // still to come: `idx` is in the block being swept (from
+                // `lo`) and below `at`, or its block is not taken. The bit is
+                // set before `taken` is read, and a sweep reads the bits
+                // after it has taken the block, so one of the two sees it.
+                let set = |idx: usize, lo: usize, at: usize, own: &mut [u64], stack: &mut Vec<u32>| {
                     let m = 1u64 << (idx & 63);
-                    if (w.load(Relaxed) & m) == 0 && (w.fetch_or(m, Relaxed) & m) == 0 {
+                    let off = idx.wrapping_sub(lo);
+                    if off < CHUNK {
+                        let w = &mut own[(off >> 6) & (BLOCK_WORDS - 1)];
+                        let new = (*w & m) == 0;
+                        *w |= m;
+                        if new && idx >= at {
+                            stack.push(idx as u32);
+                        }
+                        return;
+                    }
+                    let w = &abits[idx >> 6];
+                    if (w.load(Relaxed) & m) == 0
+                        && (w.fetch_or(m, SeqCst) & m) == 0
+                        && (idx >> CHUNK_BITS) + taken.load(SeqCst) >= blocks
+                    {
                         stack.push(idx as u32);
                     }
                 };
-                let expand = |i: usize, stack: &mut Vec<u32>| {
+                let expand = |i: usize, lo: usize, at: usize, own: &mut [u64], stack: &mut Vec<u32>| {
                     // SAFETY: `i` is a node index below the slab length.
                     let word = unsafe { *(*ptrs.add(i >> CHUNK_BITS)).add(i & (CHUNK - 1)) };
                     if (word >> 62) < 3 {
-                        set(((word >> 31) & ID_MASK) as usize - 1, stack);
-                        set((word & ID_MASK) as usize - 1, stack);
+                        set(((word >> 31) & ID_MASK) as usize - 1, lo, at, own, stack);
+                        set((word & ID_MASK) as usize - 1, lo, at, own, stack);
                     } else if super::packed::is_wide(word) {
                         match unpack(word, wide) {
                             Node::Let(a, b, c) => {
-                                set(a.index(), stack);
-                                set(b.index(), stack);
-                                set(c.index(), stack);
+                                set(a.index(), lo, at, own, stack);
+                                set(b.index(), lo, at, own, stack);
+                                set(c.index(), lo, at, own, stack);
                             }
-                            Node::Proj(_, _, a) => set(a.index(), stack),
+                            Node::Proj(_, _, a) => set(a.index(), lo, at, own, stack),
                             Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                                set(a.index(), stack);
-                                set(b.index(), stack);
+                                set(a.index(), lo, at, own, stack);
+                                set(b.index(), lo, at, own, stack);
                             }
                             _ => {}
                         }
                     }
                 };
                 loop {
-                    let b = next.fetch_add(1, Relaxed);
+                    let b = taken.fetch_add(1, SeqCst);
                     if b >= blocks {
                         break;
                     }
                     let blk = blocks - 1 - b;
+                    let lo = blk << CHUNK_BITS;
                     let hi = ((blk + 1) * BLOCK_WORDS).min(num_words);
-                    for w_idx in (blk * BLOCK_WORDS..hi).rev() {
-                        let mut w = init[w_idx];
-                        while w != 0 {
+                    let shared = &abits[blk * BLOCK_WORDS..hi];
+                    for (w, s) in own.iter_mut().zip(shared) {
+                        *w = s.load(SeqCst);
+                    }
+                    for w_idx in (0..shared.len()).rev() {
+                        let mut below = u64::MAX;
+                        loop {
+                            let w = own[w_idx] & below;
+                            if w == 0 {
+                                break;
+                            }
                             let bit = 63 - w.leading_zeros() as usize;
-                            w ^= 1u64 << bit;
-                            expand((w_idx << 6) | bit, &mut stack);
+                            below = (1u64 << bit) - 1;
+                            let at = lo | (w_idx << 6) | bit;
+                            expand(at, lo, at, &mut own, &mut stack);
                             while let Some(j) = stack.pop() {
-                                expand(j as usize, &mut stack);
+                                expand(j as usize, lo, at, &mut own, &mut stack);
                             }
                         }
                     }
+                    for (w, s) in own.iter().zip(shared) {
+                        s.fetch_or(*w, Relaxed);
+                    }
                     // Most edges point down, so a finished block is rarely
                     // read again: drop its pages as the serial sweep does.
-                    evict(blk * CHUNK, (blk + 1) * CHUNK);
+                    evict(lo, lo + CHUNK);
                 }
             });
         }
     });
+}
+
+/// Bring `slots[at]` into the caches, if there is one.
+#[inline(always)]
+pub(crate) fn prefetch_slot<T>(slots: &[T], at: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if at < slots.len() {
+        // SAFETY: the slot exists, and a prefetch reads nothing.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch::<_MM_HINT_T0>(slots.as_ptr().add(at).cast());
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (slots, at);
+}
+
+/// [`mark_closure_parallel`] running on its own thread.
+pub(crate) struct Closure(Option<std::thread::JoinHandle<Closed>>);
+
+/// The closed set, or the nodes already moved by it.
+pub(crate) enum Closed {
+    Set(Vec<u64>),
+    #[cfg(target_os = "linux")]
+    Moved(Box<MovedNodes>),
+}
+
+impl Closure {
+    /// The closed set.
+    pub(crate) fn join(mut self) -> Closed {
+        self.0.take().expect("joined once").join().expect("marking thread")
+    }
+}
+
+impl Drop for Closure {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// A single large `mmap` slab: either anonymous (optionally 2 MiB THP-advised)
@@ -173,6 +246,8 @@ struct BulkSlab {
     /// (`0` for a pure file-backed slab; `p_bytes` for a contiguous split slab).
     #[cfg(target_os = "linux")]
     file_offset: usize,
+    /// The files behind the slab while a loader writes them directly.
+    files: Option<StripeFiles>,
 }
 
 unsafe impl Send for BulkSlab {}
@@ -226,6 +301,7 @@ impl BulkSlab {
             file_backed: false,
             evictable: false,
             file_offset: 0,
+            files: None,
         })
     }
 
@@ -273,6 +349,7 @@ impl BulkSlab {
             file_backed: false,
             evictable: true,
             file_offset: p_bytes,
+            files: None,
         })
     }
 
@@ -312,6 +389,7 @@ impl BulkSlab {
             file_backed: false,
             evictable: true,
             file_offset: 0,
+            files: None,
         })
     }
 
@@ -321,18 +399,15 @@ impl BulkSlab {
     /// This gives zero-branch flat indexing across both regions while avoiding
     /// single-inode lock contention during parallel compaction writes.
     #[cfg(target_os = "linux")]
-    fn alloc_split(p_bytes: usize, q_bytes: usize) -> Option<Self> {
-        use std::os::fd::AsRawFd;
+    fn alloc_split(p_bytes: usize, q_bytes: usize) -> Option<(Self, StripeFiles)> {
         const PROT_NONE: i32 = 0;
         const PROT_READ: i32 = 1;
         const PROT_WRITE: i32 = 2;
-        const MAP_SHARED: i32 = 1;
         const MAP_PRIVATE: i32 = 2;
         const MAP_FIXED: i32 = 0x10;
         const MAP_ANONYMOUS: i32 = 0x20;
         const MAP_NORESERVE: i32 = 0x4000;
         const MADV_HUGEPAGE: i32 = 14;
-        const FILE_STRIPE: usize = 1 << 20;
         if p_bytes == 0 || q_bytes == 0 || (p_bytes & 4095) != 0 || (q_bytes & 4095) != 0 {
             return None;
         }
@@ -373,41 +448,113 @@ impl BulkSlab {
             }
         }
         let q_base = unsafe { (base as *mut u8).add(p_bytes) };
-        let mut off = 0usize;
-        while off < q_bytes {
-            let len = FILE_STRIPE.min(q_bytes - off);
-            let mapped = unnamed_file(&dir).and_then(|file| {
-                file.set_len(len as u64).ok()?;
-                let fd = file.as_raw_fd();
-                unsafe {
-                    let _ = libc::fallocate(fd, 0, 0, len as libc::off_t);
-                }
-                let target = unsafe { q_base.add(off) as *mut std::ffi::c_void };
-                let got = unsafe {
-                    mmap(target, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0)
-                };
-                (got == target).then_some(())
-            });
-            if mapped.is_none() {
-                unsafe {
-                    let _ = munmap(base, total);
-                }
-                return None;
+        // SAFETY: the proof half of the reservation.
+        let Some(files) = (unsafe { StripeFiles::map(&dir, q_base, q_bytes) }) else {
+            unsafe {
+                let _ = munmap(base, total);
             }
-            off += len;
-        }
-        Some(Self {
+            return None;
+        };
+        let slab = Self {
             ptr: base as *mut u8,
             bytes: total,
             file_backed: true,
             evictable: true,
             file_offset: p_bytes,
-        })
+            files: None,
+        };
+        Some((slab, files))
     }
 
     #[cfg(not(target_os = "linux"))]
     fn alloc(_bytes: usize, _hugepage: bool, _prefer_file: bool) -> Option<Self> {
         None
+    }
+}
+
+/// Bytes of a file slab before the next file takes over: threads that write
+/// near each other then rarely wait for the same file.
+#[cfg(target_os = "linux")]
+const FILE_STRIPE: usize = 1 << 20;
+
+/// The files behind a slab, or the proof half of a split one: its stripes go
+/// round them.
+#[cfg(target_os = "linux")]
+struct StripeFiles(Vec<std::fs::File>);
+
+#[cfg(not(target_os = "linux"))]
+enum StripeFiles {}
+
+#[cfg(not(target_os = "linux"))]
+impl StripeFiles {
+    fn write(&self, _: &[u64], _: usize) -> bool {
+        match *self {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl StripeFiles {
+    /// All are open at once, and growing the table of open files past 64
+    /// entries waits several milliseconds for the other threads.
+    const FILES: usize = 40;
+
+    /// Map new files of `dir` over `base..base + bytes`.
+    ///
+    /// # Safety
+    /// The range must be the caller's to replace.
+    unsafe fn map(dir: &std::path::Path, base: *mut u8, bytes: usize) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        let stripes = bytes.div_ceil(FILE_STRIPE);
+        let mut files = Vec::with_capacity(Self::FILES);
+        for f in 0..Self::FILES.min(stripes) {
+            let file = unnamed_file(dir)?;
+            let len = (stripes - f).div_ceil(Self::FILES) * FILE_STRIPE;
+            file.set_len(len as u64).ok()?;
+            // SAFETY: an open file; without space the writes fail later.
+            unsafe {
+                let _ = libc::fallocate(file.as_raw_fd(), 0, 0, len as libc::off_t);
+            }
+            files.push(file);
+        }
+        for stripe in 0..stripes {
+            let off = stripe * FILE_STRIPE;
+            // SAFETY: by the contract above.
+            let got = unsafe {
+                libc::mmap(
+                    base.add(off).cast(),
+                    FILE_STRIPE.min(bytes - off),
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    files[stripe % Self::FILES].as_raw_fd(),
+                    (stripe / Self::FILES * FILE_STRIPE) as libc::off_t,
+                )
+            };
+            if got == libc::MAP_FAILED {
+                return None;
+            }
+        }
+        Some(Self(files))
+    }
+
+    /// Write `words` at byte `at` of what they back: a system call for many
+    /// pages costs less than a fault for each. False if it did not succeed.
+    fn write(&self, words: &[u64], mut at: usize) -> bool {
+        use std::os::unix::fs::FileExt;
+        // SAFETY: any initialised words are bytes.
+        let mut bytes = unsafe {
+            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), size_of_val(words))
+        };
+        while !bytes.is_empty() {
+            let (stripe, inside) = (at / FILE_STRIPE, at % FILE_STRIPE);
+            let (now, rest) = bytes.split_at((FILE_STRIPE - inside).min(bytes.len()));
+            let offset = stripe / Self::FILES * FILE_STRIPE + inside;
+            if self.0[stripe % Self::FILES].write_all_at(now, offset as u64).is_err() {
+                return false;
+            }
+            at += now.len();
+            bytes = rest;
+        }
+        true
     }
 }
 
@@ -549,10 +696,9 @@ pub(crate) unsafe fn move_to_file(buffers: &[*const [u8]]) -> FilePages {
 /// `MADV_DONTNEED` after scanning, patching, and sliding-window checking; only
 /// the prelude and active window stay resident.
 ///
-/// The slab is one address range made of `FILE_STRIPE`-byte stripes, each
-/// backed by its own file: loader threads write different stripes at once,
-/// and a page made dirty takes its file's lock, which one file would make
-/// every writer wait on.
+/// The slab is one address range made of stripes in different files: loader
+/// threads write different stripes at once, and a page made dirty takes its
+/// file's lock, which one file would make every writer wait on.
 #[cfg(target_os = "linux")]
 fn file_slab(bytes: usize) -> Option<BulkSlab> {
     use std::os::fd::AsRawFd;
@@ -579,6 +725,23 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
     if ptr.is_null() || ptr as isize == -1 {
         return None;
     }
+    if !one_worker() {
+        // SAFETY: the reservation above.
+        let Some(files) = (unsafe { StripeFiles::map(&dir, ptr.cast(), bytes) }) else {
+            unsafe {
+                let _ = munmap(ptr, bytes);
+            }
+            return None;
+        };
+        return Some(BulkSlab {
+            ptr: ptr as *mut u8,
+            bytes,
+            file_backed: true,
+            evictable: true,
+            file_offset: 0,
+            files: Some(files),
+        });
+    }
     let mut off = 0;
     while off < bytes {
         let len = FILE_STRIPE.min(bytes - off);
@@ -603,15 +766,14 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
         }
         off += len;
     }
-    if one_worker() {
-        limit_fault_around(ptr.cast(), bytes);
-    }
+    limit_fault_around(ptr.cast(), bytes);
     Some(BulkSlab {
         ptr: ptr as *mut u8,
         bytes,
         file_backed: true,
         evictable: true,
         file_offset: 0,
+        files: None,
     })
 }
 
@@ -653,7 +815,31 @@ impl Drop for BulkSlab {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         unsafe {
-            let _ = munmap(self.ptr.cast::<std::ffi::c_void>(), self.bytes);
+            self.files = None;
+            // The last unmapping of a file frees its pages, which takes most
+            // of 0.1 s for the nodes of mathlib. Each thread takes all
+            // stripes of its files.
+            const THREADS: usize = 8;
+            if self.file_backed && self.bytes >= 128 << 20 && !one_worker() {
+                let (base, bytes, first) = (self.ptr as usize, self.bytes, self.file_offset);
+                let unmap = move |t: usize| {
+                    for lo in (first + t * FILE_STRIPE..bytes).step_by(THREADS * FILE_STRIPE) {
+                        let _ = munmap((base + lo) as *mut std::ffi::c_void, FILE_STRIPE.min(bytes - lo));
+                    }
+                };
+                std::thread::scope(|scope| {
+                    for t in 0..THREADS {
+                        if std::thread::Builder::new().spawn_scoped(scope, move || unmap(t)).is_err() {
+                            unmap(t);
+                        }
+                    }
+                });
+                if first != 0 {
+                    let _ = munmap(self.ptr.cast(), first);
+                }
+            } else {
+                let _ = munmap(self.ptr.cast::<std::ffi::c_void>(), self.bytes);
+            }
         }
     }
 }
@@ -707,6 +893,7 @@ impl TempNodeSlab {
             wide: &*self.wide,
             evict_base: std::ptr::null_mut(),
             evict_bytes: 0,
+            files: std::ptr::null(),
         }
     }
 
@@ -899,6 +1086,7 @@ pub(crate) struct ArenaNodeWriter {
     wide: *const WideStore,
     evict_base: *mut u8,
     evict_bytes: usize,
+    files: *const StripeFiles,
 }
 
 // SAFETY: `ptrs` points to chunk base pointers whose backing `Vec<Node>` buffers
@@ -977,7 +1165,26 @@ impl ArenaNodeWriter {
             end,
             long_edge_ptr,
             long_edge_dist_m1,
+            files: std::ptr::null(),
+            buf: Vec::new(),
+            long: Box::new([0; LONG_EDGES + 2]),
+            long_len: 0,
         }
+    }
+
+    /// Let `cursor` collect nodes and write them to the slab's file many
+    /// pages at a time, without a fault for each. They can be read, and
+    /// written by others, once the cursor is dropped.
+    pub(crate) fn buffer(&self, cursor: &mut ArenaSeqCursor) {
+        if self.files.is_null() || cursor.index >= cursor.end {
+            return;
+        }
+        const NODES: usize = 1 << 14;
+        cursor.files = self.files;
+        cursor.buf = Vec::with_capacity(NODES);
+        cursor.cur = cursor.buf.as_mut_ptr();
+        // Writes after the first start at a page boundary.
+        cursor.chunk_end = unsafe { cursor.cur.add(NODES - cursor.index % 512) };
     }
 }
 
@@ -997,9 +1204,44 @@ pub(crate) struct ArenaSeqCursor {
     end: usize,
     long_edge_ptr: *const std::sync::atomic::AtomicU64,
     long_edge_dist_m1: usize,
+    files: *const StripeFiles,
+    buf: Vec<u64>,
+    /// Targets of long edges, to be marked together; the first `long_len`.
+    long: Box<[u32; LONG_EDGES + 2]>,
+    long_len: usize,
+}
+
+/// Long edges that a cursor collects before it marks their targets.
+const LONG_EDGES: usize = 1024;
+
+impl Drop for ArenaSeqCursor {
+    fn drop(&mut self) {
+        self.mark_long_edges();
+        if !self.files.is_null() {
+            self.flush();
+        }
+    }
 }
 
 impl ArenaSeqCursor {
+    fn flush(&mut self) {
+        let base = self.buf.as_mut_ptr();
+        let len = unsafe { self.cur.offset_from(base) } as usize;
+        let words = unsafe { std::slice::from_raw_parts(base, len) };
+        let first = self.index - len;
+        if len != 0 && !unsafe { &*self.files }.write(words, first * 8) {
+            for (i, &word) in words.iter().enumerate() {
+                let at = first + i;
+                unsafe {
+                    let chunk = *self.ptrs.add(at >> CHUNK_BITS) as *mut u64;
+                    chunk.add(at & (CHUNK - 1)).write(word);
+                }
+            }
+        }
+        self.cur = base;
+        self.chunk_end = unsafe { base.add(self.buf.capacity() / 512 * 512) };
+    }
+
     #[inline(always)]
     pub(crate) fn index(&self) -> usize {
         self.index
@@ -1012,30 +1254,54 @@ impl ArenaSeqCursor {
 
     #[cold]
     fn advance_chunk(&mut self) {
+        if !self.files.is_null() {
+            self.flush();
+            return;
+        }
         let chunk_idx = self.index >> CHUNK_BITS;
         let base = unsafe { *self.ptrs.add(chunk_idx) as *mut u64 };
         self.cur = base;
         self.chunk_end = unsafe { base.add(CHUNK) };
     }
 
+    /// Mark the targets collected. Their words are far apart and miss the
+    /// caches: fetch them ahead.
     #[cold]
     #[inline(never)]
-    unsafe fn mark_long_edge_one(&self, idx: usize) {
-        let w = unsafe { &*self.long_edge_ptr.add(idx >> 6) };
-        let mask = 1u64 << (idx & 63);
-        if (w.load(Ordering::Relaxed) & mask) == 0 {
-            w.fetch_or(mask, Ordering::Relaxed);
+    fn mark_long_edges(&mut self) {
+        let long = &self.long[..self.long_len];
+        for (i, &idx) in long.iter().enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(&next) = long.get(i + 16) {
+                // SAFETY: a prefetch reads nothing.
+                unsafe {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    _mm_prefetch::<_MM_HINT_T0>(self.long_edge_ptr.add(next as usize >> 6).cast());
+                }
+            }
+            // SAFETY: the bitmap covers every node.
+            let w = unsafe { &*self.long_edge_ptr.add(idx as usize >> 6) };
+            let mask = 1u64 << (idx & 63);
+            if (w.load(Ordering::Relaxed) & mask) == 0 {
+                w.fetch_or(mask, Ordering::Relaxed);
+            }
         }
+        self.long_len = 0;
     }
 
-    #[cold]
-    #[inline(never)]
-    unsafe fn mark_long_edge_pair_raw(&self, a_raw: u32, b_raw: u32, thresh_raw: u32) {
-        if a_raw <= thresh_raw {
-            unsafe { self.mark_long_edge_one((a_raw - 1) as usize) };
+    /// Collect those of the raw IDs `a` and `b` that are at most `thresh_raw`.
+    #[inline(always)]
+    fn collect_long_edges(&mut self, a_raw: u32, b_raw: u32, thresh_raw: u32) {
+        // Without a branch: which ones are long is not predictable.
+        // SAFETY: `long_len < LONG_EDGES` between calls, so both fit.
+        unsafe {
+            *self.long.get_unchecked_mut(self.long_len) = a_raw.wrapping_sub(1);
+            self.long_len += usize::from(a_raw <= thresh_raw);
+            *self.long.get_unchecked_mut(self.long_len) = b_raw.wrapping_sub(1);
+            self.long_len += usize::from(b_raw <= thresh_raw);
         }
-        if b_raw <= thresh_raw {
-            unsafe { self.mark_long_edge_one((b_raw - 1) as usize) };
+        if self.long_len >= LONG_EDGES {
+            self.mark_long_edges();
         }
     }
 
@@ -1046,9 +1312,7 @@ impl ArenaSeqCursor {
         debug_assert!(self.index < self.end);
         debug_assert!(a.index() < self.index && b.index() < self.index);
         let thresh_raw = self.index.saturating_sub(self.long_edge_dist_m1) as u32;
-        if a.raw().min(b.raw()) <= thresh_raw {
-            unsafe { self.mark_long_edge_pair_raw(a.raw(), b.raw(), thresh_raw) };
-        }
+        self.collect_long_edges(a.raw(), b.raw(), thresh_raw);
         if self.cur == self.chunk_end {
             self.advance_chunk();
         }
@@ -1067,21 +1331,14 @@ impl ArenaSeqCursor {
         if thresh_raw != 0 {
             match node {
                 Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                    if a.raw().min(b.raw()) <= thresh_raw {
-                        unsafe { self.mark_long_edge_pair_raw(a.raw(), b.raw(), thresh_raw) };
-                    }
+                    self.collect_long_edges(a.raw(), b.raw(), thresh_raw);
                 }
                 Node::Let(a, b, c) => {
-                    for id in [a, b, c] {
-                        if id.raw() <= thresh_raw {
-                            unsafe { self.mark_long_edge_one(id.index()) };
-                        }
-                    }
+                    self.collect_long_edges(a.raw(), b.raw(), thresh_raw);
+                    self.collect_long_edges(c.raw(), u32::MAX, thresh_raw);
                 }
                 Node::Proj(_, _, a) => {
-                    if a.raw() <= thresh_raw {
-                        unsafe { self.mark_long_edge_one(a.index()) };
-                    }
+                    self.collect_long_edges(a.raw(), u32::MAX, thresh_raw);
                 }
                 _ => {}
             }
@@ -1279,26 +1536,6 @@ pub(crate) struct CompactRemap {
 }
 
 impl CompactRemap {
-    /// Count of persistent (`1`) bits strictly before `idx` (`0..=n`).
-    #[inline(always)]
-    pub(crate) fn rank1(&self, idx: usize) -> usize {
-        if idx >= self.n {
-            return self.p;
-        }
-        let w = idx >> 6;
-        let bit = idx & 63;
-        // SAFETY: `idx < self.n`, so `w < self.bits.len() == self.cum.len()`.
-        let word = unsafe { *self.bits.get_unchecked(w) };
-        let base = unsafe { *self.cum.get_unchecked(w) } as usize;
-        base + (word & ((1u64 << bit) - 1)).count_ones() as usize
-    }
-
-    /// Count of proof-only (`0`) bits strictly before `idx` (`0..=n`).
-    #[inline(always)]
-    pub(crate) fn rank0(&self, idx: usize) -> usize {
-        idx.min(self.n) - self.rank1(idx)
-    }
-
     /// Copy the old nodes `start..start + len` at `src` to their new places
     /// in `dst`, renumbering their children.
     ///
@@ -1313,11 +1550,17 @@ impl CompactRemap {
         dst: *mut u64,
         old_wide: &WideStore,
         new_wide: &WideStore,
+        files: &StripeFiles,
+        moved: &mut Vec<u64>,
     ) {
         const ID_MASK: u64 = (1 << 31) - 1;
         debug_assert_eq!(start & 63, 0);
         let mut next_p = self.cum[start >> 6] as usize;
-        let mut next_q = self.p_aligned as usize + (start - next_p);
+        let first_q = self.p_aligned as usize + (start - next_p);
+        let mut next_q = first_q;
+        moved.clear();
+        moved.reserve(len + 1);
+        let out = moved.as_mut_ptr();
         let map_id = |id: ExprId| -> ExprId { self.map_id(id) };
         let mut off = 0;
         while off < len {
@@ -1350,9 +1593,18 @@ impl CompactRemap {
                 } else {
                     word
                 };
-                // SAFETY: by the contract above.
-                unsafe { dst.add(at).write(new_word) };
+                // SAFETY: by the contract above; at most `len` nodes move.
+                unsafe {
+                    let to = if bit != 0 { dst.add(at) } else { out.add(at - first_q) };
+                    to.write(new_word);
+                }
             }
+        }
+        // SAFETY: just written.
+        unsafe { moved.set_len(next_q - first_q) };
+        if !files.write(moved, (first_q - self.p_aligned as usize) * 8) {
+            // SAFETY: by the contract above; the slab maps the files.
+            unsafe { dst.add(first_q).copy_from_nonoverlapping(out, moved.len()) };
         }
     }
 
@@ -1377,6 +1629,314 @@ impl CompactRemap {
     pub(crate) fn map_id(&self, id: ExprId) -> ExprId {
         unsafe { ExprId::from_raw_unchecked(self.map_raw(id.index())) }
     }
+}
+
+/// The nodes of an arena that [`move_nodes`] reads, wherever it runs.
+#[cfg(target_os = "linux")]
+struct OldNodes {
+    ptrs: Vec<*const u64>,
+    wide: *const WideStore,
+    /// The slab, if a file backs it (0 otherwise), and its size.
+    base: usize,
+    bytes: usize,
+}
+
+// SAFETY: whoever makes one keeps the arena alive and its nodes unchanged.
+#[cfg(target_os = "linux")]
+unsafe impl Send for OldNodes {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for OldNodes {}
+
+#[cfg(target_os = "linux")]
+impl OldNodes {
+    /// Drop the pages of nodes `lo..hi` from memory.
+    fn evict(&self, lo: usize, hi: usize) {
+        const MADV_DONTNEED: i32 = 4;
+        let lo = (lo * 8).next_multiple_of(4096);
+        let hi = (hi * 8).min(self.bytes) & !4095;
+        if self.base != 0 && lo < hi {
+            // SAFETY: whole pages of a slab backed by files.
+            unsafe {
+                let _ = madvise((self.base + lo) as *mut std::ffi::c_void, hi - lo, MADV_DONTNEED);
+            }
+        }
+    }
+}
+
+/// Nodes at their new places, not yet an arena's.
+#[cfg(target_os = "linux")]
+pub(crate) struct MovedNodes {
+    remap: CompactRemap,
+    nodes: BulkSlab,
+    metas: BulkSlab,
+    files: StripeFiles,
+    wide: Box<WideStore>,
+    p_chunks: usize,
+    /// Nodes that there is room for.
+    room: usize,
+}
+
+// SAFETY: it owns all it points to.
+#[cfg(target_os = "linux")]
+unsafe impl Send for MovedNodes {}
+
+#[cfg(target_os = "linux")]
+impl MovedNodes {
+    /// Move the nodes added to `old` since, up to `n`: none of them is
+    /// persistent. False if there is no room for them.
+    fn catch_up(&mut self, old: &OldNodes, n: usize) -> bool {
+        let done = self.remap.n;
+        if n > self.room {
+            return false;
+        }
+        self.remap.bits.resize(n.div_ceil(64), 0);
+        self.remap.cum.resize(n.div_ceil(64), self.remap.p as u32);
+        self.remap.n = n;
+        let mut moved = Vec::new();
+        let mut at = done & !63;
+        while at < n {
+            let len = (n - at).min(CHUNK - at % CHUNK).min(1 << 16);
+            // SAFETY: as in `move_nodes`; nodes of the last word already
+            // moved are written again as they were.
+            unsafe {
+                let src = old.ptrs[at >> CHUNK_BITS].add(at % CHUNK);
+                self.remap.copy_nodes(
+                    at,
+                    len,
+                    src,
+                    self.nodes.ptr.cast(),
+                    &*old.wide,
+                    &self.wide,
+                    &self.files,
+                    &mut moved,
+                );
+            }
+            at += len;
+        }
+        true
+    }
+}
+
+/// Copy the first `n` nodes of `old` to new slabs, those in the closed set
+/// `bits` first, with room for `spare` more. Gives `bits` back if it cannot.
+#[cfg(target_os = "linux")]
+fn move_nodes(
+    old: &OldNodes,
+    bits: Vec<u64>,
+    n: usize,
+    spare: usize,
+    n_threads: usize,
+) -> Result<MovedNodes, Vec<u64>> {
+    // Partition `bits` into page-aligned word ranges (16 words = 1024
+    // nodes = 4096 bytes of `remap`) so parallel threads touch disjoint
+    // pages during both popcount and uninitialized `remap` fill.
+    let num_words = bits.len();
+    let remap_workers = if num_words >= 2048 { n_threads } else { 1 };
+    let mut ranges = Vec::with_capacity(remap_workers);
+    for t in 0..remap_workers {
+        let lo = ((t * num_words) / remap_workers) & !15;
+        let hi = if t + 1 == remap_workers {
+            num_words
+        } else {
+            (((t + 1) * num_words) / remap_workers) & !15
+        };
+        ranges.push(lo..hi);
+    }
+    let mut p_counts = vec![0usize; remap_workers];
+    if remap_workers <= 1 {
+        p_counts[0] = bits.iter().map(|w| w.count_ones() as usize).sum();
+    } else {
+        let bits_ref = bits.as_slice();
+        std::thread::scope(|scope| {
+            for (slot, range) in p_counts.iter_mut().zip(ranges.iter().cloned()) {
+                scope.spawn(move || {
+                    *slot = bits_ref[range]
+                        .iter()
+                        .map(|w| w.count_ones() as usize)
+                        .sum();
+                });
+            }
+        });
+    }
+    let p: usize = p_counts.iter().sum();
+    let q = n - p;
+    if q < CHUNK * 2 {
+        return Err(bits);
+    }
+    let p_aligned = p.next_multiple_of(CHUNK).max(CHUNK);
+    if p_aligned + q + spare >= (1 << 31) {
+        return Err(bits);
+    }
+    let p_chunks = p_aligned >> CHUNK_BITS;
+    let q_chunks = (q + spare).div_ceil(CHUNK);
+    let p_node_bytes = p_chunks * CHUNK * 8;
+    let q_node_bytes = q_chunks * CHUNK * 8;
+    let p_meta_bytes = p_chunks * CHUNK * 4;
+    let q_meta_bytes = q_chunks * CHUNK * 4;
+    let Some((nodes_slab, files)) = BulkSlab::alloc_split(p_node_bytes, q_node_bytes) else {
+        return Err(bits);
+    };
+    let Some(metas_slab) = BulkSlab::alloc_split_anon(p_meta_bytes, q_meta_bytes) else {
+        return Err(bits);
+    };
+
+    // Build per-word cumulative popcounts (~14 MiB on Mathlib) instead of
+    // a 4 B/node `Vec<u32>` (~880 MiB), cutting compaction RSS peak by >800 MiB.
+    let mut cum: Vec<u32> = Vec::with_capacity(num_words);
+    let cum_addr = cum.as_mut_ptr() as usize;
+    let fill_cum_range =
+        |bits_slice: &[u64], range: std::ops::Range<usize>, mut acc: u32, cum_ptr: *mut u32| {
+            for w_idx in range {
+                unsafe {
+                    cum_ptr.add(w_idx).write(acc);
+                }
+                acc += bits_slice[w_idx].count_ones();
+            }
+        };
+    if remap_workers <= 1 {
+        fill_cum_range(&bits, 0..num_words, 0u32, cum.as_mut_ptr());
+    } else {
+        let mut starts = Vec::with_capacity(remap_workers);
+        let mut acc_p = 0u32;
+        for (t, range) in ranges.iter().enumerate() {
+            starts.push((range.clone(), acc_p));
+            acc_p += p_counts[t] as u32;
+        }
+        let bits_ref = bits.as_slice();
+        std::thread::scope(|scope| {
+            for (range, sp) in starts {
+                scope.spawn(move || {
+                    fill_cum_range(bits_ref, range, sp, cum_addr as *mut u32);
+                });
+            }
+        });
+    }
+    // SAFETY: every index `0..num_words` was written exactly once above.
+    unsafe {
+        cum.set_len(num_words);
+    }
+    let remap = CompactRemap {
+        bits,
+        cum,
+        p_aligned: p_aligned as u32,
+        n,
+        p,
+    };
+
+    let dst_nodes_base = nodes_slab.ptr as *mut u64;
+    let new_wide = Box::new(WideStore::default());
+    const WAVE_CHUNKS: usize = 8;
+    const SUB_BITS: u32 = 16;
+    const SUB_LEN: usize = 1 << SUB_BITS;
+    const SUBS_PER_CHUNK: usize = CHUNK >> SUB_BITS;
+    let total_subs = n.div_ceil(SUB_LEN);
+    let wave_subs = WAVE_CHUNKS * SUBS_PER_CHUNK;
+    let num_waves = total_subs.div_ceil(wave_subs);
+    let dst_addr = dst_nodes_base as usize;
+    let src_ptrs = old.ptrs.as_slice();
+    let src_ptrs_addr = src_ptrs.as_ptr() as usize;
+    // SAFETY: the arena outlives `old`.
+    let old_wide = unsafe { &*old.wide };
+    let new_wide_ref = &*new_wide;
+    let remap_ref = &remap;
+    let workers = n_threads.min(total_subs.max(1));
+    let files_ref = &files;
+    if workers <= 1 {
+        let mut moved = Vec::new();
+        for w in 0..num_waves {
+            let s_lo = w * wave_subs;
+            let s_hi = (s_lo + wave_subs).min(total_subs);
+            for s in s_lo..s_hi {
+                let s_start = s << SUB_BITS;
+                let s_len = (n - s_start).min(SUB_LEN);
+                let c = s_start >> CHUNK_BITS;
+                let c_off = s_start & (CHUNK - 1);
+                let src = unsafe { src_ptrs[c].add(c_off) };
+                // SAFETY: `src` holds `s_len` nodes, and every
+                // destination is written once.
+                unsafe {
+                    remap_ref.copy_nodes(
+                        s_start,
+                        s_len,
+                        src,
+                        dst_nodes_base,
+                        old_wide,
+                        new_wide_ref,
+                        files_ref,
+                        &mut moved,
+                    )
+                };
+            }
+            old.evict(s_lo << SUB_BITS, (s_hi << SUB_BITS).min(n));
+        }
+    } else {
+        // 64K-node tiles, handed out wave by wave; whoever completes a wave
+        // drops its pages.
+        let wave_next: Vec<std::sync::atomic::AtomicUsize> = (0..num_waves)
+            .map(|w| std::sync::atomic::AtomicUsize::new(w * wave_subs))
+            .collect();
+        let wave_done: Vec<std::sync::atomic::AtomicUsize> =
+            (0..num_waves).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let wave_next = &wave_next;
+                let wave_done = &wave_done;
+                scope.spawn(move || {
+                    let dst_base = dst_addr as *mut u64;
+                    let mut moved = Vec::new();
+                    for w in 0..num_waves {
+                        let s_lo = w * wave_subs;
+                        let s_hi = (s_lo + wave_subs).min(total_subs);
+                        let next_s = &wave_next[w];
+                        loop {
+                            let turn = next_s.fetch_add(1, Ordering::Relaxed);
+                            if turn >= s_lo + wave_subs {
+                                break;
+                            }
+                            // Not in order: a write locks its file.
+                            let s = s_lo + (turn - s_lo) * 37 % wave_subs;
+                            if s >= s_hi {
+                                continue;
+                            }
+                            let s_start = s << SUB_BITS;
+                            let s_len = (n - s_start).min(SUB_LEN);
+                            let c = s_start >> CHUNK_BITS;
+                            let c_off = s_start & (CHUNK - 1);
+                            let src = unsafe {
+                                (*(src_ptrs_addr as *const *const u64).add(c)).add(c_off)
+                            };
+                            // SAFETY: as in the serial loop; threads
+                            // take disjoint tiles.
+                            unsafe {
+                                remap_ref.copy_nodes(
+                                    s_start,
+                                    s_len,
+                                    src,
+                                    dst_base,
+                                    old_wide,
+                                    new_wide_ref,
+                                    files_ref,
+                                    &mut moved,
+                                )
+                            };
+                            if wave_done[w].fetch_add(1, Ordering::AcqRel) + 1 == s_hi - s_lo {
+                                old.evict(s_lo << SUB_BITS, (s_hi << SUB_BITS).min(n));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+    Ok(MovedNodes {
+        remap,
+        nodes: nodes_slab,
+        metas: metas_slab,
+        files,
+        wide: new_wide,
+        p_chunks,
+        room: n + spare,
+    })
 }
 
 /// Hash-consed expression nodes with per-node metadata (SoA: 8B packed nodes +
@@ -1626,6 +2186,10 @@ impl Arena {
             wide: &*self.wide,
             evict_base,
             evict_bytes,
+            files: match self.nodes.bulk_slabs.as_slice() {
+                [slab] => slab.files.as_ref().map_or(std::ptr::null(), |f| f as *const _),
+                _ => std::ptr::null(),
+            },
         };
         (start, writer)
     }
@@ -1645,6 +2209,9 @@ impl Arena {
         unsafe {
             self.nodes.commit_extend(add);
         }
+        for slab in &mut self.nodes.bulk_slabs {
+            slab.files = None;
+        }
         self.metas.extend_uncomputed(add);
     }
 
@@ -1658,6 +2225,7 @@ impl Arena {
             wide: &*self.wide,
             evict_base,
             evict_bytes,
+            files: std::ptr::null(),
         }
     }
 
@@ -1679,6 +2247,35 @@ impl Arena {
         self.base.is_none() && self.unindexed
     }
 
+    /// Close `bits` under the child relation on other threads.
+    ///
+    /// # Safety
+    /// Until the result is joined, `self` must stay alive, and the nodes
+    /// read so far must not change.
+    pub(crate) unsafe fn start_closure(&self, mut bits: Vec<u64>) -> Closure {
+        let (old, n) = (self.old_nodes(), self.nodes.len);
+        let run = move || {
+            crate::sampler::register();
+            let old = old;
+            mark_closure_parallel(
+                &mut bits,
+                old.ptrs.as_ptr() as usize,
+                // SAFETY: by the contract above.
+                unsafe { &*old.wide },
+                compact_mark_threads(),
+                &|lo, hi| old.evict(lo, hi),
+            );
+            // Declarations are being registered: leave them a processor, and
+            // room for the nodes they add.
+            let threads = compact_mark_threads().saturating_sub(1).max(1);
+            match move_nodes(&old, bits, n, 1 << 22, threads) {
+                Ok(moved) => Closed::Moved(Box::new(moved)),
+                Err(bits) => Closed::Set(bits),
+            }
+        };
+        Closure(Some(std::thread::spawn(run)))
+    }
+
     /// Separate an unindexed base arena into two contiguous regions:
     /// - `[0 .. p_aligned)`: expressions reachable from `roots` (types,
     ///   unfoldable definitions, inductives, recursors) packed into an
@@ -1696,6 +2293,7 @@ impl Arena {
         &mut self,
         roots: &[ExprId],
         pre_long_edges: Option<Vec<u64>>,
+        closed: Option<Closed>,
     ) -> Option<(CompactRemap, usize, usize, Box<dyn std::any::Any + Send>)> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -1712,7 +2310,18 @@ impl Arena {
                 return None;
             }
             let n = self.nodes.len;
-            let mut bits = vec![0u64; n.div_ceil(64)];
+            let is_closed = closed.is_some();
+            let mut bits = match closed {
+                Some(Closed::Moved(mut moved)) => {
+                    if moved.catch_up(&self.old_nodes(), n) {
+                        return self.adopt(*moved);
+                    }
+                    moved.remap.bits
+                }
+                Some(Closed::Set(bits)) => bits,
+                None => Vec::new(),
+            };
+            bits.resize(n.div_ceil(64), 0);
             let mark = |bits: &mut [u64], idx: usize| -> bool {
                 let w = &mut bits[idx >> 6];
                 let m = 1u64 << (idx & 63);
@@ -1760,7 +2369,9 @@ impl Arena {
                     }
                 }
             };
-            if long_edge > 0 && !has_pre_long {
+            if is_closed {
+                evict_hi = 0;
+            } else if long_edge > 0 && !has_pre_long {
                 for c in (0..total_chunks).rev() {
                     let c_start = c << CHUNK_BITS;
                     let c_len = (n - c_start).min(CHUNK);
@@ -1965,279 +2576,108 @@ impl Arena {
                 }
             }
             self.evict_nodes_range(0, evict_hi);
-            let n_threads = std::thread::available_parallelism()
-                .map_or(1, |p| p.get())
-                .min(8);
-            // Partition `bits` into page-aligned word ranges (16 words = 1024
-            // nodes = 4096 bytes of `remap`) so parallel threads touch disjoint
-            // pages during both popcount and uninitialized `remap` fill.
-            let num_words = bits.len();
-            let remap_workers = if num_words >= 2048 { n_threads } else { 1 };
-            let mut ranges = Vec::with_capacity(remap_workers);
-            for t in 0..remap_workers {
-                let lo = ((t * num_words) / remap_workers) & !15;
-                let hi = if t + 1 == remap_workers {
-                    num_words
-                } else {
-                    (((t + 1) * num_words) / remap_workers) & !15
-                };
-                ranges.push(lo..hi);
-            }
-            let mut p_counts = vec![0usize; remap_workers];
-            if remap_workers <= 1 {
-                p_counts[0] = bits.iter().map(|w| w.count_ones() as usize).sum();
-            } else {
-                let bits_ref = bits.as_slice();
-                std::thread::scope(|scope| {
-                    for (slot, range) in p_counts.iter_mut().zip(ranges.iter().cloned()) {
-                        scope.spawn(move || {
-                            *slot = bits_ref[range]
-                                .iter()
-                                .map(|w| w.count_ones() as usize)
-                                .sum();
-                        });
-                    }
-                });
-            }
-            let p: usize = p_counts.iter().sum();
-            let q = n - p;
-            if q < CHUNK * 2 {
+            let old = self.old_nodes();
+            let Ok(moved) = move_nodes(&old, bits, n, 0, compact_mark_threads()) else {
                 return None;
-            }
-            let p_aligned = p.next_multiple_of(CHUNK).max(CHUNK);
-            let new_len = p_aligned + q;
-            if new_len >= (1 << 31) {
-                return None;
-            }
-            let p_chunks = p_aligned >> CHUNK_BITS;
-            let q_chunks = q.div_ceil(CHUNK);
-            let p_node_bytes = p_chunks * CHUNK * 8;
-            let q_node_bytes = q_chunks * CHUNK * 8;
-            let p_meta_bytes = p_chunks * CHUNK * 4;
-            let q_meta_bytes = q_chunks * CHUNK * 4;
-            let nodes_slab = BulkSlab::alloc_split(p_node_bytes, q_node_bytes)?;
-            let metas_slab = BulkSlab::alloc_split_anon(p_meta_bytes, q_meta_bytes)?;
-
-            // Build per-word cumulative popcounts (~14 MiB on Mathlib) instead of
-            // a 4 B/node `Vec<u32>` (~880 MiB), cutting compaction RSS peak by >800 MiB.
-            let mut cum: Vec<u32> = Vec::with_capacity(num_words);
-            let cum_addr = cum.as_mut_ptr() as usize;
-            let fill_cum_range =
-                |bits_slice: &[u64], range: std::ops::Range<usize>, mut acc: u32, cum_ptr: *mut u32| {
-                    for w_idx in range {
-                        unsafe {
-                            cum_ptr.add(w_idx).write(acc);
-                        }
-                        acc += bits_slice[w_idx].count_ones();
-                    }
-                };
-            if remap_workers <= 1 {
-                fill_cum_range(&bits, 0..num_words, 0u32, cum.as_mut_ptr());
-            } else {
-                let mut starts = Vec::with_capacity(remap_workers);
-                let mut acc_p = 0u32;
-                for (t, range) in ranges.iter().enumerate() {
-                    starts.push((range.clone(), acc_p));
-                    acc_p += p_counts[t] as u32;
-                }
-                let bits_ref = bits.as_slice();
-                std::thread::scope(|scope| {
-                    for (range, sp) in starts {
-                        scope.spawn(move || {
-                            fill_cum_range(bits_ref, range, sp, cum_addr as *mut u32);
-                        });
-                    }
-                });
-            }
-            // SAFETY: every index `0..num_words` was written exactly once above.
-            unsafe {
-                cum.set_len(num_words);
-            }
-            let remap = CompactRemap {
-                bits,
-                cum,
-                p_aligned: p_aligned as u32,
-                n,
-                p,
             };
-
-            let dst_nodes_base = nodes_slab.ptr as *mut u64;
-            let q_nodes_ptr = unsafe { nodes_slab.ptr.add(p_node_bytes) };
-            let new_wide = Box::new(WideStore::default());
-            const MADV_DONTNEED: i32 = 4;
-            const WAVE_CHUNKS: usize = 8;
-            const SUB_BITS: u32 = 16;
-            const SUB_LEN: usize = 1 << SUB_BITS;
-            const SUBS_PER_CHUNK: usize = CHUNK >> SUB_BITS;
-            let total_subs = n.div_ceil(SUB_LEN);
-            let wave_subs = WAVE_CHUNKS * SUBS_PER_CHUNK;
-            let num_waves = total_subs.div_ceil(wave_subs);
-            let dst_addr = dst_nodes_base as usize;
-            let q_nodes_addr = q_nodes_ptr as usize;
-            let src_ptrs = self.nodes.ptrs.as_slice();
-            let src_ptrs_addr = src_ptrs.as_ptr() as usize;
-            let old_wide = &*self.wide;
-            let new_wide_ref = &*new_wide;
-            let remap_ref = &remap;
-            let evict_wave = |wave_end_ie: usize,
-                              old_evict: &mut usize,
-                              q_evict: &mut usize| {
-                let old_end = wave_end_ie.saturating_sub(262_144);
-                if old_end > *old_evict {
-                    self.evict_nodes_range(*old_evict, old_end);
-                    *old_evict = old_end;
-                }
-                // `remap` is monotonically increasing on `q` nodes, so `rank0(wave_end_ie)`
-                // is the exact count of completed `q` writes across `[0..wave_end_ie)`.
-                let q_written = remap_ref.rank0(wave_end_ie);
-                let q_end = q_written.saturating_sub(262_144);
-                if q_end > *q_evict {
-                    let lo = (*q_evict * 8).next_multiple_of(4096);
-                    let hi = (q_end * 8) & !4095;
-                    if hi > lo && hi <= q_node_bytes {
-                        unsafe {
-                            let _ = madvise(
-                                (q_nodes_addr as *mut u8).add(lo) as *mut std::ffi::c_void,
-                                hi - lo,
-                                MADV_DONTNEED,
-                            );
-                        }
-                    }
-                    *q_evict = q_end;
-                }
-            };
-            let workers = n_threads.min(total_subs.max(1));
-            if workers <= 1 {
-                let mut old_evict = 0usize;
-                let mut q_evict = 0usize;
-                for w in 0..num_waves {
-                    let s_lo = w * wave_subs;
-                    let s_hi = (s_lo + wave_subs).min(total_subs);
-                    for s in s_lo..s_hi {
-                        let s_start = s << SUB_BITS;
-                        let s_len = (n - s_start).min(SUB_LEN);
-                        let c = s_start >> CHUNK_BITS;
-                        let c_off = s_start & (CHUNK - 1);
-                        let src = unsafe { src_ptrs[c].add(c_off) };
-                        // SAFETY: `src` holds `s_len` nodes, and every
-                        // destination is written once.
-                        unsafe {
-                            remap_ref.copy_nodes(
-                                s_start, s_len, src, dst_nodes_base, old_wide, new_wide_ref,
-                            )
-                        };
-                    }
-                    evict_wave((s_hi << SUB_BITS).min(n), &mut old_evict, &mut q_evict);
-                }
-            } else {
-                // Single persistent thread pool across all waves with 64K-node
-                // tiles for balanced dynamic scheduling and one barrier per wave.
-                let wave_next: Vec<std::sync::atomic::AtomicUsize> = (0..num_waves)
-                    .map(|w| std::sync::atomic::AtomicUsize::new(w * wave_subs))
-                    .collect();
-                let barrier = std::sync::Barrier::new(workers);
-                std::thread::scope(|scope| {
-                    for tid in 0..workers {
-                        let wave_next = &wave_next;
-                        let barrier = &barrier;
-                        let evict_wave = &evict_wave;
-                        scope.spawn(move || {
-                            let dst_base = dst_addr as *mut u64;
-                            let mut old_evict = 0usize;
-                            let mut q_evict = 0usize;
-                            for w in 0..num_waves {
-                                let s_lo = w * wave_subs;
-                                let s_hi = (s_lo + wave_subs).min(total_subs);
-                                let next_s = &wave_next[w];
-                                loop {
-                                    let s = next_s.fetch_add(1, Ordering::Relaxed);
-                                    if s >= s_hi {
-                                        break;
-                                    }
-                                    let s_start = s << SUB_BITS;
-                                    let s_len = (n - s_start).min(SUB_LEN);
-                                    let c = s_start >> CHUNK_BITS;
-                                    let c_off = s_start & (CHUNK - 1);
-                                    let src = unsafe {
-                                        (*(src_ptrs_addr as *const *const u64).add(c)).add(c_off)
-                                    };
-                                    // SAFETY: as in the serial loop; threads
-                                    // take disjoint tiles.
-                                    unsafe {
-                                        remap_ref.copy_nodes(
-                                            s_start, s_len, src, dst_base, old_wide, new_wide_ref,
-                                        )
-                                    };
-                                }
-                                barrier.wait();
-                                if tid == 0 {
-                                    evict_wave((s_hi << SUB_BITS).min(n), &mut old_evict, &mut q_evict);
-                                }
-                            }
-                        });
-                    }
-                });
-            }
-            // Pad [p..p_aligned) with inert leaves and ready metadata.
-            let pad_word = pack(Node::ErasedProof).unwrap();
-            let p_metas_base = metas_slab.ptr as *const AtomicU32;
-            for dst in p..p_aligned {
-                unsafe {
-                    dst_nodes_base.add(dst).write(pad_word);
-                    (*p_metas_base.add(dst)).store(META_READY_BIT, Ordering::Relaxed);
-                }
-            }
-            // Disable fault-around and evict the entire proof-only node sub-VMA
-            // before checking begins so workers only fault active proof pages.
-            const MADV_RANDOM: i32 = 1;
-            unsafe {
-                let _ = madvise(
-                    q_nodes_ptr as *mut std::ffi::c_void,
-                    q_node_bytes,
-                    MADV_RANDOM,
-                );
-                let _ = madvise(
-                    q_nodes_ptr as *mut std::ffi::c_void,
-                    q_node_bytes,
-                    MADV_DONTNEED,
-                );
-            }
-
-            let total_new_chunks = p_chunks + q_chunks;
-            let mut node_ptrs = Vec::with_capacity(total_new_chunks);
-            for c in 0..total_new_chunks {
-                node_ptrs.push(unsafe { (nodes_slab.ptr as *const u64).add(c * CHUNK) });
-            }
-            let mut meta_ptrs = Vec::with_capacity(total_new_chunks);
-            for c in 0..total_new_chunks {
-                meta_ptrs.push(unsafe { (metas_slab.ptr as *const AtomicU32).add(c * CHUNK) });
-            }
-
-            let old_nodes = std::mem::replace(
-                &mut self.nodes,
-                Chunked {
-                    chunks: Vec::new(),
-                    bulk_slabs: vec![nodes_slab],
-                    bulk_chunks: total_new_chunks,
-                    ptrs: node_ptrs,
-                    len: new_len,
-                },
-            );
-            let old_metas = std::mem::replace(
-                &mut self.metas,
-                ChunkedMeta {
-                    chunks: Vec::new(),
-                    bulk_slabs: vec![metas_slab],
-                    bulk_chunks: total_new_chunks,
-                    ptrs: meta_ptrs,
-                    len: new_len,
-                },
-            );
-            let old_wide = std::mem::replace(&mut self.wide, new_wide);
-            self.evict_start_ie = p_aligned;
-            let old_garbage: Box<dyn std::any::Any + Send> = Box::new((old_nodes, old_metas, old_wide));
-            Some((remap, p, p_aligned, old_garbage))
+            self.adopt(moved)
         }
+    }
+
+    /// What [`move_nodes`] reads of this arena.
+    #[cfg(target_os = "linux")]
+    fn old_nodes(&self) -> OldNodes {
+        let (base, bytes) = self.file_evict_window();
+        OldNodes {
+            ptrs: self.nodes.ptrs.to_vec(),
+            wide: &*self.wide,
+            base: base as usize,
+            bytes,
+        }
+    }
+
+    /// Replace the nodes by `moved`, which has all of them.
+    #[cfg(target_os = "linux")]
+    fn adopt(
+        &mut self,
+        moved: MovedNodes,
+    ) -> Option<(CompactRemap, usize, usize, Box<dyn std::any::Any + Send>)> {
+        let MovedNodes {
+            remap,
+            nodes: nodes_slab,
+            metas: metas_slab,
+            wide: new_wide,
+            p_chunks,
+            ..
+        } = moved;
+        let (p, p_aligned) = (remap.p, remap.p_aligned as usize);
+        let q = remap.n - p;
+        let new_len = p_aligned + q;
+        let q_chunks = q.div_ceil(CHUNK);
+        let p_node_bytes = p_chunks * CHUNK * 8;
+        let q_node_bytes = nodes_slab.bytes - p_node_bytes;
+        let dst_nodes_base = nodes_slab.ptr as *mut u64;
+        let q_nodes_ptr = unsafe { nodes_slab.ptr.add(p_node_bytes) };
+        const MADV_DONTNEED: i32 = 4;
+        // Pad [p..p_aligned) with inert leaves and ready metadata.
+        let pad_word = pack(Node::ErasedProof).unwrap();
+        let p_metas_base = metas_slab.ptr as *const AtomicU32;
+        for dst in p..p_aligned {
+            unsafe {
+                dst_nodes_base.add(dst).write(pad_word);
+                (*p_metas_base.add(dst)).store(META_READY_BIT, Ordering::Relaxed);
+            }
+        }
+        // Disable fault-around and evict the entire proof-only node sub-VMA
+        // before checking begins so workers only fault active proof pages.
+        const MADV_RANDOM: i32 = 1;
+        unsafe {
+            let _ = madvise(
+                q_nodes_ptr as *mut std::ffi::c_void,
+                q_node_bytes,
+                MADV_RANDOM,
+            );
+            let _ = madvise(
+                q_nodes_ptr as *mut std::ffi::c_void,
+                q_node_bytes,
+                MADV_DONTNEED,
+            );
+        }
+
+        let total_new_chunks = p_chunks + q_chunks;
+        let mut node_ptrs = Vec::with_capacity(total_new_chunks);
+        for c in 0..total_new_chunks {
+            node_ptrs.push(unsafe { (nodes_slab.ptr as *const u64).add(c * CHUNK) });
+        }
+        let mut meta_ptrs = Vec::with_capacity(total_new_chunks);
+        for c in 0..total_new_chunks {
+            meta_ptrs.push(unsafe { (metas_slab.ptr as *const AtomicU32).add(c * CHUNK) });
+        }
+
+        let old_nodes = std::mem::replace(
+            &mut self.nodes,
+            Chunked {
+                chunks: Vec::new(),
+                bulk_slabs: vec![nodes_slab],
+                bulk_chunks: total_new_chunks,
+                ptrs: node_ptrs,
+                len: new_len,
+            },
+        );
+        let old_metas = std::mem::replace(
+            &mut self.metas,
+            ChunkedMeta {
+                chunks: Vec::new(),
+                bulk_slabs: vec![metas_slab],
+                bulk_chunks: total_new_chunks,
+                ptrs: meta_ptrs,
+                len: new_len,
+            },
+        );
+        let old_wide = std::mem::replace(&mut self.wide, new_wide);
+        self.evict_start_ie = p_aligned;
+        let old_garbage: Box<dyn std::any::Any + Send> = Box::new((old_nodes, old_metas, old_wide));
+        Some((remap, p, p_aligned, old_garbage))
     }
 
     /// Drop the nodes read so far if an unsplit arena in a file has grown past
@@ -2862,6 +3302,25 @@ impl Arena {
         self.fill_base_metas_range(start, end);
     }
 
+    /// Load the end of the term `id` into the caches: its nodes come right
+    /// before it.
+    #[inline(always)]
+    pub(crate) fn prefetch_term(&self, id: ExprId) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let index = id.index();
+            if index < self.base_flat_len {
+                unsafe {
+                    let node = self.base_flat.add(index);
+                    _mm_prefetch::<_MM_HINT_T0>(node.cast());
+                    _mm_prefetch::<_MM_HINT_T0>(node.wrapping_sub(8).cast());
+                    _mm_prefetch::<_MM_HINT_T0>(self.base_meta_flat.add(index).cast());
+                }
+            }
+        }
+    }
+
     /// Make the anonymous metadata pages of `start..end` writable before the
     /// fill. The fill reads a slot before writing it, so an untouched page
     /// would first map the (huge) zero page and then take a copy-on-write
@@ -3452,10 +3911,184 @@ mod tests {
                 d
             };
             assert_eq!(remap.map_raw(i), expected, "idx {i}");
-            assert_eq!(remap.rank1(i) + remap.rank0(i), i);
         }
-        assert_eq!(remap.rank1(n), p);
-        assert_eq!(remap.rank0(n), n - p);
+    }
+
+    /// `n` nodes whose children are mostly near.
+    #[cfg(target_os = "linux")]
+    fn large_arena(n: usize) -> Arena {
+        let mut arena = Arena::default();
+        arena.disable_index();
+        extend(&mut arena, n);
+        arena
+    }
+
+    #[cfg(target_os = "linux")]
+    fn extend(arena: &mut Arena, n: usize) {
+        let mut state = 0x2545_f491_4f6c_dd1du64 ^ arena.nodes.len as u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        for _ in 0..n {
+            let len = arena.nodes.len;
+            // Mostly leaves, so that a root does not reach nearly everything.
+            let leaf = len < 4 || next(5) < 3;
+            let mut child = || {
+                let reach = if next(50) == 0 { len } else { len.min(40) };
+                ExprId::from_index(len - 1 - next(reach))
+            };
+            let node = if leaf {
+                Node::Bvar(len % 30)
+            } else {
+                let (a, b, c) = (child(), child(), child());
+                match len % 7 {
+                    0 => Node::Let(a, b, c),
+                    1..=3 => Node::App(a, b),
+                    _ => Node::Lam(a, b),
+                }
+            };
+            arena.push_node(node);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn children(node: Node) -> Vec<usize> {
+        match node {
+            Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => vec![a.index(), b.index()],
+            Node::Let(a, b, c) => vec![a.index(), b.index(), c.index()],
+            Node::Proj(_, _, a) => vec![a.index()],
+            _ => Vec::new(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn at(arena: &Arena, index: usize) -> Node {
+        // SAFETY: `index` is below the length.
+        unpack(unsafe { *arena.nodes.ptrs[index >> CHUNK_BITS].add(index % CHUNK) }, &arena.wide)
+    }
+
+    /// Some roots, and all they reach.
+    #[cfg(target_os = "linux")]
+    fn closed_roots(arena: &Arena) -> (Vec<u64>, Vec<u64>) {
+        let n = arena.nodes.len;
+        let mut roots = vec![0u64; n.div_ceil(64)];
+        for i in (0..n).step_by(997) {
+            roots[i >> 6] |= 1 << (i & 63);
+        }
+        let mut closed = roots.clone();
+        for i in (0..n).rev() {
+            if closed[i >> 6] >> (i & 63) & 1 != 0 {
+                for child in children(at(arena, i)) {
+                    closed[child >> 6] |= 1 << (child & 63);
+                }
+            }
+        }
+        (roots, closed)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parallel_marking_reaches_what_a_serial_sweep_does() {
+        let arena = large_arena(CHUNK * 5 + 1234);
+        let (roots, closed) = closed_roots(&arena);
+        for threads in [1, 2, 8] {
+            let mut bits = roots.clone();
+            let ptrs = arena.nodes.ptrs.as_ptr() as usize;
+            mark_closure_parallel(&mut bits, ptrs, &arena.wide, threads, &|_, _| {});
+            assert!(bits == closed, "{threads} threads");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moved_nodes_keep_their_meaning() {
+        let n = CHUNK * 4 + 77;
+        let added = CHUNK + 5;
+        let mut arena = large_arena(n);
+        let (_, closed) = closed_roots(&arena);
+        for threads in [1, 4] {
+            let first = arena.old_nodes();
+            let Ok(mut moved) = move_nodes(&first, closed.clone(), n, added, threads) else {
+                // Without a disk for temporary files nothing is moved.
+                assert!(unnamed_file_dir().is_none());
+                return;
+            };
+            if arena.nodes.len == n {
+                extend(&mut arena, added);
+            }
+            let old = arena.old_nodes();
+            assert!(!moved.catch_up(&old, n + added + 1));
+            assert!(moved.catch_up(&old, n + added));
+            let remap = &moved.remap;
+            for i in 0..n + added {
+                let to = remap.map_raw(i) as usize - 1;
+                let persistent = i < n && closed[i >> 6] >> (i & 63) & 1 != 0;
+                assert_eq!(to < remap.p_aligned as usize, persistent, "node {i}");
+                // SAFETY: `to` was just written.
+                let word = unsafe { *moved.nodes.ptr.cast::<u64>().add(to) };
+                let map = |id: ExprId| remap.map_id(id);
+                let want = match at(&arena, i) {
+                    Node::App(a, b) => Node::App(map(a), map(b)),
+                    Node::Lam(a, b) => Node::Lam(map(a), map(b)),
+                    Node::Let(a, b, c) => Node::Let(map(a), map(b), map(c)),
+                    node => node,
+                };
+                assert!(unpack(word, &moved.wide) == want, "node {i}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn buffered_cursors_write_through_the_files() {
+        let n = CHUNK * 8;
+        let Some(slab) = file_slab(n * 8) else { return };
+        let ptrs: Vec<*const u64> =
+            // SAFETY: inside the slab.
+            (0..8).map(|c| unsafe { slab.ptr.cast::<u64>().add(c * CHUNK) }.cast_const()).collect();
+        let wide = WideStore::default();
+        let writer = ArenaNodeWriter {
+            ptrs: ptrs.as_ptr(),
+            total_cap: n,
+            wide: &wide,
+            evict_base: std::ptr::null_mut(),
+            evict_bytes: 0,
+            files: slab.files.as_ref().map_or(std::ptr::null(), |f| f as *const _),
+        };
+        let long: Vec<std::sync::atomic::AtomicU64> = (0..n / 64).map(|_| Default::default()).collect();
+        let distance = 1000;
+        // Neither at pages, stripes nor whole buffers.
+        let cuts = [0, 1, 700, 200_001, CHUNK + 3, CHUNK * 5 - 1, n];
+        let child = |i: usize| ExprId::from_index(i * 7919 % i);
+        std::thread::scope(|scope| {
+            for cut in cuts.windows(2) {
+                let (writer, long) = (&writer, &long);
+                scope.spawn(move || {
+                    let edges = Some((long.as_ptr(), distance));
+                    let mut cursor = writer.seq_cursor_with_long_edges(cut[0], cut[1], edges);
+                    writer.buffer(&mut cursor);
+                    for i in cut[0]..cut[1] {
+                        let node = if i == 0 { Node::Bvar(3) } else { Node::App(child(i), child(i)) };
+                        // SAFETY: the range is this cursor's.
+                        unsafe { cursor.push(node) };
+                    }
+                });
+            }
+        });
+        let mut marks = vec![0u64; n / 64];
+        for i in 0..n {
+            // SAFETY: inside the slab.
+            let word = unsafe { *slab.ptr.cast::<u64>().add(i) };
+            let want = if i == 0 { Node::Bvar(3) } else { Node::App(child(i), child(i)) };
+            assert!(unpack(word, &wide) == want, "node {i}");
+            if i != 0 && i - child(i).index() >= distance {
+                marks[child(i).index() >> 6] |= 1 << (child(i).index() & 63);
+            }
+        }
+        assert!(long.iter().zip(&marks).all(|(a, b)| a.load(Ordering::Relaxed) == *b));
     }
 }
 

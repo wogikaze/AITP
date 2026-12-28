@@ -311,7 +311,37 @@ thread_local! {
         const { [const { std::cell::Cell::new(NONE_MADE) }; 1 << MADE_BITS] };
 }
 
+thread_local! {
+    /// As [`MADE`], the normal forms of `max`: raw operands and result.
+    static MADE_MAX: [std::cell::Cell<[u32; 3]>; 1 << MADE_MAX_BITS] =
+        const { [const { std::cell::Cell::new([0; 3]) }; 1 << MADE_MAX_BITS] };
+}
+
+const MADE_MAX_BITS: u32 = 10;
+
+/// What `normal` gave for the maximum of `a` and `b`, or gives now. Neither is
+/// zero.
+#[inline]
+pub(crate) fn made_max(a: Univ, b: Univ, normal: impl FnOnce() -> Univ) -> Univ {
+    let key = u64::from(a.0) << 32 | u64::from(b.0);
+    let at = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - MADE_MAX_BITS)) as usize;
+    let [x, y, max] = MADE_MAX.with(|made| made[at].get());
+    if (x, y) == (a.0, b.0) {
+        return Univ(max);
+    }
+    let max = normal();
+    MADE_MAX.with(|made| made[at].set([a.0, b.0, max.0]));
+    max
+}
+
 fn forget_made() {
+    MADE_MAX.with(|made| {
+        for entry in made {
+            if entry.get() != [0; 3] {
+                entry.set([0; 3]);
+            }
+        }
+    });
     MADE.with(|made| {
         for entry in made {
             // Most threads make no level: leave their pages untouched.

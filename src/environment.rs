@@ -77,6 +77,11 @@ impl Environment {
         prev
     }
 
+    #[inline(always)]
+    pub(crate) fn prefetch(&self, name: Name) {
+        crate::arena::interner::prefetch_slot(&self.slots, name.raw() as usize);
+    }
+
     pub(crate) fn keys(&self) -> impl Iterator<Item = Name> + '_ {
         self.slots.iter().enumerate().filter_map(|(idx, slot)| {
             slot.as_ref().map(|_| Name::from_raw(idx as u32))
@@ -117,6 +122,11 @@ impl DenseExprMap {
     #[inline(always)]
     pub(crate) fn get(&self, name: &Name) -> Option<&ExprId> {
         self.slots.get(name.raw() as usize)?.as_ref()
+    }
+
+    #[inline(always)]
+    pub(crate) fn prefetch(&self, name: Name) {
+        crate::arena::interner::prefetch_slot(&self.slots, name.raw() as usize);
     }
 
     pub(crate) fn remap_all(&mut self, f: impl Fn(ExprId) -> ExprId) {

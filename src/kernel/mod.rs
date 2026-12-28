@@ -163,6 +163,31 @@ pub struct Seed {
     ndjson_ctx: Option<Arc<crate::reader::ndjson_blocks::NdjsonProofContext>>,
 }
 
+/// The constants for all workers, who look them up at random: in huge pages
+/// where they fill them.
+fn shared_fast_consts(consts: Vec<FastConst>) -> Arc<[FastConst]> {
+    let mut shared: Arc<[std::mem::MaybeUninit<FastConst>]> = Arc::new_uninit_slice(consts.len());
+    let slots = Arc::get_mut(&mut shared).expect("not shared yet");
+    #[cfg(target_os = "linux")]
+    {
+        const HUGE_PAGE: usize = 2 << 20;
+        let start = slots.as_ptr() as usize;
+        let lo = start.next_multiple_of(HUGE_PAGE);
+        let hi = (start + size_of_val(slots)) & !(HUGE_PAGE - 1);
+        if hi > lo {
+            // SAFETY: whole pages of the new slice; this is advice only.
+            unsafe {
+                libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_HUGEPAGE);
+            }
+        }
+    }
+    for (slot, constant) in slots.iter_mut().zip(consts) {
+        slot.write(constant);
+    }
+    // SAFETY: as many constants as slots were written.
+    unsafe { shared.assume_init() }
+}
+
 impl Seed {
     /// See [`Arena::fill_base_metas`].
     pub(crate) fn fill_arena_metas(&self, slice: usize, slices: usize) {
@@ -184,6 +209,11 @@ impl Seed {
 
     pub(crate) fn arena_is_file_backed(&self) -> bool {
         self.arena.is_file_backed()
+    }
+
+    /// Move the text of names, which checking rarely reads, out of memory.
+    pub(crate) fn name_text_to_file(&self) {
+        self.tables.names.text_to_file();
     }
 
     /// Drop the text of names that was read lately.
@@ -294,6 +324,8 @@ pub struct Kernel {
     partial_constants: Arc<HashSet<Name>>,
     allow_unsafe: bool,
     allow_partial: bool,
+    /// Reads `arena`, so it is dropped (and joined) first.
+    closure: Option<crate::arena::interner::Closure>,
     arena: Arena,
     env: Arc<Environment>,
     env_len: usize,
@@ -552,6 +584,14 @@ impl Kernel {
         Arc::make_mut(&mut self.theorem_values).ensure_len(max_name_id);
     }
 
+    /// Bring what registering a declaration of this name writes into the caches.
+    #[inline(always)]
+    pub(crate) fn prefetch_name(&self, name: Name) {
+        self.env.prefetch(name);
+        self.theorem_values.prefetch(name);
+        crate::arena::interner::prefetch_slot(&self.local_fast, name.raw() as usize);
+    }
+
     #[inline(always)]
     pub(crate) fn prefetch_expr(&self, id: ExprId) {
         self.arena.prefetch_id(id);
@@ -796,9 +836,17 @@ impl Kernel {
         }
         let evict_start = arena.evict_start_ie();
         let defs = std::mem::take(deferred_fast_defs);
-        for (n, name) in defs.into_iter().enumerate() {
+        for (n, &name) in defs.iter().enumerate() {
             if n % 64 == 0 {
                 arena.trim_nodes();
+            }
+            if let Some(later) = defs.get(n + 16) {
+                crate::arena::interner::prefetch_slot(local_fast, later.raw() as usize);
+            }
+            if let Some(later) = defs.get(n + 8)
+                && let Some(val) = local_fast.get(later.raw() as usize).and_then(|fc| fc.value)
+            {
+                arena.prefetch_id(val);
             }
             let idx = name.raw() as usize;
             let Some(val) = local_fast.get(idx).and_then(|fc| fc.value) else {
@@ -1907,6 +1955,41 @@ impl Kernel {
         self.referenced_names = Some(bits);
     }
 
+    /// Start marking the nodes below `roots` for [`Self::compact_arena`],
+    /// while declarations are still being registered: `root` tells for each
+    /// name whether some node refers to it.
+    pub(crate) fn start_closure(
+        &mut self,
+        roots: impl FnOnce(&dyn Fn(Name) -> bool, &mut dyn FnMut(ExprId)),
+    ) {
+        let nodes = self.arena.checkpoint();
+        if !self.arena.is_unindexed_base()
+            || nodes < crate::arena::interner::compact_min_nodes()
+            || self.ndjson_ctx.is_some()
+        {
+            return;
+        }
+        let (Some(refs), Some(mut bits)) = (&self.referenced_names, self.long_edge_bits.take()) else {
+            return;
+        };
+        bits.resize(nodes.div_ceil(64), 0);
+        roots(
+            &|name| {
+                let raw = name.raw() as usize;
+                refs.get(raw >> 6).is_some_and(|w| w & (1 << (raw & 63)) != 0)
+            },
+            &mut |e| {
+                let index = e.raw() as usize - 1;
+                if index < nodes {
+                    bits[index >> 6] |= 1 << (index & 63);
+                }
+            },
+        );
+        // SAFETY: `closure` is joined before `arena` goes away or is split,
+        // and until then nodes are only added after the ones it reads.
+        self.closure = Some(unsafe { self.arena.start_closure(bits) });
+    }
+
     pub(crate) fn set_long_edge_bits(&mut self, bits: Vec<u64>) {
         self.long_edge_bits = Some(bits);
     }
@@ -1948,89 +2031,93 @@ impl Kernel {
                 None => true,
             }
         };
-        let mut roots: Vec<ExprId> = Vec::with_capacity(self.local_fast.len());
-        for (idx, fc) in self.local_fast.iter().enumerate() {
-            if fc.ty.is_none() {
-                continue;
-            }
-            let always = (fc.flags
-                & (FLAG_INDUCTIVE | FLAG_RECURSOR | FLAG_QUOTIENT | FLAG_NATIVE))
-                != 0;
-            if always || is_ref(idx) {
-                if let Some(ty) = fc.ty {
-                    roots.push(ty);
+        let closed = self.closure.take().map(crate::arena::interner::Closure::join);
+        let mut roots: Vec<ExprId> = Vec::new();
+        if closed.is_none() {
+            roots.reserve(self.local_fast.len());
+            for (idx, fc) in self.local_fast.iter().enumerate() {
+                if fc.ty.is_none() {
+                    continue;
                 }
-                if let Some(val) = fc.value {
-                    roots.push(val);
-                }
-            }
-        }
-        // Keep structure / constructor types and special kernel-recognized
-        // constants persistent unconditionally.
-        for &name in self
-            .structures
-            .keys()
-            .chain(self.ctor_structures.keys())
-        {
-            if let Some(fc) = self.local_fast.get(name.raw() as usize) {
-                if let Some(ty) = fc.ty {
-                    roots.push(ty);
-                }
-                if let Some(val) = fc.value {
-                    roots.push(val);
-                }
-            }
-        }
-        for spec in [
-            literal::NAT,
-            literal::NAT_ZERO,
-            literal::NAT_SUCC,
-            literal::STRING,
-            "s4:Bools4:true",
-            "s4:Bools5:false",
-            "s4:Quots2:mk",
-            "s4:Quots4:lift",
-            "s4:Quots3:ind",
-        ] {
-            let n = Name::new(spec);
-            if let Some(fc) = self.local_fast.get(n.raw() as usize) {
-                if let Some(ty) = fc.ty {
-                    roots.push(ty);
-                }
-                if let Some(val) = fc.value {
-                    roots.push(val);
-                }
-            }
-        }
-        for rec in self.recursors.values() {
-            for &(_, rhs, _) in &rec.rules {
-                roots.push(rhs);
-            }
-            if let Some(ks) = &rec.k_indices {
-                roots.extend(ks.iter().copied());
-            }
-        }
-        for task in tasks.iter() {
-            match &task.kind {
-                TaskKind::Constant { ty, .. } => {
-                    if is_ref(task.name.raw() as usize) {
-                        roots.push(*ty);
+                let always = (fc.flags
+                    & (FLAG_INDUCTIVE | FLAG_RECURSOR | FLAG_QUOTIENT | FLAG_NATIVE))
+                    != 0;
+                if always || is_ref(idx) {
+                    if let Some(ty) = fc.ty {
+                        roots.push(ty);
+                    }
+                    if let Some(val) = fc.value {
+                        roots.push(val);
                     }
                 }
-                TaskKind::LazyTheorem(b) => {
-                    if is_ref(task.name.raw() as usize) {
-                        roots.push(b.1);
+            }
+            // Keep structure / constructor types and special kernel-recognized
+            // constants persistent unconditionally.
+            for &name in self
+                .structures
+                .keys()
+                .chain(self.ctor_structures.keys())
+            {
+                if let Some(fc) = self.local_fast.get(name.raw() as usize) {
+                    if let Some(ty) = fc.ty {
+                        roots.push(ty);
+                    }
+                    if let Some(val) = fc.value {
+                        roots.push(val);
                     }
                 }
-                TaskKind::SimpleInductive(s) => {
-                    roots.push(s.ty);
-                    for &(_, cty, _) in &s.constructors {
-                        roots.push(cty);
+            }
+            for spec in [
+                literal::NAT,
+                literal::NAT_ZERO,
+                literal::NAT_SUCC,
+                literal::STRING,
+                "s4:Bools4:true",
+                "s4:Bools5:false",
+                "s4:Quots2:mk",
+                "s4:Quots4:lift",
+                "s4:Quots3:ind",
+            ] {
+                let n = Name::new(spec);
+                if let Some(fc) = self.local_fast.get(n.raw() as usize) {
+                    if let Some(ty) = fc.ty {
+                        roots.push(ty);
                     }
-                    for r in &s.recursors {
-                        roots.push(r.ty);
-                        for &(_, rhs, _) in &r.rules {
-                            roots.push(rhs);
+                    if let Some(val) = fc.value {
+                        roots.push(val);
+                    }
+                }
+            }
+            for rec in self.recursors.values() {
+                for &(_, rhs, _) in &rec.rules {
+                    roots.push(rhs);
+                }
+                if let Some(ks) = &rec.k_indices {
+                    roots.extend(ks.iter().copied());
+                }
+            }
+            for task in tasks.iter() {
+                match &task.kind {
+                    TaskKind::Constant { ty, .. } => {
+                        if is_ref(task.name.raw() as usize) {
+                            roots.push(*ty);
+                        }
+                    }
+                    TaskKind::LazyTheorem(b) => {
+                        if is_ref(task.name.raw() as usize) {
+                            roots.push(b.1);
+                        }
+                    }
+                    TaskKind::SimpleInductive(s) => {
+                        roots.push(s.ty);
+                        for &(_, cty, _) in &s.constructors {
+                            roots.push(cty);
+                        }
+                        for r in &s.recursors {
+                            roots.push(r.ty);
+                            for &(_, rhs, _) in &r.rules {
+                                roots.push(rhs);
+                            }
                         }
                     }
                 }
@@ -2043,7 +2130,7 @@ impl Kernel {
                 drop(old_env);
                 drop(old_heights);
             });
-            self.arena.compact_persistent(&roots, pre_long_edges)
+            self.arena.compact_persistent(&roots, pre_long_edges, closed)
         });
         let Some((remap, p, _p_aligned, old_garbage)) = compact_res else {
             return;
@@ -2060,14 +2147,49 @@ impl Kernel {
         }
         {
             let map = |e: ExprId| -> ExprId { remap.map_id(e) };
-            for fc in &mut self.local_fast {
+            let map_const = |fc: &mut FastConst| {
                 if let Some(ty) = fc.ty.as_mut() {
                     *ty = map(*ty);
                 }
                 if let Some(val) = fc.value.as_mut() {
                     *val = map(*val);
                 }
-            }
+            };
+            let map_task = |task: &mut Task| match &mut task.kind {
+                TaskKind::Constant { ty, value, .. } => {
+                    *ty = map(*ty);
+                    if let Some(v) = value.as_mut() {
+                        *v = map(*v);
+                    }
+                }
+                TaskKind::LazyTheorem(b) => {
+                    b.1 = map(b.1);
+                }
+                TaskKind::SimpleInductive(s) => {
+                    s.ty = map(s.ty);
+                    for (_, cty, _) in &mut s.constructors {
+                        *cty = map(*cty);
+                    }
+                    for r in &mut s.recursors {
+                        r.ty = map(r.ty);
+                        for (_, rhs, _) in &mut r.rules {
+                            *rhs = map(*rhs);
+                        }
+                    }
+                }
+            };
+            let (map_const, map_task) = (&map_const, &map_task);
+            let theorem_values = Arc::make_mut(&mut self.theorem_values);
+            std::thread::scope(|scope| {
+                const PART: usize = 1 << 18;
+                for part in self.local_fast.chunks_mut(PART * 2) {
+                    scope.spawn(move || part.iter_mut().for_each(map_const));
+                }
+                for part in tasks.chunks_mut(PART) {
+                    scope.spawn(move || part.iter_mut().for_each(map_task));
+                }
+                theorem_values.remap_all(map);
+            });
             for rec in Arc::make_mut(&mut self.recursors).values_mut() {
                 for (_, rhs, _) in &mut rec.rules {
                     *rhs = map(*rhs);
@@ -2078,32 +2200,6 @@ impl Kernel {
                     }
                 }
             }
-            for task in tasks.iter_mut() {
-                match &mut task.kind {
-                    TaskKind::Constant { ty, value, .. } => {
-                        *ty = map(*ty);
-                        if let Some(v) = value.as_mut() {
-                            *v = map(*v);
-                        }
-                    }
-                    TaskKind::LazyTheorem(b) => {
-                        b.1 = map(b.1);
-                    }
-                    TaskKind::SimpleInductive(s) => {
-                        s.ty = map(s.ty);
-                        for (_, cty, _) in &mut s.constructors {
-                            *cty = map(*cty);
-                        }
-                        for r in &mut s.recursors {
-                            r.ty = map(r.ty);
-                            for (_, rhs, _) in &mut r.rules {
-                                *rhs = map(*rhs);
-                            }
-                        }
-                    }
-                }
-            }
-            Arc::make_mut(&mut self.theorem_values).remap_all(map);
             if let Some(ctx) = self.susz_ctx.as_mut() {
                 Arc::get_mut(ctx)
                     .expect("unique susz_ctx before seed")
@@ -2149,7 +2245,7 @@ impl Kernel {
         }
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
-        let fast_consts: Arc<[FastConst]> = std::mem::take(&mut self.local_fast).into();
+        let fast_consts = shared_fast_consts(std::mem::take(&mut self.local_fast));
         let env_len = if self.env_len != 0 {
             self.env_len
         } else {

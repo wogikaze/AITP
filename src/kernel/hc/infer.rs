@@ -93,7 +93,7 @@ impl Kernel {
                 };
                 let u = self.h_known_sort(d)?;
                 let w = self.h_known_sort(b)?;
-                self.h_v_sort(Univ::imax(u, w))
+                self.h_v_sort(imax(u, w))
             }
             Lam(d, s) => {
                 let x = self.h_eigen(d, self.h_top(v));
@@ -489,7 +489,7 @@ impl Kernel {
             break self.h_sort(body)?;
         };
         loop {
-            sort = Univ::imax(last, sort);
+            sort = imax(last, sort);
             if n == 0 {
                 return Ok(self.h_v_sort(sort));
             }

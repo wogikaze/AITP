@@ -168,6 +168,9 @@ if [[ -n ${TARGET_CPU:-} ]]; then
     [[ $RUSTFLAGS == *-Ctarget-cpu=native* ]] || { echo "arena-build: TARGET_CPU needs -Ctarget-cpu=native in RUSTFLAGS" >&2; exit 1; }
     export RUSTFLAGS=${RUSTFLAGS/-Ctarget-cpu=native/-Ctarget-cpu=$TARGET_CPU}
 fi
+# Unrolled loops cost more than they save here: the checker's are short, and
+# its code does not fit the L1 instruction cache (0.8 % of the time on mathlib).
+export RUSTFLAGS="$RUSTFLAGS -Cllvm-args=-unroll-threshold-default=0 -Cllvm-args=-unroll-runtime=false"
 RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$work/aitp.profdata" "${build[@]}" 2> >(tee "$work/build.log" >&2)
 \cp -f "$dest/$host/release/aitp" "$dest/aitp"
 # The profile comes from this source, so no function may lose its counts.
