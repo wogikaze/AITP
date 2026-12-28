@@ -499,10 +499,10 @@ struct ValueCache {
 
 impl ValueCache {
     /// Slots: between `1 << MIN_BITS` (256 slots = 4 KiB) and `1 << MAX_BITS`
-    /// (65,536 slots = 1 MiB), keeping per-worker cache pressure and RSS lean
+    /// (16,384 slots = 256 KiB), keeping per-worker cache pressure and RSS lean
     /// while preserving high evaluation hit rates across all large exports.
     const MIN_BITS: u32 = 8;
-    const MAX_BITS: u32 = 16;
+    const MAX_BITS: u32 = 14;
 
     fn new() -> Self {
         Self {
