@@ -6,7 +6,7 @@
 //! zeroes active memos in place while releasing any over-limit pages with
 //! `MADV_DONTNEED`.
 
-use super::{Binding, Env, Memo, V, Val};
+use super::{Binding, Cell, Env, Memo, V, Val};
 use crate::arena::level::Levels;
 use crate::arena::name::Params;
 use crate::hash::HashMap;
@@ -84,16 +84,6 @@ impl<T> Slab<T> {
             let ptr = unsafe { alloc_zeroed(layout) }.cast::<T>();
             assert!(!ptr.is_null(), "cannot reserve the hc heap");
             Self { ptr, cap }
-        }
-    }
-
-    /// Zero entries `start..start + len`.
-    #[inline]
-    pub(super) fn zero_range(&mut self, start: usize, len: usize) {
-        let end = start.saturating_add(len).min(self.cap);
-        if end > start {
-            // SAFETY: within the slab.
-            unsafe { std::ptr::write_bytes(self.ptr.add(start), 0, end - start) };
         }
     }
 
@@ -375,7 +365,7 @@ impl FlatIndex {
 }
 
 /// Single-array linear-probing open-addressing index over environment rows
-/// (`4 B/slot`, 24-bit row ID + 8-bit hash fingerprint tag). Pre-sized lazily
+/// (`4 B/slot`, 27-bit row ID + 5-bit hash fingerprint tag). Pre-sized lazily
 /// to avoid repeated rehashing.
 pub(super) struct FlatRowIndex {
     entries: Vec<u32>,
@@ -515,11 +505,8 @@ pub(super) struct Heap {
     pub(super) generation: u64,
     pub(super) soft0: u32,
     pub(super) soft1: u32,
-    pub(super) val: Slab<Val>,
-    pub(super) memo: Slab<Memo>,
-    /// Union-find parent links (`0` = root), 4 B/value. Tier 0 roots never
-    /// point into Tier 1, so a Tier 1 reset cannot invalidate them.
-    pub(super) uf: Slab<V>,
+    /// Unified 32-byte value cells (`Val` 16 B + `Memo` 12 B + `uf` 4 B).
+    pub(super) cells: Slab<Cell>,
     pub(super) top1: Slab<u32>,
     pub(super) args: Slab<V>,
     pub(super) env: Slab<Binding>,
@@ -570,9 +557,7 @@ impl Heap {
             generation: 0,
             soft0,
             soft1,
-            val: Slab::new(MAX_VALS as usize),
-            memo: Slab::new(MAX_VALS as usize),
-            uf: Slab::new(MAX_VALS as usize),
+            cells: Slab::new(MAX_VALS as usize),
             top1: Slab::new(TIER1_VAL as usize + 1),
             args: Slab::new(MAX_ARGS as usize),
             env: Slab::new(MAX_ROWS as usize),
@@ -616,9 +601,10 @@ impl Heap {
         let sort = Val::Sort(crate::arena::level::Univ::ZERO);
         let hash = super::fingerprint(sort);
         // SAFETY: indices 0 and 1 are below `MAX_VALS` / `MAX_ROWS`.
+        let base_cell = Cell { val: sort, memo: Memo::default(), uf: 0 };
         unsafe {
-            self.val.ptr().write(sort);
-            self.val.ptr().add(1).write(sort);
+            self.cells.ptr().write(base_cell);
+            self.cells.ptr().add(1).write(base_cell);
             self.env.ptr().write(Binding::new(0, 0, 0, 0, 0));
         }
         self.vals0 = 2;
@@ -658,7 +644,7 @@ impl Heap {
     #[inline(always)]
     pub(super) fn uf_find(&mut self, v: V) -> V {
         // SAFETY: `v` is a live value index.
-        let p = unsafe { *self.uf.ptr().add(v as usize) };
+        let p = unsafe { (*self.cells.ptr().add(v as usize)).uf };
         if p == 0 {
             return v;
         }
@@ -667,17 +653,18 @@ impl Heap {
 
     #[inline(never)]
     fn uf_find_slow(&mut self, mut v: V, mut p: V) -> V {
+        let cells = self.cells.ptr();
         loop {
             // SAFETY: `p` is a live value index.
-            let gp = unsafe { *self.uf.ptr().add(p as usize) };
+            let gp = unsafe { (*cells.add(p as usize)).uf };
             if gp == 0 {
                 return p;
             }
             // SAFETY: `v` is a live value index.
-            unsafe { *self.uf.ptr().add(v as usize) = gp };
+            unsafe { (*cells.add(v as usize)).uf = gp };
             v = gp;
             // SAFETY: `v` is a live value index.
-            p = unsafe { *self.uf.ptr().add(v as usize) };
+            p = unsafe { (*cells.add(v as usize)).uf };
             if p == 0 {
                 return v;
             }
@@ -703,7 +690,7 @@ impl Heap {
             (rb, ra)
         };
         // SAFETY: `child` is a live value index.
-        unsafe { *self.uf.ptr().add(child as usize) = root };
+        unsafe { (*self.cells.ptr().add(child as usize)).uf = root };
     }
 
     #[inline(always)]
@@ -745,10 +732,8 @@ impl Heap {
         let keep_args1 = (self.soft1 as usize * 2 + self.soft1 as usize / 2).next_multiple_of(4096);
         #[cfg(target_os = "linux")]
         {
-            self.memo.zero_range(TIER1_VAL as usize, old_vals1.min(keep_vals1));
             if old_vals1 > keep_vals1 {
-                self.val.release_range(TIER1_VAL as usize + keep_vals1, old_vals1 - keep_vals1);
-                self.memo.release_range(TIER1_VAL as usize + keep_vals1, old_vals1 - keep_vals1);
+                self.cells.release_range(TIER1_VAL as usize + keep_vals1, old_vals1 - keep_vals1);
                 self.top1.release_range(keep_vals1, old_vals1 + 1 - keep_vals1);
             }
             if old_rows1 > keep_rows1 {
@@ -761,8 +746,7 @@ impl Heap {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (keep_vals1, keep_rows1, keep_args1, old_rows1, old_args1);
-            self.memo.zero_range(TIER1_VAL as usize, old_vals1);
+            let _ = (keep_vals1, keep_rows1, keep_args1, old_vals1, old_rows1, old_args1);
         }
         let target1 = self.ids1.init_slots;
         self.ids1.clear();
@@ -794,10 +778,10 @@ impl Heap {
         // 1. Sanitize surviving Tier 1 memos (`TIER1_VAL .. v1_mark`) so none
         //    reference rolled-back values `>= v1_mark`, and clear `SIDE` bits
         //    since `wh1` is cleared below.
-        let memo_ptr = self.memo.ptr();
+        let cells_ptr = self.cells.ptr();
         for id in TIER1_VAL..v1_mark {
-            // SAFETY: `id` is within the live Tier 1 memo range.
-            let m = unsafe { &mut *memo_ptr.add(id as usize) };
+            // SAFETY: `id` is within the live Tier 1 cell range.
+            let m = unsafe { &mut (*cells_ptr.add(id as usize)).memo };
             if (m.ty & !super::ABS) >= v1_mark {
                 m.ty = 0;
             }
@@ -814,11 +798,10 @@ impl Heap {
             let root = self.uf_find(id);
             let parent = if root >= v1_mark || root == id { 0 } else { root };
             // SAFETY: `id` is within the live Tier 1 value range.
-            unsafe { *self.uf.ptr().add(id as usize) = parent };
+            unsafe { (*cells_ptr.add(id as usize)).uf = parent };
         }
 
-        // 2. Zero tail memos in the partial page at `v1_mark` and release full
-        //    pages above the watermark back to the OS.
+        // 2. Release full pages above the watermark back to the OS.
         let old_v1 = self.vals1 as usize;
         let old_a1 = self.args1_len as usize;
         let old_r1 = self.rows1 as usize;
@@ -835,19 +818,10 @@ impl Heap {
             let warm_a1 = (TIER1_ARGS as usize)
                 + (self.soft1 as usize * 2 + self.soft1 as usize / 2).next_multiple_of(4096);
 
-            // `Memo` is 12 B -> 1024 entries = 12 KiB (page-aligned).
-            let rel_m = (v1_mark as usize).next_multiple_of(1024).max(warm_v1);
-            let zero_end = old_v1.min(rel_m);
-            if zero_end > v1_mark as usize {
-                self.memo.zero_range(v1_mark as usize, zero_end - v1_mark as usize);
-            }
-            if old_v1 > rel_m {
-                self.memo.release_range(rel_m, old_v1 - rel_m);
-            }
-            // `Val` is 16 B -> 256 entries = 4 KiB.
-            let rel_v = (v1_mark as usize).next_multiple_of(256).max(warm_v1);
-            if old_v1 > rel_v {
-                self.val.release_range(rel_v, old_v1 - rel_v);
+            // `Cell` is 32 B -> 128 entries = 4 KiB.
+            let rel_c = (v1_mark as usize).next_multiple_of(128).max(warm_v1);
+            if old_v1 > rel_c {
+                self.cells.release_range(rel_c, old_v1 - rel_c);
             }
             // `top1` is 4 B (0-based) -> 1024 entries = 4 KiB.
             let rel_t1 = keep_v1_cnt
@@ -876,10 +850,7 @@ impl Heap {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (old_a1, old_r1, old_v1_cnt, old_r1_cnt);
-            if old_v1 > v1_mark as usize {
-                self.memo.zero_range(v1_mark as usize, old_v1 - v1_mark as usize);
-            }
+            let _ = (old_v1, old_a1, old_r1, old_v1_cnt, old_r1_cnt);
         }
 
         // 3. Rebuild `ids1` and `eids1` with only the surviving Tier 1 entries
@@ -889,10 +860,9 @@ impl Heap {
 
         let want_ids1 = (keep_v1_cnt * 8 / 5) + 1;
         self.ids1.reset_to(want_ids1);
-        let val_ptr = self.val.ptr();
         let args_ptr = self.args.ptr();
         for id in TIER1_VAL..v1_mark {
-            let h = Self::value_hash(val_ptr, args_ptr, id);
+            let h = Self::value_hash(cells_ptr, args_ptr, id);
             self.ids1.insert_unique(id, h);
         }
 
@@ -929,10 +899,8 @@ impl Heap {
         let keep_args0 = (self.soft0 as usize * 2 + self.soft0 as usize / 2).next_multiple_of(4096);
         #[cfg(target_os = "linux")]
         {
-            self.memo.zero_range(0, old_vals0.min(keep_vals0));
             if old_vals0 > keep_vals0 {
-                self.val.release_range(keep_vals0, old_vals0 - keep_vals0);
-                self.memo.release_range(keep_vals0, old_vals0 - keep_vals0);
+                self.cells.release_range(keep_vals0, old_vals0 - keep_vals0);
             }
             if old_rows0 > keep_rows0 {
                 self.env.release_range(keep_rows0, old_rows0 - keep_rows0);
@@ -943,8 +911,7 @@ impl Heap {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (keep_vals0, keep_rows0, keep_args0, old_rows0, old_args0);
-            self.memo.zero_range(0, old_vals0);
+            let _ = (keep_vals0, keep_rows0, keep_args0, old_vals0, old_rows0, old_args0);
         }
         let target0 = self.ids0.init_slots;
         self.ids0.clear();
@@ -959,17 +926,12 @@ impl Heap {
         self.wide_subs.clear();
         self.limit = 0;
         self.generation += 1;
-        // Values 0 and 1 are reserved and never reallocated through
-        // `alloc_value*`; clear any stale union-find links they acquired.
-        self.uf.zero_range(0, 2);
         self.init_base();
     }
 
     #[inline(always)]
     pub(super) fn alloc_value0(&mut self) -> V {
         let id = self.vals0;
-        // SAFETY: `id` is below `MAX_VALS`; a fresh slot starts as a root.
-        unsafe { *self.uf.ptr().add(id as usize) = 0 };
         if id < TIER1_VAL - 1 {
             self.vals0 = id + 1;
             id
@@ -981,8 +943,6 @@ impl Heap {
     #[inline(always)]
     pub(super) fn alloc_value1(&mut self) -> V {
         let id = self.vals1;
-        // SAFETY: `id` is below `MAX_VALS`; a fresh slot starts as a root.
-        unsafe { *self.uf.ptr().add(id as usize) = 0 };
         if id < MAX_VALS - 1 {
             self.vals1 = id + 1;
             id
@@ -1042,9 +1002,9 @@ impl Heap {
     /// Recompute the hash of an already-stored value (used only on cold
     /// `FlatIndex::grow`).
     #[inline]
-    pub(super) fn value_hash(val: *const Val, args: *const V, id: u32) -> u32 {
-        // SAFETY: `id` is an initialized entry in `val` (and `args` for App).
-        match unsafe { *val.add(id as usize) } {
+    pub(super) fn value_hash(cells: *const Cell, args: *const V, id: u32) -> u32 {
+        // SAFETY: `id` is an initialized entry in `cells` (and `args` for App).
+        match unsafe { (*cells.add(id as usize)).val } {
             Val::App(f, start, n) => {
                 let xs = unsafe { std::slice::from_raw_parts(args.add(start as usize), n as usize) };
                 super::app_hash_t1(f, xs).0

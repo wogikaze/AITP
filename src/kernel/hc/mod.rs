@@ -114,10 +114,10 @@ const DEPTH_LIMIT: u32 = 2_000_000;
 /// (`Scope(expr, env)`), or a value abstracted over a unique local
 /// (`Scope(ABS | local, body)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Scope(u32, u32);
+pub(super) struct Scope(u32, u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Val {
+pub(super) enum Val {
     Sort(Univ),
     Local(u32, V),
     Const(Name, Levels),
@@ -136,18 +136,30 @@ use Val::*;
 /// What the heap remembers of a value (12 bytes; `top` is always 0 for Tier 0
 /// and stored in `Heap::top1` for Tier 1 only).
 #[derive(Clone, Copy, Default)]
-struct Memo {
+pub(super) struct Memo {
     /// The type; with `ABS` set, a type computed for conversion only, which
     /// never stands for a check.
-    ty: V,
+    pub(super) ty: V,
     /// With `SIDE` set, the value also has a weak head normal form in
     /// `Heap::wh0` / `Heap::wh1`.
-    core: V,
+    pub(super) core: V,
     /// Memoized delta step.
-    delta: V,
+    pub(super) delta: V,
 }
 
 const _: () = assert!(std::mem::size_of::<Memo>() == 12);
+
+/// Co-located 32-byte value cell (`Val` 16 B + `Memo` 12 B + union-find parent
+/// 4 B): two cells fit in one 64-byte cache line.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub(super) struct Cell {
+    pub(super) val: Val,
+    pub(super) memo: Memo,
+    pub(super) uf: V,
+}
+
+const _: () = assert!(std::mem::size_of::<Cell>() == 32);
 
 /// The bit of `Memo::core` and `Memo::delta` that marks an entry in a side
 /// table: values are below `ABS`, so it is free.
@@ -1214,8 +1226,7 @@ pub(super) struct Hc {
     /// This worker's uniquely owned, non-atomic, in-place-resetting heap.
     heap: Heap,
     // The heap's slab pointers, cached from `heap` (which never reallocates).
-    val: *mut Val,
-    memo: *mut Memo,
+    cells: *mut Cell,
     top1: *mut u32,
     args: *mut V,
     env: *mut Binding,
@@ -1348,8 +1359,7 @@ impl Hc {
             14
         };
         Self {
-            val: heap.val.ptr(),
-            memo: heap.memo.ptr(),
+            cells: heap.cells.ptr(),
             top1: heap.top1.ptr(),
             args: heap.args.ptr(),
             env: heap.env.ptr(),
@@ -2270,20 +2280,20 @@ impl Kernel {
     fn h_node(&self, v: V) -> Val {
         debug_assert!(self.hc.heap.valid_value(v));
         // SAFETY: values are only made by `h_v` and `h_reg`, which write them.
-        unsafe { *self.hc.val.add(v as usize) }
+        unsafe { (*self.hc.cells.add(v as usize)).val }
     }
 
     /// What the heap remembers of `v`.
     #[inline(always)]
     fn m(&self, v: V) -> &Memo {
         // SAFETY: as in `h_node`.
-        unsafe { &*self.hc.memo.add(v as usize) }
+        unsafe { &(*self.hc.cells.add(v as usize)).memo }
     }
 
     #[inline(always)]
     fn m_mut(&mut self, v: V) -> &mut Memo {
         // SAFETY: uniquely owned by this worker; as in `h_node`.
-        unsafe { &mut *self.hc.memo.add(v as usize) }
+        unsafe { &mut (*self.hc.cells.add(v as usize)).memo }
     }
 
     /// Stop the current declaration at the next `h_start()` if a pathological
@@ -2306,10 +2316,10 @@ impl Kernel {
     fn h_v(&mut self, t: Val) -> V {
         let hash = fingerprint(t);
         let is_t1 = val_is_tier1(t, self.hc.overlay_floor);
-        let val = self.hc.val;
+        let cells = self.hc.cells;
         let ids = if is_t1 { &self.hc.heap.ids1 } else { &self.hc.heap.ids0 };
         // SAFETY: indices from the index are valid values.
-        match ids.find_or_slot(hash, |j| unsafe { *val.add(j as usize) } == t) {
+        match ids.find_or_slot(hash, |j| unsafe { (*cells.add(j as usize)).val } == t) {
             Ok(found) => found,
             Err(pos) if is_t1 => self.h_v_new::<true>(t, hash, pos),
             Err(pos) => self.h_v_new::<false>(t, hash, pos),
@@ -2319,9 +2329,9 @@ impl Kernel {
     #[inline]
     pub(super) fn h_v_const(&mut self, n: Name, ls: Levels) -> V {
         let hash = mix(n.raw() ^ 0x615b_e7ab, ls.raw());
-        let val = self.hc.val;
+        let cells = self.hc.cells;
         match self.hc.heap.ids0.find_or_slot(hash, |j| {
-            matches!(unsafe { *val.add(j as usize) }, Const(n2, ls2) if n2 == n && ls2 == ls)
+            matches!(unsafe { (*cells.add(j as usize)).val }, Const(n2, ls2) if n2 == n && ls2 == ls)
         }) {
             Ok(found) => found,
             Err(pos) => self.h_v_new::<false>(Const(n, ls), hash, pos),
@@ -2331,9 +2341,9 @@ impl Kernel {
     #[inline]
     pub(super) fn h_v_sort(&mut self, u: Univ) -> V {
         let hash = mix(4, u.raw());
-        let val = self.hc.val;
+        let cells = self.hc.cells;
         match self.hc.heap.ids0.find_or_slot(hash, |j| {
-            matches!(unsafe { *val.add(j as usize) }, Sort(u2) if u2 == u)
+            matches!(unsafe { (*cells.add(j as usize)).val }, Sort(u2) if u2 == u)
         }) {
             Ok(found) => found,
             Err(pos) => self.h_v_new::<false>(Sort(u), hash, pos),
@@ -2343,9 +2353,9 @@ impl Kernel {
     #[inline]
     fn h_v_local(&mut self, i: u32, ty: V) -> V {
         let hash = mix(i ^ 0x3972_5e09, ty);
-        let val = self.hc.val;
+        let cells = self.hc.cells;
         match self.hc.heap.ids1.find_or_slot(hash, |j| {
-            matches!(unsafe { *val.add(j as usize) }, Local(i2, ty2) if i2 == i && ty2 == ty)
+            matches!(unsafe { (*cells.add(j as usize)).val }, Local(i2, ty2) if i2 == i && ty2 == ty)
         }) {
             Ok(found) => found,
             Err(pos) => {
@@ -2365,10 +2375,10 @@ impl Kernel {
             } else {
                 (s.1 & heap::TIER1_ROW) != 0 || s.0 > self.hc.overlay_floor
             };
-        let val = self.hc.val;
+        let cells = self.hc.cells;
         let ids = if is_t1 { &self.hc.heap.ids1 } else { &self.hc.heap.ids0 };
         match ids.find_or_slot(hash, |j| {
-            matches!(unsafe { *val.add(j as usize) }, Pi(d2, s2) if d2 == d && s2 == s)
+            matches!(unsafe { (*cells.add(j as usize)).val }, Pi(d2, s2) if d2 == d && s2 == s)
         }) {
             Ok(found) => found,
             Err(pos) if is_t1 => self.h_v_new::<true>(Pi(d, s), hash, pos),
@@ -2385,10 +2395,10 @@ impl Kernel {
             } else {
                 (s.1 & heap::TIER1_ROW) != 0 || s.0 > self.hc.overlay_floor
             };
-        let val = self.hc.val;
+        let cells = self.hc.cells;
         let ids = if is_t1 { &self.hc.heap.ids1 } else { &self.hc.heap.ids0 };
         match ids.find_or_slot(hash, |j| {
-            matches!(unsafe { *val.add(j as usize) }, Lam(d2, s2) if d2 == d && s2 == s)
+            matches!(unsafe { (*cells.add(j as usize)).val }, Lam(d2, s2) if d2 == d && s2 == s)
         }) {
             Ok(found) => found,
             Err(pos) if is_t1 => self.h_v_new::<true>(Lam(d, s), hash, pos),
@@ -2410,23 +2420,23 @@ impl Kernel {
     /// Index the value `id` just written.
     #[inline(always)]
     fn h_index_value<const T1: bool>(&mut self, id: V, hash: u32, pos: usize) {
-        let (val, args) = (self.hc.val, self.hc.args);
+        let (cells, args) = (self.hc.cells, self.hc.args);
         if T1 {
             let count = self.hc.heap.vals1 - heap::TIER1_VAL;
-            self.hc.heap.ids1.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
+            self.hc.heap.ids1.insert_at(pos, count, id, hash, |old| Heap::value_hash(cells, args, old));
             if (count & 0xF_FFFF) == 0 {
                 self.hc.eval.maybe_grow_for_tier1(count);
             }
         } else {
             let count = self.hc.heap.vals0;
-            self.hc.heap.ids0.insert_at(pos, count, id, hash, |old| Heap::value_hash(val, args, old));
+            self.hc.heap.ids0.insert_at(pos, count, id, hash, |old| Heap::value_hash(cells, args, old));
         }
     }
 
     #[inline(never)]
     fn h_v_new<const T1: bool>(&mut self, t: Val, hash: u32, pos: usize) -> V {
         let id = self.h_new_value::<T1>();
-        let (val, top1, env_top1) = (self.hc.val, self.hc.top1, self.hc.env_top1);
+        let (cells, top1, env_top1) = (self.hc.cells, self.hc.top1, self.hc.env_top1);
         if T1 {
             let top = |v: V| -> u32 {
                 let idx = if (v & heap::TIER1_VAL) != 0 {
@@ -2462,7 +2472,7 @@ impl Kernel {
         }
         // SAFETY: `id` was freshly allocated below slab capacity.
         unsafe {
-            val.add(id as usize).write(t);
+            cells.add(id as usize).write(Cell { val: t, memo: Memo::default(), uf: 0 });
         }
         self.h_index_value::<T1>(id, hash, pos);
         observe!(observe::created(t););
@@ -2495,9 +2505,9 @@ impl Kernel {
     #[inline(never)]
     fn h_reg1(&mut self, f: V, a0: V) -> V {
         let (hash, is_t1) = app_hash_t1(f, &[a0]);
-        let (val, args) = (self.hc.val, self.hc.args);
+        let (cells, args) = (self.hc.cells, self.hc.args);
         let ids = if is_t1 { &self.hc.heap.ids1 } else { &self.hc.heap.ids0 };
-        let found = ids.find_or_slot(hash, |j| match unsafe { *val.add(j as usize) } {
+        let found = ids.find_or_slot(hash, |j| match unsafe { (*cells.add(j as usize)).val } {
             App(g, start, 1) => g == f && unsafe { *args.add(start as usize) } == a0,
             _ => false,
         });
@@ -2513,9 +2523,9 @@ impl Kernel {
     fn h_reg2(&mut self, f: V, a0: V, a1: V) -> V {
         let (hash, is_t1) = app_hash_t1(f, &[a0, a1]);
         let want = u64::from(a0) | (u64::from(a1) << 32);
-        let (val, args) = (self.hc.val, self.hc.args);
+        let (cells, args) = (self.hc.cells, self.hc.args);
         let ids = if is_t1 { &self.hc.heap.ids1 } else { &self.hc.heap.ids0 };
-        let found = ids.find_or_slot(hash, |j| match unsafe { *val.add(j as usize) } {
+        let found = ids.find_or_slot(hash, |j| match unsafe { (*cells.add(j as usize)).val } {
             App(g, start, 2) => {
                 g == f && unsafe { (args.add(start as usize) as *const u64).read_unaligned() } == want
             }
@@ -2533,9 +2543,9 @@ impl Kernel {
     fn h_reg3(&mut self, f: V, a0: V, a1: V, a2: V) -> V {
         let (hash, is_t1) = app_hash_t1(f, &[a0, a1, a2]);
         let want01 = u64::from(a0) | (u64::from(a1) << 32);
-        let (val, args) = (self.hc.val, self.hc.args);
+        let (cells, args) = (self.hc.cells, self.hc.args);
         let ids = if is_t1 { &self.hc.heap.ids1 } else { &self.hc.heap.ids0 };
-        let found = ids.find_or_slot(hash, |j| match unsafe { *val.add(j as usize) } {
+        let found = ids.find_or_slot(hash, |j| match unsafe { (*cells.add(j as usize)).val } {
             App(g, start, 3) => {
                 g == f
                     && unsafe {
@@ -2558,9 +2568,9 @@ impl Kernel {
         let (hash, is_t1) = app_hash_t1(f, &[a0, a1, a2, a3]);
         let want01 = u64::from(a0) | (u64::from(a1) << 32);
         let want23 = u64::from(a2) | (u64::from(a3) << 32);
-        let (val, args) = (self.hc.val, self.hc.args);
+        let (cells, args) = (self.hc.cells, self.hc.args);
         let ids = if is_t1 { &self.hc.heap.ids1 } else { &self.hc.heap.ids0 };
-        let found = ids.find_or_slot(hash, |j| match unsafe { *val.add(j as usize) } {
+        let found = ids.find_or_slot(hash, |j| match unsafe { (*cells.add(j as usize)).val } {
             App(g, start, 4) => {
                 g == f
                     && unsafe {
@@ -2582,8 +2592,8 @@ impl Kernel {
     #[inline(never)]
     fn h_reg0_1(&mut self, f: V, a0: V) -> V {
         let hash = app_hash_t1(f, &[a0]).0;
-        let (val, args) = (self.hc.val, self.hc.args);
-        match self.hc.heap.ids0.find_or_slot(hash, |j| match unsafe { *val.add(j as usize) } {
+        let (cells, args) = (self.hc.cells, self.hc.args);
+        match self.hc.heap.ids0.find_or_slot(hash, |j| match unsafe { (*cells.add(j as usize)).val } {
             App(g, start, 1) => g == f && unsafe { *args.add(start as usize) } == a0,
             _ => false,
         }) {
@@ -2596,8 +2606,8 @@ impl Kernel {
     fn h_reg0_2(&mut self, f: V, a0: V, a1: V) -> V {
         let hash = app_hash_t1(f, &[a0, a1]).0;
         let want = u64::from(a0) | (u64::from(a1) << 32);
-        let (val, args) = (self.hc.val, self.hc.args);
-        match self.hc.heap.ids0.find_or_slot(hash, |j| match unsafe { *val.add(j as usize) } {
+        let (cells, args) = (self.hc.cells, self.hc.args);
+        match self.hc.heap.ids0.find_or_slot(hash, |j| match unsafe { (*cells.add(j as usize)).val } {
             App(g, start, 2) => {
                 g == f && unsafe { (args.add(start as usize) as *const u64).read_unaligned() } == want
             }
@@ -2612,8 +2622,8 @@ impl Kernel {
     fn h_reg0_3(&mut self, f: V, a0: V, a1: V, a2: V) -> V {
         let hash = app_hash_t1(f, &[a0, a1, a2]).0;
         let want01 = u64::from(a0) | (u64::from(a1) << 32);
-        let (val, args) = (self.hc.val, self.hc.args);
-        match self.hc.heap.ids0.find_or_slot(hash, |j| match unsafe { *val.add(j as usize) } {
+        let (cells, args) = (self.hc.cells, self.hc.args);
+        match self.hc.heap.ids0.find_or_slot(hash, |j| match unsafe { (*cells.add(j as usize)).val } {
             App(g, start, 3) => {
                 g == f
                     && unsafe {
@@ -2633,8 +2643,8 @@ impl Kernel {
         let hash = app_hash_t1(f, &[a0, a1, a2, a3]).0;
         let want01 = u64::from(a0) | (u64::from(a1) << 32);
         let want23 = u64::from(a2) | (u64::from(a3) << 32);
-        let (val, args) = (self.hc.val, self.hc.args);
-        match self.hc.heap.ids0.find_or_slot(hash, |j| match unsafe { *val.add(j as usize) } {
+        let (cells, args) = (self.hc.cells, self.hc.args);
+        match self.hc.heap.ids0.find_or_slot(hash, |j| match unsafe { (*cells.add(j as usize)).val } {
             App(g, start, 4) => {
                 g == f
                     && unsafe {
@@ -2657,8 +2667,8 @@ impl Kernel {
         let (hash, is_t1) = app_hash_t1(f, xs);
         debug_assert!(!is_t1);
         let n = xs.len() as u32;
-        let (val, args) = (self.hc.val, self.hc.args);
-        let found = self.hc.heap.ids0.find_or_slot(hash, |j| match unsafe { *val.add(j as usize) } {
+        let (cells, args) = (self.hc.cells, self.hc.args);
+        let found = self.hc.heap.ids0.find_or_slot(hash, |j| match unsafe { (*cells.add(j as usize)).val } {
             App(g, start, len) => {
                 g == f
                     && len == n
@@ -2694,11 +2704,11 @@ impl Kernel {
     fn h_reg(&mut self, f: V, xs: &[V]) -> V {
         let (hash, is_t1) = app_hash_t1(f, xs);
         let n = xs.len() as u32;
-        let (val, args) = (self.hc.val, self.hc.args);
+        let (cells, args) = (self.hc.cells, self.hc.args);
         let ids = if is_t1 { &self.hc.heap.ids1 } else { &self.hc.heap.ids0 };
         // SAFETY: indices from the index are valid values, whose arguments
         // were written before them.
-        let found = ids.find_or_slot(hash, |j| match unsafe { *val.add(j as usize) } {
+        let found = ids.find_or_slot(hash, |j| match unsafe { (*cells.add(j as usize)).val } {
             App(g, start, len) => {
                 g == f
                     && len == n
@@ -2723,7 +2733,7 @@ impl Kernel {
         if start >= if T1 { heap::HARD_ARGS1 } else { heap::HARD_ARGS0 } {
             self.h_hit_hard_limit();
         }
-        let (val, top1, args) = (self.hc.val, self.hc.top1, self.hc.args);
+        let (cells, top1, args) = (self.hc.cells, self.hc.top1, self.hc.args);
         if T1 {
             let top = |v: V| -> u32 {
                 let idx = if (v & heap::TIER1_VAL) != 0 {
@@ -2756,7 +2766,13 @@ impl Kernel {
             }
         }
         // SAFETY: `id` was freshly allocated.
-        unsafe { val.add(id as usize).write(App(f, start, n)) };
+        unsafe {
+            cells.add(id as usize).write(Cell {
+                val: App(f, start, n),
+                memo: Memo::default(),
+                uf: 0,
+            });
+        }
         self.h_index_value::<T1>(id, hash, pos);
         observe!(observe::created(self.h_node(id)); attr::size("args", xs.len()););
         id

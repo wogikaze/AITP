@@ -46,8 +46,7 @@ impl Hc {
         };
         let mut tables = json!({
             "generation":h.generation, "shared":false,
-            "val":raw(n, size_of::<Val>(), self.val as usize),
-            "memo":raw(n, size_of::<Memo>(), self.memo as usize),
+            "cells":raw(n, size_of::<Cell>(), self.cells as usize),
             "args":raw(h.args_count() as usize, 4, self.args as usize),
             "env":raw(rows, size_of::<Binding>(), self.env as usize),
             "eval":table::<(u64,V)>(self.eval.used, &self.eval.slots),
@@ -64,14 +63,15 @@ impl Hc {
         });
         if attr::detailed() && crate::residency::sampling() {
             let mut c = [0usize; 3];
-            let slice = unsafe { std::slice::from_raw_parts(self.memo, n) };
-            for m in slice {
+            let slice = unsafe { std::slice::from_raw_parts(self.cells, n) };
+            for cell in slice {
+                let m = &cell.memo;
                 let words = [m.ty, m.core & !SIDE, m.delta & !SIDE];
                 for (i, v) in words.into_iter().enumerate() {
                     c[i] += usize::from(v != 0);
                 }
             }
-            tables["memo"]["nonzero"] = json!({"ty":c[0], "core":c[1], "delta":c[2]});
+            tables["cells"]["nonzero"] = json!({"ty":c[0], "core":c[1], "delta":c[2]});
         }
         tables
     }
