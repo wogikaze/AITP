@@ -19,3 +19,9 @@ python3 scripts/run-arena.py target/arena --no-large --skip 'bad/perf/ite-taken-
 - 開発時の VM 計測・A/B 比較は `scripts/quick-bench.sh` を使い、ビルド済みバイナリを送って既存の NDJSON で回す。`scripts/gcp-bench.sh` は CI 用 VM イメージの保守（`setup`/`bake`）と最終の Arena 条件比較のみに使う。
 - Arena / PR CI は `scripts/arena-build.sh`（nix rustc、ホストターゲット、Init で毎回 PGO 学習）。通常の release ビルドは musl・PGO なし。同一条件でのみ比較する。
 - `AITP_PROFILE` (SIGPROF) 使用時は、必ず `RUSTFLAGS="-C force-frame-pointers=yes"` と別の `--target-dir` でビルドする。
+
+## 実験メモ
+
+- 性能実験の前に `profiling/` と Git 履歴で類似の実験を確認する。見送った案を再試行する場合は、前回から変わった条件や仮説を明記する。
+- 採否にかかわらず、実験ごとに `profiling/` の該当メモへ追記し、なければ `YYYY-MM-DD-テーマ.md` を作る。試作コードを戻してもメモはコミットする。
+- 仮説、変更点（設定値の変更前後）、入力・環境・ビルド条件、比較元と試作版の wall・最大 RSS の中央値、採否と理由、生データの参照先を簡潔に残す。ページサイズや THP を変えた場合は、対象のメモリ領域と設定も記録する。
