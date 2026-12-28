@@ -32,3 +32,44 @@ ch	77c84eb	0	250160126705	65.41	3.81	9.13	689464
 ch	chunk256	0	253321487720	66.29	4.07	9.25	671720
 ch	chunk512	0	251589201651	65.83	4.08	9.20	684848
 ch	77c84eb	0	250282569595	65.45	3.94	9.13	691164
+gnu-cache	timed-baseline	0	271381688931			9.35	682468
+gnu-cache	expr-xor-env-mul	0	274964637278			9.24	685456
+gnu-cache	prefetch-next-meta	0	276348770322			9.38	693892
+gnu-cache	expr-mul-xor-env	0	273689023154			9.26	692368
+gnu-cache	timed-baseline	0	271465426853			9.14	692368
+gnu-cache	expr-xor-env-mul	0	274760907856			9.31	684944
+gnu-cache	prefetch-next-meta	0	276256984686			9.43	697432
+gnu-cache	expr-mul-xor-env	0	273467101279			9.33	688388
+gnu-hash	timed-baseline	0	271494927016			8.98	682908
+gnu-hash	fold-expr-xor-env-mul	0	277320198343			9.21	699976
+gnu-hash	expr-plus-env-mul	0	274971794195			9.12	695340
+gnu-hash	expr-xor-rotated-env-mul	0	275987670540			9.12	693824
+gnu-hash	timed-baseline	0	271559756571			9.01	690428
+gnu-hash	fold-expr-xor-env-mul	0	277406869436			9.21	687260
+gnu-hash	expr-plus-env-mul	0	275222584226			9.23	688320
+gnu-hash	expr-xor-rotated-env-mul	0	275910270974			9.23	693476
+gnu-remap	timed-baseline	0	271482882436			9.03	694680
+gnu-remap	parallel-remap	0	270583011403			9.11	693780
+gnu-remap	shared-vec	0	270136314770			9.18	681400
+gnu-remap	parallel-remap-shared-vec	0	270278166993			9.17	690852
+gnu-remap	timed-baseline	0	271597680745			9.12	688688
+gnu-remap	parallel-remap	0	270560964876			9.17	686832
+gnu-remap	shared-vec	0	270031326645			9.14	691636
+gnu-remap	parallel-remap-shared-vec	0	270118512012			9.17	692096
+gnu-prefetch	timed-baseline	0	271594734989			9.04	696344
+gnu-prefetch	0800bc0	0	270797656113			9.11	693104
+gnu-prefetch	prefetch-expr	0	271822552169			9.07	698128
+gnu-prefetch	prefetch-head	0	276163812209			9.23	691848
+gnu-prefetch	timed-baseline	0	271354900296			9.12	693544
+gnu-prefetch	0800bc0	0	270672600200			9.16	693060
+gnu-prefetch	prefetch-expr	0	271979404403			9.08	707040
+gnu-prefetch	prefetch-head	0	276248865999			9.21	690252
+pgo-remap	0800bc0	0	250931924642			8.87	696340
+pgo-remap	parallel-remap-shared-vec	0	250103177353			8.91	688432
+pgo-remap	corn-pgo	0	262337025798			7.90	696996
+pgo-remap	0800bc0	0	250873602104			8.89	689828
+pgo-remap	parallel-remap-shared-vec	0	250123349382			8.89	682932
+pgo-remap	corn-pgo	0	262305008363			7.99	697252
+pgo-remap	0800bc0	0	250957094856			8.90	694784
+pgo-remap	parallel-remap-shared-vec	0	250080879164			8.88	691264
+pgo-remap	corn-pgo	0	262318800727			7.95	699036
