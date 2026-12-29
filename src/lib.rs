@@ -13,5 +13,6 @@ pub mod hash;
 pub mod kernel;
 pub mod profiler;
 pub mod reader;
+mod report;
 pub mod sampler;
 pub mod scheduler;

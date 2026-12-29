@@ -1,0 +1,128 @@
+# scripts/arena-mem.sh on aitp-ml-1228 (c4-standard-8, Linux 6.8), mathlib on a RAM disk and not in the page cache.
+# base = 72433b4. new = this change; "new first" chose by mincore, direct under half of 64 places; "new mincore" chose per chunk by mincore.
+# scan = pages scanned for reclaim by kswapd / by waiting threads; free, cached in MB at the start.
+state	build	binary	wall_s	user_s	sys_s	max_rss_kb	major	minor	waits	scan_kswapd	scan_direct	free_mb	cached_mb
+arena	v3-nopgo	new mapped	8.42	57.85	6.95	782872					1675396	514	2294	12082
+arena	v3-nopgo	new direct	7.87	58.15	3.21	788108					32320	0	2190	12085
+arena	v3-nopgo	new	7.88	58.09	3.27	786316					32320	0	2181	12085
+arena	v3-nopgo	new mapped	8.53	58.18	7.43	792620					1631689	28096	2287	11959
+arena	v3-nopgo	new direct	7.87	58.08	3.30	784036					0	0	2344	11986
+arena	v3-nopgo	new	7.88	58.18	3.25	790472					0	0	2270	11986
+arena	v3-nopgo	new mapped	8.48	58.11	6.91	790764					1618624	28096	2244	11987
+arena	v3-nopgo	new direct	7.90	58.26	3.20	787312					32320	0	2291	12031
+arena	v3-nopgo	new	7.90	58.13	3.34	794100					0	0	2304	11939
+arena	pgo	base	8.10	53.65	7.70	688732	50799	499344	5707	1548658	116011	2298	11993
+arena	pgo	new first	7.38	53.60	3.23	695048	64	382767	9551	24192	384	2321	12005
+arena	pgo	new first mapped	8.34	53.73	7.57	688580	50606	490355	4107	1559744	78912	2300	11952
+arena	pgo	base	8.07	53.69	7.54	684176	50695	487854	5148	1589120	59776	2347	11979
+arena	pgo	new first	7.56	53.72	3.17	691976	19	386558	9244	24000	0	2305	12004
+arena	pgo	new first mapped	8.09	53.59	7.72	690244	50609	479307	5536	1569856	58944	2303	11952
+arena	pgo	base	8.02	53.57	7.57	681352	50679	487159	4247	1574912	57472	2347	11967
+arena	pgo	new first	7.54	53.81	3.18	692036	21	386064	9779	24000	0	2331	12000
+arena	pgo	new first mapped	8.10	53.62	7.74	690852	50598	483968	4468	1548224	76096	2294	11907
+arena	pgo	base	8.28	53.48	7.46	688976	50675	484724	4366	1584832	53440	2318	11993
+arena	pgo	new first	7.34	53.73	3.21	683920	20	388087	9686	24128	0	2349	11978
+arena	pgo	new first mapped	8.20	53.61	7.74	695436	50592	481709	5360	1573824	55232	2319	11975
+arena	pgo	base	8.16	53.27	7.62	691344	50690	482809	4422	1565056	66432	2342	11971
+arena	pgo	new first	7.49	53.80	3.23	684272	18	385043	9208	23872	0	2367	11961
+arena	pgo	new first mapped	8.30	53.65	7.73	690028	50604	494365	4443	1536576	91968	2311	11954
+arena	pgo	base	8.26	53.47	7.77	692668	50733	473994	5159	1890058	105879	963	13312
+arena	pgo	new mincore	7.62	53.47	3.22	689248	149	388271	9308	0	0	3210	11111
+arena	pgo	base	7.97	53.62	7.40	690640	50458	458794	3813	1359490	91663	2711	11112
+arena	pgo	new mincore	7.51	53.51	3.22	688172	131	383360	9719	0	0	3018	11282
+arena	pgo	base	8.33	53.79	7.92	690964	50477	482376	4214	1367825	86528	2731	11283
+arena	pgo	new mincore	7.56	53.66	3.21	694560	133	384117	10036	0	0	2739	11570
+arena	pgo	base	8.06	53.58	7.66	696952	50487	487852	4646	1465972	79040	2531	11571
+arena	pgo	new mincore	7.36	53.64	3.13	685980	118	386197	9831	0	0	2813	11508
+arena	pgo	base	8.06	53.56	7.72	697524	50669	490702	5031	1434624	92288	2383	11508
+arena	pgo	new mincore	7.37	53.73	3.14	683772	120	386701	9573	0	0	2752	11564
+warm	pgo	mathlib base	7.24	54.20	2.49	692288
+warm	pgo	mathlib new mincore	7.23	54.10	2.53	688976
+warm	pgo	mathlib base	7.23	54.13	2.52	685136
+warm	pgo	mathlib new mincore	7.25	54.12	2.61	691484
+warm	pgo	mathlib base	7.25	54.24	2.52	683872
+warm	pgo	mathlib new mincore	7.25	54.17	2.59	691680
+warm	pgo	mathlib base	7.23	54.00	2.62	684072
+warm	pgo	mathlib new mincore	7.24	54.16	2.52	680412
+warm	pgo	mathlib base	7.23	54.05	2.56	689044
+warm	pgo	mathlib new mincore	7.26	54.20	2.62	697288
+warm	pgo	cslib base	2.71	19.83	1.07	383612
+warm	pgo	cslib new mincore	2.69	19.83	1.06	371556
+warm	pgo	cslib base	2.68	19.78	1.10	352904
+warm	pgo	cslib new mincore	2.71	19.83	1.06	390040
+warm	pgo	cslib base	2.71	19.91	0.99	395752
+warm	pgo	cslib new mincore	2.71	19.85	1.09	385076
+warm	pgo	cslib base	2.68	19.81	1.11	353952
+warm	pgo	cslib new mincore	2.69	19.85	1.07	370788
+warm	pgo	cslib base	2.69	19.83	1.03	371920
+warm	pgo	cslib new mincore	2.71	19.84	1.09	393188
+warm	pgo	std base	0.73	5.12	0.29	178688
+warm	pgo	std new mincore	0.73	5.07	0.30	180984
+warm	pgo	std base	0.73	5.11	0.27	181548
+warm	pgo	std new mincore	0.72	5.09	0.29	180372
+warm	pgo	std base	0.72	5.08	0.30	180468
+warm	pgo	std new mincore	0.72	5.07	0.30	179704
+warm	pgo	std base	0.72	5.09	0.28	181848
+warm	pgo	std new mincore	0.72	5.08	0.29	179464
+warm	pgo	std base	0.72	5.05	0.32	184692
+warm	pgo	std new mincore	0.72	5.07	0.30	180784
+warm	pgo	init base	0.41	2.85	0.16	150412
+warm	pgo	init new mincore	0.40	2.84	0.16	149784
+warm	pgo	init base	0.41	2.84	0.18	147468
+warm	pgo	init new mincore	0.41	2.86	0.16	144952
+warm	pgo	init base	0.41	2.88	0.16	151812
+warm	pgo	init new mincore	0.41	2.86	0.17	150960
+warm	pgo	init base	0.41	2.86	0.17	149024
+warm	pgo	init new mincore	0.40	2.85	0.17	149740
+warm	pgo	init base	0.41	2.85	0.16	153016
+warm	pgo	init new mincore	0.41	2.85	0.17	149880
+arena	pgo	base	8.08	53.29	6.82	694716	50479	440316	3801	1614923	22252	2311	12213
+arena	pgo	new	7.44	53.75	3.12	688328	2	385968	9963	0	0	2651	11904
+arena	pgo	base	7.96	53.63	6.76	687268	50446	437757	3782	1552474	11201	2572	11904
+arena	pgo	new	7.68	53.66	3.20	689652	1	388015	9455	0	0	2631	11951
+arena	pgo	base	8.05	53.78	7.77	678828	50624	483979	4514	1525833	56970	2511	11951
+arena	pgo	new	7.37	53.58	3.24	688872	1	389655	9384	0	0	2663	11903
+arena	pgo	base	8.03	53.74	7.43	685552	50634	508002	4549	1486720	116800	2559	11903
+arena	pgo	new	7.34	53.58	3.16	687152	1	384718	9878	0	0	2657	11892
+arena	pgo	base	8.02	53.66	7.41	696104	50637	494347	4635	1454400	115264	2558	11892
+arena	pgo	new	7.46	53.56	3.16	689960	1	386235	9543	0	0	2674	11905
+warm	pgo	cslib base	2.68		1.06	369920
+warm	pgo	cslib base	2.69		1.06	371228
+warm	pgo	cslib base	2.70		1.03	369484
+warm	pgo	cslib base	2.70		1.09	372588
+warm	pgo	cslib base	2.68		1.03	352520
+warm	pgo	cslib new	2.70		1.05	368240
+warm	pgo	cslib new	2.70		1.05	384352
+warm	pgo	cslib new	2.69		1.08	368828
+warm	pgo	cslib new	2.69		1.09	349140
+warm	pgo	cslib new	2.69		1.05	369608
+warm	pgo	init base	0.41		0.17	152008
+warm	pgo	init base	0.41		0.17	149220
+warm	pgo	init base	0.41		0.16	150700
+warm	pgo	init base	0.41		0.15	149184
+warm	pgo	init base	0.41		0.15	152408
+warm	pgo	init new	0.41		0.15	151544
+warm	pgo	init new	0.41		0.17	149580
+warm	pgo	init new	0.41		0.16	149060
+warm	pgo	init new	0.41		0.16	149312
+warm	pgo	init new	0.40		0.15	148912
+warm	pgo	mathlib base	7.22		2.53	678860
+warm	pgo	mathlib base	7.21		2.53	691720
+warm	pgo	mathlib base	7.23		2.44	686332
+warm	pgo	mathlib base	7.23		2.56	695980
+warm	pgo	mathlib base	7.24		2.40	684472
+warm	pgo	mathlib new	7.22		2.55	699292
+warm	pgo	mathlib new	7.22		2.52	688764
+warm	pgo	mathlib new	7.23		2.49	690288
+warm	pgo	mathlib new	7.22		2.46	695816
+warm	pgo	mathlib new	7.21		2.47	694108
+warm	pgo	std base	0.73		0.29	183784
+warm	pgo	std base	0.72		0.27	178024
+warm	pgo	std base	0.73		0.27	180272
+warm	pgo	std base	0.72		0.29	181684
+warm	pgo	std base	0.72		0.31	181184
+warm	pgo	std new	0.72		0.30	182916
+warm	pgo	std new	0.72		0.30	181228
+warm	pgo	std new	0.72		0.29	182588
+warm	pgo	std new	0.72		0.26	181432
+warm	pgo	std new	0.72		0.27	183476

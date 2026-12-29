@@ -2426,9 +2426,155 @@ fn scan_slice_direct(
     true
 }
 
+/// Scan the chunk `start..end` of an input read past the page cache, a block
+/// at a time: the next block is read while this one is scanned.
+fn scan_chunk_blocks(
+    ahead: &crate::reader::direct::Ahead,
+    start: u64,
+    end: u64,
+    cursor: &mut ArenaSeqCursor,
+    raw_names: &RawNameSlab,
+    scratch: &mut WorkerScratch,
+    out: &mut ChunkScanResult,
+) -> bool {
+    use crate::reader::direct::{ALIGN, BLOCK, HEAD};
+    let mut block_off = start & !(ALIGN as u64 - 1);
+    let mut which = 0;
+    ahead.ask(which, block_off);
+    // Bytes of the first block that belong to the chunk before.
+    let mut skip = (start - block_off) as usize;
+    // Bytes kept before the block awaited: the start of its first line.
+    let mut tail = 0usize;
+    // A line longer than `HEAD` is collected in `carry` instead.
+    let mut long = false;
+    let mut long_off = 0u64;
+    scratch.carry.clear();
+    loop {
+        let Some(got) = ahead.wait() else {
+            return false;
+        };
+        let last = got < BLOCK || block_off + BLOCK as u64 >= end;
+        if !last {
+            ahead.ask(1 - which, block_off + BLOCK as u64);
+        }
+        let to = HEAD + got.min((end - block_off).min(BLOCK as u64) as usize);
+        let from = HEAD + skip - tail;
+        if from > to {
+            return false;
+        }
+        // SAFETY: the reading thread is done with this buffer and writes the
+        // other one's block; the bytes before `HEAD` are this thread's own.
+        let mut data = unsafe { std::slice::from_raw_parts(ahead.buffer(which).add(from), to - from) };
+        let mut data_off = block_off + skip as u64 - tail as u64;
+        skip = 0;
+        if long {
+            let Some(newline) = simd::find_newline(data) else {
+                scratch.carry.extend_from_slice(data);
+                if last {
+                    break;
+                }
+                which = 1 - which;
+                block_off += BLOCK as u64;
+                continue;
+            };
+            scratch.carry.extend_from_slice(&data[..newline]);
+            let line_off = out.line_count;
+            out.line_count += 1;
+            out.line_start = long_off;
+            if parse_line_fallback(
+                &scratch.carry,
+                line_off,
+                &mut scratch.u64_pool,
+                cursor,
+                raw_names,
+                scratch.worker_id,
+                &mut scratch.name_bytes,
+                out,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            scratch.carry.clear();
+            long = false;
+            data = &data[newline + 1..];
+            data_off += newline as u64 + 1;
+        }
+        if last {
+            return scan_slice_direct(
+                data,
+                data_off,
+                &mut scratch.u64_pool,
+                cursor,
+                raw_names,
+                scratch.worker_id,
+                &mut scratch.name_bytes,
+                out,
+                false,
+            );
+        }
+        // The lines that end in this block; the rest goes before the next.
+        let cut = data.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
+        if cut > 0
+            && !scan_slice_direct(
+                &data[..cut],
+                data_off,
+                &mut scratch.u64_pool,
+                cursor,
+                raw_names,
+                scratch.worker_id,
+                &mut scratch.name_bytes,
+                out,
+                false,
+            )
+        {
+            return false;
+        }
+        let rest = &data[cut..];
+        if rest.len() <= HEAD {
+            tail = rest.len();
+            // SAFETY: the bytes before `HEAD` of the other buffer are not
+            // the reading thread's, and the two buffers do not overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    rest.as_ptr(),
+                    ahead.buffer(1 - which).add(HEAD - tail),
+                    tail,
+                );
+            }
+        } else {
+            tail = 0;
+            long = true;
+            long_off = data_off + cut as u64;
+            scratch.carry.extend_from_slice(rest);
+        }
+        which = 1 - which;
+        block_off += BLOCK as u64;
+    }
+    // The file ended inside a long line.
+    let line_off = out.line_count;
+    out.line_count += 1;
+    out.line_start = long_off;
+    let ok = parse_line_fallback(
+        &scratch.carry,
+        line_off,
+        &mut scratch.u64_pool,
+        cursor,
+        raw_names,
+        scratch.worker_id,
+        &mut scratch.name_bytes,
+        out,
+    )
+    .is_ok();
+    scratch.carry.clear();
+    ok
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_chunk_direct(
     file: &File,
     mapped: Option<&MappedFile>,
+    ahead: Option<&crate::reader::direct::Ahead>,
     chunk: u32,
     start: u64,
     end: u64,
@@ -2460,6 +2606,16 @@ fn scan_chunk_direct(
         decls: Vec::with_capacity(chunk_bytes / 8000),
         decl_lp_pool: Vec::with_capacity(chunk_bytes / 8000),
     };
+
+    if let Some(ahead) = ahead {
+        if !scan_chunk_blocks(ahead, start, end, &mut cursor, raw_names, scratch, &mut out)
+            || cursor.index() != cursor.end()
+            || out.in_cursor != out.in_end
+        {
+            out.ok = false;
+        }
+        return out;
+    }
 
     if let Some(mf) = mapped {
         let slice = &mf.as_slice()[start as usize..end as usize];
@@ -2677,17 +2833,19 @@ pub(crate) fn load_parallel_file(
     kernel: &mut Kernel,
     threads: usize,
 ) -> Result<Option<usize>> {
-    load_parallel_file_with(file, file_len, kernel, threads, false)
+    load_parallel_file_with(file, file_len, kernel, threads, false, false)
 }
 
 /// [`load_parallel_file`], keeping theorem proofs used by nothing else out
-/// of the base arena when `lazy_proofs` (see [`crate::reader::ndjson_blocks`]).
+/// of the base arena when `lazy_proofs` (see [`crate::reader::ndjson_blocks`]),
+/// and reading the input in blocks whatever its state when `blocks`.
 fn load_parallel_file_with(
     file: &File,
     file_len: u64,
     kernel: &mut Kernel,
     threads: usize,
     lazy_proofs: bool,
+    blocks: bool,
 ) -> Result<Option<usize>> {
     let timing = false;
     let use_mmap = true;
@@ -2824,6 +2982,18 @@ fn load_parallel_file_with(
     } else {
         None
     };
+    // What is not in memory of the input is read past the page cache.
+    #[cfg(test)]
+    let direct = if blocks {
+        Some(crate::reader::direct::Direct::plain(file))
+    } else {
+        crate::reader::direct::Direct::open(file, file_len)
+    };
+    #[cfg(not(test))]
+    let direct = {
+        let _ = blocks;
+        crate::reader::direct::Direct::open(file, file_len)
+    };
 
     // Lazy proof blocks: scan every node into a temporary table first, then
     // keep only the nodes shared beyond a single theorem's proof in the arena.
@@ -2861,7 +3031,7 @@ fn load_parallel_file_with(
     let aborted = AtomicU8::new(0);
     let n_active_workers = workers.min(num_chunks);
     let mut scratches: Vec<WorkerScratch> = (0..n_active_workers)
-        .map(|w| WorkerScratch::new(w as u32, mapped.is_some()))
+        .map(|w| WorkerScratch::new(w as u32, mapped.is_some() || direct.is_some()))
         .collect();
 
     let long_edge_dist = crate::arena::interner::long_edge_distance();
@@ -2884,6 +3054,8 @@ fn load_parallel_file_with(
             let next_chunk = &next_chunk;
             let aborted = &aborted;
             let mapped_ref = mapped.as_ref();
+            let direct = direct.as_ref();
+            let ahead = direct.map(|direct| crate::reader::direct::Ahead::start(scope, direct));
             scope.spawn(move || {
                 crate::sampler::register();
                 let long_edge_arg =
@@ -2899,9 +3071,14 @@ fn load_parallel_file_with(
                     let mut cursor =
                         writer.seq_cursor_with_long_edges(ie_starts[idx], ie_starts[idx + 1], long_edge_arg);
                     writer.buffer(&mut cursor);
+                    let ahead = ahead.as_ref().filter(|_| {
+                        mapped_ref.is_none()
+                            || direct.is_some_and(|d| d.reads(bounds[idx], bounds[idx + 1]))
+                    });
                     let res = scan_chunk_direct(
                         file,
                         mapped_ref,
+                        ahead,
                         idx as u32,
                         bounds[idx],
                         bounds[idx + 1],
@@ -4067,7 +4244,7 @@ mod tests {
             let mut kernel = Kernel::default();
             kernel.disable_arena_index();
             kernel.defer_checks();
-            let count = load_parallel_file_with(&file, len, &mut kernel, 2, true)
+            let count = load_parallel_file_with(&file, len, &mut kernel, 2, true, false)
                 .expect("export should load")
                 .expect("export should use parallel fast path");
             assert_eq!(count, 3);
@@ -4106,6 +4283,84 @@ mod tests {
             .expect("def with >= 64 levelParams must stay on parallel fast path");
         assert_eq!(count, 1);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// An input of several chunks with lines longer than the room before a
+    /// block and longer than a block, read mapped and in blocks.
+    #[test]
+    fn blocks_read_as_the_mapping_does() {
+        use crate::reader::direct::{BLOCK, HEAD};
+        let mut data = String::from("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n");
+        data.push_str("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n");
+        data.push_str("{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n");
+        data.push_str("{\"ie\":0,\"sort\":0}\n");
+        data.push_str("{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0}}\n");
+        data.push_str("{\"const\":{\"name\":1,\"us\":[]},\"ie\":1}\n");
+        data.push_str("{\"forallE\":{\"binderInfo\":\"default\",\"body\":1,\"name\":2,\"type\":1},\"ie\":2}\n");
+        let (mut ie, mut name, mut theorems) = (3u32, 3u32, 0usize);
+        let mut body = 0;
+        // Names of these lengths end inside the room, past it, and past a
+        // whole block.
+        let lengths = [1, HEAD / 2, HEAD + 100, BLOCK + HEAD + 100, 3 * BLOCK];
+        while data.len() < (3 << 20) {
+            for _ in 0..400 {
+                data.push_str(&format!("{{\"bvar\":0,\"ie\":{ie}}}\n"));
+                ie += 1;
+            }
+            if data.len() < (2 << 20) {
+                body = ie - 1;
+            }
+            let text = "n".repeat(lengths[theorems % lengths.len()]);
+            data.push_str(&format!("{{\"in\":{name},\"str\":{{\"pre\":0,\"str\":\"{text}{name}\"}}}}\n"));
+            data.push_str(&format!(
+                "{{\"ie\":{ie},\"lam\":{{\"binderInfo\":\"default\",\"body\":{},\"name\":2,\"type\":1}}}}\n",
+                ie - 1
+            ));
+            data.push_str(&format!(
+                "{{\"thm\":{{\"all\":[{name}],\"levelParams\":[],\"name\":{name},\"type\":2,\"value\":{ie}}}}}\n"
+            ));
+            ie += 1;
+            name += 1;
+            theorems += 1;
+        }
+        // The last line without its newline.
+        data.pop();
+        let (path, file, len) = temp_file_with(&data);
+        let mut read = Vec::new();
+        for blocks in [false, true] {
+            let mut kernel = Kernel::default();
+            kernel.disable_arena_index();
+            kernel.defer_checks();
+            let count = load_parallel_file_with(&file, len, &mut kernel, 3, false, blocks)
+                .expect("export should load")
+                .expect("export should use parallel fast path");
+            assert_eq!(count, theorems + 1, "blocks: {blocks}");
+            let tasks = kernel.take_tasks();
+            // The names, whole, and the lines they were read on.
+            read.push(tasks.iter().map(|t| (t.name.to_string(), t.line)).collect::<Vec<_>>());
+            assert!(crate::scheduler::check_parallel(&mut kernel, tasks, 2).is_none(), "blocks: {blocks}");
+        }
+        assert_eq!(read[0].len(), theorems + 1);
+        assert!(read[0] == read[1]);
+        // A proof in the third megabyte whose body is another variable is
+        // refused: the blocks are read as they are.
+        let bad = data.replacen(
+            &format!("{{\"bvar\":0,\"ie\":{body}}}"),
+            &format!("{{\"bvar\":1,\"ie\":{body}}}"),
+            1,
+        );
+        assert_ne!(bad, data);
+        let (bad_path, bad_file, bad_len) = temp_file_with(&bad);
+        let mut kernel = Kernel::default();
+        kernel.disable_arena_index();
+        kernel.defer_checks();
+        let loaded = load_parallel_file_with(&bad_file, bad_len, &mut kernel, 3, false, true);
+        let tasks = kernel.take_tasks();
+        let refused = !matches!(loaded, Ok(Some(_)))
+            || crate::scheduler::check_parallel(&mut kernel, tasks, 2).is_some();
+        assert!(refused);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(bad_path);
     }
 
     #[test]

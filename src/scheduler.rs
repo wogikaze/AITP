@@ -164,6 +164,7 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
             let mut kernel = Kernel::default();
             kernel.disable_arena_index();
             kernel.defer_checks();
+            crate::report::start(file_len, threads);
             match crate::reader::parallel_ndjson::load_parallel_file(
                 &file,
                 file_len,
@@ -171,11 +172,16 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
                 threads,
             )? {
                 Some(count) => {
+                    crate::report::phase("read");
                     if load_only() {
+                        crate::report::finish();
                         return Ok(count);
                     }
                     let tasks = kernel.take_tasks();
-                    if let Some(failure) = check_tasks(&mut kernel, tasks, threads, adaptive_threads) {
+                    let failure = check_tasks(&mut kernel, tasks, threads, adaptive_threads);
+                    crate::report::phase("checked");
+                    crate::report::finish();
+                    if let Some(failure) = failure {
                         return Err(failure);
                     }
                     return Ok(count);

@@ -20,6 +20,7 @@ target/x86_64-unknown-linux-musl/release/aitp input.ndjson
 | `AITP_THREADS` | ワーカー数 |
 | `AITP_FUEL` | 宣言ごとの計算量上限 |
 | `AITP_DIAG=basic` | 進捗表示 |
+| `AITP_REPORT=0` | 1 GiB 以上の入力で標準エラーに出す要約 1 行を止める |
 
 ## テスト
 

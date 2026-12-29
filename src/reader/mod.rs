@@ -1,3 +1,5 @@
+#[cfg(unix)]
+pub(crate) mod direct;
 pub(crate) mod export;
 pub(crate) mod json;
 pub(crate) mod loader;
