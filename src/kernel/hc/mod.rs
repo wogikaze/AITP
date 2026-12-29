@@ -80,6 +80,7 @@ use table::Table;
 mod infer;
 mod quote;
 mod reduce;
+pub(super) mod fp;
 
 /// Giving up: the declaration is rejected.
 #[derive(Debug)]
@@ -1273,6 +1274,8 @@ pub(super) struct Hc {
     /// The visibility limit the evaluation cache's entries were checked
     /// under.
     eval_limit: u32,
+    /// The fast path's state ([`fp`]).
+    fp: fp::Fp,
 }
 
 // SAFETY: the raw pointers point into `heap`'s `Slab`s, which `Hc` uniquely
@@ -1397,6 +1400,7 @@ impl Hc {
             #[cfg(any(feature = "profile", feature = "attribution"))]
             depth: 0,
             eval_limit: 0,
+            fp: fp::Fp::new(),
         }
     }
 

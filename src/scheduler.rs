@@ -1248,6 +1248,9 @@ fn check_parallel_inner(
     }
     diag::parallel_progress(tasks.len(), tasks.len(), first_failure().is_some());
     crate::declcost::write();
+    if let Some(report) = crate::kernel::fp_statistics() {
+        eprintln!("[aitp] {report}");
+    }
     if diag::level() >= diag::BASIC {
         eprintln!("[aitp] {}", crate::kernel::hc_statistics());
     }

@@ -134,6 +134,13 @@ pub(crate) fn as_const(word: u64) -> Option<(Name, Levels)> {
     })
 }
 
+/// A sort's level, if `word` is one.
+#[inline(always)]
+pub(crate) fn as_sort(word: u64) -> Option<Univ> {
+    (word >> KIND_SHIFT == (OTHER | SORT << KIND_SHIFT) >> KIND_SHIFT)
+        .then(|| Univ::from_raw(word as u32))
+}
+
 /// Whether `word` points into a [`WideStore`].
 #[inline(always)]
 pub(crate) fn is_wide(word: u64) -> bool {

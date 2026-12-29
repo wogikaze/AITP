@@ -1163,9 +1163,32 @@ impl Kernel {
                 format!("undeclared universe parameter in {}", name.as_str()),
             ));
         }
-        // The hash-consed checker decides all constant declarations
-        // (safe, unsafe, and partial) without fallback.
+        // The fast path accepts what it can; the hash-consed checker decides
+        // everything else (safe, unsafe, and partial) without fallback.
+        let fp_mode = if self.allow_unsafe || self.allow_partial { 0 } else { hc::fp::mode() };
+        let mut fp_run = None;
+        if fp_mode != 0 {
+            let start = hc::fp::clock();
+            let fast = self.fp_declaration(params, ty, value, theorem);
+            let cycles = hc::fp::clock().wrapping_sub(start);
+            if fp_mode == 1 {
+                self.fp_record(name, fast, cycles, None);
+                if fast {
+                    #[cfg(feature = "profile")]
+                    if let Some(start) = decl_start {
+                        crate::profiler::record_decl_ns(start.elapsed().as_nanos() as u64);
+                    }
+                    return Ok(());
+                }
+            } else {
+                fp_run = Some((fast, cycles, hc::fp::clock()));
+            }
+        }
         let accepted = self.hc_check(name, params, ty, value, theorem);
+        if let Some((fast, cycles, start)) = fp_run {
+            let hc_cycles = hc::fp::clock().wrapping_sub(start);
+            self.fp_record(name, fast, cycles, Some((hc_cycles, accepted)));
+        }
         #[cfg(feature = "profile")]
         if let Some(start) = decl_start {
             crate::profiler::record_decl_ns(start.elapsed().as_nanos() as u64);
@@ -2728,6 +2751,11 @@ impl Kernel {
 #[inline(always)]
 const fn skip_checks() -> bool {
     false
+}
+
+/// The fast path's counts, if asked for.
+pub(crate) fn fp_statistics() -> Option<String> {
+    hc::fp::report()
 }
 
 /// The hash-consed checker's counts, for the diagnostics.
