@@ -1074,10 +1074,10 @@ impl FreeCache {
 /// What a constructor is: its inductive type and its numbers of parameters
 /// and fields.
 #[derive(Clone, Copy)]
-struct Ctor {
-    induct: Name,
-    params: u32,
-    fields: u32,
+pub(super) struct Ctor {
+    pub(super) induct: Name,
+    pub(super) params: u32,
+    pub(super) fields: u32,
 }
 
 /// Declarations accepted and rejected, for the diagnostics.
@@ -4406,7 +4406,7 @@ impl Kernel {
         c
     }
 
-    fn h_ctor_uncached(&self, n: Name) -> Option<Ctor> {
+    pub(super) fn h_ctor_uncached(&self, n: Name) -> Option<Ctor> {
         let fc = self.fast_const(n)?;
         if fc.flags & (FLAG_HAS_VALUE | FLAG_INDUCTIVE) != 0 {
             return None;
@@ -4544,7 +4544,7 @@ fn expr(raw: u32) -> ExprId {
     unsafe { ExprId::from_raw_unchecked(raw) }
 }
 
-fn subst_univ(u: Univ, params: &[Name], levels: &[Univ]) -> Option<Univ> {
+pub(super) fn subst_univ(u: Univ, params: &[Name], levels: &[Univ]) -> Option<Univ> {
     if !u.has_param() {
         return Some(u);
     }
@@ -4638,7 +4638,7 @@ impl MaxTerms {
 /// and offsets. Constants applied at levels that differ in these only (as
 /// `max u (max v w)` and `max v (max w u)`) then are the same value, which
 /// congruence relies on: if not, their definitions would be unfolded.
-fn max(a: Univ, b: Univ) -> Univ {
+pub(super) fn max(a: Univ, b: Univ) -> Univ {
     if a.is_zero() || a == b {
         return b;
     }
@@ -4665,7 +4665,7 @@ fn normal_max(a: Univ, b: Univ) -> Univ {
 
 /// `imax a b`, which is `max a b` when `b` is never zero, and `b` when `a` is
 /// at most `b` or 1.
-fn imax(a: Univ, b: Univ) -> Univ {
+pub(super) fn imax(a: Univ, b: Univ) -> Univ {
     if a.is_zero() || b.is_zero() || a == b || a == Univ::ONE {
         return b;
     }

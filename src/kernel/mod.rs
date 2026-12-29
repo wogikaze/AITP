@@ -2,6 +2,7 @@ mod defeq;
 mod diagnostics;
 mod eval;
 mod fast_eval;
+mod fk;
 mod hc;
 pub(crate) mod inductive;
 mod infer;
@@ -231,7 +232,7 @@ struct SessionCaches {
 }
 
 /// The allocations of a kernel's hash-consed checker, without contents.
-pub(crate) struct HcStorage(hc::Hc);
+pub(crate) struct HcStorage(hc::Hc, Option<Box<fk::Fk>>);
 
 /// A theorem proof kept out of the shared arena and decoded when checked.
 #[derive(Clone, Copy)]
@@ -379,6 +380,8 @@ pub struct Kernel {
     params_id: u32,
     /// The attempt before that, on hash-consed values (`hc`).
     hc: hc::Hc,
+    /// The checker that is tried first, once a declaration needs it.
+    fk: fk::Slot,
     /// Persistent per-worker compiled IR & reusable buffers for `fast_eval`.
     fast_eval: Option<Box<fast_eval::FastEvalState>>,
     /// Separate per-worker `fast_eval` state (with `keep_proof_fields = true`)
@@ -1163,9 +1166,20 @@ impl Kernel {
                 format!("undeclared universe parameter in {}", name.as_str()),
             ));
         }
-        // The hash-consed checker decides all constant declarations
-        // (safe, unsafe, and partial) without fallback.
-        let accepted = self.hc_check(name, params, ty, value, theorem);
+        // The checker that reads the export where it lies accepts what it
+        // can of the safe declarations. The hash-consed checker decides all
+        // others (unsafe and partial ones too) without fallback.
+        let fk_mode = if self.allow_unsafe || self.allow_partial { 0 } else { fk::mode() };
+        let fast = fk_mode != 0 && self.fk_check(params, ty, value, theorem);
+        let accepted = if fast && fk_mode == 1 {
+            true
+        } else {
+            let accepted = self.hc_check(name, params, ty, value, theorem);
+            if fast && !accepted {
+                fk::disagreed(name.as_str());
+            }
+            accepted
+        };
         #[cfg(feature = "profile")]
         if let Some(start) = decl_start {
             crate::profiler::record_decl_ns(start.elapsed().as_nanos() as u64);
@@ -2367,13 +2381,16 @@ impl Kernel {
         // The replacement kernel starts with a fresh overlay at `session_start`,
         // so invalidate any cached values/masks referencing overlay `ExprId`s.
         self.clear_hc_above(self.session_start);
-        HcStorage(std::mem::take(&mut self.hc))
+        HcStorage(std::mem::take(&mut self.hc), self.fk.0.take())
     }
 
     /// Check with the memory of a kernel this one replaces.
     pub(crate) fn reuse_hc_storage(&mut self, storage: HcStorage) {
         self.hc = hc::Hc::reuse(storage.0);
         self.hc.set_overlay_floor(self.session_start);
+        // What the first checker found holds on: it reads only the rows
+        // that the kernels of one seed share.
+        self.fk.0 = storage.1;
     }
 
     /// A kernel for checking deferred declarations on this thread, in a
@@ -2728,6 +2745,11 @@ impl Kernel {
 #[inline(always)]
 const fn skip_checks() -> bool {
     false
+}
+
+/// What the first checker did, to stderr, if `AITP_FK_STAT` asks for it.
+pub fn fk_report() {
+    fk::report();
 }
 
 /// The hash-consed checker's counts, for the diagnostics.

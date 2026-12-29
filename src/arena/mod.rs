@@ -1,3 +1,4 @@
+pub(crate) mod copies;
 pub mod expr;
 pub(crate) mod intern;
 pub mod interner;

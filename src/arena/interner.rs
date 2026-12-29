@@ -2034,6 +2034,8 @@ pub struct Arena {
     /// (`0` for a single file-backed slab; `p_aligned` after persistent/proof
     /// compaction so `[0..evict_start_ie)` stays resident in RAM).
     evict_start_ie: usize,
+    /// Which rows are copies of which, once a checker asks (`kernel::fk`).
+    copies: std::sync::OnceLock<super::copies::CopySlab>,
 }
 
 // SAFETY: `base_ptrs`/`base_meta_ptrs` only point into the immutable `Arc<Arena>`
@@ -2062,6 +2064,7 @@ impl Default for Arena {
             unindexed: false,
             temp_start: 0,
             evict_start_ie: 0,
+            copies: std::sync::OnceLock::new(),
         }
     }
 }
@@ -2078,7 +2081,7 @@ const BVAR_MASK_ALL: u32 = (1u32 << BVAR_MASK_BITS) - 1;
 pub(crate) const BVAR_MASK_OVERFLOW: u32 = 1u32 << BVAR_MASK_BITS;
 pub(crate) const IS_BVAR_BIT: u32 = 1u32 << 28;
 const HAS_LOCAL_BIT: u32 = 1u32 << 29;
-const META_READY_BIT: u32 = 1u32 << 30;
+pub(crate) const META_READY_BIT: u32 = 1u32 << 30;
 pub(crate) const UNIV_PARAM_BIT: u32 = 1u32 << 31;
 pub(crate) const BVAR_MASK_ALL_BITS: u32 = BVAR_MASK_ALL | BVAR_MASK_OVERFLOW;
 const COMBINE_OR_MASK: u32 =
@@ -2811,6 +2814,9 @@ impl Arena {
     /// metadata pages in `[start_ie..end_ie)` from the process RSS.
     pub(crate) fn evict_checked_range(&self, start_ie: usize, end_ie: usize) {
         self.evict_nodes_range(start_ie, end_ie);
+        if let Some(copies) = self.copies.get() {
+            copies.evict(start_ie.max(self.evict_start_ie), end_ie);
+        }
         #[cfg(target_os = "linux")]
         {
             if self.base.is_some() || start_ie >= end_ie {
@@ -3756,6 +3762,32 @@ impl Arena {
                 std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
             }
         }
+    }
+
+    /// The base's contiguous node words and metadata, and how many there
+    /// are: the node with raw ID `r <= len` is word `r - 1`.
+    #[inline]
+    pub(crate) fn flat_parts(&self) -> (*const u64, *const AtomicU32, usize) {
+        (self.base_flat, self.base_meta_flat, self.base_flat_len)
+    }
+
+    /// How many of the first nodes never change while this arena lives: the
+    /// base's under a layer, else those that `read_flat` found.
+    #[inline]
+    pub(crate) fn stable_len(&self) -> usize {
+        if self.base.is_some() { self.base_len } else { self.base_flat_len }
+    }
+
+    /// The memory for the copies among the base's nodes, made when it is
+    /// first asked for; none without a base, or for more nodes than a word
+    /// there can name.
+    pub(crate) fn copy_slab(&self) -> Option<&super::copies::CopySlab> {
+        let base = self.base.as_deref()?;
+        if self.base_len == 0 || self.base_len >= super::copies::COPY as usize {
+            return None;
+        }
+        let kept = if base.evict_start_ie == 0 { self.base_len } else { base.evict_start_ie };
+        Some(base.copies.get_or_init(|| super::copies::CopySlab::new(self.base_len, kept)))
     }
 
     /// The node's packed word ([`super::packed`]), or

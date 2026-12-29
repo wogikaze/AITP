@@ -463,6 +463,7 @@ fn main() -> ExitCode {
     aitp::heap_profile::check_stream();
     #[cfg(all(feature = "attribution", target_os = "linux", target_env = "musl", not(feature = "profile")))]
     aitp::heap_profile::dump_mimalloc();
+    aitp::kernel::fk_report();
     match result {
         Ok(count) => {
             aitp::diag::finish(monitor, None);
